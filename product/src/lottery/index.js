@@ -1,61 +1,162 @@
 import "./index.css";
 import { gsap } from "gsap";
-import { drawWinners, assignPrizes, findNextPrizeIndex } from "./lotteryEngine.cjs";
+const { revealLayoutForCount, awardLayoutForCount } = require("./revealLayout.cjs");
 const { SLOT_COUNT } = require("./logisticsModel.cjs");
 const { roofBurstDuration, fullScreenRainDuration } = require("./animationConfig.cjs");
+const {
+  STAGE_PHASES,
+  STAGE_POLL_INTERVAL_MS,
+  getLockoutDurationMs,
+  isStageBusy,
+  isVideoFullscreenActive,
+  createStageMachine,
+  transitionPhase,
+  receiveStageState,
+  canStartDraw,
+  canSelectPrize,
+  resolveKeyAction,
+  shouldSwallowKey,
+  resolveOverlayClickAction,
+  directionForAction,
+  formatNextDrawViewModel,
+  formatRevealViewModel
+} = require("./stageStateMachine.cjs");
 
 const app = document.querySelector("#app");
 const state = {
-  prizes: [], users: [], leftUsers: [], luckyUsers: {}, eachCount: [],
-  currentPrizeIndex: -1, busy: false, currentRack: null, rackCount: 0,
-  restockTimeline: null, exitTimelines: [], revealTimeline: null, pollTimer: null, toastTimer: null,
-  workers: [], restockCycles: 0, rainScene: null
+  machine: createStageMachine(),
+  currentRack: null,
+  rackCount: 0,
+  restockTimeline: null,
+  exitTimelines: [],
+  revealTimeline: null,
+  awardTimeline: null,
+  videoFadeTimeline: null,
+  lockoutTimer: null,
+  pollTimer: null,
+  telemetryTimer: null,
+  eventSource: null,
+  toastTimer: null,
+  pollingInFlight: false,
+  pollQueued: false,
+  selectingPrize: false,
+  navigatingAward: false,
+  mutationSeq: 0,
+  lastRenderedPrizeKey: "",
+  lastAwardKey: "",
+  awardVisible: false,
+  latestVideoState: null,
+  lastVideoCommandSeq: -1,
+  currentVideoFilename: "",
+  videoVisible: false,
+  stageAudioUnlocked: false,
+  autoplayMuted: false,
+  lastPreloadUrl: "",
+  workers: [],
+  restockCycles: 0,
+  rainScene: null
 };
 
 app.innerHTML = `
   <div class="app-shell">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark">米</span><div><h1>飯糰工坊</h1><p>HANA ANNUAL GATHERING</p></div></div>
+      <div class="brand">
+        <div><h1>百農社</h1><p>HYAKUNOUSHA</p></div>
+      </div>
       <div class="top-actions"><span class="status-pill"><i class="status-dot"></i><span id="lineStatus">正在準備店鋪</span></span></div>
     </header>
     <main class="main-layout">
-      <aside class="prize-panel"><div class="panel-kicker">PRIZE CATALOG</div><h2 class="panel-title">獎項一覽</h2><div id="prizeList" class="prize-list"></div></aside>
-      <section class="stage" aria-label="飯糰工坊補貨與抽獎舞台">
+      <section class="stage" aria-label="百農社補貨與抽獎舞台">
         <div class="stage-glow"></div>
-        <div class="scene-caption"><strong>HANA ONIGIRI WORKS</strong><span>一顆一顆補滿好運</span></div>
+        <div class="scene-caption"><strong>HANA OMUSUBI WORKS</strong><span>一顆一顆補滿好運</span></div>
         <div class="shop-scene">
-          <img class="shopfront-image" src="img/onigiri-shopfront.svg" alt="">
+          <img class="shopfront-image" src="img/onigiri-shopfront.webp" alt="">
+          <div id="stagePrizeBoard" class="stage-prize-board" aria-live="polite" hidden>
+            <span id="stagePrizeBadge" class="stage-prize-badge" hidden>補抽</span>
+            <h2 id="stagePrizeTitle" class="stage-prize-title"></h2>
+          </div>
           <div id="rackBay" class="rack-bay" aria-label="店鋪展示貨架"></div>
           <div class="roof-hatch" id="roofHatch" aria-hidden="true"><span class="hatch-door hatch-door-left"></span><span class="hatch-door hatch-door-right"></span></div>
           <div id="workerLine" class="worker-line" aria-hidden="true"></div>
-          <div class="rack-readout"><span class="rack-dot"></span><span>今日補貨</span><strong id="rackCount">0 / 30</strong></div>
+          <div class="rack-readout" aria-hidden="true"><span class="rack-dot"></span><span>今日補貨</span><strong id="rackCount">0 / 30</strong></div>
         </div>
         <div class="stage-floor-shadow"></div>
       </section>
-      <aside class="draw-panel"><div class="panel-kicker">NOW DRAWING</div><h2 id="drawPrize" class="draw-prize">載入獎項中</h2><p id="drawDetail" class="draw-detail">請稍候</p><div class="draw-counter"><strong id="drawRemaining">—</strong><span>名額待揭曉</span></div><button id="drawButton" class="primary-button" disabled>開始抽獎　✦</button><div class="secondary-actions"><button id="skipButton" class="secondary-button">跳過此獎項</button><button id="resetButton" class="secondary-button">重置</button></div><p class="draw-hint">按空白鍵也可以開始抽獎</p></aside>
     </main>
     <footer class="footer"><span>一口飯糰，一份好運。 <b>祝大家滿載而歸。</b></span><span>HANA <b>·</b> GOOD THINGS ARE COOKING</span></footer>
   </div>
+  <section id="awardMoment" class="award-moment" aria-hidden="true" aria-live="polite">
+    <div class="draw-wash award-wash"></div>
+    <div id="awardCover" class="award-cover" hidden>
+      <div class="award-cover-badge">HONOR &amp; RECOGNITION · 百農社表揚頒獎</div>
+      <div class="award-cover-card">
+        <h2 id="awardCoverTitle" class="award-cover-title"></h2>
+        <p id="awardCoverSubtitle" class="award-cover-subtitle" hidden></p>
+      </div>
+      <div id="awardCoverMeta" class="award-cover-meta"></div>
+    </div>
+    <div id="awardReveal" class="winner-reveal award-reveal" hidden>
+      <header class="winner-heading award-heading">
+        <div class="reveal-title-box award-title-box">
+          <h2 id="awardTitle"></h2>
+          <p id="awardSubtitle" class="award-subtitle" hidden></p>
+        </div>
+      </header>
+      <div id="awardGrid" class="winner-grid" aria-label="頒獎得獎名單"></div>
+      <div id="awardPagePill" class="award-page-pill" hidden></div>
+    </div>
+  </section>
   <section id="drawMoment" class="draw-moment" aria-hidden="true" aria-live="assertive">
     <div class="draw-wash"></div>
     <div id="rainField" class="rain-field" aria-hidden="true"></div>
     <div id="winnerReveal" class="winner-reveal">
-      <header class="winner-heading"><div class="reveal-eyebrow">HANA LUCKY DRAW</div><h2>好運出爐</h2><p id="revealPrize" class="reveal-prize"></p></header>
+      <header class="winner-heading">
+        <div class="reveal-title-box"><h2 id="revealTitle"></h2></div>
+      </header>
       <div id="winnerGrid" class="winner-grid" aria-label="得獎者"></div>
-      <p class="reveal-bottom">恭喜得獎者！</p>
+      <p id="revealBottom" class="reveal-bottom" aria-hidden="true">按 Space / Enter / Esc 或點擊返回</p>
     </div>
+  </section>
+  <section id="videoStage" class="video-stage is-hidden" aria-hidden="true">
+    <div id="videoBackdrop" class="video-backdrop"></div>
+    <div id="videoFrame" class="video-frame" data-corner="bottom-right" data-size="md">
+      <video id="stageVideo" class="stage-video" playsinline preload="auto"></video>
+    </div>
+    <video id="stageVideoPreload" class="stage-video-preload" preload="metadata" muted aria-hidden="true"></video>
   </section>
   <div id="toast" class="toast is-hidden" role="status"></div>`;
 
 const dom = {
-  prizeList: document.querySelector("#prizeList"), drawPrize: document.querySelector("#drawPrize"),
-  drawDetail: document.querySelector("#drawDetail"), remaining: document.querySelector("#drawRemaining"),
-  drawButton: document.querySelector("#drawButton"), skipButton: document.querySelector("#skipButton"),
-  resetButton: document.querySelector("#resetButton"), rackBay: document.querySelector("#rackBay"),
-  rackCount: document.querySelector("#rackCount"), workerLine: document.querySelector("#workerLine"), hatch: document.querySelector("#roofHatch"),
-  drawMoment: document.querySelector("#drawMoment"), drawWash: document.querySelector(".draw-wash"), rainField: document.querySelector("#rainField"),
-  winnerReveal: document.querySelector("#winnerReveal"), winnerGrid: document.querySelector("#winnerGrid"),
-  revealPrize: document.querySelector("#revealPrize"), lineStatus: document.querySelector("#lineStatus"),
+  stagePrizeBoard: document.querySelector("#stagePrizeBoard"),
+  stagePrizeBadge: document.querySelector("#stagePrizeBadge"),
+  stagePrizeTitle: document.querySelector("#stagePrizeTitle"),
+  rackBay: document.querySelector("#rackBay"),
+  rackCount: document.querySelector("#rackCount"),
+  workerLine: document.querySelector("#workerLine"),
+  hatch: document.querySelector("#roofHatch"),
+  awardMoment: document.querySelector("#awardMoment"),
+  awardCover: document.querySelector("#awardCover"),
+  awardCoverTitle: document.querySelector("#awardCoverTitle"),
+  awardCoverSubtitle: document.querySelector("#awardCoverSubtitle"),
+  awardCoverMeta: document.querySelector("#awardCoverMeta"),
+  awardReveal: document.querySelector("#awardReveal"),
+  awardTitle: document.querySelector("#awardTitle"),
+  awardSubtitle: document.querySelector("#awardSubtitle"),
+  awardGrid: document.querySelector("#awardGrid"),
+  awardPagePill: document.querySelector("#awardPagePill"),
+  drawMoment: document.querySelector("#drawMoment"),
+  drawWash: document.querySelector(".draw-wash:not(.award-wash)"),
+  rainField: document.querySelector("#rainField"),
+  winnerReveal: document.querySelector("#winnerReveal"),
+  revealTitle: document.querySelector("#revealTitle"),
+  winnerGrid: document.querySelector("#winnerGrid"),
+  revealBottom: document.querySelector("#revealBottom"),
+  videoStage: document.querySelector("#videoStage"),
+  videoBackdrop: document.querySelector("#videoBackdrop"),
+  videoFrame: document.querySelector("#videoFrame"),
+  stageVideo: document.querySelector("#stageVideo"),
+  stageVideoPreload: document.querySelector("#stageVideoPreload"),
+  lineStatus: document.querySelector("#lineStatus"),
   toast: document.querySelector("#toast")
 };
 
@@ -71,11 +172,26 @@ const rackSlots = Array.from({ length: SLOT_COUNT }, (_, index) => {
   return { left: (99 + column * 77) / 960 * 100, top: [44, 149, 255][row] / 416 * 100 };
 });
 
-function api(url, data = {}) {
-  return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) }).then(response => {
-    if (!response.ok) throw new Error(`Request failed: ${url}`);
-    return response.json();
+function isReducedMotion() {
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
+}
+
+async function getJson(url) {
+  const response = await fetch(url, { headers: { Accept: "application/json" }, cache: "no-store" });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(payload?.error || `Request failed: ${url}`);
+  return payload;
+}
+
+async function postJson(url, data = {}) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(data)
   });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(payload?.error || `Request failed: ${url}`);
+  return payload;
 }
 
 function showToast(message) {
@@ -85,42 +201,28 @@ function showToast(message) {
   state.toastTimer = setTimeout(() => dom.toast.classList.add("is-hidden"), 2800);
 }
 
-function currentPrize() { return state.prizes[state.currentPrizeIndex] || null; }
-function remainingCount(prize) { return Math.max(0, prize.count - (state.luckyUsers[prize.type]?.length || 0)); }
-
-function render() {
-  const prize = currentPrize();
-  dom.prizeList.replaceChildren(...state.prizes.filter(item => item.type !== 0).map(item => {
-    const won = state.luckyUsers[item.type]?.length || 0;
-    const remaining = Math.max(0, item.count - won);
-    const card = document.createElement("article");
-    card.className = `prize-card${prize?.type === item.type ? " is-current" : ""}`;
-    const thumb = document.createElement("div"); thumb.className = "prize-thumb";
-    if (item.images?.[0]) {
-      const image = document.createElement("img"); image.src = `server/data/img/${encodeURIComponent(item.images[0])}`; image.alt = "";
-      image.onerror = () => { image.remove(); thumb.innerHTML = '<span class="prize-placeholder">✦</span>'; };
-      thumb.append(image);
-    } else { thumb.innerHTML = '<span class="prize-placeholder">✦</span>'; }
-    const content = document.createElement("div");
-    const name = document.createElement("h3"); name.className = "prize-name"; name.textContent = item.text || item.title || "獎項";
-    const sponsor = document.createElement("p"); sponsor.className = "prize-sponsor"; sponsor.textContent = item.title && item.title !== item.text ? item.title : `${item.count} 個名額`;
-    const track = document.createElement("div"); track.className = "progress-track";
-    const fill = document.createElement("div"); fill.className = "progress-fill"; fill.style.width = `${item.count ? won / item.count * 100 : 0}%`; track.append(fill);
-    const copy = document.createElement("div"); copy.className = "progress-copy";
-    const status = document.createElement("span"); status.textContent = remaining ? `${won}/${item.count} 已抽出` : "已完成"; if (!remaining) status.className = "done-label";
-    const amount = document.createElement("span"); amount.textContent = remaining ? `剩 ${remaining}` : "✓";
-    copy.append(status, amount); content.append(name, sponsor, track, copy); card.append(thumb, content); return card;
-  }));
-  if (!prize) {
-    dom.drawPrize.textContent = "抽獎圓滿完成"; dom.drawDetail.textContent = "所有獎項都已經找到主人";
-    dom.remaining.textContent = "0"; dom.drawButton.disabled = true; dom.drawButton.textContent = "全部抽出 ✦"; return;
+function render(options = {}) {
+  const view = formatNextDrawViewModel(state.machine.stageState, state.machine.phase);
+  if (!view.visible) {
+    dom.stagePrizeBoard.hidden = true;
+    dom.stagePrizeBoard.classList.remove("is-redraw");
+    dom.stagePrizeBadge.hidden = true;
+    dom.stagePrizeTitle.textContent = "";
+    state.lastRenderedPrizeKey = "";
+    return;
   }
-  dom.drawPrize.textContent = prize.text || prize.title;
-  dom.drawDetail.textContent = prize.title && prize.title !== prize.text ? prize.title : `${prize.count} 位幸運得主`;
-  dom.remaining.textContent = String(remainingCount(prize));
-  dom.drawButton.disabled = state.busy || remainingCount(prize) === 0;
-  dom.drawButton.textContent = state.busy ? "正在揭曉…" : "開始抽獎　✦";
-  dom.skipButton.disabled = state.busy || state.currentPrizeIndex <= 0;
+
+  dom.stagePrizeBoard.hidden = false;
+  dom.stagePrizeBoard.classList.toggle("is-redraw", view.isRedraw);
+  dom.stagePrizeBadge.hidden = !view.isRedraw;
+  dom.stagePrizeTitle.textContent = view.itemName;
+  dom.stagePrizeTitle.style.setProperty("--board-scale", String(textLengthScale(view.itemName, 6)));
+
+  const nextKey = `${state.machine.stageState?.selectedPrizeId || ""}:${view.itemName}:${view.isRedraw}`;
+  if (options.animateSwitch && nextKey !== state.lastRenderedPrizeKey && !isReducedMotion()) {
+    gsap.fromTo(dom.stagePrizeTitle, { opacity: .45, y: 4 }, { opacity: 1, y: 0, duration: .22, ease: "power2.out" });
+  }
+  state.lastRenderedPrizeKey = nextKey;
 }
 
 function setWorkerFrame(worker, frame) {
@@ -229,7 +331,7 @@ function exchangeRack(onComplete) {
     state.restockTimeline = null;
     dom.workerLine.classList.remove("is-paused");
     dom.lineStatus.textContent = "空架到位，店員接續補貨";
-    if (!state.busy) {
+    if (!isRestockPausedByOverlay()) {
       resumeRestockAnimations();
       if (onComplete) onComplete();
     }
@@ -244,8 +346,12 @@ function exchangeRack(onComplete) {
   return timeline;
 }
 
+function isRestockPausedByOverlay() {
+  return isStageBusy(state.machine.phase) || state.awardVisible;
+}
+
 function runRestockCycle() {
-  if (state.busy || !state.currentRack || state.workers.length < 2) return;
+  if (isRestockPausedByOverlay() || !state.currentRack || state.workers.length < 2) return;
   const worker = state.workers[state.workers.length - 1];
   const waiting = state.workers.slice(0, -1);
   const sceneWidth = dom.workerLine.closest(".shop-scene").clientWidth;
@@ -273,9 +379,13 @@ function runRestockCycle() {
     state.workers = [nextWorker, ...waiting];
     state.restockCycles += 1;
     state.restockTimeline = null;
-    if (state.busy) return;
+    if (isRestockPausedByOverlay()) return;
     if (state.rackCount >= SLOT_COUNT) {
-      exchangeRack(() => { if (!state.busy) state.restockTimeline = gsap.delayedCall(nextCycleDelay, runRestockCycle); });
+      exchangeRack(() => {
+        if (!isRestockPausedByOverlay()) {
+          state.restockTimeline = gsap.delayedCall(nextCycleDelay, runRestockCycle);
+        }
+      });
     } else {
       state.restockTimeline = gsap.delayedCall(nextCycleDelay, runRestockCycle);
     }
@@ -386,7 +496,7 @@ function createRainfall(reducedMotion, burstDuration, rainDuration) {
 
 function drawRainSprite(context, x, y, size, scale, rotation, alpha, width, height, pixelRatio) {
   if (alpha <= 0) return;
-  const spriteHeight = size * 112 / 120;
+  const spriteHeight = size * 104 / 120;
   const reach = size * scale * .8;
   if (x + size / 2 + reach < 0 || x + size / 2 - reach > width
     || y + spriteHeight / 2 + reach < 0 || y + spriteHeight / 2 - reach > height) return;
@@ -439,33 +549,509 @@ function renderRainfall(scene, timelineTime, sprayStart, rainStart) {
   }
 }
 
+function effectiveTextLength(text) {
+  let total = 0;
+  for (const char of String(text || "").trim()) {
+    total += char.charCodeAt(0) <= 0x7f ? 0.55 : 1;
+  }
+  return total;
+}
 
-function buildWinnerCards(winners, assignments) {
-  dom.winnerGrid.replaceChildren(...winners.map((winner, index) => {
-    const card = document.createElement("article"); card.className = "winner-card";
-    const ball = document.createElement("div"); ball.className = "winner-ball";
-    const image = document.createElement("img"); image.src = "img/onigiri-plain.svg"; image.alt = "";
-    const name = document.createElement("span"); name.className = "winner-name"; name.textContent = winner[1] || "幸運得主";
-    ball.append(image, name);
-    const item = document.createElement("span"); item.className = "winner-prize"; item.textContent = assignments[index]?.prize || "恭喜得獎";
-    card.append(ball, item); return card;
+function textLengthScale(text, normalMax = 4) {
+  const len = effectiveTextLength(text);
+  if (len <= normalMax) return 1;
+  if (len <= normalMax + 2) return 0.84;
+  if (len <= normalMax + 5) return 0.70;
+  return 0.58;
+}
+
+function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForCount, boxField = "subItem" } = {}) {
+  const count = winners.length;
+  const layout = layoutResolver(count);
+  if (layout) gridEl.dataset.layout = layout;
+  else delete gridEl.dataset.layout;
+  const hasBox = winners.some(w => Boolean(String(w?.[boxField] || "").trim()));
+  gridEl.dataset.hasSubItems = hasBox ? "true" : "false";
+
+  gridEl.replaceChildren(...winners.map(winner => {
+    const card = document.createElement("article");
+    card.className = "winner-card";
+
+    const ball = document.createElement("div");
+    ball.className = "winner-ball";
+
+    const image = document.createElement("img");
+    image.src = "img/onigiri-winner.svg";
+    image.alt = "";
+
+    const text = document.createElement("div");
+    text.className = "winner-text";
+
+    const nameText = String(winner?.name || "").trim() || "幸運得主";
+    const name = document.createElement("span");
+    name.className = "winner-name";
+    name.textContent = nameText;
+    name.style.setProperty("--name-scale", String(textLengthScale(nameText, 3.5)));
+    text.append(name);
+
+    const deptText = String(winner?.department || "").trim();
+    if (deptText) {
+      const dept = document.createElement("span");
+      dept.className = "winner-dept";
+      dept.textContent = deptText;
+      dept.style.setProperty("--dept-scale", String(textLengthScale(deptText, 4)));
+      text.append(dept);
+    }
+
+    ball.append(image, text);
+    card.append(ball);
+
+    const boxText = String(winner?.[boxField] || "").trim();
+    if (boxText) {
+      const prizeBox = document.createElement("div");
+      prizeBox.className = "winner-prize-box";
+      prizeBox.textContent = boxText;
+      prizeBox.style.setProperty("--sub-scale", String(textLengthScale(boxText, 10.5)));
+      card.append(prizeBox);
+    }
+
+    return card;
   }));
 }
 
-function openReveal(prize, winners, assignments) {
+function buildWinnerCards(winners) {
+  renderOnigiriCards(dom.winnerGrid, winners, {
+    layoutResolver: revealLayoutForCount,
+    boxField: "subItem"
+  });
+}
+
+function buildAwardKey(award) {
+  if (!award) return "";
+  const names = (award.winners || []).map(w => `${w.name}|${w.department}|${w.note}`).join(",");
+  return `${award.sectionId}:${award.step}:${award.page}:${award.title}:${award.subtitle}:${names}`;
+}
+
+function syncAwardLayer(stageState) {
+  const shouldShow =
+    state.machine.phase === STAGE_PHASES.STANDBY &&
+    stageState?.stageMode === "award" &&
+    Boolean(stageState?.award);
+
+  if (!shouldShow) {
+    if (!state.awardVisible) return;
+    state.awardVisible = false;
+    state.lastAwardKey = "";
+    state.awardTimeline?.kill();
+    const reduced = isReducedMotion();
+    state.awardTimeline = gsap.to(dom.awardMoment, {
+      autoAlpha: 0,
+      duration: reduced ? .16 : .38,
+      ease: "power1.in",
+      onComplete: () => {
+        state.awardTimeline = null;
+        dom.awardMoment.classList.remove("is-active");
+        dom.awardMoment.setAttribute("aria-hidden", "true");
+        dom.awardCover.hidden = true;
+        dom.awardReveal.hidden = true;
+        dom.awardGrid.replaceChildren();
+        if (!isRestockPausedByOverlay()) {
+          dom.lineStatus.textContent = "店員繼續補貨中";
+          render();
+          resumeRestockAnimations();
+          if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
+        }
+      }
+    });
+    return;
+  }
+
+  const award = stageState.award;
+  const nextKey = buildAwardKey(award);
+  const wasVisible = state.awardVisible;
+  if (wasVisible && nextKey === state.lastAwardKey) return;
+
+  state.awardVisible = true;
+  state.lastAwardKey = nextKey;
+  pauseRestockAnimations();
+  state.awardTimeline?.kill();
+
+  const reduced = isReducedMotion();
+  dom.awardMoment.classList.add("is-active");
+  dom.awardMoment.setAttribute("aria-hidden", "false");
+  dom.lineStatus.textContent = `頒獎中：${award.title}`;
+
+  if (award.step === "cover") {
+    dom.awardReveal.hidden = true;
+    dom.awardCover.hidden = false;
+    dom.awardCoverTitle.textContent = award.title;
+    dom.awardCoverTitle.style.setProperty("--award-title-scale", String(textLengthScale(award.title, 10)));
+    if (award.subtitle) {
+      dom.awardCoverSubtitle.hidden = false;
+      dom.awardCoverSubtitle.textContent = award.subtitle;
+    } else {
+      dom.awardCoverSubtitle.hidden = true;
+      dom.awardCoverSubtitle.textContent = "";
+    }
+    dom.awardCoverMeta.textContent = `得獎人數 ${award.totalWinners} 位`;
+
+    gsap.set(dom.awardCover, { autoAlpha: 0, y: 18, scale: .96 });
+    const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
+    if (!wasVisible) {
+      gsap.set(dom.awardMoment, { autoAlpha: 0 });
+      tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .15 : .38, ease: "power2.out" }, 0);
+    } else {
+      gsap.set(dom.awardMoment, { autoAlpha: 1 });
+    }
+    tl.to(dom.awardCover, { autoAlpha: 1, y: 0, scale: 1, duration: reduced ? .16 : .48, ease: "power2.out" }, wasVisible ? 0 : .08);
+    state.awardTimeline = tl;
+    return;
+  }
+
+  dom.awardCover.hidden = true;
+  dom.awardReveal.hidden = false;
+  dom.awardTitle.textContent = award.title;
+  if (award.subtitle) {
+    dom.awardSubtitle.hidden = false;
+    dom.awardSubtitle.textContent = award.subtitle;
+  } else {
+    dom.awardSubtitle.hidden = true;
+    dom.awardSubtitle.textContent = "";
+  }
+  if (award.totalPages > 1) {
+    dom.awardPagePill.hidden = false;
+    dom.awardPagePill.textContent = `第 ${award.page + 1} / ${award.totalPages} 頁`;
+  } else {
+    dom.awardPagePill.hidden = true;
+    dom.awardPagePill.textContent = "";
+  }
+
+  renderOnigiriCards(dom.awardGrid, award.winners || [], {
+    layoutResolver: awardLayoutForCount,
+    boxField: "note"
+  });
+
+  const cards = dom.awardGrid.children;
+  gsap.set(dom.awardReveal, { autoAlpha: 1 });
+  gsap.set(cards, { y: 24, scale: .9, autoAlpha: 0 });
+
+  const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
+  if (!wasVisible) {
+    gsap.set(dom.awardMoment, { autoAlpha: 0 });
+    tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .16 : .4, ease: "power2.out" }, 0);
+  } else {
+    gsap.set(dom.awardMoment, { autoAlpha: 1 });
+  }
+  tl.to(
+    cards,
+    {
+      y: 0,
+      scale: 1,
+      autoAlpha: 1,
+      duration: reduced ? .16 : .46,
+      stagger: reduced ? .01 : .055,
+      ease: "power2.out"
+    },
+    wasVisible ? .02 : .12
+  );
+  state.awardTimeline = tl;
+}
+
+function sendVideoTelemetry(extra = {}) {
+  const videoEl = dom.stageVideo;
+  const activeVideo = state.latestVideoState;
+  const payload = {
+    filename: state.currentVideoFilename || activeVideo?.filename || "",
+    status: !state.videoVisible
+      ? "stopped"
+      : videoEl.ended
+        ? (activeVideo?.endBehavior === "hold-frame" ? "ended-hold" : "stopped")
+        : videoEl.paused
+          ? "paused"
+          : "playing",
+    currentTime: Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0,
+    duration: Number.isFinite(videoEl.duration) ? videoEl.duration : 0,
+    autoplayMuted: state.autoplayMuted,
+    stageAudioUnlocked: state.stageAudioUnlocked,
+    commandSeq: activeVideo?.commandSeq,
+    ...extra
+  };
+  fetch("/api/stage/video-telemetry", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    keepalive: true
+  }).catch(() => {});
+}
+
+function applyVideoLayout(videoState, animateMorph) {
+  const frame = dom.videoFrame;
+  const stage = dom.videoStage;
+  const backdrop = dom.videoBackdrop;
+  const nextMode = videoState.mode === "corner" ? "corner" : "fullscreen";
+  const nextCorner = videoState.corner || "bottom-right";
+  const nextSize = videoState.cornerSize || "md";
+
+  const prevMode = stage.classList.contains("is-corner")
+    ? "corner"
+    : stage.classList.contains("is-fullscreen")
+      ? "fullscreen"
+      : null;
+  const prevCorner = frame.dataset.corner;
+  const prevSize = frame.dataset.size;
+  const layoutChanged = prevMode !== nextMode || prevCorner !== nextCorner || prevSize !== nextSize;
+  const canFlip = animateMorph && layoutChanged && state.videoVisible && !isReducedMotion();
+
+  const beforeRect = canFlip ? frame.getBoundingClientRect() : null;
+
+  stage.classList.toggle("is-fullscreen", nextMode === "fullscreen");
+  stage.classList.toggle("is-corner", nextMode === "corner");
+  frame.dataset.corner = nextCorner;
+  frame.dataset.size = nextSize;
+
+  gsap.to(backdrop, {
+    autoAlpha: nextMode === "fullscreen" ? 1 : 0,
+    duration: isReducedMotion() ? .12 : .35,
+    ease: "power2.out"
+  });
+
+  if (canFlip && beforeRect && beforeRect.width > 0 && beforeRect.height > 0) {
+    gsap.killTweensOf(frame);
+    gsap.set(frame, { clearProps: "transform,transformOrigin" });
+    const afterRect = frame.getBoundingClientRect();
+    if (afterRect.width > 0 && afterRect.height > 0) {
+      gsap.fromTo(
+        frame,
+        {
+          x: beforeRect.left - afterRect.left,
+          y: beforeRect.top - afterRect.top,
+          scaleX: beforeRect.width / afterRect.width,
+          scaleY: beforeRect.height / afterRect.height,
+          transformOrigin: "top left"
+        },
+        {
+          x: 0,
+          y: 0,
+          scaleX: 1,
+          scaleY: 1,
+          duration: .42,
+          ease: "power3.inOut",
+          clearProps: "transform,transformOrigin"
+        }
+      );
+    }
+  }
+}
+
+async function attemptVideoPlay(videoEl, desiredMuted, desiredVolume) {
+  videoEl.volume = Number.isFinite(desiredVolume) ? Math.max(0, Math.min(1, desiredVolume)) : 1;
+  videoEl.muted = Boolean(desiredMuted);
+  try {
+    await videoEl.play();
+    state.autoplayMuted = false;
+    if (!desiredMuted) {
+      state.stageAudioUnlocked = true;
+    }
+    sendVideoTelemetry({ status: "playing" });
+  } catch (err) {
+    if (err && err.name === "NotAllowedError" && !videoEl.muted) {
+      videoEl.muted = true;
+      state.autoplayMuted = true;
+      try {
+        await videoEl.play();
+        sendVideoTelemetry({ status: "playing", autoplayMuted: true, stageAudioUnlocked: false });
+      } catch (mutedErr) {
+        console.warn("Video playback failed even after mute fallback", mutedErr);
+      }
+    } else if (err && err.name !== "AbortError") {
+      console.warn("Video playback failed", err);
+    }
+  }
+}
+
+function hideVideoOverlay({ clearSource = false } = {}) {
+  const videoEl = dom.stageVideo;
+  videoEl.pause();
+  state.autoplayMuted = false;
+  if (!state.videoVisible) {
+    if (clearSource) {
+      videoEl.removeAttribute("src");
+      videoEl.load();
+      state.currentVideoFilename = "";
+    }
+    return;
+  }
+  state.videoVisible = false;
+  state.videoFadeTimeline?.kill();
+  const reduced = isReducedMotion();
+  state.videoFadeTimeline = gsap.to(dom.videoStage, {
+    autoAlpha: 0,
+    duration: reduced ? .12 : .35,
+    ease: "power1.in",
+    onComplete: () => {
+      state.videoFadeTimeline = null;
+      dom.videoStage.classList.add("is-hidden");
+      dom.videoStage.setAttribute("aria-hidden", "true");
+      if (clearSource) {
+        videoEl.removeAttribute("src");
+        videoEl.load();
+        state.currentVideoFilename = "";
+      }
+      sendVideoTelemetry({ status: "stopped", currentTime: 0 });
+    }
+  });
+}
+
+function syncVideoLayer(videoState) {
+  if (!videoState || typeof videoState !== "object") return;
+  state.latestVideoState = videoState;
+
+  if (videoState.preloadUrl && videoState.preloadUrl !== state.lastPreloadUrl) {
+    state.lastPreloadUrl = videoState.preloadUrl;
+    if (dom.stageVideoPreload.getAttribute("src") !== videoState.preloadUrl) {
+      dom.stageVideoPreload.src = videoState.preloadUrl;
+    }
+  }
+
+  const videoEl = dom.stageVideo;
+  const isNewCommand = videoState.commandSeq !== state.lastVideoCommandSeq;
+  state.lastVideoCommandSeq = videoState.commandSeq;
+
+  if (!videoState.active || !videoState.url) {
+    hideVideoOverlay({ clearSource: false });
+    return;
+  }
+
+  const wasVisible = state.videoVisible;
+  state.videoFadeTimeline?.kill();
+  dom.videoStage.classList.remove("is-hidden");
+  dom.videoStage.setAttribute("aria-hidden", "false");
+  state.videoVisible = true;
+
+  applyVideoLayout(videoState, wasVisible);
+
+  if (!wasVisible) {
+    gsap.fromTo(
+      dom.videoStage,
+      { autoAlpha: 0 },
+      { autoAlpha: 1, duration: isReducedMotion() ? .12 : .34, ease: "power2.out" }
+    );
+  } else {
+    gsap.set(dom.videoStage, { autoAlpha: 1 });
+  }
+
+  videoEl.loop = Boolean(videoState.loop);
+  const effectiveVolume = Number.isFinite(videoState.volume) ? Math.max(0, Math.min(1, videoState.volume)) : 1;
+  videoEl.volume = effectiveVolume;
+  if (videoState.muted) {
+    videoEl.muted = true;
+    state.autoplayMuted = false;
+  } else if (!state.autoplayMuted) {
+    videoEl.muted = false;
+  }
+
+  const sourceChanged =
+    state.currentVideoFilename !== videoState.filename ||
+    !videoEl.getAttribute("src");
+
+  if (sourceChanged || (isNewCommand && videoState.commandType === "load-play")) {
+    state.currentVideoFilename = videoState.filename;
+    if (videoEl.getAttribute("src") !== videoState.url) {
+      videoEl.src = videoState.url;
+      videoEl.load();
+    } else {
+      try {
+        videoEl.currentTime = 0;
+      } catch (_) {
+        // Ignore seek before metadata ready
+      }
+    }
+    if (videoState.status === "playing") {
+      attemptVideoPlay(videoEl, videoState.muted, effectiveVolume);
+    }
+    return;
+  }
+
+  if (isNewCommand && videoState.commandType === "seek" && Number.isFinite(videoState.seekTargetSec)) {
+    try {
+      videoEl.currentTime = Math.max(0, videoState.seekTargetSec);
+    } catch (_) {
+      // Ignore seek errors before ready
+    }
+    sendVideoTelemetry();
+    return;
+  }
+
+  if (videoState.status === "paused") {
+    if (!videoEl.paused) {
+      videoEl.pause();
+      sendVideoTelemetry({ status: "paused" });
+    }
+  } else if (videoState.status === "playing") {
+    if (videoEl.paused) {
+      attemptVideoPlay(videoEl, videoState.muted, effectiveVolume);
+    }
+  }
+}
+
+function handleAudioUnlockGesture() {
+  if (state.stageAudioUnlocked && !state.autoplayMuted) return;
+  state.stageAudioUnlocked = true;
+  const activeVideo = state.latestVideoState;
+  if (state.videoVisible && state.autoplayMuted && activeVideo && !activeVideo.muted) {
+    dom.stageVideo.muted = false;
+    dom.stageVideo.volume = Number.isFinite(activeVideo.volume) ? activeVideo.volume : 1;
+    state.autoplayMuted = false;
+  }
+  sendVideoTelemetry({ stageAudioUnlocked: true, autoplayMuted: state.autoplayMuted });
+}
+
+function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
+  if (!latest || typeof latest !== "object") return;
+
+  // Video layer always responds immediately regardless of lottery phase
+  syncVideoLayer(latest.video);
+
+  const update = receiveStageState(state.machine, latest);
+  state.machine = update.machine;
+
+  if (update.applied) {
+    render({ animateSwitch });
+    syncAwardLayer(state.machine.stageState);
+  } else if (state.machine.phase === STAGE_PHASES.HOLDING && latest.stageMode === "award") {
+    // Operator switched to Award while lottery winners were holding -> dismiss smoothly into Award
+    dismissReveal();
+  }
+}
+
+function openReveal(prize, winners) {
+  clearTimeout(state.lockoutTimer);
+  state.lockoutTimer = null;
+  state.revealTimeline?.kill();
+  gsap.killTweensOf(dom.revealBottom);
   pauseRestockAnimations();
   dom.hatch.classList.add("is-open");
-  dom.revealPrize.textContent = prize.text || prize.title;
-  buildWinnerCards(winners, assignments);
+
+  const heading = formatRevealViewModel(prize);
+  dom.revealTitle.textContent = heading.title;
+  buildWinnerCards(winners);
+
   dom.drawMoment.classList.add("is-active");
+  dom.drawMoment.classList.remove("is-holding");
   dom.drawMoment.setAttribute("aria-hidden", "false");
   gsap.set(dom.drawWash, { autoAlpha: 0 });
   gsap.set(dom.rainField, { autoAlpha: 0 });
   gsap.set(dom.winnerReveal, { autoAlpha: 0 });
+  gsap.set(dom.revealBottom, { autoAlpha: 0, y: 6 });
   gsap.set(dom.winnerGrid.children, { y: 56, scale: .62, autoAlpha: 0 });
-  gsap.set(dom.winnerGrid.querySelectorAll(".winner-name"), { y: 10, autoAlpha: 0, scale: .85 });
+  const winnerNames = dom.winnerGrid.querySelectorAll(".winner-name");
+  const winnerDepts = dom.winnerGrid.querySelectorAll(".winner-dept");
+  const winnerPrizeBoxes = dom.winnerGrid.querySelectorAll(".winner-prize-box");
+  gsap.set(winnerNames, { y: 12, autoAlpha: 0, scale: .84 });
+  if (winnerDepts.length > 0) gsap.set(winnerDepts, { y: 10, autoAlpha: 0, scale: .88 });
+  if (winnerPrizeBoxes.length > 0) gsap.set(winnerPrizeBoxes, { y: 14, autoAlpha: 0, scale: .9 });
 
-  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
+  const reducedMotion = isReducedMotion();
   const burstDuration = reducedMotion ? .35 : Math.max(.1, roofBurstDuration);
   const rainDuration = reducedMotion ? .7 : Math.max(.1, fullScreenRainDuration);
   const rainScene = createRainfall(reducedMotion, burstDuration, rainDuration);
@@ -480,133 +1066,296 @@ function openReveal(prize, winners, assignments) {
   const namesDuration = reducedMotion ? .18 : .4;
   const namesStagger = reducedMotion ? .015 : .08;
   const namesStart = settleEnd + (reducedMotion ? .04 : .16);
-  const namesEnd = namesStart + namesDuration + Math.max(0, winners.length - 1) * namesStagger;
-  const fadeAt = namesEnd + (reducedMotion ? .55 : 2.05);
+  const deptOffset = reducedMotion ? .02 : .06;
+  const subItemOffset = reducedMotion ? .04 : .12;
+  const tailOffset = winnerPrizeBoxes.length > 0 ? subItemOffset : (winnerDepts.length > 0 ? deptOffset : 0);
+  const namesEnd = namesStart + tailOffset + namesDuration + Math.max(0, winners.length - 1) * namesStagger;
+
   let timeline;
   timeline = gsap.timeline({
     onUpdate: () => renderRainfall(rainScene, timeline.time(), sprayStart, rainStart),
     onComplete: () => {
       state.rainScene = null;
-      dom.drawMoment.classList.remove("is-active");
-      dom.drawMoment.setAttribute("aria-hidden", "true");
       dom.rainField.replaceChildren();
-      dom.winnerGrid.replaceChildren();
-      dom.hatch.classList.remove("is-open");
-      state.busy = false;
       state.revealTimeline = null;
-      dom.lineStatus.textContent = "店員繼續補貨中";
-      render();
-      resumeRestockAnimations();
-      if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
+      state.machine = transitionPhase(state.machine, STAGE_PHASES.LOCKOUT);
+      clearTimeout(state.lockoutTimer);
+      state.lockoutTimer = setTimeout(() => {
+        state.lockoutTimer = null;
+        if (state.machine.phase !== STAGE_PHASES.LOCKOUT) return;
+        state.machine = transitionPhase(state.machine, STAGE_PHASES.HOLDING);
+        dom.drawMoment.classList.add("is-holding");
+        dom.lineStatus.textContent = "恭喜得獎者！等待返回舞台";
+        gsap.to(dom.revealBottom, {
+          autoAlpha: .48,
+          y: 0,
+          duration: reducedMotion ? .12 : .35,
+          ease: "power1.out"
+        });
+      }, getLockoutDurationMs(reducedMotion));
     }
   });
 
-  timeline.to(dom.drawWash, { autoAlpha: reducedMotion ? .94 : .28, duration: reducedMotion ? .12 : .3, ease: "power1.out" }, 0)
-    .to(dom.rainField, { autoAlpha: 1, duration: reducedMotion ? .08 : .22, ease: "power1.out" }, sprayStart);
-
-  timeline.to(dom.drawWash, { autoAlpha: reducedMotion ? .97 : .96, duration: reducedMotion ? .12 : .48, ease: "power1.out" }, rainStart);
-  timeline.to(dom.rainField, { autoAlpha: 0, duration: reducedMotion ? .12 : .46, ease: "power2.out" }, rainEnd)
+  timeline.to(dom.drawWash, { autoAlpha: reducedMotion ? .96 : .28, duration: reducedMotion ? .12 : .3, ease: "power1.out" }, 0)
+    .to(dom.rainField, { autoAlpha: 1, duration: reducedMotion ? .08 : .22, ease: "power1.out" }, sprayStart)
+    .to(dom.drawWash, { autoAlpha: 1, duration: reducedMotion ? .12 : .48, ease: "power1.out" }, rainStart)
+    .to(dom.rainField, { autoAlpha: 0, duration: reducedMotion ? .12 : .46, ease: "power2.out" }, rainEnd)
     .to(dom.winnerReveal, { autoAlpha: 1, duration: reducedMotion ? .12 : .28, ease: "power1.out" }, cardsStart)
     .to(dom.winnerGrid.children, { y: 0, scale: 1, autoAlpha: 1, duration: settleDuration, stagger: settleStagger, ease: reducedMotion ? "power1.out" : "back.out(1.65)" }, cardsStart)
-    .to(dom.winnerGrid.querySelectorAll(".winner-name"), { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.7)" }, namesStart);
+    .to(winnerNames, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.7)" }, namesStart);
+  if (winnerDepts.length > 0) {
+    timeline.to(winnerDepts, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.6)" }, namesStart + deptOffset);
+  }
+  if (winnerPrizeBoxes.length > 0) {
+    timeline.to(winnerPrizeBoxes, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.5)" }, namesStart + subItemOffset);
+  }
   if (!reducedMotion) {
     timeline.to(dom.winnerGrid.children, { scale: 1.035, duration: .3, stagger: .035, yoyo: true, repeat: 1, ease: "sine.inOut" }, namesEnd + .08);
   }
-  timeline.to(dom.winnerReveal, { autoAlpha: 0, duration: reducedMotion ? .2 : .45, ease: "power1.in" }, fadeAt);
   state.revealTimeline = timeline;
 }
 
-function updatePrizeCompletion(prize) {
-  if (remainingCount(prize) !== 0) return;
-  state.currentPrizeIndex = findNextPrizeIndex(state.prizes, state.luckyUsers);
+function dismissReveal() {
+  if (state.machine.phase !== STAGE_PHASES.HOLDING) return;
+  clearTimeout(state.lockoutTimer);
+  state.lockoutTimer = null;
+  state.revealTimeline?.kill();
+  gsap.killTweensOf(dom.revealBottom);
+  state.machine = transitionPhase(state.machine, STAGE_PHASES.FADING);
+  dom.drawMoment.classList.remove("is-holding");
+
+  const reducedMotion = isReducedMotion();
+  const fadeTimeline = gsap.timeline({
+    onComplete: () => {
+      state.rainScene = null;
+      state.revealTimeline = null;
+      dom.drawMoment.classList.remove("is-active", "is-holding");
+      dom.drawMoment.setAttribute("aria-hidden", "true");
+      dom.rainField.replaceChildren();
+      dom.winnerGrid.replaceChildren();
+      delete dom.winnerGrid.dataset.layout;
+      delete dom.winnerGrid.dataset.hasSubItems;
+      dom.hatch.classList.remove("is-open");
+      state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
+      render();
+      syncAwardLayer(state.machine.stageState);
+      if (!state.awardVisible) {
+        dom.lineStatus.textContent = "店員繼續補貨中";
+        resumeRestockAnimations();
+        if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
+      }
+    }
+  });
+  fadeTimeline.to([dom.winnerReveal, dom.drawWash], {
+    autoAlpha: 0,
+    duration: reducedMotion ? .2 : .45,
+    ease: "power1.in"
+  }, 0);
+  state.revealTimeline = fadeTimeline;
 }
 
 async function runDraw() {
-  if (state.busy) return;
-  const prize = currentPrize();
-  if (!prize) { showToast("所有獎項都已抽出"); return; }
-  state.busy = true;
+  if (!canStartDraw(state.machine.phase, state.machine.stageState)) {
+    if (state.machine.phase === STAGE_PHASES.STANDBY && state.machine.stageState?.allCompleted) {
+      showToast("所有獎項已抽出");
+    }
+    return;
+  }
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+  const selectedPrizeId = state.machine.stageState.nextPrize?.prizeId;
+  state.mutationSeq += 1;
+  state.machine = transitionPhase(state.machine, STAGE_PHASES.DRAWING);
   pauseRestockAnimations();
-  render(); dom.lineStatus.textContent = "好運準備起飛";
+  render();
+  dom.lineStatus.textContent = "好運準備起飛";
+
   try {
-    const { winners, remaining } = drawWinners({ users: state.leftUsers, previousWinners: state.luckyUsers[prize.type] || [], count: prize.count, drawCount: state.eachCount[state.currentPrizeIndex] || prize.draw_count || 1, kind: prize.kind });
-    if (!winners.length) throw new Error("沒有可抽出的參加者，請檢查剩餘名單或獎項設定");
-    const assignments = assignPrizes(winners, prize.prize_list || {});
-    const results = assignments.map(({ winner, prize: prizeItem }) => ({ id: winner[0], name: winner[1], department: winner[2], prizeLevel: prize.text, prizeItem, timestamp: new Date().toISOString() }));
-    state.leftUsers = remaining;
-    state.luckyUsers = { ...state.luckyUsers, [prize.type]: [...(state.luckyUsers[prize.type] || []), ...winners] };
-    updatePrizeCompletion(prize);
-    render();
-    const saves = [api("/saveData", { type: prize.type, data: winners }), api("/saveLotteryResults", { results })];
-    const outcomes = await Promise.allSettled(saves);
-    if (outcomes.some(result => result.status === "rejected" || result.value?.type === "error" || (typeof result.value?.type === "string" && result.value.type.includes("失敗")))) showToast("結果已揭曉，但部分資料儲存失敗，請通知管理員");
+    const result = await postJson("/api/draw", selectedPrizeId ? { prizeId: selectedPrizeId } : {});
+    if (!result?.ok || !Array.isArray(result.winners) || result.winners.length === 0) {
+      throw new Error(result?.error || "沒有可抽出的參加者，請檢查剩餘名單或獎項設定");
+    }
+    state.mutationSeq += 1;
+    if (result.state) {
+      state.machine = receiveStageState(state.machine, result.state).machine;
+    }
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.ANIMATING);
     dom.lineStatus.textContent = "飯糰雨來了！";
-    openReveal(prize, winners, assignments);
+    openReveal(result.prize, result.winners);
   } catch (error) {
-    state.busy = false; dom.lineStatus.textContent = "店員繼續補貨中"; render();
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
+    dom.lineStatus.textContent = "店員繼續補貨中";
+    render();
     resumeRestockAnimations();
     if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
     showToast(error.message || "抽獎失敗，請重試");
   }
 }
 
-async function resetAll() {
-  if (state.busy || !window.confirm("確定清空所有已抽獎紀錄並重新開始嗎？")) return;
+async function selectPrize(direction) {
+  if (!direction || state.selectingPrize || !canSelectPrize(state.machine.phase, state.machine.stageState)) return;
+  state.selectingPrize = true;
+  state.mutationSeq += 1;
   try {
-    const result = await api("/reset");
-    if (result.type !== "success") throw new Error("重置失敗");
-    state.luckyUsers = {}; state.leftUsers = [...state.users];
-    state.currentPrizeIndex = findNextPrizeIndex(state.prizes, state.luckyUsers);
-    render(); showToast("抽獎紀錄已重置");
-  } catch (error) { showToast(error.message || "重置失敗"); }
+    const result = await postJson("/api/stage/select-prize", { direction });
+    if (!result?.ok) throw new Error(result?.error || "無法切換獎項");
+    state.mutationSeq += 1;
+    if (result.state) {
+      const update = receiveStageState(state.machine, result.state);
+      state.machine = update.machine;
+      if (update.applied) render({ animateSwitch: true });
+    }
+  } catch (error) {
+    showToast(error.message || "無法切換獎項");
+  } finally {
+    state.selectingPrize = false;
+  }
 }
 
-function skipPrize() {
-  if (state.busy || !currentPrize()) return;
-  let next = -1;
-  for (let index = state.currentPrizeIndex - 1; index >= 0; index -= 1) {
-    if (remainingCount(state.prizes[index]) > 0) { next = index; break; }
+async function navigateStageAward(action) {
+  if (state.navigatingAward || state.machine.stageState?.stageMode !== "award") return;
+  state.navigatingAward = true;
+  state.mutationSeq += 1;
+  try {
+    const result = await postJson("/api/stage/awards/navigate", { action });
+    state.mutationSeq += 1;
+    if (result?.state) {
+      applyIncomingStageState(result.state);
+    }
+  } catch (error) {
+    showToast(error.message || "無法切換頒獎頁面");
+  } finally {
+    state.navigatingAward = false;
   }
-  if (next < 0) { showToast("已經是最高獎項了"); return; }
-  state.currentPrizeIndex = next; render(); showToast(`已切換至${currentPrize().text || currentPrize().title}`);
+}
+
+async function pollStageState() {
+  if (state.pollingInFlight) {
+    state.pollQueued = true;
+    return;
+  }
+  state.pollingInFlight = true;
+  state.pollQueued = false;
+  const seqAtStart = state.mutationSeq;
+  try {
+    const latest = await getJson("/api/state?view=stage");
+    if (seqAtStart !== state.mutationSeq) return;
+    applyIncomingStageState(latest);
+  } catch (error) {
+    console.warn("Stage state poll failed", error);
+  } finally {
+    state.pollingInFlight = false;
+    if (state.pollQueued) {
+      state.pollQueued = false;
+      pollStageState();
+    }
+  }
+}
+
+function connectStageEvents() {
+  if (typeof window.EventSource !== "function") return;
+  if (state.eventSource) {
+    state.eventSource.close();
+  }
+  const source = new EventSource("/api/events");
+  source.addEventListener("update", () => {
+    pollStageState();
+  });
+  source.addEventListener("connected", () => {
+    pollStageState();
+  });
+  state.eventSource = source;
 }
 
 function bindEvents() {
-  dom.drawButton.addEventListener("click", runDraw);
-  dom.skipButton.addEventListener("click", skipPrize);
-  dom.resetButton.addEventListener("click", resetAll);
+  window.addEventListener("pointerdown", handleAudioUnlockGesture, { capture: true, passive: true });
+  window.addEventListener("keydown", handleAudioUnlockGesture, { capture: true, passive: true });
+
+  dom.stageVideo.addEventListener("loadedmetadata", () => sendVideoTelemetry());
+  dom.stageVideo.addEventListener("play", () => sendVideoTelemetry({ status: "playing" }));
+  dom.stageVideo.addEventListener("pause", () => {
+    if (!dom.stageVideo.ended && state.videoVisible) {
+      sendVideoTelemetry({ status: "paused" });
+    }
+  });
+  dom.stageVideo.addEventListener("ended", () => {
+    const activeVideo = state.latestVideoState;
+    if (!activeVideo || activeVideo.loop) return;
+    if (activeVideo.endBehavior === "auto-hide") {
+      sendVideoTelemetry({ status: "stopped", ended: true });
+      hideVideoOverlay({ clearSource: false });
+    } else {
+      sendVideoTelemetry({ status: "ended-hold", ended: true });
+    }
+  });
+
+  dom.stagePrizeBoard.addEventListener("click", () => {
+    if (canStartDraw(state.machine.phase, state.machine.stageState)) runDraw();
+  });
+  dom.drawMoment.addEventListener("click", () => {
+    if (resolveOverlayClickAction(state.machine.phase) === "dismiss") dismissReveal();
+  });
   document.addEventListener("keydown", event => {
-    if (event.code === "Space" && !["BUTTON", "INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) { event.preventDefault(); runDraw(); }
-    if (event.code === "KeyS") skipPrize();
-    if (event.code === "KeyR") resetAll();
+    const activeElement = document.activeElement;
+    const activeTag = activeElement?.tagName || "";
+    const keyInfo = {
+      code: event.code,
+      key: event.key,
+      altKey: event.altKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      repeat: event.repeat,
+      isEditableTarget: ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag) || Boolean(activeElement?.isContentEditable)
+    };
+    const keyContext = {
+      stageMode: state.machine.stageState?.stageMode || "lottery",
+      videoFullscreen: isVideoFullscreenActive(state.machine.stageState) || (state.videoVisible && dom.videoStage.classList.contains("is-fullscreen"))
+    };
+    const action = resolveKeyAction(state.machine.phase, keyInfo, keyContext);
+    if (shouldSwallowKey(state.machine.phase, keyInfo, keyContext)) {
+      event.preventDefault();
+    }
+    if (action === "draw") {
+      runDraw();
+    } else if (action === "next-prize" || action === "prev-prize") {
+      selectPrize(directionForAction(action));
+    } else if (action === "dismiss") {
+      dismissReveal();
+    } else if (action === "award-advance") {
+      navigateStageAward("advance");
+    } else if (action === "award-next") {
+      navigateStageAward("next");
+    } else if (action === "award-prev") {
+      navigateStageAward("prev");
+    }
   });
 }
 
 async function initialize() {
   try {
-    const [temp, users] = await Promise.all([api("/getTempData"), api("/getUsers")]);
-    state.prizes = temp.cfgData.prizes || [];
-    state.eachCount = temp.cfgData.EACH_COUNT || state.prizes.map(prize => prize.draw_count);
-    state.users = users;
-    state.luckyUsers = temp.luckyData || {};
-    state.leftUsers = temp.leftUsers || users;
-    state.currentPrizeIndex = findNextPrizeIndex(state.prizes, state.luckyUsers);
+    const initialState = await getJson("/api/state?view=stage");
     createWorkerLine();
-    state.currentRack = createRack(); state.currentRack.classList.add("is-current-rack");
-    dom.rackBay.append(state.currentRack); updateRackCount();
-    render(); runRestockCycle();
-    state.pollTimer = setInterval(async () => {
-      if (state.busy) return;
-      try {
-        const latest = await api("/getPrizes");
-        if (latest.prizes && JSON.stringify(latest.prizes) !== JSON.stringify(state.prizes)) {
-          state.prizes = latest.prizes; state.eachCount = latest.prizes.map(prize => prize.draw_count);
-          state.currentPrizeIndex = findNextPrizeIndex(state.prizes, state.luckyUsers); render();
-        }
-      } catch (error) { console.warn("Prize refresh failed", error); }
-    }, 4000);
+    state.currentRack = createRack();
+    state.currentRack.classList.add("is-current-rack");
+    dom.rackBay.append(state.currentRack);
+    updateRackCount();
+    applyIncomingStageState(initialState);
+    if (!state.awardVisible) {
+      runRestockCycle();
+    }
+    connectStageEvents();
+    state.pollTimer = setInterval(pollStageState, STAGE_POLL_INTERVAL_MS);
+    state.telemetryTimer = setInterval(() => {
+      if (state.videoVisible && !dom.stageVideo.paused) {
+        sendVideoTelemetry({ status: "playing" });
+      }
+    }, 1000);
   } catch (error) {
-    document.querySelector(".app-shell").innerHTML = `<main class="prize-panel connection-error"><div class="panel-kicker">CONNECTION ERROR</div><h1 class="panel-title">無法載入抽獎資料</h1><p>${error.message}</p><button class="primary-button" onclick="location.reload()">重新載入</button></main>`;
+    const shell = document.querySelector(".app-shell");
+    shell.innerHTML = `<main class="connection-error"><div class="panel-kicker">CONNECTION ERROR</div><h1 class="panel-title">無法載入抽獎資料</h1><p id="connectionErrorMessage"></p><button class="primary-button" type="button" onclick="location.reload()">重新載入</button></main>`;
+    const messageEl = shell.querySelector("#connectionErrorMessage");
+    if (messageEl) messageEl.textContent = error?.message || "請確認伺服器狀態後重試";
   }
 }
 

@@ -1,0 +1,253 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const {
+  STAGE_PHASES,
+  LOCKOUT_DURATION_MS,
+  REDUCED_MOTION_LOCKOUT_MS,
+  getLockoutDurationMs,
+  isStageBusy,
+  createStageMachine,
+  transitionPhase,
+  receiveStageState,
+  canStartDraw,
+  canSelectPrize,
+  resolveKeyAction,
+  shouldSwallowKey,
+  resolveOverlayClickAction,
+  directionForAction,
+  formatNextDrawViewModel,
+  formatRevealViewModel
+} = require("./stageStateMachine.cjs");
+
+test("standby keyboard mapping triggers draw, prize navigation, and ignores destructive shortcuts", () => {
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Space" }), "draw");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Enter" }), "draw");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "NumpadEnter" }), "draw");
+
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowRight" }), "next-prize");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowDown" }), "next-prize");
+  assert.equal(directionForAction("next-prize"), 1);
+
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowLeft" }), "prev-prize");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowUp" }), "prev-prize");
+  assert.equal(directionForAction("prev-prize"), -1);
+
+  for (const code of ["KeyR", "KeyS", "KeyV", "Escape", "Backspace"]) {
+    assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code }), "ignore");
+  }
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Space", repeat: true }), "ignore");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Enter", ctrlKey: true }), "ignore");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Space", isEditableTarget: true }), "ignore");
+});
+
+test("drawing, animating, lockout, and fading phases ignore all keys and overlay clicks", () => {
+  const lockedPhases = [
+    STAGE_PHASES.DRAWING,
+    STAGE_PHASES.ANIMATING,
+    STAGE_PHASES.LOCKOUT,
+    STAGE_PHASES.FADING
+  ];
+  const keys = ["Space", "Enter", "Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "KeyR", "KeyS"];
+
+  for (const phase of lockedPhases) {
+    assert.equal(isStageBusy(phase), true);
+    assert.equal(resolveOverlayClickAction(phase), "ignore");
+    for (const code of keys) {
+      assert.equal(resolveKeyAction(phase, { code }), "ignore");
+    }
+    assert.equal(shouldSwallowKey(phase, { code: "Space" }), true);
+    assert.equal(shouldSwallowKey(phase, { code: "Enter" }), true);
+    assert.equal(shouldSwallowKey(phase, { code: "Escape" }), true);
+    assert.equal(shouldSwallowKey(phase, { code: "KeyR" }), false);
+    assert.equal(shouldSwallowKey(phase, { code: "Space", metaKey: true }), false);
+  }
+});
+
+test("holding phase accepts Space, Enter, Escape, and overlay click to dismiss", () => {
+  assert.equal(resolveKeyAction(STAGE_PHASES.HOLDING, { code: "Space" }), "dismiss");
+  assert.equal(resolveKeyAction(STAGE_PHASES.HOLDING, { code: "Enter" }), "dismiss");
+  assert.equal(resolveKeyAction(STAGE_PHASES.HOLDING, { code: "Escape" }), "dismiss");
+  assert.equal(resolveOverlayClickAction(STAGE_PHASES.HOLDING), "dismiss");
+
+  assert.equal(resolveKeyAction(STAGE_PHASES.HOLDING, { code: "ArrowRight" }), "ignore");
+  assert.equal(resolveKeyAction(STAGE_PHASES.HOLDING, { code: "KeyR" }), "ignore");
+  assert.equal(resolveKeyAction(STAGE_PHASES.HOLDING, { code: "Space", repeat: true }), "ignore");
+  assert.equal(getLockoutDurationMs(false), LOCKOUT_DURATION_MS);
+  assert.equal(getLockoutDurationMs(true), REDUCED_MOTION_LOCKOUT_MS);
+});
+
+test("two-phase reveal lifecycle enforces valid transitions and defers polled state until standby", () => {
+  const stateV1 = {
+    version: 1,
+    selectedPrizeId: "P1",
+    nextPrize: { prizeId: "P1", displayLabel: "第 1 輪", itemName: "氣炸鍋", count: 2, validCount: 0, remaining: 2, nextDrawCount: 2, isRedraw: false },
+    undrawnCount: 5,
+    allCompleted: false,
+    healthOk: true
+  };
+  const stateV2 = {
+    version: 2,
+    selectedPrizeId: "P2",
+    nextPrize: { prizeId: "P2", displayLabel: "第 2 輪", itemName: "降噪耳機", count: 1, validCount: 0, remaining: 1, nextDrawCount: 1, isRedraw: false },
+    undrawnCount: 3,
+    allCompleted: false,
+    healthOk: true
+  };
+  const stateV3Redraw = {
+    version: 3,
+    selectedPrizeId: "P1",
+    nextPrize: { prizeId: "P1", displayLabel: "第 1 輪", itemName: "氣炸鍋", count: 2, validCount: 1, remaining: 1, nextDrawCount: 1, isRedraw: true },
+    undrawnCount: 4,
+    allCompleted: false,
+    healthOk: true
+  };
+
+  let machine = createStageMachine();
+  let update = receiveStageState(machine, stateV1);
+  assert.equal(update.applied, true);
+  assert.equal(update.deferred, false);
+  machine = update.machine;
+  assert.equal(canStartDraw(machine.phase, machine.stageState), true);
+  assert.equal(canSelectPrize(machine.phase, machine.stageState), true);
+
+  // Same version poll is a no-op
+  assert.equal(receiveStageState(machine, stateV1).applied, false);
+
+  machine = transitionPhase(machine, STAGE_PHASES.DRAWING);
+  assert.equal(canStartDraw(machine.phase, machine.stageState), false);
+  assert.equal(canSelectPrize(machine.phase, machine.stageState), false);
+
+  // Post-draw state is deferred while busy
+  update = receiveStageState(machine, stateV2);
+  assert.equal(update.applied, false);
+  assert.equal(update.deferred, true);
+  machine = update.machine;
+  assert.equal(machine.stageState.version, 1);
+  assert.equal(machine.pendingStageState.version, 2);
+
+  machine = transitionPhase(machine, STAGE_PHASES.ANIMATING);
+  assert.throws(() => transitionPhase(machine, STAGE_PHASES.HOLDING));
+
+  machine = transitionPhase(machine, STAGE_PHASES.LOCKOUT);
+  machine = transitionPhase(machine, STAGE_PHASES.HOLDING);
+  assert.throws(() => transitionPhase(machine, STAGE_PHASES.STANDBY));
+
+  // Admin void occurs while holding -> newest deferred state overwrites pendingStageState
+  update = receiveStageState(machine, stateV3Redraw);
+  assert.equal(update.applied, false);
+  assert.equal(update.deferred, true);
+  machine = update.machine;
+  assert.equal(machine.stageState.version, 1);
+  assert.equal(machine.pendingStageState.version, 3);
+
+  // Manual dismiss fades out and promotes pendingStageState on return to standby
+  machine = transitionPhase(machine, STAGE_PHASES.FADING);
+  machine = transitionPhase(machine, STAGE_PHASES.STANDBY);
+  assert.equal(machine.phase, STAGE_PHASES.STANDBY);
+  assert.equal(machine.stageState.version, 3);
+  assert.equal(machine.pendingStageState, null);
+});
+
+test("next-draw and reveal view models format normal, redraw, blank label, and completed states", () => {
+  const normal = formatNextDrawViewModel({
+    version: 1,
+    allCompleted: false,
+    nextPrize: { prizeId: "P1", displayLabel: "第 1 輪", itemName: "無線降噪耳機", count: 5, remaining: 5, nextDrawCount: 5, isRedraw: false }
+  }, STAGE_PHASES.STANDBY);
+  assert.equal(normal.visible, true);
+  assert.equal(normal.badge, "接下來抽出");
+  assert.equal(normal.label, "第 1 輪");
+  assert.equal(normal.itemName, "無線降噪耳機");
+  assert.equal(normal.countText, "抽出 5 名");
+  assert.equal(normal.isRedraw, false);
+  assert.equal(normal.drawDisabled, false);
+
+  const redraw = formatNextDrawViewModel({
+    version: 2,
+    allCompleted: false,
+    nextPrize: { prizeId: "P1", displayLabel: "", itemName: "無線降噪耳機", count: 5, remaining: 1, nextDrawCount: 1, isRedraw: true }
+  }, STAGE_PHASES.STANDBY);
+  assert.equal(redraw.visible, true);
+  assert.equal(redraw.badge, "接下來補抽");
+  assert.equal(redraw.label, "");
+  assert.equal(redraw.countText, "補抽 1 名");
+  assert.equal(redraw.isRedraw, true);
+  assert.equal(redraw.drawDisabled, false);
+
+  const completed = formatNextDrawViewModel({
+    version: 3,
+    allCompleted: true,
+    nextPrize: null
+  }, STAGE_PHASES.STANDBY);
+  assert.equal(completed.visible, false);
+  assert.equal(completed.itemName, "");
+  assert.equal(completed.completed, true);
+  assert.equal(completed.drawDisabled, true);
+  assert.equal(canStartDraw(STAGE_PHASES.STANDBY, { allCompleted: true, nextPrize: null }), false);
+
+  const revealWithLabel = formatRevealViewModel({ itemName: "無線降噪耳機", displayLabel: "第 8 輪" });
+  assert.deepEqual(revealWithLabel, { title: "無線降噪耳機" });
+
+  const revealBlankLabel = formatRevealViewModel({ itemName: "雙人機票", displayLabel: "   " });
+  assert.deepEqual(revealBlankLabel, { title: "雙人機票" });
+
+  const revealFallback = formatRevealViewModel({ itemName: "  " });
+  assert.deepEqual(revealFallback, { title: "幸運得獎名單" });
+});
+
+test("aborting a failed draw returns to standby and applies any deferred state", () => {
+  const v1 = { version: 1, allCompleted: false, nextPrize: { prizeId: "P1", itemName: "A", nextDrawCount: 1 } };
+  const v2 = { version: 2, allCompleted: false, nextPrize: { prizeId: "P2", itemName: "B", nextDrawCount: 2 } };
+  let machine = createStageMachine(v1);
+  machine = transitionPhase(machine, STAGE_PHASES.DRAWING);
+  machine = receiveStageState(machine, v2).machine;
+  assert.equal(machine.stageState.version, 1);
+  assert.equal(machine.pendingStageState.version, 2);
+
+  machine = transitionPhase(machine, STAGE_PHASES.STANDBY);
+  assert.equal(machine.phase, STAGE_PHASES.STANDBY);
+  assert.equal(machine.stageState.version, 2);
+  assert.equal(machine.pendingStageState, null);
+});
+
+test("receiveStageState detects showSeq changes even when lottery version stays identical", () => {
+  const s1 = { version: 1, showSeq: 1, stageMode: "lottery", nextPrize: { prizeId: "P1", itemName: "A", nextDrawCount: 1 } };
+  const s2 = { version: 1, showSeq: 2, stageMode: "award", nextPrize: { prizeId: "P1", itemName: "A", nextDrawCount: 1 } };
+  let machine = createStageMachine(s1);
+  const res = receiveStageState(machine, s2);
+  assert.equal(res.applied, true);
+  assert.equal(res.machine.stageState.stageMode, "award");
+  assert.equal(res.machine.stageState.showSeq, 2);
+});
+
+test("award mode and fullscreen video protect against accidental lottery draw keys", () => {
+  const awardStage = {
+    version: 1,
+    showSeq: 2,
+    stageMode: "award",
+    allCompleted: false,
+    nextPrize: { prizeId: "P1", itemName: "A", nextDrawCount: 1 }
+  };
+  assert.equal(canStartDraw(STAGE_PHASES.STANDBY, awardStage), false);
+  assert.equal(canSelectPrize(STAGE_PHASES.STANDBY, awardStage), false);
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Space" }, { stageMode: "award" }), "award-advance");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowRight" }, { stageMode: "award" }), "award-next");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowLeft" }, { stageMode: "award" }), "award-prev");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Escape" }, { stageMode: "award" }), "ignore");
+  assert.equal(shouldSwallowKey(STAGE_PHASES.STANDBY, { code: "Escape" }, { stageMode: "award" }), true);
+
+  // Fullscreen video blocks all draw/award keyboard triggers
+  const videoStage = {
+    version: 1,
+    showSeq: 3,
+    stageMode: "lottery",
+    allCompleted: false,
+    nextPrize: { prizeId: "P1", itemName: "A", nextDrawCount: 1 },
+    video: { active: true, mode: "fullscreen" }
+  };
+  assert.equal(canStartDraw(STAGE_PHASES.STANDBY, videoStage), false);
+  assert.equal(canSelectPrize(STAGE_PHASES.STANDBY, videoStage), false);
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Space" }, { videoFullscreen: true }), "ignore");
+  assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowRight" }, { videoFullscreen: true }), "ignore");
+  assert.equal(shouldSwallowKey(STAGE_PHASES.STANDBY, { code: "Space" }, { videoFullscreen: true }), true);
+});

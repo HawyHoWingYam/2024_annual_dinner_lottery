@@ -5,10 +5,13 @@ const CopyWebpackPlugin = require("copy-webpack-plugin");
 const path = require("path");
 
 module.exports = {
-  entry: path.join(__dirname, "/src/lottery/index.js"),
+  entry: {
+    lottery: path.join(__dirname, "/src/lottery/index.js"),
+    admin: path.join(__dirname, "/src/admin/index.js")
+  },
   output: {
     path: path.join(__dirname, "/dist"),
-    filename: "lottery.js",
+    filename: "[name].js",
     clean: true
   },
   module: {
@@ -33,7 +36,13 @@ module.exports = {
     new webpack.BannerPlugin("版权所有，翻版必究"),
     new HtmlWebpackPlugin({
       template: path.join(__dirname, "/src/index.html"),
-      filename: "./index.html"
+      filename: "./index.html",
+      chunks: ["lottery"]
+    }),
+    new HtmlWebpackPlugin({
+      template: path.join(__dirname, "/src/admin.html"),
+      filename: "./admin.html",
+      chunks: ["admin"]
     }),
     new CopyWebpackPlugin({
       patterns: [

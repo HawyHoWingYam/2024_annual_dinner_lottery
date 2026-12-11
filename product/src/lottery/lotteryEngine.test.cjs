@@ -1,33 +1,945 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { drawWinners, assignPrizes, findNextPrizeIndex } = require("./lotteryEngine.cjs");
 
-test("draw respects draw count, prize capacity, and unique participant IDs", () => {
-  const users = [["1", "Ada", "Ops", 1], ["2", "Lin", "Sales", 1], ["3", "Jo", "HR", 1]];
-  const result = drawWinners({ users, count: 2, drawCount: 3, kind: 1, random: () => 0 });
-  assert.equal(result.winners.length, 2);
-  assert.equal(new Set(result.winners.map(user => user[0])).size, 2);
-  assert.deepEqual(result.remaining.map(user => user[0]), ["3"]);
+const {
+  TIERS,
+  LARGE_GRAND_TIERS,
+  SMALL_MEDIUM_TIERS,
+  isFtPool,
+  resolvePool,
+  expandPrizeSubItems,
+  validateDataset,
+  computeQuotaStats,
+  findNextPrizeId,
+  selectAdjacentPrizeId,
+  drawForPrize,
+  voidWinnerRecord
+} = require("./lotteryEngine.cjs");
+
+function createSeededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function buildStandard700Dataset() {
+  const poolQuotas = [
+    { pool: "Factory FT", group: "FACTORY", role: "FT", winnerQuota: 41, allowedTiers: ["Small", "Medium", "Large", "Grand"] },
+    { pool: "Factory PT", group: "FACTORY", role: "PT", winnerQuota: 2, allowedTiers: ["Small", "Medium"] },
+    { pool: "Shop FT", group: "SHOP", role: "FT", winnerQuota: 92, allowedTiers: ["Small", "Medium", "Large", "Grand"] },
+    { pool: "Shop PT", group: "SHOP", role: "PT", winnerQuota: 74, allowedTiers: ["Small", "Medium"] },
+    { pool: "Office FT", group: "OFFICE", role: "FT", winnerQuota: 30, allowedTiers: ["Small", "Medium", "Large", "Grand"] },
+    { pool: "Office PT", group: "OFFICE", role: "PT", winnerQuota: 2, allowedTiers: ["Small", "Medium"] },
+    { pool: "Guest", group: "GUEST", role: "Guest", winnerQuota: 9, allowedTiers: ["Small", "Medium"] }
+  ];
+
+  const countsByGroup = [
+    { count: 105, prefix: "FFT", group: "FACTORY", role: "FT", dept: "廠房生產部" },
+    { count: 6, prefix: "FPT", group: "FACTORY", role: "PT", dept: "廠房包裝組" },
+    { count: 232, prefix: "SFT", group: "SHOP", role: "FT", dept: "中環分店" },
+    { count: 186, prefix: "SPT", group: "SHOP", role: "PT", dept: "銅鑼灣分店" },
+    { count: 76, prefix: "OFT", group: "OFFICE", role: "FT", dept: "營運部" },
+    { count: 4, prefix: "OPT", group: "OFFICE", role: "PT", dept: "行政支援組" },
+    { count: 91, prefix: "GST", group: "GUEST", role: "Guest", dept: "特邀嘉賓" }
+  ];
+
+  const participants = [];
+  let seq = 1;
+  for (const spec of countsByGroup) {
+    for (let i = 1; i <= spec.count; i += 1) {
+      participants.push({
+        ticketNo: `TKT-${String(seq).padStart(4, "0")}`,
+        participantId: `${spec.prefix}-${String(i).padStart(3, "0")}`,
+        name: `參加者${seq}`,
+        department: spec.dept,
+        group: spec.group,
+        role: spec.role,
+        eligible: true
+      });
+      seq += 1;
+    }
+  }
+
+  // 3 Grand + 12 Large + 85 Medium + 150 Small = 250 slots
+  const prizes = [
+    { prizeId: "P01", label: "第 32 輪", itemName: "機票", tier: "Grand", count: 1, drawCount: 1 },
+    { prizeId: "P02", label: "第 31 輪", itemName: "筆電", tier: "Grand", count: 1, drawCount: 1 },
+    { prizeId: "P03", label: "第 30 輪", itemName: "手機", tier: "Grand", count: 1, drawCount: 1 },
+    { prizeId: "P04", label: "第 29 輪", itemName: "平板", tier: "Large", count: 2, drawCount: 2 },
+    { prizeId: "P05", label: "第 28 輪", itemName: "吹風機", tier: "Large", count: 3, drawCount: 3 },
+    { prizeId: "P06", label: "第 27 輪", itemName: "耳機", tier: "Large", count: 3, drawCount: 3 },
+    { prizeId: "P07", label: "第 26 輪", itemName: "遊戲機", tier: "Large", count: 4, drawCount: 4 },
+    { prizeId: "P08", label: "第 25 輪", itemName: "手錶", tier: "Medium", count: 5, drawCount: 5 },
+    ...Array.from({ length: 8 }, (_, idx) => ({
+      prizeId: `P${String(9 + idx).padStart(2, "0")}`,
+      label: `第 ${24 - idx} 輪`,
+      itemName: `中階禮品${idx + 1}`,
+      tier: "Medium",
+      count: 10,
+      drawCount: 10
+    })),
+    { prizeId: "P17", label: "第 16 輪", itemName: "熱水瓶", tier: "Small", count: 5, drawCount: 5 },
+    { prizeId: "P18", label: "第 15 輪", itemName: "香氛機", tier: "Small", count: 5, drawCount: 5 },
+    ...Array.from({ length: 14 }, (_, idx) => ({
+      prizeId: `P${String(19 + idx).padStart(2, "0")}`,
+      label: `第 ${14 - idx} 輪`,
+      itemName: `精選禮品${idx + 1}`,
+      tier: "Small",
+      count: 10,
+      drawCount: 10
+    }))
+  ];
+
+  return { participants, prizes, poolQuotas };
+}
+
+test("constants, isFtPool, and resolvePool identify pools cleanly", () => {
+  assert.deepEqual(TIERS, ["Small", "Medium", "Large", "Grand"]);
+  assert.equal(LARGE_GRAND_TIERS.has("Large"), true);
+  assert.equal(LARGE_GRAND_TIERS.has("Grand"), true);
+  assert.equal(SMALL_MEDIUM_TIERS.has("Small"), true);
+  assert.equal(SMALL_MEDIUM_TIERS.has("Medium"), true);
+
+  const { poolQuotas } = buildStandard700Dataset();
+  assert.equal(isFtPool(poolQuotas[0]), true);
+  assert.equal(isFtPool(poolQuotas[1]), false);
+  assert.equal(isFtPool(poolQuotas[6]), false);
+
+  const resolved = resolvePool({ group: "guest", role: "GUEST" }, poolQuotas);
+  assert.equal(resolved.pool, "Guest");
+  assert.equal(resolvePool({ group: "UNKNOWN", role: "FT" }, poolQuotas), null);
 });
 
-test("third-prize draws exclude VIPs while keeping them in the remaining pool", () => {
-  const vip = ["vip", "VIP", "Ops", 2];
-  const staff = ["staff", "Staff", "Sales", 1];
-  const result = drawWinners({ users: [vip, staff], count: 1, drawCount: 1, kind: 3, random: () => 0 });
-  assert.deepEqual(result.winners, [staff]);
-  assert.deepEqual(result.remaining, [vip]);
+test("full 700-participant / 250-prize / 7-pool simulation hits exact quotas across multiple seeds", () => {
+  const { participants, prizes, poolQuotas } = buildStandard700Dataset();
+
+  const validation = validateDataset({ participants, prizes, poolQuotas });
+  assert.equal(validation.ok, true, `unexpected errors: ${validation.errors.join("; ")}`);
+
+  for (const seed of [1, 42, 2026, 99991, 314159]) {
+    const random = createSeededRandom(seed);
+    let records = [];
+    const drawOrder = [];
+
+    while (true) {
+      const nextPrizeId = findNextPrizeId(prizes, records);
+      if (!nextPrizeId) break;
+      drawOrder.push(nextPrizeId);
+
+      const res = drawForPrize({
+        participants,
+        prizes,
+        poolQuotas,
+        records,
+        prizeId: nextPrizeId,
+        random,
+        nowIso: () => "2026-12-03T12:00:00.000Z"
+      });
+      assert.equal(res.ok, true, `seed ${seed} failed on ${nextPrizeId}: ${res.error}`);
+      records = res.records;
+
+      // Invariant at every single round: FT Small+Medium never exceeds 148
+      assert.ok(
+        res.stats.ft.validSmallMedium <= 148,
+        `seed ${seed}: FT S/M exceeded 148 (${res.stats.ft.validSmallMedium})`
+      );
+    }
+
+    // Bottom-to-top order verified
+    assert.equal(drawOrder[0], "P32");
+    assert.equal(drawOrder[drawOrder.length - 1], "P01");
+    assert.equal(drawOrder.length, 32);
+
+    const finalStats = computeQuotaStats({ participants, prizes, poolQuotas, records });
+    assert.equal(finalStats.totals.totalValidWinners, 250);
+    assert.equal(finalStats.totals.totalRemainingPrizeSlots, 0);
+    assert.equal(finalStats.poolWarnings.length, 0);
+
+    // Zero duplicate winning tickets
+    const winningTickets = records.filter(r => r.status === "VALID").map(r => r.ticketNo);
+    assert.equal(new Set(winningTickets).size, 250);
+
+    // Every pool hits its exact configured quota
+    const wonByPool = Object.fromEntries(finalStats.pools.map(p => [p.pool, p.validWinners]));
+    assert.deepEqual(wonByPool, {
+      "Factory FT": 41,
+      "Factory PT": 2,
+      "Shop FT": 92,
+      "Shop PT": 74,
+      "Office FT": 30,
+      "Office PT": 2,
+      Guest: 9
+    });
+
+    // Zero PT or Guest winners in Large or Grand
+    const nonFtPools = new Set(["Factory PT", "Shop PT", "Office PT", "Guest"]);
+    const largeGrandRecords = records.filter(
+      r => r.status === "VALID" && LARGE_GRAND_TIERS.has(r.tier)
+    );
+    assert.equal(largeGrandRecords.length, 15);
+    assert.equal(
+      largeGrandRecords.every(r => !nonFtPools.has(r.pool)),
+      true,
+      `seed ${seed}: non-FT won Large/Grand`
+    );
+
+    // Exact FT split: 148 Small+Medium + 15 Large+Grand = 163
+    assert.equal(finalStats.ft.validSmallMedium, 148);
+    assert.equal(finalStats.ft.validLargeGrand, 15);
+    assert.equal(finalStats.ft.validTotal, 163);
+  }
 });
 
-test("assignPrizes allocates only configured prize quantities", () => {
-  const winners = [["1", "Ada"], ["2", "Lin"], ["3", "Jo"]];
-  const assignments = assignPrizes(winners, { Coffee: 1, Movie: 2 }, () => 0);
-  assert.deepEqual(assignments.map(item => item.prize), ["Coffee", "Movie", "Movie"]);
+test("eligible=N exclusion, bottom-to-top draw order, and same-batch quota cap", () => {
+  const poolQuotas = [
+    { pool: "Office FT", group: "OFFICE", role: "FT", winnerQuota: 3, allowedTiers: ["Small", "Medium", "Large", "Grand"] },
+    { pool: "Guest", group: "GUEST", role: "Guest", winnerQuota: 1, allowedTiers: ["Small", "Medium"] }
+  ];
+  const participants = [
+    { ticketNo: "T1", participantId: "G1", name: "嘉賓甲", department: "特邀嘉賓", group: "GUEST", role: "Guest", eligible: false },
+    { ticketNo: "T2", participantId: "G2", name: "嘉賓乙", department: "特邀嘉賓", group: "GUEST", role: "Guest", eligible: true },
+    { ticketNo: "T3", participantId: "G3", name: "嘉賓丙", department: "特邀嘉賓", group: "GUEST", role: "Guest", eligible: true },
+    { ticketNo: "T4", participantId: "O1", name: "職員甲", department: "營運部", group: "OFFICE", role: "FT", eligible: true },
+    { ticketNo: "T5", participantId: "O2", name: "職員乙", department: "營運部", group: "OFFICE", role: "FT", eligible: true },
+    { ticketNo: "T6", participantId: "O3", name: "職員丙", department: "營運部", group: "OFFICE", role: "FT", eligible: true }
+  ];
+  const prizes = [
+    { prizeId: "P01", label: "第 2 輪", itemName: "高階禮", tier: "Large", count: 1, drawCount: 1 },
+    { prizeId: "P02", label: "第 1 輪", itemName: "日常禮", tier: "Small", count: 3, drawCount: 5 }
+  ];
+
+  assert.equal(findNextPrizeId(prizes, []), "P02");
+  assert.equal(findNextPrizeId(prizes, [], "P01"), "P01");
+
+  // Always pick index 0 -> first picks Guest T2 (T1 skipped because eligible=false),
+  // then Guest hits quota 1 immediately mid-batch so T3 is excluded and O1, O2 are drawn!
+  const res = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: [],
+    prizeId: "P02",
+    random: () => 0
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.drawnRecords.length, 3); // capped at prize.count=3 even though drawCount=5
+  assert.deepEqual(
+    res.drawnRecords.map(r => r.ticketNo),
+    ["T2", "T4", "T5"]
+  );
+  // T1 (eligible=false) and T3 (Guest closed mid-batch) never won
+  assert.equal(findNextPrizeId(prizes, res.records), "P01");
+  // Preferred completed prize falls back to next remaining
+  assert.equal(findNextPrizeId(prizes, res.records, "P02"), "P01");
 });
 
-test("next prize selection starts with the lowest prize and moves upward only when needed", () => {
-  const prizes = [{ type: 6, count: 1 }, { type: 5, count: 2 }, { type: 4, count: 5 }];
-  assert.equal(findNextPrizeIndex(prizes, {}), 2);
-  assert.equal(findNextPrizeIndex(prizes, { 4: [["1"], ["2"], ["3"], ["4"], ["5"]] }), 1);
-  assert.equal(findNextPrizeIndex(prizes, { 6: [["1"]], 5: [["2"], ["3"]] }), 2);
-  assert.equal(findNextPrizeIndex(prizes, { 6: [["1"]], 5: [["2"], ["3"]], 4: [["4"], ["5"], ["6"], ["7"], ["8"]] }), -1);
+test("dynamic FT safeguard adjusts when Large/Grand counts change or after voiding a Large winner", () => {
+  const poolQuotas = [
+    { pool: "Office FT", group: "OFFICE", role: "FT", winnerQuota: 4, allowedTiers: ["Small", "Medium", "Large", "Grand"] },
+    { pool: "Shop PT", group: "SHOP", role: "PT", winnerQuota: 4, allowedTiers: ["Small", "Medium"] }
+  ];
+  const participants = [
+    ...Array.from({ length: 6 }, (_, i) => ({
+      ticketNo: `FT-${i + 1}`,
+      participantId: `OFT-${i + 1}`,
+      name: `正職${i + 1}`,
+      department: "營運部",
+      group: "OFFICE",
+      role: "FT",
+      eligible: true
+    })),
+    ...Array.from({ length: 6 }, (_, i) => ({
+      ticketNo: `PT-${i + 1}`,
+      participantId: `SPT-${i + 1}`,
+      name: `兼職${i + 1}`,
+      department: "中環分店",
+      group: "SHOP",
+      role: "PT",
+      eligible: true
+    }))
+  ];
+  const prizes = [
+    { prizeId: "P01", label: "第 3 輪", itemName: "大禮A", tier: "Grand", count: 1, drawCount: 1 },
+    { prizeId: "P02", label: "第 2 輪", itemName: "大禮B", tier: "Large", count: 1, drawCount: 1 },
+    { prizeId: "P03", label: "第 1 輪", itemName: "小禮", tier: "Small", count: 4, drawCount: 4 }
+  ];
+
+  // FT quota=4, Large+Grand=2 -> FT S/M cap=2.
+  // Draw P03 with random=0 (prefers FT first): FT gets 2, then safeguard closes FT so PT gets 2!
+  const draw1 = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: [],
+    prizeId: "P03",
+    random: () => 0
+  });
+  assert.equal(draw1.ok, true);
+  assert.equal(draw1.stats.ft.validSmallMedium, 2);
+  assert.equal(draw1.stats.ft.safeguardActive, true);
+  assert.deepEqual(
+    draw1.drawnRecords.map(r => r.pool),
+    ["Office FT", "Office FT", "Shop PT", "Shop PT"]
+  );
+
+  // Now draw P02 (Large, count 1) -> FT gets 1 (FT validTotal=3, effectiveRemaining=1, remainingLG=1)
+  const draw2 = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: draw1.records,
+    prizeId: "P02",
+    random: () => 0
+  });
+  assert.equal(draw2.ok, true);
+  assert.equal(draw2.drawnRecords[0].pool, "Office FT");
+  assert.equal(draw2.stats.ft.remainingLargeGrandSlots, 1);
+
+  // Void that Large winner -> remainingLargeGrandSlots rises back to 2, FT effectiveRemaining rises to 2!
+  const voidRes = voidWinnerRecord({
+    records: draw2.records,
+    recordId: draw2.drawnRecords[0].recordId,
+    nowIso: () => "2026-12-03T12:05:00.000Z"
+  });
+  assert.equal(voidRes.ok, true);
+
+  // Suppose an extra Small prize P04 is present: FT MUST remain blocked from Small because
+  // ft.effectiveRemainingTotal (2) === remainingLargeGrandSlots (2)!
+  const expandedPrizes = [
+    ...prizes,
+    { prizeId: "P04", label: "加碼", itemName: "加碼禮", tier: "Small", count: 1, drawCount: 1 }
+  ];
+  const draw3 = drawForPrize({
+    participants,
+    prizes: expandedPrizes,
+    poolQuotas,
+    records: voidRes.records,
+    prizeId: "P04",
+    random: () => 0
+  });
+  assert.equal(draw3.ok, true);
+  assert.equal(draw3.drawnRecords[0].pool, "Shop PT");
+
+  // Also test dynamic prize count increase before Small draw: if Large increases from 1 to 2
+  // (total Large+Grand = 3), FT S/M budget drops dynamically from 2 to 1!
+  const largerLgPrizes = [
+    { prizeId: "P01", label: "第 3 輪", itemName: "大禮A", tier: "Grand", count: 1, drawCount: 1 },
+    { prizeId: "P02", label: "第 2 輪", itemName: "大禮B", tier: "Large", count: 2, drawCount: 2 },
+    { prizeId: "P03", label: "第 1 輪", itemName: "小禮", tier: "Small", count: 4, drawCount: 4 }
+  ];
+  const drawDynamic = drawForPrize({
+    participants,
+    prizes: largerLgPrizes,
+    poolQuotas,
+    records: [],
+    prizeId: "P03",
+    random: () => 0
+  });
+  assert.equal(drawDynamic.ok, true);
+  assert.equal(drawDynamic.stats.ft.validSmallMedium, 1);
+  assert.equal(drawDynamic.stats.ft.smallMediumCap, 1);
+  assert.deepEqual(
+    drawDynamic.drawnRecords.map(r => r.pool),
+    ["Office FT", "Shop PT", "Shop PT", "Shop PT"]
+  );
+});
+
+test("single and batch void & redraw permanently excludes voided tickets, refunds quotas, and fills missing slots", () => {
+  const { participants, prizes, poolQuotas } = buildStandard700Dataset();
+  const random = createSeededRandom(777);
+
+  // Draw bottom 10-person prize P32
+  const firstDraw = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: [],
+    prizeId: "P32",
+    random,
+    nowIso: () => "2026-12-03T12:00:00.000Z"
+  });
+  assert.equal(firstDraw.ok, true);
+  assert.equal(firstDraw.drawnRecords.length, 10);
+
+  const p32Before = firstDraw.stats.prizes.find(p => p.prizeId === "P32");
+  assert.equal(p32Before.status, "completed");
+  assert.equal(p32Before.isRedraw, false);
+
+  // Void 2 absent winners
+  const firstAbsent = firstDraw.drawnRecords[0];
+  const secondAbsent = firstDraw.drawnRecords[4];
+
+  const void1 = voidWinnerRecord({
+    records: firstDraw.records,
+    recordId: firstAbsent.recordId,
+    nowIso: () => "2026-12-03T12:02:00.000Z"
+  });
+  assert.equal(void1.ok, true);
+  assert.equal(void1.prizeId, "P32");
+  assert.equal(void1.voidedRecord.status, "VOIDED");
+  assert.equal(void1.voidedRecord.voidedAt, "2026-12-03T12:02:00.000Z");
+
+  // Re-voiding same record fails cleanly
+  const dupVoid = voidWinnerRecord({
+    records: void1.records,
+    recordId: firstAbsent.recordId
+  });
+  assert.equal(dupVoid.ok, false);
+
+  // Voiding unknown record fails cleanly
+  const missingVoid = voidWinnerRecord({
+    records: void1.records,
+    recordId: "REC-NONEXISTENT"
+  });
+  assert.equal(missingVoid.ok, false);
+
+  const void2 = voidWinnerRecord({
+    records: void1.records,
+    recordId: secondAbsent.recordId,
+    nowIso: () => "2026-12-03T12:03:00.000Z"
+  });
+  assert.equal(void2.ok, true);
+
+  const statsAfterVoid = computeQuotaStats({
+    participants,
+    prizes,
+    poolQuotas,
+    records: void2.records
+  });
+  const p32AfterVoid = statsAfterVoid.prizes.find(p => p.prizeId === "P32");
+  assert.equal(p32AfterVoid.validWinners, 8);
+  assert.equal(p32AfterVoid.voidedCount, 2);
+  assert.equal(p32AfterVoid.remaining, 2);
+  assert.equal(p32AfterVoid.nextDrawCount, 2);
+  assert.equal(p32AfterVoid.isRedraw, true);
+  assert.equal(p32AfterVoid.status, "needs_redraw");
+  assert.equal(statsAfterVoid.totals.remainingEligible, 700 - 10); // all 10 (8 valid + 2 voided) excluded
+
+  // Check quota refund for voided winner's pool
+  const poolBefore = firstDraw.stats.pools.find(p => p.pool === firstAbsent.pool);
+  const poolAfter = statsAfterVoid.pools.find(p => p.pool === firstAbsent.pool);
+  const expectedDrop = firstAbsent.pool === secondAbsent.pool ? 2 : 1;
+  assert.equal(poolAfter.validWinners, poolBefore.validWinners - expectedDrop);
+  assert.equal(poolAfter.remainingQuota, poolBefore.remainingQuota + expectedDrop);
+
+  // Redraw P32 -> draws exactly 2 replacements, neither is any prior valid or voided ticket
+  assert.equal(findNextPrizeId(prizes, void2.records), "P32");
+  const redraw = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: void2.records,
+    prizeId: "P32",
+    random,
+    nowIso: () => "2026-12-03T12:04:00.000Z"
+  });
+  assert.equal(redraw.ok, true);
+  assert.equal(redraw.drawnRecords.length, 2);
+
+  const previouslySeen = new Set(firstDraw.drawnRecords.map(r => r.ticketNo));
+  for (const replacement of redraw.drawnRecords) {
+    assert.equal(previouslySeen.has(replacement.ticketNo), false);
+  }
+
+  const p32Final = redraw.stats.prizes.find(p => p.prizeId === "P32");
+  assert.equal(p32Final.status, "completed");
+  assert.equal(p32Final.validWinners, 10);
+  assert.equal(p32Final.voidedCount, 2);
+  assert.equal(p32Final.isRedraw, false);
+  assert.equal(redraw.records.length, 12); // 10 VALID + 2 VOIDED audit trail preserved
+});
+
+test("tiny pool exhaustion edge case (Office PT 4 people, quota 2, 3 voided) caps at 1 with warning and never deadlocks", () => {
+  const poolQuotas = [
+    { pool: "Office PT", group: "OFFICE", role: "PT", winnerQuota: 2, allowedTiers: ["Small", "Medium"] },
+    { pool: "Shop PT", group: "SHOP", role: "PT", winnerQuota: 5, allowedTiers: ["Small", "Medium"] },
+    { pool: "Office FT", group: "OFFICE", role: "FT", winnerQuota: 3, allowedTiers: ["Small", "Medium", "Large", "Grand"] }
+  ];
+  const participants = [
+    { ticketNo: "OPT-1", participantId: "OPT-001", name: "兼職一", department: "行政支援組", group: "OFFICE", role: "PT", eligible: true },
+    { ticketNo: "OPT-2", participantId: "OPT-002", name: "兼職二", department: "行政支援組", group: "OFFICE", role: "PT", eligible: true },
+    { ticketNo: "OPT-3", participantId: "OPT-003", name: "兼職三", department: "行政支援組", group: "OFFICE", role: "PT", eligible: true },
+    { ticketNo: "OPT-4", participantId: "OPT-004", name: "兼職四", department: "行政支援組", group: "OFFICE", role: "PT", eligible: true },
+    ...Array.from({ length: 8 }, (_, i) => ({
+      ticketNo: `SPT-${i + 1}`,
+      participantId: `SPT-00${i + 1}`,
+      name: `門市兼職${i + 1}`,
+      department: "中環分店",
+      group: "SHOP",
+      role: "PT",
+      eligible: true
+    })),
+    ...Array.from({ length: 5 }, (_, i) => ({
+      ticketNo: `OFT-${i + 1}`,
+      participantId: `OFT-00${i + 1}`,
+      name: `正職${i + 1}`,
+      department: "營運部",
+      group: "OFFICE",
+      role: "FT",
+      eligible: true
+    }))
+  ];
+  const prizes = [
+    { prizeId: "P01", label: "第 2 輪", itemName: "大禮", tier: "Grand", count: 1, drawCount: 1 },
+    { prizeId: "P02", label: "第 1 輪", itemName: "小禮", tier: "Small", count: 4, drawCount: 4 }
+  ];
+
+  // Simulate 3 of 4 Office PT members having been drawn and voided
+  const preVoidedRecords = ["OPT-1", "OPT-2", "OPT-3"].map((ticketNo, idx) => ({
+    recordId: `REC-V${idx + 1}`,
+    prizeId: "P02",
+    label: "第 1 輪",
+    itemName: "小禮",
+    tier: "Small",
+    ticketNo,
+    participantId: `OPT-00${idx + 1}`,
+    name: `兼職${idx + 1}`,
+    department: "行政支援組",
+    pool: "Office PT",
+    status: "VOIDED",
+    drawnAt: "2026-12-03T12:00:00.000Z",
+    voidedAt: "2026-12-03T12:01:00.000Z"
+  }));
+
+  const statsBefore = computeQuotaStats({
+    participants,
+    prizes,
+    poolQuotas,
+    records: preVoidedRecords
+  });
+  const optStat = statsBefore.pools.find(p => p.pool === "Office PT");
+  assert.equal(optStat.remainingQuota, 2);
+  assert.equal(optStat.remainingEligible, 1);
+  assert.equal(optStat.effectiveRemainingQuota, 1);
+  assert.equal(optStat.shortageWarning, true);
+  assert.equal(statsBefore.poolWarnings.length, 1);
+  assert.equal(statsBefore.poolWarnings[0].pool, "Office PT");
+
+  // Draw P02 (4 slots) with random=0 (picks OPT-4 first, then Office PT drops to effectiveRemaining=0,
+  // and Shop PT fills the rest cleanly without deadlocking!)
+  const drawRes = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: preVoidedRecords,
+    prizeId: "P02",
+    random: () => 0
+  });
+  assert.equal(drawRes.ok, true);
+  assert.equal(drawRes.drawnRecords.length, 4);
+  assert.equal(
+    drawRes.drawnRecords.filter(r => r.pool === "Office PT").length,
+    1
+  );
+  assert.equal(drawRes.drawnRecords[0].ticketNo, "OPT-4");
+  assert.equal(drawRes.poolWarnings.length, 1);
+  assert.equal(drawRes.poolWarnings[0].pool, "Office PT");
+  assert.equal(drawRes.poolWarnings[0].remainingEligible, 0);
+  assert.equal(drawRes.poolWarnings[0].remainingQuota, 1);
+});
+
+test("validateDataset catches all health check failures and enforces mid-event prize protections", () => {
+  const base = buildStandard700Dataset();
+
+  // 1. Duplicate ticket_no
+  const dupTickets = {
+    ...base,
+    participants: [...base.participants, { ...base.participants[0] }]
+  };
+  const dupRes = validateDataset(dupTickets);
+  assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.checks.find(c => c.key === "unique_ticket_no").status, "ERROR");
+
+  // 2. Unmapped pool
+  const unmapped = {
+    ...base,
+    participants: [
+      ...base.participants,
+      {
+        ticketNo: "TKT-9999",
+        participantId: "EXT-001",
+        name: "外部人員",
+        department: "外部",
+        group: "EXTERNAL",
+        role: "Contractor",
+        eligible: true
+      }
+    ]
+  };
+  const unmappedRes = validateDataset(unmapped);
+  assert.equal(unmappedRes.ok, false);
+  assert.equal(unmappedRes.checks.find(c => c.key === "all_participants_mapped").status, "ERROR");
+
+  // 3. Eligible < winner_quota for a pool (mark 3 of 4 Office PT ineligible -> only 1 eligible < quota 2)
+  const shortageParticipants = base.participants.map(p =>
+    p.group === "OFFICE" && p.role === "PT" && p.participantId !== "OPT-001"
+      ? { ...p, eligible: false }
+      : p
+  );
+  const shortageRes = validateDataset({ ...base, participants: shortageParticipants });
+  assert.equal(shortageRes.ok, false);
+  assert.equal(shortageRes.checks.find(c => c.key === "pool_capacity:Office PT").status, "ERROR");
+
+  // 4. FT quota < Large + Grand slots
+  const tooManyLarge = {
+    ...base,
+    prizes: [
+      { prizeId: "P01", label: "第 1 輪", itemName: "超大獎", tier: "Grand", count: 170, drawCount: 10 }
+    ]
+  };
+  const ftFailRes = validateDataset(tooManyLarge);
+  assert.equal(ftFailRes.ok, false);
+  assert.equal(ftFailRes.checks.find(c => c.key === "ft_quota_vs_large_grand").status, "ERROR");
+
+  // 5. Total winner_quota < total prize slots
+  const lowQuota = {
+    ...base,
+    poolQuotas: base.poolQuotas.map(q => ({ ...q, winnerQuota: 1 }))
+  };
+  const lowQuotaRes = validateDataset(lowQuota);
+  assert.equal(lowQuotaRes.ok, false);
+  assert.equal(lowQuotaRes.checks.find(c => c.key === "total_quota_vs_prizes").status, "ERROR");
+
+  // 6. Mid-event prize protections with existingRecords
+  const existingRecords = [
+    {
+      recordId: "REC-0001-P32",
+      prizeId: "P32",
+      label: "第 1 輪",
+      itemName: "精選禮品14",
+      tier: "Small",
+      ticketNo: "TKT-0001",
+      participantId: "FFT-001",
+      name: "參加者1",
+      department: "廠房生產部",
+      pool: "Factory FT",
+      status: "VALID",
+      drawnAt: "2026-12-03T12:00:00.000Z",
+      voidedAt: null
+    },
+    {
+      recordId: "REC-0002-P32",
+      prizeId: "P32",
+      label: "第 1 輪",
+      itemName: "精選禮品14",
+      tier: "Small",
+      ticketNo: "TKT-0002",
+      participantId: "FFT-002",
+      name: "參加者2",
+      department: "廠房生產部",
+      pool: "Factory FT",
+      status: "VALID",
+      drawnAt: "2026-12-03T12:00:00.000Z",
+      voidedAt: null
+    }
+  ];
+
+  // Safe edit on undrawn prize P31 -> OK
+  const safeEditPrizes = base.prizes.map(p =>
+    p.prizeId === "P31" ? { ...p, itemName: "更新後禮品名稱", label: "第 2 輪特別版" } : p
+  );
+  const safeEditRes = validateDataset({ ...base, prizes: safeEditPrizes, existingRecords });
+  assert.equal(safeEditRes.ok, true);
+
+  // Deleting drawn prize P32 -> ERROR
+  const deletedDrawnPrizes = base.prizes.filter(p => p.prizeId !== "P32");
+  const deleteRes = validateDataset({ ...base, prizes: deletedDrawnPrizes, existingRecords });
+  assert.equal(deleteRes.ok, false);
+  assert.equal(deleteRes.checks.find(c => c.key === "existing_records_compatibility").status, "ERROR");
+
+  // Changing tier of drawn prize P32 -> ERROR
+  const tierChangedPrizes = base.prizes.map(p =>
+    p.prizeId === "P32" ? { ...p, tier: "Medium" } : p
+  );
+  const tierRes = validateDataset({ ...base, prizes: tierChangedPrizes, existingRecords });
+  assert.equal(tierRes.ok, false);
+  assert.equal(tierRes.checks.find(c => c.key === "existing_records_compatibility").status, "ERROR");
+
+  // Shrinking count of P32 below validCount (2) -> ERROR
+  const shrunkPrizes = base.prizes.map(p =>
+    p.prizeId === "P32" ? { ...p, count: 1 } : p
+  );
+  const shrunkRes = validateDataset({ ...base, prizes: shrunkPrizes, existingRecords });
+  assert.equal(shrunkRes.ok, false);
+  assert.equal(shrunkRes.checks.find(c => c.key === "existing_records_compatibility").status, "ERROR");
+});
+
+test("selectAdjacentPrizeId cycles through undrawn prizes in bottom-to-top draw order with wrap-around", () => {
+  const prizes = [
+    { prizeId: "P01", label: "第 4 輪", itemName: "A", tier: "Grand", count: 1, drawCount: 1 },
+    { prizeId: "P02", label: "第 3 輪", itemName: "B", tier: "Large", count: 1, drawCount: 1 },
+    { prizeId: "P03", label: "第 2 輪", itemName: "C", tier: "Medium", count: 1, drawCount: 1 },
+    { prizeId: "P04", label: "第 1 輪", itemName: "D", tier: "Small", count: 1, drawCount: 1 }
+  ];
+
+  // Mark P03 completed -> undrawn draw order is [P04, P02, P01]
+  const records = [
+    {
+      recordId: "REC-1",
+      prizeId: "P03",
+      tier: "Medium",
+      ticketNo: "T1",
+      pool: "Office FT",
+      status: "VALID"
+    }
+  ];
+
+  assert.equal(selectAdjacentPrizeId(prizes, records, "P04", 1), "P02");
+  assert.equal(selectAdjacentPrizeId(prizes, records, "P02", 1), "P01");
+  assert.equal(selectAdjacentPrizeId(prizes, records, "P01", 1), "P04"); // wrap forward
+  assert.equal(selectAdjacentPrizeId(prizes, records, "P04", -1), "P01"); // wrap backward
+  assert.equal(selectAdjacentPrizeId(prizes, records, "P01", -1), "P02");
+  assert.equal(selectAdjacentPrizeId(prizes, records, "P03", 1), "P04"); // current completed -> first undrawn
+  assert.equal(selectAdjacentPrizeId(prizes, records, "P03", -1), "P01"); // current completed -> last undrawn
+
+  // All prizes completed -> null
+  const allDone = prizes.map((p, idx) => ({
+    recordId: `REC-${idx}`,
+    prizeId: p.prizeId,
+    tier: p.tier,
+    ticketNo: `T-${idx}`,
+    pool: "Office FT",
+    status: "VALID"
+  }));
+  assert.equal(selectAdjacentPrizeId(prizes, allDone, "P04", 1), null);
+});
+
+test("expandPrizeSubItems and validateDataset enforce prize_sub_items consistency", () => {
+  assert.deepEqual(expandPrizeSubItems({ count: 3, subItems: [] }), ["", "", ""]);
+  assert.deepEqual(expandPrizeSubItems({ count: 2 }), ["", ""]);
+  assert.deepEqual(
+    expandPrizeSubItems({
+      count: 3,
+      subItems: [{ name: "任天堂 Switch 2", quantity: 3 }]
+    }),
+    ["任天堂 Switch 2", "任天堂 Switch 2", "任天堂 Switch 2"]
+  );
+  assert.deepEqual(
+    expandPrizeSubItems({
+      count: 4,
+      subItems: [
+        { name: "惠康現金券 $100", quantity: 2 },
+        { name: "百佳現金券 $100", quantity: 2 }
+      ]
+    }),
+    ["惠康現金券 $100", "惠康現金券 $100", "百佳現金券 $100", "百佳現金券 $100"]
+  );
+
+  const base = buildStandard700Dataset();
+  const mismatchedPrizes = base.prizes.map(p =>
+    p.prizeId === "P32"
+      ? {
+          ...p,
+          itemName: "超市現金券",
+          subItemsRaw: "惠康現金券 $100:4|百佳現金券 $100:5",
+          subItems: [
+            { name: "惠康現金券 $100", quantity: 4 },
+            { name: "百佳現金券 $100", quantity: 5 }
+          ]
+        }
+      : p
+  );
+  const mismatchRes = validateDataset({ ...base, prizes: mismatchedPrizes });
+  assert.equal(mismatchRes.ok, false);
+  const subCheck = mismatchRes.checks.find(c => c.key === "prize_sub_items");
+  assert.equal(subCheck.status, "ERROR");
+  assert.match(subCheck.detail, /P32/);
+});
+
+test("ordered A/B sub_items assignment and slot-preserving Void & Redraw restore exact subItem", () => {
+  const poolQuotas = [
+    { pool: "Office FT", group: "OFFICE", role: "FT", winnerQuota: 20, allowedTiers: ["Small", "Medium", "Large", "Grand"] }
+  ];
+  const participants = Array.from({ length: 30 }, (_, idx) => ({
+    ticketNo: `T-${String(idx + 1).padStart(3, "0")}`,
+    participantId: `OFT-${String(idx + 1).padStart(3, "0")}`,
+    name: `參加者${idx + 1}`,
+    department: "營運部",
+    group: "OFFICE",
+    role: "FT",
+    eligible: true
+  }));
+
+  const prizes = [
+    {
+      prizeId: "P01",
+      label: "第 3 輪",
+      itemName: "iPhone 16 Pro Max 512GB",
+      subItemsRaw: "",
+      subItems: [],
+      tier: "Grand",
+      count: 1,
+      drawCount: 1
+    },
+    {
+      prizeId: "P02",
+      label: "第 2 輪",
+      itemName: "旅遊享受類",
+      subItemsRaw:
+        "Klook 旅遊禮券 $500:1|迪士尼門票 2 張:1|KKday 餐飲 $500:1|Trip.com $500:1|永安旅遊禮券 $500:1",
+      subItems: [
+        { name: "Klook 旅遊禮券 $500", quantity: 1 },
+        { name: "迪士尼門票 2 張", quantity: 1 },
+        { name: "KKday 餐飲 $500", quantity: 1 },
+        { name: "Trip.com $500", quantity: 1 },
+        { name: "永安旅遊禮券 $500", quantity: 1 }
+      ],
+      tier: "Small",
+      count: 5,
+      drawCount: 5
+    },
+    {
+      prizeId: "P03",
+      label: "第 1 輪",
+      itemName: "超市現金券",
+      subItemsRaw: "惠康現金券 $100:5|百佳現金券 $100:5",
+      subItems: [
+        { name: "惠康現金券 $100", quantity: 5 },
+        { name: "百佳現金券 $100", quantity: 5 }
+      ],
+      tier: "Small",
+      count: 10,
+      drawCount: 10
+    }
+  ];
+
+  // computeQuotaStats exposes subItems, subItemsRaw, hasSubItems
+  const stats0 = computeQuotaStats({ participants, prizes, poolQuotas, records: [] });
+  assert.equal(stats0.prizes.find(p => p.prizeId === "P01").hasSubItems, false);
+  assert.equal(stats0.prizes.find(p => p.prizeId === "P02").hasSubItems, true);
+  assert.equal(stats0.prizes.find(p => p.prizeId === "P03").subItemsRaw, "惠康現金券 $100:5|百佳現金券 $100:5");
+
+  // 1. Ordered 10-winner draw: first 5 Wellcome, next 5 ParknShop
+  const draw10 = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: [],
+    prizeId: "P03",
+    random: createSeededRandom(101)
+  });
+  assert.equal(draw10.ok, true);
+  assert.deepEqual(
+    draw10.drawnRecords.map(r => r.slotIndex),
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+  );
+  assert.deepEqual(
+    draw10.drawnRecords.slice(0, 5).map(r => r.subItem),
+    Array(5).fill("惠康現金券 $100")
+  );
+  assert.deepEqual(
+    draw10.drawnRecords.slice(5, 10).map(r => r.subItem),
+    Array(5).fill("百佳現金券 $100")
+  );
+
+  // 2. 5-winner 旅遊享受類 draw -> exact ordered subItems
+  const draw5 = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: draw10.records,
+    prizeId: "P02",
+    random: createSeededRandom(202)
+  });
+  assert.equal(draw5.ok, true);
+  assert.deepEqual(
+    draw5.drawnRecords.map(r => ({ slotIndex: r.slotIndex, subItem: r.subItem })),
+    [
+      { slotIndex: 0, subItem: "Klook 旅遊禮券 $500" },
+      { slotIndex: 1, subItem: "迪士尼門票 2 張" },
+      { slotIndex: 2, subItem: "KKday 餐飲 $500" },
+      { slotIndex: 3, subItem: "Trip.com $500" },
+      { slotIndex: 4, subItem: "永安旅遊禮券 $500" }
+    ]
+  );
+
+  // 3. Void Winner #2 (slotIndex=1, "迪士尼門票 2 張") -> redraw MUST restore exact slotIndex=1 and "迪士尼門票 2 張"
+  const disneyRecord = draw5.drawnRecords[1];
+  const voidDisney = voidWinnerRecord({
+    records: draw5.records,
+    recordId: disneyRecord.recordId
+  });
+  assert.equal(voidDisney.ok, true);
+  assert.equal(voidDisney.voidedRecord.slotIndex, 1);
+  assert.equal(voidDisney.voidedRecord.subItem, "迪士尼門票 2 張");
+
+  // Mid-event protection: changing subItems on drawn P02 (even on the voided slot!) MUST be blocked
+  const alteredP02Prizes = prizes.map(p =>
+    p.prizeId === "P02"
+      ? {
+          ...p,
+          subItems: p.subItems.map((item, idx) =>
+            idx === 1 ? { name: "海洋公園門票 2 張", quantity: 1 } : item
+          )
+        }
+      : p
+  );
+  const alteredValidation = validateDataset({
+    participants,
+    prizes: alteredP02Prizes,
+    poolQuotas,
+    existingRecords: voidDisney.records
+  });
+  assert.equal(alteredValidation.ok, false);
+  assert.equal(
+    alteredValidation.checks.find(c => c.key === "existing_records_compatibility").status,
+    "ERROR"
+  );
+
+  const redrawDisney = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: voidDisney.records,
+    prizeId: "P02",
+    random: createSeededRandom(303)
+  });
+  assert.equal(redrawDisney.ok, true);
+  assert.equal(redrawDisney.drawnRecords.length, 1);
+  assert.equal(redrawDisney.drawnRecords[0].slotIndex, 1);
+  assert.equal(redrawDisney.drawnRecords[0].subItem, "迪士尼門票 2 張");
+  assert.notEqual(redrawDisney.drawnRecords[0].ticketNo, disneyRecord.ticketNo);
+
+  // 4. Void TWO slots (slot 1 and slot 4) -> redraw restores both in ascending slot order [1, 4]
+  const voidSecond = voidWinnerRecord({
+    records: redrawDisney.records,
+    recordId: redrawDisney.drawnRecords[0].recordId
+  });
+  const voidFifth = voidWinnerRecord({
+    records: voidSecond.records,
+    recordId: draw5.drawnRecords[4].recordId
+  });
+  const redrawPair = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: voidFifth.records,
+    prizeId: "P02",
+    random: createSeededRandom(404)
+  });
+  assert.equal(redrawPair.ok, true);
+  assert.deepEqual(
+    redrawPair.drawnRecords.map(r => ({ slotIndex: r.slotIndex, subItem: r.subItem })),
+    [
+      { slotIndex: 1, subItem: "迪士尼門票 2 張" },
+      { slotIndex: 4, subItem: "永安旅遊禮券 $500" }
+    ]
+  );
+
+  // 5. Empty sub_items prize assigns subItem="" cleanly
+  const drawGrand = drawForPrize({
+    participants,
+    prizes,
+    poolQuotas,
+    records: redrawPair.records,
+    prizeId: "P01",
+    random: createSeededRandom(505)
+  });
+  assert.equal(drawGrand.ok, true);
+  assert.equal(drawGrand.drawnRecords[0].slotIndex, 0);
+  assert.equal(drawGrand.drawnRecords[0].subItem, "");
 });

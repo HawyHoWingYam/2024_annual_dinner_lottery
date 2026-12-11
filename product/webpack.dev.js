@@ -11,12 +11,15 @@ module.exports = merge(baseConfig, {
   devtool: 'eval-source-map',
   devServer: {
     hot: true,
-    compress: true,
+    compress: false,
     port: 9000,
     open: true,
-    proxy: {
-      "*": "http://localhost:18888"
-    }
+    proxy: [
+      {
+        context: ["/api", "/server/data"],
+        target: "http://localhost:18888"
+      }
+    ]
     // Remove onBeforeSetupMiddleware to avoid double server start
   }
 });
