@@ -1,1442 +1,1363 @@
 import "./index.css";
-import "../css/animate.min.css";
-import "./canvas.js";
-import {
-  addQipao,
-  setPrizes,
-  showPrizeList,
-  setPrizeData,
-  resetPrize
-} from "./prizeList";
-import { NUMBER_MATRIX } from "./config.js";
+import { gsap } from "gsap";
+const { revealLayoutForCount, awardLayoutForCount } = require("./revealLayout.cjs");
+const { SLOT_COUNT } = require("./logisticsModel.cjs");
+const { roofBurstDuration, fullScreenRainDuration } = require("./animationConfig.cjs");
+const {
+  STAGE_PHASES,
+  STAGE_POLL_INTERVAL_MS,
+  getLockoutDurationMs,
+  isStageBusy,
+  isVideoFullscreenActive,
+  createStageMachine,
+  transitionPhase,
+  receiveStageState,
+  canStartDraw,
+  canSelectPrize,
+  resolveKeyAction,
+  shouldSwallowKey,
+  resolveOverlayClickAction,
+  directionForAction,
+  formatNextDrawViewModel,
+  formatRevealViewModel
+} = require("./stageStateMachine.cjs");
 
-const ROTATE_TIME = 1000;
-const ROTATE_LOOP = 1000;
-const BASE_HEIGHT = 1080;
+const app = document.querySelector("#app");
+const state = {
+  machine: createStageMachine(),
+  currentRack: null,
+  rackCount: 0,
+  restockTimeline: null,
+  exitTimelines: [],
+  revealTimeline: null,
+  awardTimeline: null,
+  videoFadeTimeline: null,
+  lockoutTimer: null,
+  pollTimer: null,
+  telemetryTimer: null,
+  eventSource: null,
+  toastTimer: null,
+  pollingInFlight: false,
+  pollQueued: false,
+  selectingPrize: false,
+  navigatingAward: false,
+  mutationSeq: 0,
+  lastRenderedPrizeKey: "",
+  lastAwardKey: "",
+  awardVisible: false,
+  latestVideoState: null,
+  lastVideoCommandSeq: -1,
+  currentVideoFilename: "",
+  videoVisible: false,
+  stageAudioUnlocked: false,
+  autoplayMuted: false,
+  lastPreloadUrl: "",
+  workers: [],
+  restockCycles: 0,
+  rainScene: null
+};
 
-let TOTAL_CARDS,
-  btns = {
-    enter: document.querySelector("#enter"),
-    lotteryBar: document.querySelector("#lotteryBar"),
-    lottery: document.querySelector("#lottery")
-  },
-  prizes,
-  EACH_COUNT,
-  ROW_COUNT = 9,
-  COLUMN_COUNT = 19,
-  COMPANY,
-  HIGHLIGHT_CELL = [],
-  // 当前的比例
-  Resolution = 1;
+app.innerHTML = `
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div><h1>百農社</h1><p>HYAKUNOUSHA</p></div>
+      </div>
+      <div class="top-actions"><span class="status-pill"><i class="status-dot"></i><span id="lineStatus">正在準備店鋪</span></span></div>
+    </header>
+    <main class="main-layout">
+      <section class="stage" aria-label="百農社補貨與抽獎舞台">
+        <div class="stage-glow"></div>
+        <div class="scene-caption"><strong>HANA OMUSUBI WORKS</strong><span>一顆一顆補滿好運</span></div>
+        <div class="shop-scene">
+          <img class="shopfront-image" src="img/onigiri-shopfront.webp" alt="">
+          <div id="stagePrizeBoard" class="stage-prize-board" aria-live="polite" hidden>
+            <span id="stagePrizeBadge" class="stage-prize-badge" hidden>補抽</span>
+            <h2 id="stagePrizeTitle" class="stage-prize-title"></h2>
+          </div>
+          <div id="rackBay" class="rack-bay" aria-label="店鋪展示貨架"></div>
+          <div class="roof-hatch" id="roofHatch" aria-hidden="true"><span class="hatch-door hatch-door-left"></span><span class="hatch-door hatch-door-right"></span></div>
+          <div id="workerLine" class="worker-line" aria-hidden="true"></div>
+          <div class="rack-readout" aria-hidden="true"><span class="rack-dot"></span><span>今日補貨</span><strong id="rackCount">0 / 30</strong></div>
+        </div>
+        <div class="stage-floor-shadow"></div>
+      </section>
+    </main>
+    <footer class="footer"><span>一口飯糰，一份好運。 <b>祝大家滿載而歸。</b></span><span>HANA <b>·</b> GOOD THINGS ARE COOKING</span></footer>
+  </div>
+  <section id="awardMoment" class="award-moment" aria-hidden="true" aria-live="polite">
+    <div class="draw-wash award-wash"></div>
+    <div id="awardCover" class="award-cover" hidden>
+      <div class="award-cover-badge">HONOR &amp; RECOGNITION · 百農社表揚頒獎</div>
+      <div class="award-cover-card">
+        <h2 id="awardCoverTitle" class="award-cover-title"></h2>
+        <p id="awardCoverSubtitle" class="award-cover-subtitle" hidden></p>
+      </div>
+      <div id="awardCoverMeta" class="award-cover-meta"></div>
+    </div>
+    <div id="awardReveal" class="winner-reveal award-reveal" hidden>
+      <header class="winner-heading award-heading">
+        <div class="reveal-title-box award-title-box">
+          <h2 id="awardTitle"></h2>
+          <p id="awardSubtitle" class="award-subtitle" hidden></p>
+        </div>
+      </header>
+      <div id="awardGrid" class="winner-grid" aria-label="頒獎得獎名單"></div>
+      <div id="awardPagePill" class="award-page-pill" hidden></div>
+    </div>
+  </section>
+  <section id="drawMoment" class="draw-moment" aria-hidden="true" aria-live="assertive">
+    <div class="draw-wash"></div>
+    <div id="rainField" class="rain-field" aria-hidden="true"></div>
+    <div id="winnerReveal" class="winner-reveal">
+      <header class="winner-heading">
+        <div class="reveal-title-box"><h2 id="revealTitle"></h2></div>
+      </header>
+      <div id="winnerGrid" class="winner-grid" aria-label="得獎者"></div>
+      <p id="revealBottom" class="reveal-bottom" aria-hidden="true">按 Space / Enter / Esc 或點擊返回</p>
+    </div>
+  </section>
+  <section id="videoStage" class="video-stage is-hidden" aria-hidden="true">
+    <div id="videoBackdrop" class="video-backdrop"></div>
+    <div id="videoFrame" class="video-frame" data-corner="bottom-right" data-size="md">
+      <video id="stageVideo" class="stage-video" playsinline preload="auto"></video>
+    </div>
+    <video id="stageVideoPreload" class="stage-video-preload" preload="metadata" muted aria-hidden="true"></video>
+  </section>
+  <div id="toast" class="toast is-hidden" role="status"></div>`;
 
-let camera,
-  scene,
-  renderer,
-  controls,
-  threeDCards = [],
-  targets = {
-    table: [],
-    sphere: []
+const dom = {
+  stagePrizeBoard: document.querySelector("#stagePrizeBoard"),
+  stagePrizeBadge: document.querySelector("#stagePrizeBadge"),
+  stagePrizeTitle: document.querySelector("#stagePrizeTitle"),
+  rackBay: document.querySelector("#rackBay"),
+  rackCount: document.querySelector("#rackCount"),
+  workerLine: document.querySelector("#workerLine"),
+  hatch: document.querySelector("#roofHatch"),
+  awardMoment: document.querySelector("#awardMoment"),
+  awardCover: document.querySelector("#awardCover"),
+  awardCoverTitle: document.querySelector("#awardCoverTitle"),
+  awardCoverSubtitle: document.querySelector("#awardCoverSubtitle"),
+  awardCoverMeta: document.querySelector("#awardCoverMeta"),
+  awardReveal: document.querySelector("#awardReveal"),
+  awardTitle: document.querySelector("#awardTitle"),
+  awardSubtitle: document.querySelector("#awardSubtitle"),
+  awardGrid: document.querySelector("#awardGrid"),
+  awardPagePill: document.querySelector("#awardPagePill"),
+  drawMoment: document.querySelector("#drawMoment"),
+  drawWash: document.querySelector(".draw-wash:not(.award-wash)"),
+  rainField: document.querySelector("#rainField"),
+  winnerReveal: document.querySelector("#winnerReveal"),
+  revealTitle: document.querySelector("#revealTitle"),
+  winnerGrid: document.querySelector("#winnerGrid"),
+  revealBottom: document.querySelector("#revealBottom"),
+  videoStage: document.querySelector("#videoStage"),
+  videoBackdrop: document.querySelector("#videoBackdrop"),
+  videoFrame: document.querySelector("#videoFrame"),
+  stageVideo: document.querySelector("#stageVideo"),
+  stageVideoPreload: document.querySelector("#stageVideoPreload"),
+  lineStatus: document.querySelector("#lineStatus"),
+  toast: document.querySelector("#toast")
+};
+
+const holdingFrames = Array.from({ length: 8 }, (_, index) => `anim-walk-${String(index + 1).padStart(2, "0")}`);
+const emptyWalkFrames = Array.from({ length: 8 }, (_, index) => `anim-carry-${String(index + 1).padStart(2, "0")}`);
+const putFrames = Array.from({ length: 6 }, (_, index) => `anim-put-${String(index + 1).padStart(2, "0")}`);
+const WALK_FRAME_RATE = 12;
+const rainSprite = new Image();
+rainSprite.src = "img/onigiri-rain.svg";
+const rackSlots = Array.from({ length: SLOT_COUNT }, (_, index) => {
+  const row = Math.floor(index / 10);
+  const column = index % 10;
+  return { left: (99 + column * 77) / 960 * 100, top: [44, 149, 255][row] / 416 * 100 };
+});
+
+function isReducedMotion() {
+  return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
+}
+
+async function getJson(url) {
+  const response = await fetch(url, { headers: { Accept: "application/json" }, cache: "no-store" });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(payload?.error || `Request failed: ${url}`);
+  return payload;
+}
+
+async function postJson(url, data = {}) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(data)
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(payload?.error || `Request failed: ${url}`);
+  return payload;
+}
+
+function showToast(message) {
+  dom.toast.textContent = message;
+  dom.toast.classList.remove("is-hidden");
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => dom.toast.classList.add("is-hidden"), 2800);
+}
+
+function render(options = {}) {
+  const view = formatNextDrawViewModel(state.machine.stageState, state.machine.phase);
+  if (!view.visible) {
+    dom.stagePrizeBoard.hidden = true;
+    dom.stagePrizeBoard.classList.remove("is-redraw");
+    dom.stagePrizeBadge.hidden = true;
+    dom.stagePrizeTitle.textContent = "";
+    state.lastRenderedPrizeKey = "";
+    return;
+  }
+
+  dom.stagePrizeBoard.hidden = false;
+  dom.stagePrizeBoard.classList.toggle("is-redraw", view.isRedraw);
+  dom.stagePrizeBadge.hidden = !view.isRedraw;
+  dom.stagePrizeTitle.textContent = view.itemName;
+  dom.stagePrizeTitle.style.setProperty("--board-scale", String(textLengthScale(view.itemName, 6)));
+
+  const nextKey = `${state.machine.stageState?.selectedPrizeId || ""}:${view.itemName}:${view.isRedraw}`;
+  if (options.animateSwitch && nextKey !== state.lastRenderedPrizeKey && !isReducedMotion()) {
+    gsap.fromTo(dom.stagePrizeTitle, { opacity: .45, y: 4 }, { opacity: 1, y: 0, duration: .22, ease: "power2.out" });
+  }
+  state.lastRenderedPrizeKey = nextKey;
+}
+
+function setWorkerFrame(worker, frame) {
+  const sprite = worker.querySelector(".worker-sprite");
+  worker.classList.toggle("is-putting", frame.startsWith("anim-put-"));
+  const source = `worker/${frame}.png`;
+  if (sprite.getAttribute("src") !== source) sprite.src = source;
+}
+
+function frameUpdater(frames, worker) {
+  return function() {
+    const frameIndex = Math.floor(this.time() * WALK_FRAME_RATE) % frames.length;
+    setWorkerFrame(worker, frames[frameIndex]);
   };
+}
 
-let rotateObj;
+function pauseRestockAnimations() {
+  state.restockTimeline?.pause();
+  state.exitTimelines.forEach(timeline => timeline.pause());
+}
 
-let selectedCardIndex = [],
-  rotate = false,
-  basicData = {
-    prizes: [], //奖品信息
-    users: [], //所有人员
-    luckyUsers: {}, //已中奖人员
-    leftUsers: [] //未中奖人员
-  },
-  interval,
-  // 当前抽的奖项，从最低奖开始抽，直到抽到大奖
-  currentPrizeIndex,
-  currentPrize,
-  // 正在抽奖
-  isLotting = false,
-  currentLuckys = [],
-  audio = new Audio("../data/audio.mp3"),
-  // 是否显示奖品介绍
-  showingPrizeIntro = false,
-  // 奖品热更新轮询相关变量
-  prizePollingInterval = null,
-  lastPrizeTimestamp = 0,
-  POLL_INTERVAL = 4000; // 4 seconds
+function resumeRestockAnimations() {
+  state.restockTimeline?.resume();
+  state.exitTimelines.forEach(timeline => timeline.resume());
+}
 
-initAll();
+function createWorkerExit(worker, exitX, duration) {
+  const timeline = gsap.to(worker, {
+    x: exitX,
+    duration,
+    ease: "none",
+    onUpdate: frameUpdater(emptyWalkFrames, worker),
+    onComplete: () => {
+      worker.remove();
+      state.exitTimelines = state.exitTimelines.filter(activeTimeline => activeTimeline !== timeline);
+    }
+  });
+  state.exitTimelines.push(timeline);
+  return timeline;
+}
 
-/**
- * 初始化所有DOM
- */
-function initAll() {
-  window.AJAX({
-    url: "/getTempData",
-    success(data) {
-      // 获取基础数据
-      prizes = data.cfgData.prizes;
-      console.log("prizes", prizes);
-      EACH_COUNT = data.cfgData.EACH_COUNT;
-      COMPANY = data.cfgData.COMPANY;
-      HIGHLIGHT_CELL = createHighlight();
-      basicData.prizes = prizes;
-      setPrizes(prizes);
+function createRack() {
+  const rack = document.createElement("div");
+  rack.className = "rack-layer";
+  rack.setAttribute("aria-hidden", "true");
+  const shelf = document.createElement("img");
+  shelf.className = "rack-frame"; shelf.src = "img/onigiri-shelf-empty.svg"; shelf.alt = "";
+  const goods = document.createElement("div"); goods.className = "rack-goods";
+  rack.append(shelf, goods);
+  return rack;
+}
 
-      TOTAL_CARDS = ROW_COUNT * COLUMN_COUNT;
-      console.log("TOTAL_CARDS", TOTAL_CARDS);
-      // 读取当前已设置的抽奖结果
-      basicData.leftUsers = data.leftUsers;
-      basicData.luckyUsers = data.luckyData;
+function updateRackCount() {
+  dom.rackCount.textContent = `${state.rackCount} / ${SLOT_COUNT}`;
+  dom.rackCount.setAttribute("aria-label", `貨架已補 ${state.rackCount} 顆，共 ${SLOT_COUNT} 顆`);
+}
 
-      let prizeIndex = basicData.prizes.length - 1;
-      for (; prizeIndex > -1; prizeIndex--) {
-        if (
-          data.luckyData[prizeIndex] &&
-          data.luckyData[prizeIndex].length >=
-          basicData.prizes[prizeIndex].count
-        ) {
-          continue;
+function placeRiceball() {
+  if (!state.currentRack || state.rackCount >= SLOT_COUNT) return;
+  const slot = rackSlots[state.rackCount];
+  const item = document.createElement("img");
+  item.className = "shelf-onigiri"; item.src = "img/onigiri-plain.svg"; item.alt = "";
+  item.style.left = `${slot.left}%`; item.style.top = `${slot.top}%`;
+  state.currentRack.querySelector(".rack-goods").append(item);
+  gsap.fromTo(item, { y: -22, scale: .45, autoAlpha: 0 }, { y: 0, scale: 1, autoAlpha: 1, duration: .42, ease: "back.out(1.9)" });
+  state.rackCount += 1;
+  updateRackCount();
+}
+
+function workerQueueX(index, sceneWidth) { return sceneWidth * (.025 + index * .075); }
+
+function createQueuedWorker(index, sceneWidth) {
+  const worker = document.createElement("div");
+  worker.className = "restock-worker is-waiting";
+  worker.style.animationDelay = `${-index * .24}s`;
+  const sprite = document.createElement("img");
+  sprite.className = "worker-sprite"; sprite.src = `worker/${holdingFrames[index % holdingFrames.length]}.png`; sprite.alt = "";
+  worker.append(sprite); dom.workerLine.append(worker);
+  gsap.set(worker, { x: workerQueueX(index, sceneWidth), autoAlpha: 1, scale: .94, y: 2 });
+  return worker;
+}
+
+function createWorkerLine() {
+  dom.workerLine.replaceChildren();
+  const sceneWidth = dom.workerLine.closest(".shop-scene").clientWidth;
+  state.workers = Array.from({ length: 6 }, (_, index) => createQueuedWorker(index, sceneWidth));
+}
+
+function exchangeRack(onComplete) {
+  if (!state.currentRack) return null;
+  const oldRack = state.currentRack;
+  const freshRack = createRack();
+  dom.rackBay.append(freshRack);
+  gsap.set(oldRack, { yPercent: 0, autoAlpha: 1 });
+  gsap.set(freshRack, { yPercent: 112, autoAlpha: 1 });
+  dom.workerLine.classList.add("is-paused");
+  pauseRestockAnimations();
+  dom.lineStatus.textContent = "滿架退出中，店員稍候";
+
+  const timeline = gsap.timeline({ onComplete: () => {
+    oldRack.remove();
+    freshRack.classList.add("is-current-rack");
+    state.currentRack = freshRack;
+    state.rackCount = 0;
+    updateRackCount();
+    state.restockTimeline = null;
+    dom.workerLine.classList.remove("is-paused");
+    dom.lineStatus.textContent = "空架到位，店員接續補貨";
+    if (!isRestockPausedByOverlay()) {
+      resumeRestockAnimations();
+      if (onComplete) onComplete();
+    }
+  }});
+  timeline.to(oldRack, { yPercent: 118, autoAlpha: 0, duration: .86, ease: "power2.in" }, 0)
+    .call(() => oldRack.remove(), [], .9)
+    .set(freshRack, { yPercent: 112, autoAlpha: 1 }, .92)
+    .to(freshRack, { yPercent: 0, duration: 1.12, ease: "back.out(1.2)" }, .92)
+    .to(dom.rackBay, { x: 3, repeat: 5, yoyo: true, duration: .055, ease: "none" }, 2.02)
+    .to(dom.rackBay, { x: 0, duration: .1, ease: "power1.out" }, 2.68);
+  state.restockTimeline = timeline;
+  return timeline;
+}
+
+function isRestockPausedByOverlay() {
+  return isStageBusy(state.machine.phase) || state.awardVisible;
+}
+
+function runRestockCycle() {
+  if (isRestockPausedByOverlay() || !state.currentRack || state.workers.length < 2) return;
+  const worker = state.workers[state.workers.length - 1];
+  const waiting = state.workers.slice(0, -1);
+  const sceneWidth = dom.workerLine.closest(".shop-scene").clientWidth;
+  const workerWidth = worker.getBoundingClientRect().width || sceneWidth * .1;
+  const shelfX = sceneWidth * .46;
+  const exitX = sceneWidth + workerWidth;
+  const approachDuration = .86;
+  const placeAt = .88;
+  const putFrameInterval = 1 / WALK_FRAME_RATE;
+  const putCompleteAt = placeAt + (putFrames.length - 1) * putFrameInterval;
+  const exitStartAt = putCompleteAt + putFrameInterval + .08;
+  const nextCycleDelay = .12;
+  const cycleInterval = exitStartAt + nextCycleDelay;
+  const queueSpacing = workerQueueX(1, sceneWidth) - workerQueueX(0, sceneWidth);
+  const exitDuration = (exitX - shelfX) / queueSpacing * cycleInterval;
+  worker.classList.remove("is-waiting"); worker.classList.add("is-serving");
+  setWorkerFrame(worker, holdingFrames[0]);
+  dom.lineStatus.textContent = "店員排隊補貨中";
+
+  const nextWorker = createQueuedWorker(0, sceneWidth);
+  const nextWorkerWidth = nextWorker.getBoundingClientRect().width || sceneWidth * .1;
+  gsap.set(nextWorker, { x: -nextWorkerWidth * 1.1, autoAlpha: 0, scale: .94, y: 2 });
+  setWorkerFrame(nextWorker, holdingFrames[state.restockCycles % holdingFrames.length]);
+  const timeline = gsap.timeline({ onComplete: () => {
+    state.workers = [nextWorker, ...waiting];
+    state.restockCycles += 1;
+    state.restockTimeline = null;
+    if (isRestockPausedByOverlay()) return;
+    if (state.rackCount >= SLOT_COUNT) {
+      exchangeRack(() => {
+        if (!isRestockPausedByOverlay()) {
+          state.restockTimeline = gsap.delayedCall(nextCycleDelay, runRestockCycle);
         }
-        currentPrizeIndex = prizeIndex;
-        currentPrize = basicData.prizes[currentPrizeIndex];
-        break;
-      }
-      showPrizeList(currentPrizeIndex);
-      let curLucks = basicData.luckyUsers[currentPrize.type];
-      setPrizeData(currentPrizeIndex, curLucks ? curLucks.length : 0, true);
-
-      // 启动奖品热更新轮询
-      startPrizePolling();
-    }
-  });
-
-  window.AJAX({
-    url: "/getUsers",
-    success(data) {
-      basicData.users = data;
-
-      initCards();
-      // startMaoPao();
-      animate();
-      shineCard();
-    }
-  });
-}
-
-/**
- * 启动奖品热更新轮询
- */
-function startPrizePolling() {
-  // 清除已存在的轮询
-  if (prizePollingInterval) {
-    clearInterval(prizePollingInterval);
-  }
-
-  prizePollingInterval = setInterval(() => {
-    // 如果正在抽奖，跳过本次轮询
-    if (isLotting) {
-      console.log('[POLL] 跳过轮询 - 正在抽奖');
-      return;
-    }
-
-    checkForPrizeUpdates();
-  }, POLL_INTERVAL);
-
-  console.log('[POLL] 奖品热更新轮询已启动，间隔:', POLL_INTERVAL, 'ms');
-}
-
-/**
- * 检查奖品更新
- */
-function checkForPrizeUpdates() {
-  window.AJAX({
-    url: "/getPrizes",
-    success(data) {
-      if (!data || !data.prizes) {
-        console.log('[POLL] 无效的奖品数据');
-        return;
-      }
-
-      // 检查是否有新奖品
-      const hasChanges = detectPrizeChanges(data.prizes);
-
-      if (hasChanges) {
-        console.log('[POLL] 检测到奖品变化，开始合并');
-        mergePrizeUpdates(data.prizes);
-        lastPrizeTimestamp = data.timestamp;
-      }
-    },
-    error() {
-      console.error('[POLL] 获取奖品数据失败');
-    }
-  });
-}
-
-/**
- * 检测奖品是否有变化
- * @param {Array} newPrizes - 新的奖品列表
- * @returns {boolean} - 是否有变化
- */
-function detectPrizeChanges(newPrizes) {
-  // 比较奖品数量
-  if (newPrizes.length !== basicData.prizes.length) {
-    console.log('[POLL] 奖品数量变化:', basicData.prizes.length, '->', newPrizes.length);
-    return true;
-  }
-
-  // 比较每个奖品的关键属性
-  for (let i = 0; i < newPrizes.length; i++) {
-    const oldPrize = basicData.prizes.find(p => p.type === newPrizes[i].type);
-
-    if (!oldPrize) {
-      console.log('[POLL] 发现新奖品 type:', newPrizes[i].type);
-      return true;
-    }
-
-    // 检查关键字段变化
-    if (oldPrize.title !== newPrizes[i].title ||
-        oldPrize.text !== newPrizes[i].text ||
-        oldPrize.count !== newPrizes[i].count ||
-        oldPrize.draw_count !== newPrizes[i].draw_count ||
-        JSON.stringify(oldPrize.prize_list) !== JSON.stringify(newPrizes[i].prize_list) ||
-        JSON.stringify(oldPrize.images) !== JSON.stringify(newPrizes[i].images)) {
-      console.log('[POLL] 奖品属性变化 type:', newPrizes[i].type);
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
- * 合并奖品更新（智能合并，保留状态）
- * @param {Array} newPrizes - 新的奖品列表
- */
-function mergePrizeUpdates(newPrizes) {
-  console.log('[MERGE] 开始合并奖品数据');
-  console.log('[MERGE] 当前状态 - prizeIndex:', currentPrizeIndex, 'type:', currentPrize?.type);
-
-  // 保存当前奖品的 type，用于后续定位
-  const currentPrizeType = currentPrize ? currentPrize.type : null;
-
-  // 更新全局奖品列表
-  basicData.prizes = newPrizes;
-  prizes = newPrizes;
-  EACH_COUNT = newPrizes.map(prize => prize.draw_count);
-
-  // 重新定位 currentPrizeIndex
-  if (currentPrizeType !== null) {
-    const newIndex = newPrizes.findIndex(p => p.type === currentPrizeType);
-
-    if (newIndex !== -1) {
-      // 找到相同 type 的奖品，更新索引
-      currentPrizeIndex = newIndex;
-      currentPrize = basicData.prizes[currentPrizeIndex];
-      console.log('[MERGE] 当前奖品已更新 - newIndex:', currentPrizeIndex);
+      });
     } else {
-      // 当前奖品被删除，切换到最后一个奖品
-      console.log('[MERGE] 当前奖品已被删除，切换到最后一个奖品');
-      currentPrizeIndex = basicData.prizes.length - 1;
-      currentPrize = basicData.prizes[currentPrizeIndex];
+      state.restockTimeline = gsap.delayedCall(nextCycleDelay, runRestockCycle);
     }
-  } else {
-    // 初始状态，设置为最后一个奖品
-    currentPrizeIndex = basicData.prizes.length - 1;
-    currentPrize = basicData.prizes[currentPrizeIndex];
-  }
-
-  // 更新 UI 显示
-  setPrizes(newPrizes);
-  showPrizeList(currentPrizeIndex);
-
-  // 更新当前奖品的进度显示
-  let curLucks = basicData.luckyUsers[currentPrize.type];
-  setPrizeData(currentPrizeIndex, curLucks ? curLucks.length : 0, true);
-
-  console.log('[MERGE] 奖品合并完成 - 新奖品数:', newPrizes.length);
-}
-
-function initCards() {
-  let member = basicData.users.slice(),
-    showCards = [],
-    length = member.length;
-
-  let isBold = false,
-    showTable = basicData.leftUsers.length === basicData.users.length,
-    index = 0,
-    totalMember = member.length,
-    position = {
-      x: (120 * COLUMN_COUNT - 20) / 2,
-      y: (70 * ROW_COUNT - 20) / 2
-    };
-
-  camera = new THREE.PerspectiveCamera(
-    40,
-    window.innerWidth / window.innerHeight,
-    1,
-    10000
-  );
-  camera.position.z = 3000;
-
-  scene = new THREE.Scene();
-
-  for (let i = 0; i < ROW_COUNT; i++) {
-    for (let j = 0; j < COLUMN_COUNT; j++) {
-      isBold = HIGHLIGHT_CELL.includes(j + "-" + i);
-      var element = createCard(
-        member[index % length],
-        isBold,
-        index,
-        showTable
-      );
-
-      var object = new THREE.CSS3DObject(element);
-      object.position.x = Math.random() * 4000 - 2000;
-      object.position.y = Math.random() * 4000 - 2000;
-      object.position.z = Math.random() * 4000 - 2000;
-      scene.add(object);
-      threeDCards.push(object);
-
-      var object = new THREE.Object3D();
-      object.position.x = j * 140 - position.x;
-      object.position.y = -(i * 120) + position.y;
-      object.position.y = -(i * 80) + position.y;
-      targets.table.push(object);
-      index++;
-    }
-  }
-
-  // sphere
-
-  var vector = new THREE.Vector3();
-
-  for (var i = 0, l = threeDCards.length; i < l; i++) {
-    var phi = Math.acos(-1 + (2 * i) / l);
-    var theta = Math.sqrt(l * Math.PI) * phi;
-    var object = new THREE.Object3D();
-    object.position.setFromSphericalCoords(800 * Resolution, phi, theta);
-    vector.copy(object.position).multiplyScalar(2);
-    object.lookAt(vector);
-    targets.sphere.push(object);
-  }
-
-  renderer = new THREE.CSS3DRenderer();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  document.getElementById("container").appendChild(renderer.domElement);
-
-  //
-
-  controls = new THREE.TrackballControls(camera, renderer.domElement);
-  controls.rotateSpeed = 0.5;
-  controls.minDistance = 500;
-  controls.maxDistance = 6000;
-  controls.addEventListener("change", render);
-
-  bindEvent();
-
-  // Always go directly to lottery sphere
-  switchScreen("lottery");
-}
-
-function setLotteryStatus(status = false) {
-  isLotting = status;
-}
-
-/**
- * 显示奖品介绍
- */
-function showPrizeIntro() {
-  console.log('[PRIZE_INTRO] currentPrizeIndex:', currentPrizeIndex, 'type:', currentPrize.type, 'title:', currentPrize.title);
-  console.log('[PRIZE_INTRO] images:', currentPrize.images);
-
-  const overlay = document.getElementById('prizeIntroOverlay');
-  const prizeImage = document.getElementById('prizeIntroImage');
-  const prizeName = document.getElementById('prizeIntroName');
-
-  console.log('[PRIZE_INTRO] Overlay element:', overlay);
-  console.log('[PRIZE_INTRO] Overlay classes before:', overlay.className);
-
-  // Clear previous winner cards by resetting them to sphere
-  console.log('[PRIZE_INTRO] Resetting winner cards to sphere');
-  if (selectedCardIndex.length > 0) {
-    resetCard();  // Animates cards back to sphere and clears arrays
-  }
-
-  if (currentPrize && currentPrize.images && currentPrize.images.length > 0) {
-    prizeImage.src = `server/data/img/${currentPrize.images[0]}`;
-  }
-
-  prizeName.textContent = currentPrize.title || '';
-
-  overlay.classList.remove('hidden', 'shrink-up');
-  overlay.classList.add('show');
-
-  console.log('[PRIZE_INTRO] Overlay classes after:', overlay.className);
-  console.log('[PRIZE_INTRO] Overlay computed background:', window.getComputedStyle(overlay).backgroundColor);
-  console.log('[PRIZE_INTRO] Overlay computed opacity:', window.getComputedStyle(overlay).opacity);
-}
-
-/**
- * 隐藏奖品介绍并缩小到顶部
- */
-function hidePrizeIntroWithAnimation() {
-  console.log('[PRIZE_INTRO] Hiding prize intro with animation');
-  const overlay = document.getElementById('prizeIntroOverlay');
-
-  console.log('[PRIZE_INTRO] Overlay classes before shrink-up:', overlay.className);
-  overlay.classList.add('shrink-up');
-  console.log('[PRIZE_INTRO] Overlay classes after shrink-up:', overlay.className);
-  console.log('[PRIZE_INTRO] Overlay computed background:', window.getComputedStyle(overlay).backgroundColor);
-
-  return new Promise(resolve => {
-    const handleTransitionEnd = () => {
-      console.log('[PRIZE_INTRO] Transition ended');
-      overlay.removeEventListener('transitionend', handleTransitionEnd);
-      overlay.classList.remove('show');
-      // Keep shrink-up class and don't hide overlay - prize stays visible at top
-      showingPrizeIntro = false;
-      resolve();
-    };
-
-    overlay.addEventListener('transitionend', handleTransitionEnd);
-
-    // Fallback timeout in case transitionend doesn't fire
-    setTimeout(() => {
-      if (overlay.classList.contains('shrink-up')) {
-        console.log('[PRIZE_INTRO] Transition timeout - calling handleTransitionEnd');
-        handleTransitionEnd();
-      }
-    }, 700);
+  }});
+  timeline.to(worker, { x: shelfX, duration: approachDuration, ease: "power2.out", onUpdate: frameUpdater(holdingFrames, worker) }, 0);
+  putFrames.forEach((frame, index) => {
+    const frameAt = placeAt + index * putFrameInterval;
+    timeline.call(() => setWorkerFrame(worker, frame), [], frameAt);
+    if (index === 4) timeline.call(placeRiceball, [], frameAt);
   });
-}
-
-/**
- * 事件绑定
- */
-function bindEvent() {
-  document.querySelector("#menu").addEventListener("click", function (e) {
-    e.stopPropagation();
-    // 如果正在抽奖，则禁止一切操作
-    if (isLotting) {
-      if (e.target.id === "lottery") {
-        rotateObj.stop();
-        e.target.style.display = "";
-        // btns.style.display = "none";
-
-        btns.lottery.innerHTML = "開始抽獎";
-      } else {
-        addQipao("正在抽奖，抽慢一点点～～");
-      }
-      return false;
-    }
-
-    let target = e.target.id;
-    switch (target) {
-      // 显示数字墙
-      case "welcome":
-        switchScreen("enter");
-        rotate = false;
-        break;
-      // 进入抽奖
-      case "enter":
-        removeHighlight();
-        // addQipao(`马上抽取[${currentPrize.title}],不要走开。`);
-        // rotate = !rotate;
-        rotate = true;
-        switchScreen("lottery");
-        break;
-      // 重置
-      case "reset":
-        let doREset = window.confirm(
-          "是否确认重置数据，重置后，当前已抽的奖项全部清空？"
-        );
-        if (!doREset) {
-          return;
-        }
-        addQipao("重置所有数据，重新抽奖");
-        addHighlight();
-        resetCard();
-        // 重置所有数据
-        currentLuckys = [];
-        basicData.leftUsers = Object.assign([], basicData.users);
-        basicData.luckyUsers = {};
-        currentPrizeIndex = basicData.prizes.length - 1;
-        currentPrize = basicData.prizes[currentPrizeIndex];
-
-        // Reset prize intro state
-        showingPrizeIntro = false;
-        const overlay = document.getElementById('prizeIntroOverlay');
-        overlay.classList.remove('show', 'shrink-up');
-        overlay.classList.add('hidden');
-
-        resetPrize(currentPrizeIndex);
-        reset();
-        switchScreen("lottery");
-        break;
-      // 抽奖
-      case "lottery":
-        setLotteryStatus(true);
-        // // 每次抽奖前先保存上一次的抽奖数据
-        saveData();
-        //更新剩余抽奖数目的数据显示
-        changePrize();
-        resetCard().then(res => {
-          // 抽奖
-          lottery();
-        });
-        audio.play();
-        setTimeout(() => {
-          e.target.click();
-        }, 2000);
-        // stoplottery();
-        // addQipao(`正在抽取[${currentPrize.title}],调整好姿势`);
-        break;
-      // 重新抽奖
-      case "save":
-        saveData().then(res => {
-          resetCard().then(res => {
-            // 将之前的记录置空
-            currentLuckys = [];
-          });
-          exportData();
-          addQipao(`数据已保存到EXCEL中。`);
-        });
-        break;
-      // 跳过奖项
-      case "skip":
-        skipToNextPrize();
-        break;
-    }
+  timeline.call(() => setWorkerFrame(worker, emptyWalkFrames[0]), [], exitStartAt - .01)
+    .call(() => createWorkerExit(worker, exitX, exitDuration), [], exitStartAt);
+  waiting.forEach((waitingWorker, index) => {
+    timeline.to(waitingWorker, { x: workerQueueX(index + 1, sceneWidth), duration: exitStartAt, ease: "none", onUpdate: frameUpdater(holdingFrames, waitingWorker) }, 0);
   });
-
-  // press space
-  document.addEventListener('keydown', event => {
-
-    if (event.code === 'Space') {
-      console.log('[SPACE_KEY] Pressed. showingPrizeIntro:', showingPrizeIntro, 'currentPrizeIndex:', currentPrizeIndex, 'type:', currentPrize?.type);
-
-      const overlay = document.getElementById('prizeIntroOverlay');
-      console.log('[SPACE_KEY] Overlay element:', overlay);
-      console.log('[SPACE_KEY] Overlay display:', window.getComputedStyle(overlay).display);
-      console.log('[SPACE_KEY] Overlay visibility:', window.getComputedStyle(overlay).visibility);
-      console.log('[SPACE_KEY] Overlay opacity:', window.getComputedStyle(overlay).opacity);
-
-      if (isLotting || btns.lotteryBar.classList.contains("none")) {
-        return false;
-      };
-      event.stopPropagation();
-
-      // Two-step flow: first show prize intro, then start lottery
-      if (!showingPrizeIntro) {
-        // First press: show prize intro
-        console.log('[SPACE_KEY] First press - showing prize intro');
-        showingPrizeIntro = true;
-        showPrizeIntro();
-        return;
-      }
-
-      // Second press: hide prize intro and start lottery
-      console.log('[SPACE_KEY] Second press - starting lottery');
-      hidePrizeIntroWithAnimation().then(() => {
-        setLotteryStatus(true);
-        // REMOVED: saveData() - now handled in selectCard() onComplete
-        //更新剩余抽奖数目的数据显示
-        changePrize();
-        resetCard().then(res => {
-          // 抽奖
-          lottery();
-        });
-        audio.play();
-        setTimeout(() => {
-          btns.lottery.click();
-        }, 2000);
-      });
-    }
-  })
-
-  // press 'S' key to skip prize
-  document.addEventListener('keydown', event => {
-    if (event.code === 'KeyS') {
-      if (btns.lotteryBar.classList.contains("none")) {
-        return false;
-      }
-      event.stopPropagation();
-      skipToNextPrize();
-    }
-  });
-
-  // press 'R' key to reset
-  document.addEventListener('keydown', event => {
-    if (event.code === 'KeyR') {
-      if (btns.lotteryBar.classList.contains("none")) {
-        return false;
-      }
-      event.stopPropagation();
-
-      // Trigger reset logic
-      let doREset = window.confirm(
-        "是否确认重置数据，重置后，当前已抽的奖项全部清空？"
-      );
-      if (!doREset) {
-        return;
-      }
-      addQipao("重置所有数据，重新抽奖");
-      addHighlight();
-      resetCard();
-      currentLuckys = [];
-      basicData.leftUsers = Object.assign([], basicData.users);
-      basicData.luckyUsers = {};
-      currentPrizeIndex = basicData.prizes.length - 1;
-      currentPrize = basicData.prizes[currentPrizeIndex];
-      resetPrize(currentPrizeIndex);
-      reset();
-      switchScreen("lottery");
-    }
-  });
-
-  window.addEventListener("resize", onWindowResize, false);
+  timeline.to(nextWorker, { x: workerQueueX(0, sceneWidth), autoAlpha: 1, duration: exitStartAt, ease: "none", onUpdate: frameUpdater(holdingFrames, nextWorker) }, 0);
+  state.restockTimeline = timeline;
 }
 
-function switchScreen(type) {
-  // console.log(type);
-  switch (type) {
-    case "enter":
-      btns.enter.classList.remove("none");
-      btns.lotteryBar.classList.add("none");
-      transform(targets.table, 1000);
-      break;
-    default:
-      btns.enter.classList.add("none");
-      btns.lotteryBar.classList.remove("none");
-      transform(targets.sphere, 1000);
-      break;
-  }
-}
+function createRainfall(reducedMotion, burstDuration, rainDuration) {
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  const hatchBounds = dom.hatch.getBoundingClientRect();
+  const originX = hatchBounds.left + hatchBounds.width / 2;
+  const originY = hatchBounds.top + hatchBounds.height / 2;
+  const burstColumns = reducedMotion ? 12 : Math.min(32, Math.max(1, Math.ceil(width / 52)));
+  const burstRows = reducedMotion ? 1 : 8;
+  const burstCount = reducedMotion ? 12 : burstColumns * burstRows;
+  const lastBurstDelay = burstDuration * .38;
+  const firstWaveEnd = Math.min(.14, lastBurstDelay * .12);
+  const burst = [];
 
-/**
- * 创建元素
- */
-function createElement(css, text) {
-  let dom = document.createElement("div");
-  dom.className = css || "";
-  dom.innerHTML = text || "";
-  return dom;
-}
-
-/**
- * 创建名牌
- */
-function createCard(user, isBold, id, showTable) {
-  var element = createElement();
-  element.id = "card-" + id;
-
-  if (isBold) {
-    element.className = "element lightitem";
-    if (showTable) {
-      element.classList.add("highlight");
-    }
-  } else {
-    element.className = "element";
-    element.style.backgroundColor =
-      "rgba(0,127,127," + (Math.random() * 0.7 + 0.25) + ")";
-  }
-  //添加公司标识
-  // element.appendChild(createElement("company", COMPANY));
-
-  // 显示格式: "部门\n姓名"
-  const displayName = `${user[2]}\n${user[1]}`;
-  element.appendChild(createElement("name", displayName));
-
-  // element.appendChild(createElement("details", user[0] + "<br/>" + user[2]));
-  return element;
-}
-
-function removeHighlight() {
-  document.querySelectorAll(".highlight").forEach(node => {
-    node.classList.remove("highlight");
-  });
-}
-
-function addHighlight() {
-  document.querySelectorAll(".lightitem").forEach(node => {
-    node.classList.add("highlight");
-  });
-}
-
-/**
- * 渲染地球等
- */
-function transform(targets, duration) {
-  // TWEEN.removeAll();
-  // console.log(threeDCards);
-  for (var i = 0; i < threeDCards.length; i++) {
-    var object = threeDCards[i];
-    var target = targets[i];
-
-    new TWEEN.Tween(object.position)
-      .to(
-        {
-          x: target.position.x,
-          y: target.position.y,
-          z: target.position.z
-        },
-        Math.random() * duration + duration
-      )
-      .easing(TWEEN.Easing.Exponential.InOut)
-      .start();
-
-    new TWEEN.Tween(object.rotation)
-      .to(
-        {
-          x: target.rotation.x,
-          y: target.rotation.y,
-          z: target.rotation.z
-        },
-        Math.random() * duration + duration
-      )
-      .easing(TWEEN.Easing.Exponential.InOut)
-      .start();
-  }
-
-  new TWEEN.Tween(this)
-    .to({}, duration * 2)
-    .onUpdate(render)
-    .start();
-}
-
-// function rotateBall() {
-//   return new Promise((resolve, reject) => {
-//     scene.rotation.y = 0;
-//     new TWEEN.Tween(scene.rotation)
-//       .to(
-//         {
-//           y: Math.PI * 8
-//         },
-//         ROTATE_TIME
-//       )
-//       .onUpdate(render)
-//       .easing(TWEEN.Easing.Exponential.InOut)
-//       .start()
-//       .onComplete(() => {
-//         resolve();
-//       });
-//   });
-// }
-
-function rotateBall() {
-  return new Promise((resolve, reject) => {
-    scene.rotation.y = 0;
-    rotateObj = new TWEEN.Tween(scene.rotation);
-    rotateObj
-      .to(
-        {
-          y: Math.PI * 6 * ROTATE_LOOP
-        },
-        ROTATE_TIME * ROTATE_LOOP
-      )
-      .onUpdate(render)
-      // .easing(TWEEN.Easing.Linear)
-      .start()
-      .onStop(() => {
-        scene.rotation.y = 0;
-        resolve();
-      })
-      .onComplete(() => {
-        resolve();
-      });
-  });
-}
-
-function onWindowResize() {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  render();
-}
-
-function animate() {
-  // 让场景通过x轴或者y轴旋转
-  // rotate && (scene.rotation.y += 0.088);
-
-  requestAnimationFrame(animate);
-  TWEEN.update();
-  controls.update();
-
-  // 渲染循环
-  // render();
-}
-
-function render() {
-  renderer.render(scene, camera);
-}
-
-function selectCard(currentPrizeData) {
-  rotate = false;
-  var duration = 500;
-  let width = 182,
-    tag = -(currentLuckys.length - 1) / 2,
-    locates = [];
-
-  // 计算位置信息, 大于10个分三排,大于5个分两排显示
-  // 计算位置信息
-  if (currentLuckys.length > 20) {
-    // Five rows
-    let yPosition = [-348, -224, -100, 24, 148],
-      l = selectedCardIndex.length,
-      row1 = Math.ceil(l / 5),
-      row2 = Math.ceil((l - row1) / 4),
-      row3 = Math.ceil((l - row1 - row2) / 3),
-      row4 = Math.ceil((l - row1 - row2 - row3) / 2);
-
-    // First row
-    tag = -(row1 - 1) / 2;
-    for (let i = 0; i < row1; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[0] * Resolution });
-      tag++;
-    }
-
-    // Second row
-    tag = -(row2 - 1) / 2;
-    for (let i = row1; i < row1 + row2; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[1] * Resolution });
-      tag++;
-    }
-
-    // Third row  
-    tag = -(row3 - 1) / 2;
-    for (let i = row1 + row2; i < row1 + row2 + row3; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[2] * Resolution });
-      tag++;
-    }
-
-    // Fourth row
-    tag = -(row4 - 1) / 2;
-    for (let i = row1 + row2 + row3; i < row1 + row2 + row3 + row4; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[3] * Resolution });
-      tag++;
-    }
-
-    // Fifth row
-    tag = -(l - row1 - row2 - row3 - row4 - 1) / 2;
-    for (let i = row1 + row2 + row3 + row4; i < l; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[4] * Resolution });
-      tag++;
-    }
-
-  } else if (currentLuckys.length > 15) {
-    // Four rows
-    let yPosition = [-274, -158, -42, 74],
-      l = selectedCardIndex.length,
-      row1 = Math.ceil(l / 4),
-      row2 = Math.ceil((l - row1) / 3),
-      row3 = Math.ceil((l - row1 - row2) / 2);
-
-    // First row
-    tag = -(row1 - 1) / 2;
-    for (let i = 0; i < row1; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[0] * Resolution });
-      tag++;
-    }
-
-    // Second row
-    tag = -(row2 - 1) / 2;
-    for (let i = row1; i < row1 + row2; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[1] * Resolution });
-      tag++;
-    }
-
-    // Third row
-    tag = -(row3 - 1) / 2;
-    for (let i = row1 + row2; i < row1 + row2 + row3; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[2] * Resolution });
-      tag++;
-    }
-
-    // Fourth row
-    tag = -(l - row1 - row2 - row3 - 1) / 2;
-    for (let i = row1 + row2 + row3; i < l; i++) {
-      locates.push({ x: tag * width * Resolution, y: yPosition[3] * Resolution });
-      tag++;
-    }
-
-  } else if (currentLuckys.length > 10 && currentLuckys.length <= 15) {
-    let yPosition = [-220, -100, 20], // Three row positions
-      l = selectedCardIndex.length,
-      row1 = Math.min(5, l),
-      row2 = Math.min(5, Math.max(0, l - 5));
-
-    // First row
-    tag = -(row1 - 1) / 2;
-    for (let i = 0; i < row1; i++) {
-      locates.push({
-        x: tag * width * Resolution,
-        y: yPosition[0] * Resolution
-      });
-      tag++;
-    }
-
-    // Second row
-    tag = -(row2 - 1) / 2;
-    for (let i = row1; i < row1 + row2; i++) {
-      locates.push({
-        x: tag * width * Resolution,
-        y: yPosition[1] * Resolution
-      });
-      tag++;
-    }
-
-    // Third row
-    tag = -(l - row1 - row2 - 1) / 2;
-    for (let i = row1 + row2; i < l; i++) {
-      locates.push({
-        x: tag * width * Resolution,
-        y: yPosition[2] * Resolution
-      });
-      tag++;
-    }
-  } else if (currentLuckys.length > 2 && currentLuckys.length <= 10) {
-    let yPosition = [-200, 0],
-      l = selectedCardIndex.length,
-      mid = Math.ceil(l / 2);
-    tag = -(mid - 1) / 2;
-    for (let i = 0; i < mid; i++) {
-      locates.push({
-        x: tag * width * Resolution,
-        y: yPosition[0] * Resolution
-      });
-      tag++;
-    }
-
-    tag = -(l - mid - 1) / 2;
-    for (let i = mid; i < l; i++) {
-      locates.push({
-        x: tag * width * Resolution,
-        y: yPosition[1] * Resolution
-      });
-      tag++;
-    }
-  } else {
-    for (let i = selectedCardIndex.length; i > 0; i--) {
-      locates.push({
-        x: tag * width * Resolution,
-        y: -100 * Resolution
-      });
-      tag++;
-    }
-  }
-
-  // Create prize inventory tracker
-  let prizeInventory = {};
-  Object.entries(currentPrizeData.prize_list).forEach(([prize, quantity]) => {
-    prizeInventory[prize] = quantity;
-  });
-
-  // Track assigned prizes
-  let assignedPrizes = [];
-  let current_count = 0;
-
-  let text = currentLuckys.map(function (item) {
-    // Find available prize
-    let availablePrizes = Object.entries(prizeInventory).filter(([_, qty]) => qty > 0);
-    if (availablePrizes.length > 0) {
-      // Select random prize from available ones
-      let prizeIndex = Math.floor(Math.random() * availablePrizes.length);
-      let [prizeName, _] = availablePrizes[prizeIndex];
-
-      // Decrease quantity
-      prizeInventory[prizeName]--;
-
-      // Track assignment
-      assignedPrizes.push({
-        winner: item[1],
-        prize: prizeName
-      });
-
-      return `${item[1]} : ${prizeName}`;
-    }
-    return item[1];
-  });
-  // addQipao(
-  //   `恭喜${text.join("、")}获得${currentPrize.title}, 新的一年必定旺旺旺。`
-  // );
-
-  // 创建详细的中奖记录用于 CSV 导出
-  let detailedResults = [];
-  selectedCardIndex.forEach((cardIndex, index) => {
-    const user = currentLuckys[index];
-    const prizeName = text[index].split(' :')[1] || text[index];
-
-    console.log(`[CSV] Index ${index}: User=${user ? user[1] : 'undefined'}, Prize=${prizeName}`);
-
-    detailedResults.push({
-      id: user[0],           // 工号
-      name: user[1],         // 姓名
-      department: user[2],   // 部门
-      prizeLevel: currentPrize.text,  // 奖项等级
-      prizeItem: prizeName,  // 具体奖品
-      timestamp: new Date().toISOString()
+  for (let index = 0; index < burstCount; index += 1) {
+    const size = 68 + Math.random() * (reducedMotion ? 24 : 44);
+    const row = Math.floor(index / burstColumns);
+    const column = index % burstColumns;
+    const progress = reducedMotion ? .55 : (row + .5) / burstRows;
+    const rowOffset = row % 2 ? .5 : 0;
+    const across = ((column + .5 + rowOffset + (Math.random() - .5) * .2) / burstColumns) * 2 - 1;
+    const targetCenterX = Math.min(width - size / 2, Math.max(size / 2, originX + across * width * .5));
+    const targetCenterY = reducedMotion
+      ? -Math.max(size * .8, height * .12)
+      : -height * (.12 + .88 * progress);
+    const delay = Math.random() < .62
+      ? Math.random() * firstWaveEnd
+      : firstWaveEnd + Math.random() * Math.max(0, lastBurstDelay - firstWaveEnd);
+    burst.push({
+      x: originX - size / 2,
+      y: originY - size / 2,
+      size,
+      targetX: targetCenterX - size / 2,
+      targetY: targetCenterY - size / 2,
+      delay,
+      duration: Math.max(.22, burstDuration - delay),
+      scale: .92 + Math.random() * .24,
+      rotation: (-18 + Math.random() * 36) * Math.PI / 180,
+      turn: (-85 + Math.random() * 170) * Math.PI / 180
     });
+  }
+
+  const columns = Math.max(1, Math.ceil(width / 62));
+  const rowsPerScreen = Math.max(1, Math.ceil(height / 64));
+  const particleBudget = Math.min(900, Math.max(650, Math.round(width * height / 1750)));
+  const maxRainRows = Math.max(1, Math.floor(particleBudget / columns));
+  const rainRows = Math.min(reducedMotion ? 4 : rowsPerScreen * 2, maxRainRows);
+  const rainCount = columns * rainRows;
+  const cellWidth = width / columns;
+  const cellHeight = height * 2 / rainRows;
+  const fallers = [];
+
+  for (let index = 0; index < rainCount; index += 1) {
+    const size = 68 + Math.random() * 42;
+    const row = Math.floor(index / columns);
+    const column = index % columns;
+    const stagger = row % 2 ? .5 : 0;
+    const centerX = ((column + stagger + .5) % columns) * cellWidth
+      + (Math.random() - .5) * cellWidth * .14;
+    const centerY = -height + (row + .5) * cellHeight
+      + (Math.random() - .5) * cellHeight * .12;
+    const delay = Math.random() * Math.min(reducedMotion ? .08 : .18, rainDuration * .1);
+    fallers.push({
+      x: Math.min(width - size * .45, Math.max(-size * .55, centerX - size / 2)),
+      y: centerY - size / 2,
+      endY: centerY - size / 2 + height * (.92 + Math.random() * .16),
+      size,
+      delay,
+      duration: Math.max(.2, rainDuration - delay),
+      rotation: (-18 + Math.random() * 36) * Math.PI / 180,
+      turn: (-70 + Math.random() * 140) * Math.PI / 180,
+      drift: -width * .025 + Math.random() * width * .05,
+      scale: .82 + Math.random() * .36
+    });
+  }
+
+  const canvas = document.createElement("canvas");
+  canvas.className = "rain-canvas";
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+  canvas.width = Math.round(width * pixelRatio);
+  canvas.height = Math.round(height * pixelRatio);
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  const context = canvas.getContext("2d", { alpha: true, desynchronized: true });
+  if (context) context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  dom.rainField.replaceChildren(canvas);
+
+  return { canvas, context, pixelRatio, width, height, originX, originY, burst, fallers, burstDuration, rainDuration };
+}
+
+function drawRainSprite(context, x, y, size, scale, rotation, alpha, width, height, pixelRatio) {
+  if (alpha <= 0) return;
+  const spriteHeight = size * 104 / 120;
+  const reach = size * scale * .8;
+  if (x + size / 2 + reach < 0 || x + size / 2 - reach > width
+    || y + spriteHeight / 2 + reach < 0 || y + spriteHeight / 2 - reach > height) return;
+  const cosine = Math.cos(rotation) * scale * pixelRatio;
+  const sine = Math.sin(rotation) * scale * pixelRatio;
+  context.setTransform(cosine, sine, -sine, cosine, (x + size / 2) * pixelRatio, (y + spriteHeight / 2) * pixelRatio);
+  context.globalAlpha = alpha;
+  context.drawImage(rainSprite, -size / 2, -spriteHeight / 2, size, spriteHeight);
+}
+
+function renderRainfall(scene, timelineTime, sprayStart, rainStart) {
+  const { context, pixelRatio, width, height, burst, fallers } = scene;
+  if (!context || !rainSprite.complete || !rainSprite.naturalWidth || scene.finished) return;
+  context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+  context.globalAlpha = 1;
+  context.clearRect(0, 0, width, height);
+  if (timelineTime >= rainStart + scene.rainDuration) {
+    scene.finished = true;
+    return;
+  }
+
+  const burstElapsed = timelineTime - sprayStart;
+  if (burstElapsed >= 0 && burstElapsed < scene.burstDuration) {
+    for (let index = 0; index < burst.length; index += 1) {
+      const particle = burst[index];
+      const progress = (burstElapsed - particle.delay) / particle.duration;
+      if (progress < 0 || progress >= 1) continue;
+      const eased = progress * progress;
+      const x = particle.x + (particle.targetX - particle.x) * eased;
+      const y = particle.y + (particle.targetY - particle.y) * eased;
+      const scale = .2 + (particle.scale - .2) * Math.min(1, progress * 1.8);
+      const rotation = particle.rotation + (particle.turn - particle.rotation) * eased;
+      const alpha = .96 * Math.min(1, progress * 8);
+      drawRainSprite(context, x, y, particle.size, scale, rotation, alpha, width, height, pixelRatio);
+    }
+  }
+
+  const rainElapsed = timelineTime - rainStart;
+  if (rainElapsed >= 0) {
+    for (let index = 0; index < fallers.length; index += 1) {
+      const particle = fallers[index];
+      const progress = (rainElapsed - particle.delay) / particle.duration;
+      if (progress < 0 || progress >= 1) continue;
+      const eased = progress * progress;
+      const x = particle.x + particle.drift * eased;
+      const y = particle.y + (particle.endY - particle.y) * eased;
+      const rotation = particle.rotation + (particle.turn - particle.rotation) * eased;
+      drawRainSprite(context, x, y, particle.size, particle.scale, rotation, .96, width, height, pixelRatio);
+    }
+  }
+}
+
+function effectiveTextLength(text) {
+  let total = 0;
+  for (const char of String(text || "").trim()) {
+    total += char.charCodeAt(0) <= 0x7f ? 0.55 : 1;
+  }
+  return total;
+}
+
+function textLengthScale(text, normalMax = 4) {
+  const len = effectiveTextLength(text);
+  if (len <= normalMax) return 1;
+  if (len <= normalMax + 2) return 0.84;
+  if (len <= normalMax + 5) return 0.70;
+  return 0.58;
+}
+
+function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForCount, boxField = "subItem" } = {}) {
+  const count = winners.length;
+  const layout = layoutResolver(count);
+  if (layout) gridEl.dataset.layout = layout;
+  else delete gridEl.dataset.layout;
+  const hasBox = winners.some(w => Boolean(String(w?.[boxField] || "").trim()));
+  gridEl.dataset.hasSubItems = hasBox ? "true" : "false";
+
+  gridEl.replaceChildren(...winners.map(winner => {
+    const card = document.createElement("article");
+    card.className = "winner-card";
+
+    const ball = document.createElement("div");
+    ball.className = "winner-ball";
+
+    const image = document.createElement("img");
+    image.src = "img/onigiri-winner.svg";
+    image.alt = "";
+
+    const text = document.createElement("div");
+    text.className = "winner-text";
+
+    const nameText = String(winner?.name || "").trim() || "幸運得主";
+    const name = document.createElement("span");
+    name.className = "winner-name";
+    name.textContent = nameText;
+    name.style.setProperty("--name-scale", String(textLengthScale(nameText, 3.5)));
+    text.append(name);
+
+    const deptText = String(winner?.department || "").trim();
+    if (deptText) {
+      const dept = document.createElement("span");
+      dept.className = "winner-dept";
+      dept.textContent = deptText;
+      dept.style.setProperty("--dept-scale", String(textLengthScale(deptText, 4)));
+      text.append(dept);
+    }
+
+    ball.append(image, text);
+    card.append(ball);
+
+    const boxText = String(winner?.[boxField] || "").trim();
+    if (boxText) {
+      const prizeBox = document.createElement("div");
+      prizeBox.className = "winner-prize-box";
+      prizeBox.textContent = boxText;
+      prizeBox.style.setProperty("--sub-scale", String(textLengthScale(boxText, 10.5)));
+      card.append(prizeBox);
+    }
+
+    return card;
+  }));
+}
+
+function buildWinnerCards(winners) {
+  renderOnigiriCards(dom.winnerGrid, winners, {
+    layoutResolver: revealLayoutForCount,
+    boxField: "subItem"
+  });
+}
+
+function buildAwardKey(award) {
+  if (!award) return "";
+  const names = (award.winners || []).map(w => `${w.name}|${w.department}|${w.note}`).join(",");
+  return `${award.sectionId}:${award.step}:${award.page}:${award.title}:${award.subtitle}:${names}`;
+}
+
+function syncAwardLayer(stageState) {
+  const shouldShow =
+    state.machine.phase === STAGE_PHASES.STANDBY &&
+    stageState?.stageMode === "award" &&
+    Boolean(stageState?.award);
+
+  if (!shouldShow) {
+    if (!state.awardVisible) return;
+    state.awardVisible = false;
+    state.lastAwardKey = "";
+    state.awardTimeline?.kill();
+    const reduced = isReducedMotion();
+    state.awardTimeline = gsap.to(dom.awardMoment, {
+      autoAlpha: 0,
+      duration: reduced ? .16 : .38,
+      ease: "power1.in",
+      onComplete: () => {
+        state.awardTimeline = null;
+        dom.awardMoment.classList.remove("is-active");
+        dom.awardMoment.setAttribute("aria-hidden", "true");
+        dom.awardCover.hidden = true;
+        dom.awardReveal.hidden = true;
+        dom.awardGrid.replaceChildren();
+        if (!isRestockPausedByOverlay()) {
+          dom.lineStatus.textContent = "店員繼續補貨中";
+          render();
+          resumeRestockAnimations();
+          if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
+        }
+      }
+    });
+    return;
+  }
+
+  const award = stageState.award;
+  const nextKey = buildAwardKey(award);
+  const wasVisible = state.awardVisible;
+  if (wasVisible && nextKey === state.lastAwardKey) return;
+
+  state.awardVisible = true;
+  state.lastAwardKey = nextKey;
+  pauseRestockAnimations();
+  state.awardTimeline?.kill();
+
+  const reduced = isReducedMotion();
+  dom.awardMoment.classList.add("is-active");
+  dom.awardMoment.setAttribute("aria-hidden", "false");
+  dom.lineStatus.textContent = `頒獎中：${award.title}`;
+
+  if (award.step === "cover") {
+    dom.awardReveal.hidden = true;
+    dom.awardCover.hidden = false;
+    dom.awardCoverTitle.textContent = award.title;
+    dom.awardCoverTitle.style.setProperty("--award-title-scale", String(textLengthScale(award.title, 10)));
+    if (award.subtitle) {
+      dom.awardCoverSubtitle.hidden = false;
+      dom.awardCoverSubtitle.textContent = award.subtitle;
+    } else {
+      dom.awardCoverSubtitle.hidden = true;
+      dom.awardCoverSubtitle.textContent = "";
+    }
+    dom.awardCoverMeta.textContent = `得獎人數 ${award.totalWinners} 位`;
+
+    gsap.set(dom.awardCover, { autoAlpha: 0, y: 18, scale: .96 });
+    const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
+    if (!wasVisible) {
+      gsap.set(dom.awardMoment, { autoAlpha: 0 });
+      tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .15 : .38, ease: "power2.out" }, 0);
+    } else {
+      gsap.set(dom.awardMoment, { autoAlpha: 1 });
+    }
+    tl.to(dom.awardCover, { autoAlpha: 1, y: 0, scale: 1, duration: reduced ? .16 : .48, ease: "power2.out" }, wasVisible ? 0 : .08);
+    state.awardTimeline = tl;
+    return;
+  }
+
+  dom.awardCover.hidden = true;
+  dom.awardReveal.hidden = false;
+  dom.awardTitle.textContent = award.title;
+  if (award.subtitle) {
+    dom.awardSubtitle.hidden = false;
+    dom.awardSubtitle.textContent = award.subtitle;
+  } else {
+    dom.awardSubtitle.hidden = true;
+    dom.awardSubtitle.textContent = "";
+  }
+  if (award.totalPages > 1) {
+    dom.awardPagePill.hidden = false;
+    dom.awardPagePill.textContent = `第 ${award.page + 1} / ${award.totalPages} 頁`;
+  } else {
+    dom.awardPagePill.hidden = true;
+    dom.awardPagePill.textContent = "";
+  }
+
+  renderOnigiriCards(dom.awardGrid, award.winners || [], {
+    layoutResolver: awardLayoutForCount,
+    boxField: "note"
   });
 
-  selectedCardIndex.forEach((cardIndex, index) => {
-    const user = currentLuckys[index];
-    console.log(`[UI] Index ${index}: CardIndex=${cardIndex}, User=${user ? user[1] : 'undefined'}, Department=${user ? user[2] : 'undefined'}`);
-    changeCard(cardIndex, currentLuckys[index], text);
-    var object = threeDCards[cardIndex];
-    new TWEEN.Tween(object.position)
-      .to(
-        {
-          x: locates[index].x,
-          y: locates[index].y * Resolution,
-          z: 2200
-        },
-        Math.random() * duration + duration
-      )
-      .easing(TWEEN.Easing.Exponential.InOut)
-      .start()
-      .onComplete(() => {
-        // Only add .prize-display class AFTER card is moved to front
-        // This ensures 3D sphere cards stay cyan, not pink
-        object.element.classList.add("prize-display");
-        object.scale.set(1.3, 1.3, 1.3);  // 放大30%
-      });
+  const cards = dom.awardGrid.children;
+  gsap.set(dom.awardReveal, { autoAlpha: 1 });
+  gsap.set(cards, { y: 24, scale: .9, autoAlpha: 0 });
 
-    new TWEEN.Tween(object.rotation)
-      .to(
+  const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
+  if (!wasVisible) {
+    gsap.set(dom.awardMoment, { autoAlpha: 0 });
+    tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .16 : .4, ease: "power2.out" }, 0);
+  } else {
+    gsap.set(dom.awardMoment, { autoAlpha: 1 });
+  }
+  tl.to(
+    cards,
+    {
+      y: 0,
+      scale: 1,
+      autoAlpha: 1,
+      duration: reduced ? .16 : .46,
+      stagger: reduced ? .01 : .055,
+      ease: "power2.out"
+    },
+    wasVisible ? .02 : .12
+  );
+  state.awardTimeline = tl;
+}
+
+function sendVideoTelemetry(extra = {}) {
+  const videoEl = dom.stageVideo;
+  const activeVideo = state.latestVideoState;
+  const payload = {
+    filename: state.currentVideoFilename || activeVideo?.filename || "",
+    status: !state.videoVisible
+      ? "stopped"
+      : videoEl.ended
+        ? (activeVideo?.endBehavior === "hold-frame" ? "ended-hold" : "stopped")
+        : videoEl.paused
+          ? "paused"
+          : "playing",
+    currentTime: Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0,
+    duration: Number.isFinite(videoEl.duration) ? videoEl.duration : 0,
+    autoplayMuted: state.autoplayMuted,
+    stageAudioUnlocked: state.stageAudioUnlocked,
+    commandSeq: activeVideo?.commandSeq,
+    ...extra
+  };
+  fetch("/api/stage/video-telemetry", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    keepalive: true
+  }).catch(() => {});
+}
+
+function applyVideoLayout(videoState, animateMorph) {
+  const frame = dom.videoFrame;
+  const stage = dom.videoStage;
+  const backdrop = dom.videoBackdrop;
+  const nextMode = videoState.mode === "corner" ? "corner" : "fullscreen";
+  const nextCorner = videoState.corner || "bottom-right";
+  const nextSize = videoState.cornerSize || "md";
+
+  const prevMode = stage.classList.contains("is-corner")
+    ? "corner"
+    : stage.classList.contains("is-fullscreen")
+      ? "fullscreen"
+      : null;
+  const prevCorner = frame.dataset.corner;
+  const prevSize = frame.dataset.size;
+  const layoutChanged = prevMode !== nextMode || prevCorner !== nextCorner || prevSize !== nextSize;
+  const canFlip = animateMorph && layoutChanged && state.videoVisible && !isReducedMotion();
+
+  const beforeRect = canFlip ? frame.getBoundingClientRect() : null;
+
+  stage.classList.toggle("is-fullscreen", nextMode === "fullscreen");
+  stage.classList.toggle("is-corner", nextMode === "corner");
+  frame.dataset.corner = nextCorner;
+  frame.dataset.size = nextSize;
+
+  gsap.to(backdrop, {
+    autoAlpha: nextMode === "fullscreen" ? 1 : 0,
+    duration: isReducedMotion() ? .12 : .35,
+    ease: "power2.out"
+  });
+
+  if (canFlip && beforeRect && beforeRect.width > 0 && beforeRect.height > 0) {
+    gsap.killTweensOf(frame);
+    gsap.set(frame, { clearProps: "transform,transformOrigin" });
+    const afterRect = frame.getBoundingClientRect();
+    if (afterRect.width > 0 && afterRect.height > 0) {
+      gsap.fromTo(
+        frame,
+        {
+          x: beforeRect.left - afterRect.left,
+          y: beforeRect.top - afterRect.top,
+          scaleX: beforeRect.width / afterRect.width,
+          scaleY: beforeRect.height / afterRect.height,
+          transformOrigin: "top left"
+        },
         {
           x: 0,
           y: 0,
-          z: 0
-        },
-        Math.random() * duration + duration
-      )
-      .easing(TWEEN.Easing.Exponential.InOut)
-      .start();
-
-    tag++;
-  });
-
-  new TWEEN.Tween(this)
-    .to({}, duration * 2)
-    .onUpdate(render)
-    .start()
-    .onComplete(() => {
-      // 动画结束后可以操作
-      setLotteryStatus();
-
-      // FIRST: Save current lottery winners to the correct prize type
-      let type = currentPrize.type;
-      let curLucky = basicData.luckyUsers[type] || [];
-      curLucky = curLucky.concat(currentLuckys);
-      basicData.luckyUsers[type] = curLucky;
-      console.log('[SELECT_CARD] Saved winners - type:', type, 'total:', curLucky.length);
-
-      // THEN: Check if prize is complete and update to next prize
-      let totalCount = curLucky.length;
-      console.log('[SELECT_CARD] Before update - prizeIndex:', currentPrizeIndex, 'type:', currentPrize.type, 'totalCount:', totalCount, 'count:', currentPrize.count);
-
-      if (currentPrize.count <= totalCount) {
-        console.log('[SELECT_CARD] Prize complete! Updating to next prize');
-        currentPrizeIndex--;
-        if (currentPrizeIndex <= -1) {
-          currentPrizeIndex = 0;
+          scaleX: 1,
+          scaleY: 1,
+          duration: .42,
+          ease: "power3.inOut",
+          clearProps: "transform,transformOrigin"
         }
-        currentPrize = basicData.prizes[currentPrizeIndex];
-        console.log('[SELECT_CARD] After update - prizeIndex:', currentPrizeIndex, 'type:', currentPrize.type, 'title:', currentPrize.title);
-
-        // Reset prize intro state for the new prize
-        showingPrizeIntro = false;
-      }
-
-      // 保存详细结果到 CSV
-      if (detailedResults.length > 0) {
-        window.AJAX({
-          url: "/saveLotteryResults",
-          data: { results: detailedResults },
-          success() {
-            console.log("CSV保存成功");
-          },
-          error() {
-            console.error("CSV保存失败");
-          }
-        });
-      }
-    });
+      );
+    }
+  }
 }
 
-/**
- * 重置抽奖牌内容
- */
-function resetCard(duration = 500) {
-  if (currentLuckys.length === 0) {
-    return Promise.resolve();
+async function attemptVideoPlay(videoEl, desiredMuted, desiredVolume) {
+  videoEl.volume = Number.isFinite(desiredVolume) ? Math.max(0, Math.min(1, desiredVolume)) : 1;
+  videoEl.muted = Boolean(desiredMuted);
+  try {
+    await videoEl.play();
+    state.autoplayMuted = false;
+    if (!desiredMuted) {
+      state.stageAudioUnlocked = true;
+    }
+    sendVideoTelemetry({ status: "playing" });
+  } catch (err) {
+    if (err && err.name === "NotAllowedError" && !videoEl.muted) {
+      videoEl.muted = true;
+      state.autoplayMuted = true;
+      try {
+        await videoEl.play();
+        sendVideoTelemetry({ status: "playing", autoplayMuted: true, stageAudioUnlocked: false });
+      } catch (mutedErr) {
+        console.warn("Video playback failed even after mute fallback", mutedErr);
+      }
+    } else if (err && err.name !== "AbortError") {
+      console.warn("Video playback failed", err);
+    }
+  }
+}
+
+function hideVideoOverlay({ clearSource = false } = {}) {
+  const videoEl = dom.stageVideo;
+  videoEl.pause();
+  state.autoplayMuted = false;
+  if (!state.videoVisible) {
+    if (clearSource) {
+      videoEl.removeAttribute("src");
+      videoEl.load();
+      state.currentVideoFilename = "";
+    }
+    return;
+  }
+  state.videoVisible = false;
+  state.videoFadeTimeline?.kill();
+  const reduced = isReducedMotion();
+  state.videoFadeTimeline = gsap.to(dom.videoStage, {
+    autoAlpha: 0,
+    duration: reduced ? .12 : .35,
+    ease: "power1.in",
+    onComplete: () => {
+      state.videoFadeTimeline = null;
+      dom.videoStage.classList.add("is-hidden");
+      dom.videoStage.setAttribute("aria-hidden", "true");
+      if (clearSource) {
+        videoEl.removeAttribute("src");
+        videoEl.load();
+        state.currentVideoFilename = "";
+      }
+      sendVideoTelemetry({ status: "stopped", currentTime: 0 });
+    }
+  });
+}
+
+function syncVideoLayer(videoState) {
+  if (!videoState || typeof videoState !== "object") return;
+  state.latestVideoState = videoState;
+
+  if (videoState.preloadUrl && videoState.preloadUrl !== state.lastPreloadUrl) {
+    state.lastPreloadUrl = videoState.preloadUrl;
+    if (dom.stageVideoPreload.getAttribute("src") !== videoState.preloadUrl) {
+      dom.stageVideoPreload.src = videoState.preloadUrl;
+    }
   }
 
-  selectedCardIndex.forEach(index => {
-    let object = threeDCards[index],
-      target = targets.sphere[index];
+  const videoEl = dom.stageVideo;
+  const isNewCommand = videoState.commandSeq !== state.lastVideoCommandSeq;
+  state.lastVideoCommandSeq = videoState.commandSeq;
 
-    new TWEEN.Tween(object.position)
-      .to(
-        {
-          x: target.position.x,
-          y: target.position.y,
-          z: target.position.z
-        },
-        Math.random() * duration + duration
-      )
-      .easing(TWEEN.Easing.Exponential.InOut)
-      .start();
-
-    new TWEEN.Tween(object.rotation)
-      .to(
-        {
-          x: target.rotation.x,
-          y: target.rotation.y,
-          z: target.rotation.z
-        },
-        Math.random() * duration + duration
-      )
-      .easing(TWEEN.Easing.Exponential.InOut)
-      .start();
-  });
-
-  return new Promise((resolve, reject) => {
-    new TWEEN.Tween(this)
-      .to({}, duration * 2)
-      .onUpdate(render)
-      .start()
-      .onComplete(() => {
-        selectedCardIndex.forEach(index => {
-          let object = threeDCards[index];
-          object.element.classList.remove("prize");
-          object.element.classList.remove("prize-display");
-          object.element.classList.remove("highlight");
-        });
-        resolve();
-      });
-  });
-}
-
-/**
- * 抽奖
- */
-function lottery() {
-  // if (isLotting) {
-  //   rotateObj.stop();
-  //   btns.lottery.innerHTML = "开始抽奖";
-  //   return;
-  // }
-  // btns.lottery.innerHTML = "結束抽獎";
-  btns.lottery.style.display = "none";
-  rotateBall().then(() => {
-    console.log('[LOTTERY] 开始抽奖');
-    console.log('[LOTTERY] Prize Info - type:', currentPrize.type, 'title:', currentPrize.title, 'prize_list:', currentPrize.prize_list);
-    // 将之前的记录置空
-    currentLuckys = [];
-    selectedCardIndex = [];
-    // 当前同时抽取的数目,当前奖品抽完还可以继续抽，但是不记录数据
-    let perCount = EACH_COUNT[currentPrizeIndex],
-      luckyData = basicData.luckyUsers[currentPrize.type],
-      leftCount = basicData.leftUsers.length,
-      leftPrizeCount = currentPrize.count - (luckyData ? luckyData.length : 0),
-      prizeKind = currentPrize.kind;
-
-    console.log('[LOTTERY] currentPrizeIndex:', currentPrizeIndex, 'perCount:', perCount, 'leftCount:', leftCount, 'leftPrizeCount:', leftPrizeCount);
-
-    // 检查奖品是否已满
-    if (leftPrizeCount <= 0) {
-      console.log('[LOTTERY] 奖品已满，提前返回');
-      addQipao(`${currentPrize.text}已经抽完，请切换到下一个奖项`);
-      setLotteryStatus(false);
-      btns.lottery.style.display = "";
-      return;
-    }
-
-    if (leftCount < perCount) {
-      // 重置时，排除已中奖的人
-      let allLuckyUsers = {};
-      Object.values(basicData.luckyUsers).forEach(users => {
-        if (Array.isArray(users)) {
-          users.forEach(user => {
-            allLuckyUsers[user[0]] = true; // 用工号作为 key
-          });
-        }
-      });
-
-      basicData.leftUsers = basicData.users.filter(user => !allLuckyUsers[user[0]]);
-      leftCount = basicData.leftUsers.length;
-
-      if (leftCount === 0) {
-        console.log('[LOTTERY] 所有人都已中奖，提前返回');
-        addQipao("所有人都已中奖，无法继续抽奖");
-        setLotteryStatus(false);
-        btns.lottery.style.display = "";
-        return;
-      }
-    }
-    console.log('[LOTTERY] 开始 for 循环，perCount:', perCount);
-    for (let i = 0; i < perCount; i++) {
-      let luckyId = random(basicData.leftUsers.length);
-      let luckyUser = basicData.leftUsers.splice(luckyId, 1)[0]
-
-      //如果是客人又是3等奖，则重新抽取
-      while (luckyUser === undefined || (luckyUser[3] == 2 && prizeKind == 3)) {
-        // 检查是否还有可用用户
-        if (basicData.leftUsers.length === 0) {
-          console.error("No more users available for lottery");
-          break;
-        }
-        // 重新生成随机 ID
-        luckyId = random(basicData.leftUsers.length);
-        luckyUser = basicData.leftUsers.splice(luckyId, 1)[0]
-        console.log("prizeKind", prizeKind);
-        console.log("luckyUser", luckyUser);
-      }
-
-      // 添加安全检查
-      if (luckyUser) {
-        currentLuckys.push(luckyUser);
-        leftCount--;
-        leftPrizeCount--;
-
-        let cardIndex = random(TOTAL_CARDS);
-        while (selectedCardIndex.includes(cardIndex)) {
-          cardIndex = random(TOTAL_CARDS);
-        }
-        selectedCardIndex.push(cardIndex);
-      }
-
-      if (leftPrizeCount === 0) {
-        break;
-      }
-    }
-    console.log('[LOTTERY] for 循环完成，currentLuckys.length:', currentLuckys.length);
-    console.log('[LOTTERY] 调用 selectCard()');
-    selectCard(currentPrize);
-    // 每次抽奖前先保存上一次的抽奖数据
-    // saveData();
-
-
-  });
-}
-
-/**
- * 保存上一次的抽奖结果
- */
-function saveData() {
-  if (!currentPrize) {
-    //若奖品抽完，则不再记录数据，但是还是可以进行抽奖
+  if (!videoState.active || !videoState.url) {
+    hideVideoOverlay({ clearSource: false });
     return;
   }
 
-  let type = currentPrize.type,
-    curLucky = basicData.luckyUsers[type] || [];
+  const wasVisible = state.videoVisible;
+  state.videoFadeTimeline?.kill();
+  dom.videoStage.classList.remove("is-hidden");
+  dom.videoStage.setAttribute("aria-hidden", "false");
+  state.videoVisible = true;
 
-  curLucky = curLucky.concat(currentLuckys);
+  applyVideoLayout(videoState, wasVisible);
 
-  basicData.luckyUsers[type] = curLucky;
-
-  console.log('[SAVE_DATA] Before - prizeIndex:', currentPrizeIndex, 'type:', currentPrize.type, 'curLucky.length:', curLucky.length, 'count:', currentPrize.count);
-
-  if (currentPrize.count <= curLucky.length) {
-    console.log('[SAVE_DATA] Prize complete! Updating to next prize');
-    currentPrizeIndex--;
-    if (currentPrizeIndex <= -1) {
-      currentPrizeIndex = 0;
-    }
-    currentPrize = basicData.prizes[currentPrizeIndex];
-    console.log('[SAVE_DATA] After - prizeIndex:', currentPrizeIndex, 'type:', currentPrize.type, 'title:', currentPrize.title);
-  }
-
-  if (currentLuckys.length > 0) {
-    // todo by xc 添加数据保存机制，以免服务器挂掉数据丢失
-    return setData(type, currentLuckys);
-  }
-  return Promise.resolve();
-}
-
-function changePrize() {
-  console.log(currentPrizeIndex);
-  let luckys = basicData.luckyUsers[currentPrize.type];
-  let luckyCount = (luckys ? luckys.length : 0) + EACH_COUNT[currentPrizeIndex];
-  // 修改左侧prize的数目和百分比
-  setPrizeData(currentPrizeIndex, luckyCount);
-}
-
-function triggerSkipDimEffect() {
-  const overlay = document.getElementById('skipOverlay');
-  overlay.style.backgroundColor = 'rgba(0, 0, 0, 0.4)';
-  setTimeout(() => {
-    overlay.style.backgroundColor = 'rgba(0, 0, 0, 0)';
-  }, 300);
-}
-
-function skipToNextPrize() {
-  // 防止在抽奖过程中跳过
-  if (isLotting) {
-    addQipao("正在抽獎中，無法跳過");
-    return;
-  }
-
-  // 检查是否还有更多奖项可以跳过
-  if (currentPrizeIndex <= 0) {
-    addQipao("已經是最後一個獎項了");
-    return;
-  }
-
-  // 移动到下一个奖项
-  currentPrizeIndex--;
-  currentPrize = basicData.prizes[currentPrizeIndex];
-
-  // Reset winner cards and show new prize intro
-  if (selectedCardIndex.length > 0) {
-    resetCard().then(() => {
-      // After cards reset, show new prize intro
-      showingPrizeIntro = true;
-      showPrizeIntro();
-    });
+  if (!wasVisible) {
+    gsap.fromTo(
+      dom.videoStage,
+      { autoAlpha: 0 },
+      { autoAlpha: 1, duration: isReducedMotion() ? .12 : .34, ease: "power2.out" }
+    );
   } else {
-    // No winner cards to reset, show prize intro directly
-    showingPrizeIntro = true;
-    showPrizeIntro();
+    gsap.set(dom.videoStage, { autoAlpha: 1 });
   }
 
-  // 更新UI
-  showPrizeList(currentPrizeIndex);
-  let luckys = basicData.luckyUsers[currentPrize.type];
-  setPrizeData(currentPrizeIndex, luckys ? luckys.length : 0, true);
+  videoEl.loop = Boolean(videoState.loop);
+  const effectiveVolume = Number.isFinite(videoState.volume) ? Math.max(0, Math.min(1, videoState.volume)) : 1;
+  videoEl.volume = effectiveVolume;
+  if (videoState.muted) {
+    videoEl.muted = true;
+    state.autoplayMuted = false;
+  } else if (!state.autoplayMuted) {
+    videoEl.muted = false;
+  }
 
-  addQipao(`已跳過至: ${currentPrize.text}`);
-}
+  const sourceChanged =
+    state.currentVideoFilename !== videoState.filename ||
+    !videoEl.getAttribute("src");
 
-/**
- * 随机抽奖
- */
-function random(num) {
-  // Math.floor取到0-num-1之间数字的概率是相等的
-  return Math.floor(Math.random() * num);
-}
-
-/**
- * 切换名牌人员信息
- */
-function changeCard(cardIndex, user, text = null) {
-  let card = threeDCards[cardIndex].element;
-  const displayName = `${user[2]}<br>${user[1]}`;
-
-  if (text) {
-    text.forEach(item => {
-      var temp_item = item.split(" :");
-      if (temp_item[0].trim() == user[1]) {
-        card.innerHTML = `<div class="name">${displayName}</div>`;
+  if (sourceChanged || (isNewCommand && videoState.commandType === "load-play")) {
+    state.currentVideoFilename = videoState.filename;
+    if (videoEl.getAttribute("src") !== videoState.url) {
+      videoEl.src = videoState.url;
+      videoEl.load();
+    } else {
+      try {
+        videoEl.currentTime = 0;
+      } catch (_) {
+        // Ignore seek before metadata ready
       }
-    });
-  } else {
-    card.innerHTML = `<div class="name">${displayName}`;
+    }
+    if (videoState.status === "playing") {
+      attemptVideoPlay(videoEl, videoState.muted, effectiveVolume);
+    }
+    return;
+  }
+
+  if (isNewCommand && videoState.commandType === "seek" && Number.isFinite(videoState.seekTargetSec)) {
+    try {
+      videoEl.currentTime = Math.max(0, videoState.seekTargetSec);
+    } catch (_) {
+      // Ignore seek errors before ready
+    }
+    sendVideoTelemetry();
+    return;
+  }
+
+  if (videoState.status === "paused") {
+    if (!videoEl.paused) {
+      videoEl.pause();
+      sendVideoTelemetry({ status: "paused" });
+    }
+  } else if (videoState.status === "playing") {
+    if (videoEl.paused) {
+      attemptVideoPlay(videoEl, videoState.muted, effectiveVolume);
+    }
   }
 }
 
-/**
- * 切换名牌背景
- */
-function shine(cardIndex, color) {
-  let card = threeDCards[cardIndex].element;
-  card.style.backgroundColor =
-    color || "rgba(0,127,127," + (Math.random() * 0.7 + 0.25) + ")";
+function handleAudioUnlockGesture() {
+  if (state.stageAudioUnlocked && !state.autoplayMuted) return;
+  state.stageAudioUnlocked = true;
+  const activeVideo = state.latestVideoState;
+  if (state.videoVisible && state.autoplayMuted && activeVideo && !activeVideo.muted) {
+    dom.stageVideo.muted = false;
+    dom.stageVideo.volume = Number.isFinite(activeVideo.volume) ? activeVideo.volume : 1;
+    state.autoplayMuted = false;
+  }
+  sendVideoTelemetry({ stageAudioUnlocked: true, autoplayMuted: state.autoplayMuted });
 }
 
-/**
- * 随机切换背景和人员信息
- */
-function shineCard() {
-  let maxCard = 10,
-    maxUser;
-  let shineCard = 10 + random(maxCard);
+function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
+  if (!latest || typeof latest !== "object") return;
 
-  setInterval(() => {
-    // 正在抽奖停止闪烁
-    if (isLotting) {
-      return;
-    }
-    maxUser = basicData.leftUsers.length;
-    // 如果没有剩余用户，跳过
-    if (maxUser === 0) {
-      return;
-    }
-    for (let i = 0; i < shineCard; i++) {
-      let index = random(maxUser),
-        cardIndex = random(TOTAL_CARDS);
-      // 当前显示的已抽中名单不进行随机切换
-      if (selectedCardIndex.includes(cardIndex)) {
-        continue;
-      }
-      // 安全检查
-      const user = basicData.leftUsers[index];
-      if (!user) continue;
+  // Video layer always responds immediately regardless of lottery phase
+  syncVideoLayer(latest.video);
 
-      shine(cardIndex);
-      changeCard(cardIndex, user);
-    }
-  }, 1000);
+  const update = receiveStageState(state.machine, latest);
+  state.machine = update.machine;
+
+  if (update.applied) {
+    render({ animateSwitch });
+    syncAwardLayer(state.machine.stageState);
+  } else if (state.machine.phase === STAGE_PHASES.HOLDING && latest.stageMode === "award") {
+    // Operator switched to Award while lottery winners were holding -> dismiss smoothly into Award
+    dismissReveal();
+  }
 }
 
-function setData(type, data) {
-  return new Promise((resolve, reject) => {
-    window.AJAX({
-      url: "/saveData",
-      data: {
-        type,
-        data
-      },
-      success() {
-        resolve();
-      },
-      error() {
-        reject();
+function openReveal(prize, winners) {
+  clearTimeout(state.lockoutTimer);
+  state.lockoutTimer = null;
+  state.revealTimeline?.kill();
+  gsap.killTweensOf(dom.revealBottom);
+  pauseRestockAnimations();
+  dom.hatch.classList.add("is-open");
+
+  const heading = formatRevealViewModel(prize);
+  dom.revealTitle.textContent = heading.title;
+  buildWinnerCards(winners);
+
+  dom.drawMoment.classList.add("is-active");
+  dom.drawMoment.classList.remove("is-holding");
+  dom.drawMoment.setAttribute("aria-hidden", "false");
+  gsap.set(dom.drawWash, { autoAlpha: 0 });
+  gsap.set(dom.rainField, { autoAlpha: 0 });
+  gsap.set(dom.winnerReveal, { autoAlpha: 0 });
+  gsap.set(dom.revealBottom, { autoAlpha: 0, y: 6 });
+  gsap.set(dom.winnerGrid.children, { y: 56, scale: .62, autoAlpha: 0 });
+  const winnerNames = dom.winnerGrid.querySelectorAll(".winner-name");
+  const winnerDepts = dom.winnerGrid.querySelectorAll(".winner-dept");
+  const winnerPrizeBoxes = dom.winnerGrid.querySelectorAll(".winner-prize-box");
+  gsap.set(winnerNames, { y: 12, autoAlpha: 0, scale: .84 });
+  if (winnerDepts.length > 0) gsap.set(winnerDepts, { y: 10, autoAlpha: 0, scale: .88 });
+  if (winnerPrizeBoxes.length > 0) gsap.set(winnerPrizeBoxes, { y: 14, autoAlpha: 0, scale: .9 });
+
+  const reducedMotion = isReducedMotion();
+  const burstDuration = reducedMotion ? .35 : Math.max(.1, roofBurstDuration);
+  const rainDuration = reducedMotion ? .7 : Math.max(.1, fullScreenRainDuration);
+  const rainScene = createRainfall(reducedMotion, burstDuration, rainDuration);
+  state.rainScene = rainScene;
+  const sprayStart = reducedMotion ? .1 : .2;
+  const rainStart = sprayStart + burstDuration;
+  const rainEnd = rainStart + rainDuration;
+  const cardsStart = rainEnd + (reducedMotion ? .12 : .5);
+  const settleDuration = reducedMotion ? .24 : .72;
+  const settleStagger = reducedMotion ? .015 : .1;
+  const settleEnd = cardsStart + settleDuration + Math.max(0, winners.length - 1) * settleStagger;
+  const namesDuration = reducedMotion ? .18 : .4;
+  const namesStagger = reducedMotion ? .015 : .08;
+  const namesStart = settleEnd + (reducedMotion ? .04 : .16);
+  const deptOffset = reducedMotion ? .02 : .06;
+  const subItemOffset = reducedMotion ? .04 : .12;
+  const tailOffset = winnerPrizeBoxes.length > 0 ? subItemOffset : (winnerDepts.length > 0 ? deptOffset : 0);
+  const namesEnd = namesStart + tailOffset + namesDuration + Math.max(0, winners.length - 1) * namesStagger;
+
+  let timeline;
+  timeline = gsap.timeline({
+    onUpdate: () => renderRainfall(rainScene, timeline.time(), sprayStart, rainStart),
+    onComplete: () => {
+      state.rainScene = null;
+      dom.rainField.replaceChildren();
+      state.revealTimeline = null;
+      state.machine = transitionPhase(state.machine, STAGE_PHASES.LOCKOUT);
+      clearTimeout(state.lockoutTimer);
+      state.lockoutTimer = setTimeout(() => {
+        state.lockoutTimer = null;
+        if (state.machine.phase !== STAGE_PHASES.LOCKOUT) return;
+        state.machine = transitionPhase(state.machine, STAGE_PHASES.HOLDING);
+        dom.drawMoment.classList.add("is-holding");
+        dom.lineStatus.textContent = "恭喜得獎者！等待返回舞台";
+        gsap.to(dom.revealBottom, {
+          autoAlpha: .48,
+          y: 0,
+          duration: reducedMotion ? .12 : .35,
+          ease: "power1.out"
+        });
+      }, getLockoutDurationMs(reducedMotion));
+    }
+  });
+
+  timeline.to(dom.drawWash, { autoAlpha: reducedMotion ? .96 : .28, duration: reducedMotion ? .12 : .3, ease: "power1.out" }, 0)
+    .to(dom.rainField, { autoAlpha: 1, duration: reducedMotion ? .08 : .22, ease: "power1.out" }, sprayStart)
+    .to(dom.drawWash, { autoAlpha: 1, duration: reducedMotion ? .12 : .48, ease: "power1.out" }, rainStart)
+    .to(dom.rainField, { autoAlpha: 0, duration: reducedMotion ? .12 : .46, ease: "power2.out" }, rainEnd)
+    .to(dom.winnerReveal, { autoAlpha: 1, duration: reducedMotion ? .12 : .28, ease: "power1.out" }, cardsStart)
+    .to(dom.winnerGrid.children, { y: 0, scale: 1, autoAlpha: 1, duration: settleDuration, stagger: settleStagger, ease: reducedMotion ? "power1.out" : "back.out(1.65)" }, cardsStart)
+    .to(winnerNames, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.7)" }, namesStart);
+  if (winnerDepts.length > 0) {
+    timeline.to(winnerDepts, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.6)" }, namesStart + deptOffset);
+  }
+  if (winnerPrizeBoxes.length > 0) {
+    timeline.to(winnerPrizeBoxes, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.5)" }, namesStart + subItemOffset);
+  }
+  if (!reducedMotion) {
+    timeline.to(dom.winnerGrid.children, { scale: 1.035, duration: .3, stagger: .035, yoyo: true, repeat: 1, ease: "sine.inOut" }, namesEnd + .08);
+  }
+  state.revealTimeline = timeline;
+}
+
+function dismissReveal() {
+  if (state.machine.phase !== STAGE_PHASES.HOLDING) return;
+  clearTimeout(state.lockoutTimer);
+  state.lockoutTimer = null;
+  state.revealTimeline?.kill();
+  gsap.killTweensOf(dom.revealBottom);
+  state.machine = transitionPhase(state.machine, STAGE_PHASES.FADING);
+  dom.drawMoment.classList.remove("is-holding");
+
+  const reducedMotion = isReducedMotion();
+  const fadeTimeline = gsap.timeline({
+    onComplete: () => {
+      state.rainScene = null;
+      state.revealTimeline = null;
+      dom.drawMoment.classList.remove("is-active", "is-holding");
+      dom.drawMoment.setAttribute("aria-hidden", "true");
+      dom.rainField.replaceChildren();
+      dom.winnerGrid.replaceChildren();
+      delete dom.winnerGrid.dataset.layout;
+      delete dom.winnerGrid.dataset.hasSubItems;
+      dom.hatch.classList.remove("is-open");
+      state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
+      render();
+      syncAwardLayer(state.machine.stageState);
+      if (!state.awardVisible) {
+        dom.lineStatus.textContent = "店員繼續補貨中";
+        resumeRestockAnimations();
+        if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
       }
-    });
+    }
+  });
+  fadeTimeline.to([dom.winnerReveal, dom.drawWash], {
+    autoAlpha: 0,
+    duration: reducedMotion ? .2 : .45,
+    ease: "power1.in"
+  }, 0);
+  state.revealTimeline = fadeTimeline;
+}
+
+async function runDraw() {
+  if (!canStartDraw(state.machine.phase, state.machine.stageState)) {
+    if (state.machine.phase === STAGE_PHASES.STANDBY && state.machine.stageState?.allCompleted) {
+      showToast("所有獎項已抽出");
+    }
+    return;
+  }
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+  const selectedPrizeId = state.machine.stageState.nextPrize?.prizeId;
+  state.mutationSeq += 1;
+  state.machine = transitionPhase(state.machine, STAGE_PHASES.DRAWING);
+  pauseRestockAnimations();
+  render();
+  dom.lineStatus.textContent = "好運準備起飛";
+
+  try {
+    const result = await postJson("/api/draw", selectedPrizeId ? { prizeId: selectedPrizeId } : {});
+    if (!result?.ok || !Array.isArray(result.winners) || result.winners.length === 0) {
+      throw new Error(result?.error || "沒有可抽出的參加者，請檢查剩餘名單或獎項設定");
+    }
+    state.mutationSeq += 1;
+    if (result.state) {
+      state.machine = receiveStageState(state.machine, result.state).machine;
+    }
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.ANIMATING);
+    dom.lineStatus.textContent = "飯糰雨來了！";
+    openReveal(result.prize, result.winners);
+  } catch (error) {
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
+    dom.lineStatus.textContent = "店員繼續補貨中";
+    render();
+    resumeRestockAnimations();
+    if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
+    showToast(error.message || "抽獎失敗，請重試");
+  }
+}
+
+async function selectPrize(direction) {
+  if (!direction || state.selectingPrize || !canSelectPrize(state.machine.phase, state.machine.stageState)) return;
+  state.selectingPrize = true;
+  state.mutationSeq += 1;
+  try {
+    const result = await postJson("/api/stage/select-prize", { direction });
+    if (!result?.ok) throw new Error(result?.error || "無法切換獎項");
+    state.mutationSeq += 1;
+    if (result.state) {
+      const update = receiveStageState(state.machine, result.state);
+      state.machine = update.machine;
+      if (update.applied) render({ animateSwitch: true });
+    }
+  } catch (error) {
+    showToast(error.message || "無法切換獎項");
+  } finally {
+    state.selectingPrize = false;
+  }
+}
+
+async function navigateStageAward(action) {
+  if (state.navigatingAward || state.machine.stageState?.stageMode !== "award") return;
+  state.navigatingAward = true;
+  state.mutationSeq += 1;
+  try {
+    const result = await postJson("/api/stage/awards/navigate", { action });
+    state.mutationSeq += 1;
+    if (result?.state) {
+      applyIncomingStageState(result.state);
+    }
+  } catch (error) {
+    showToast(error.message || "無法切換頒獎頁面");
+  } finally {
+    state.navigatingAward = false;
+  }
+}
+
+async function pollStageState() {
+  if (state.pollingInFlight) {
+    state.pollQueued = true;
+    return;
+  }
+  state.pollingInFlight = true;
+  state.pollQueued = false;
+  const seqAtStart = state.mutationSeq;
+  try {
+    const latest = await getJson("/api/state?view=stage");
+    if (seqAtStart !== state.mutationSeq) return;
+    applyIncomingStageState(latest);
+  } catch (error) {
+    console.warn("Stage state poll failed", error);
+  } finally {
+    state.pollingInFlight = false;
+    if (state.pollQueued) {
+      state.pollQueued = false;
+      pollStageState();
+    }
+  }
+}
+
+function connectStageEvents() {
+  if (typeof window.EventSource !== "function") return;
+  if (state.eventSource) {
+    state.eventSource.close();
+  }
+  const source = new EventSource("/api/events");
+  source.addEventListener("update", () => {
+    pollStageState();
+  });
+  source.addEventListener("connected", () => {
+    pollStageState();
+  });
+  state.eventSource = source;
+}
+
+function bindEvents() {
+  window.addEventListener("pointerdown", handleAudioUnlockGesture, { capture: true, passive: true });
+  window.addEventListener("keydown", handleAudioUnlockGesture, { capture: true, passive: true });
+
+  dom.stageVideo.addEventListener("loadedmetadata", () => sendVideoTelemetry());
+  dom.stageVideo.addEventListener("play", () => sendVideoTelemetry({ status: "playing" }));
+  dom.stageVideo.addEventListener("pause", () => {
+    if (!dom.stageVideo.ended && state.videoVisible) {
+      sendVideoTelemetry({ status: "paused" });
+    }
+  });
+  dom.stageVideo.addEventListener("ended", () => {
+    const activeVideo = state.latestVideoState;
+    if (!activeVideo || activeVideo.loop) return;
+    if (activeVideo.endBehavior === "auto-hide") {
+      sendVideoTelemetry({ status: "stopped", ended: true });
+      hideVideoOverlay({ clearSource: false });
+    } else {
+      sendVideoTelemetry({ status: "ended-hold", ended: true });
+    }
+  });
+
+  dom.stagePrizeBoard.addEventListener("click", () => {
+    if (canStartDraw(state.machine.phase, state.machine.stageState)) runDraw();
+  });
+  dom.drawMoment.addEventListener("click", () => {
+    if (resolveOverlayClickAction(state.machine.phase) === "dismiss") dismissReveal();
+  });
+  document.addEventListener("keydown", event => {
+    const activeElement = document.activeElement;
+    const activeTag = activeElement?.tagName || "";
+    const keyInfo = {
+      code: event.code,
+      key: event.key,
+      altKey: event.altKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      repeat: event.repeat,
+      isEditableTarget: ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag) || Boolean(activeElement?.isContentEditable)
+    };
+    const keyContext = {
+      stageMode: state.machine.stageState?.stageMode || "lottery",
+      videoFullscreen: isVideoFullscreenActive(state.machine.stageState) || (state.videoVisible && dom.videoStage.classList.contains("is-fullscreen"))
+    };
+    const action = resolveKeyAction(state.machine.phase, keyInfo, keyContext);
+    if (shouldSwallowKey(state.machine.phase, keyInfo, keyContext)) {
+      event.preventDefault();
+    }
+    if (action === "draw") {
+      runDraw();
+    } else if (action === "next-prize" || action === "prev-prize") {
+      selectPrize(directionForAction(action));
+    } else if (action === "dismiss") {
+      dismissReveal();
+    } else if (action === "award-advance") {
+      navigateStageAward("advance");
+    } else if (action === "award-next") {
+      navigateStageAward("next");
+    } else if (action === "award-prev") {
+      navigateStageAward("prev");
+    }
   });
 }
 
-function setErrorData(data) {
-  return new Promise((resolve, reject) => {
-    window.AJAX({
-      url: "/errorData",
-      data: {
-        data
-      },
-      success() {
-        resolve();
-      },
-      error() {
-        reject();
-      }
-    });
-  });
-}
-
-function exportData() {
-  window.AJAX({
-    url: "/export",
-    success(data) {
-      if (data.type === "success") {
-        location.href = data.url;
-      }
+async function initialize() {
+  try {
+    const initialState = await getJson("/api/state?view=stage");
+    createWorkerLine();
+    state.currentRack = createRack();
+    state.currentRack.classList.add("is-current-rack");
+    dom.rackBay.append(state.currentRack);
+    updateRackCount();
+    applyIncomingStageState(initialState);
+    if (!state.awardVisible) {
+      runRestockCycle();
     }
-  });
+    connectStageEvents();
+    state.pollTimer = setInterval(pollStageState, STAGE_POLL_INTERVAL_MS);
+    state.telemetryTimer = setInterval(() => {
+      if (state.videoVisible && !dom.stageVideo.paused) {
+        sendVideoTelemetry({ status: "playing" });
+      }
+    }, 1000);
+  } catch (error) {
+    const shell = document.querySelector(".app-shell");
+    shell.innerHTML = `<main class="connection-error"><div class="panel-kicker">CONNECTION ERROR</div><h1 class="panel-title">無法載入抽獎資料</h1><p id="connectionErrorMessage"></p><button class="primary-button" type="button" onclick="location.reload()">重新載入</button></main>`;
+    const messageEl = shell.querySelector("#connectionErrorMessage");
+    if (messageEl) messageEl.textContent = error?.message || "請確認伺服器狀態後重試";
+  }
 }
 
-function reset() {
-  window.AJAX({
-    url: "/reset",
-    success(data) {
-      console.log("重置成功");
-    }
-  });
-}
-
-// 2026 pattern disabled - return empty array so all cards are cyan
-function createHighlight() {
-  return [];  // Return empty array - no cards will be highlighted
-}
+bindEvents();
+initialize();

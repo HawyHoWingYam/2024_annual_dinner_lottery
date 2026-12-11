@@ -1,180 +1,200 @@
 const fs = require("fs");
 const path = require("path");
-const xlsx = require("node-xlsx").default;
-let cwd = path.join(__dirname, "cache");
+const xlsxModule = require("node-xlsx");
+const { UTF8_BOM, formatCsv } = require("./csvData");
 
-if (!fs.existsSync(cwd)) {
-  fs.mkdirSync(cwd);
+const xlsx = xlsxModule && typeof xlsxModule.build === "function" ? xlsxModule : xlsxModule.default;
+
+const STATE_FILENAME = "state.json";
+const AUDIT_CSV_FILENAME = "lottery_results.csv";
+
+const AUDIT_HEADERS = [
+  "獎項編號",
+  "輪次標籤",
+  "抽獎主題(A)",
+  "具體獎品(B)",
+  "內部層級",
+  "票號",
+  "參加者ID",
+  "姓名",
+  "部門",
+  "組別",
+  "狀態",
+  "抽出時間",
+  "作廢時間"
+];
+
+function createDefaultState() {
+  return {
+    version: 1,
+    selectedPrizeId: null,
+    records: []
+  };
+}
+
+function ensureDir(dirPath) {
+  if (!fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+function renameWithWindowsRetry(srcPath, destPath) {
+  const maxAttempts = 4;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      const retryable = err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES");
+      if (!retryable || attempt === maxAttempts) {
+        throw err;
+      }
+    }
+  }
 }
 
 /**
- * 读取缓存的数据内容
+ * Write content to filePath atomically via same-directory temp file + rename.
+ * Optionally ensures a UTF-8 BOM prefix for text/CSV content.
  */
-function loadTempData() {
-  let pros = [];
-  pros.push(
-    new Promise((resolve, reject) => {
-      fs.readFile(path.join(cwd, "temp.json"), "utf8", (err, data) => {
-        if (err) {
-          resolve({});
-          return;
-        }
-        resolve(JSON.parse(data));
-      });
-    })
-  );
+function writeFileAtomic(filePath, content, { bom = false } = {}) {
+  const targetPath = path.resolve(filePath);
+  const dir = path.dirname(targetPath);
+  ensureDir(dir);
 
-  pros.push(
-    new Promise((resolve, reject) => {
-      fs.readFile(path.join(cwd, "error.json"), "utf8", (err, data) => {
-        if (err) {
-          resolve([]);
-          return;
-        }
-        resolve(JSON.parse(data));
-      });
-    })
-  );
+  const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
+  const tmpPath = `${targetPath}.${suffix}.tmp`;
 
-  return Promise.all(pros);
+  try {
+    if (Buffer.isBuffer(content)) {
+      fs.writeFileSync(tmpPath, content);
+    } else {
+      let text = String(content ?? "");
+      if (bom && !text.startsWith(UTF8_BOM)) {
+        text = `${UTF8_BOM}${text}`;
+      }
+      fs.writeFileSync(tmpPath, text, "utf8");
+    }
+    renameWithWindowsRetry(tmpPath, targetPath);
+    return targetPath;
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch (_) {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
 }
 
 /**
- * 读取XML文件数据
+ * Load authoritative lottery state from cacheDir/state.json.
  */
-function loadXML(xmlPath) {
-  let userData = xlsx.parse(xmlPath);
-  let outData = [];
-  userData.forEach(item => {
-    console.log(item.data);
-    outData = item.data;
-    outData.shift();
-    return false;
-  });
-  outData = outData.filter(item => item.length > 0);
-  return outData;
+function loadState(cacheDir) {
+  const statePath = path.join(cacheDir, STATE_FILENAME);
+  if (!fs.existsSync(statePath)) {
+    return createDefaultState();
+  }
+
+  try {
+    const raw = fs.readFileSync(statePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    const version =
+      Number.isInteger(parsed?.version) && parsed.version >= 1 ? parsed.version : 1;
+    const selectedPrizeId =
+      typeof parsed?.selectedPrizeId === "string" && parsed.selectedPrizeId.trim()
+        ? parsed.selectedPrizeId.trim()
+        : null;
+    const records = Array.isArray(parsed?.records) ? parsed.records : [];
+    return { version, selectedPrizeId, records };
+  } catch (err) {
+    console.warn(`讀取 ${statePath} 失敗，改用預設狀態：${err.message}`);
+    return createDefaultState();
+  }
 }
 
 /**
- * 写入excel
- * @param {Array} data
- * @param {string} name
+ * Atomically persist lottery state to cacheDir/state.json.
  */
-function writeXML(data, name) {
-  let buffer = xlsx.build([
+function saveStateAtomic(cacheDir, state) {
+  ensureDir(cacheDir);
+  const payload = {
+    version: Number.isInteger(state?.version) && state.version >= 1 ? state.version : 1,
+    selectedPrizeId:
+      typeof state?.selectedPrizeId === "string" && state.selectedPrizeId.trim()
+        ? state.selectedPrizeId.trim()
+        : null,
+    records: Array.isArray(state?.records) ? state.records : []
+  };
+  const statePath = path.join(cacheDir, STATE_FILENAME);
+  writeFileAtomic(statePath, `${JSON.stringify(payload, null, 2)}\n`);
+  return statePath;
+}
+
+function recordToAuditRow(rec) {
+  return [
+    rec?.prizeId ?? "",
+    rec?.label ?? "",
+    rec?.itemName ?? "",
+    rec?.subItem || "",
+    rec?.tier ?? "",
+    rec?.ticketNo ?? "",
+    rec?.participantId ?? "",
+    rec?.name ?? "",
+    rec?.department ?? "",
+    rec?.pool ?? "",
+    rec?.status ?? "",
+    rec?.drawnAt ?? "",
+    rec?.voidedAt ?? ""
+  ];
+}
+
+/**
+ * Build UTF-8 BOM CSV string containing all 13 audit columns.
+ */
+function buildAuditCsv(records = []) {
+  const rows = (Array.isArray(records) ? records : []).map(recordToAuditRow);
+  return formatCsv(AUDIT_HEADERS, rows, { bom: true });
+}
+
+/**
+ * Rewrite cacheDir/lottery_results.csv atomically with UTF-8 BOM and all 13 audit columns.
+ */
+function writeAuditCsv(cacheDir, records = []) {
+  ensureDir(cacheDir);
+  const auditPath = path.join(cacheDir, AUDIT_CSV_FILENAME);
+  const csvContent = buildAuditCsv(records);
+  writeFileAtomic(auditPath, csvContent);
+  return auditPath;
+}
+
+/**
+ * Build an in-memory .xlsx Buffer containing all 13 audit columns (never writes to cwd).
+ */
+function buildAuditXlsxBuffer(records = []) {
+  const rows = (Array.isArray(records) ? records : []).map(recordToAuditRow);
+  const sheetData = [AUDIT_HEADERS, ...rows];
+  const built = xlsx.build([
     {
-      name: "抽奖结果",
-      data: data
+      name: "抽獎稽核結果",
+      data: sheetData
     }
   ]);
-
-  return new Promise((resolve, reject) => {
-    fs.writeFile(path.join(process.cwd(), name), buffer, err => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve();
-    });
-  });
-}
-
-/**
- * 写入文件
- * @param {*} data
- */
-function saveDataFile(data) {
-  data = JSON.stringify(data, "", 2);
-
-  if (!fs.existsSync(cwd)) {
-    fs.mkdirSync(cwd);
-  }
-
-  return new Promise((resolve, reject) => {
-    fs.writeFile(path.join(cwd, "temp.json"), data, err => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve();
-      console.log("数据写入成功");
-    });
-  });
-}
-
-/**
- * 错误日志文件输出
- * @param {*} data
- */
-function saveErrorDataFile(data) {
-  data = JSON.stringify(data, "", 2);
-  if (!fs.existsSync(cwd)) {
-    fs.mkdirSync(cwd);
-  }
-
-  return new Promise((resolve, reject) => {
-    fs.writeFile(path.join(cwd, "error.json"), data, err => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve();
-      console.log("数据写入成功");
-    });
-  });
-}
-
-/**
- * 洗牌算法
- * @param {*} arr
- */
-function shuffle(arr) {
-  let i = arr.length;
-  while (i) {
-    let j = Math.floor(Math.random() * i--);
-    let temp = arr[j];
-    arr[j] = arr[i];
-    arr[i] = temp;
-  }
-}
-
-/**
- * 保存 CSV 文件
- * @param {Array} data - 二维数组，每行是一个数组
- * @param {string} filename - 文件名
- */
-function saveCSV(data, filename) {
-  const csvPath = path.join(cwd, filename);
-  // 将数组转换为 CSV 格式，处理包含逗号的字段
-  const csvContent = data.map(row =>
-    row.map(cell => {
-      const str = String(cell);
-      // 如果包含逗号、引号或换行，需要用引号包围并转义引号
-      if (str.includes(',') || str.includes('"') || str.includes('\n')) {
-        return '"' + str.replace(/"/g, '""') + '"';
-      }
-      return str;
-    }).join(',')
-  ).join('\n');
-
-  return new Promise((resolve, reject) => {
-    fs.appendFile(csvPath, csvContent + '\n', 'utf8', (err) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve();
-      console.log("CSV数据写入成功");
-    });
-  });
+  return Buffer.isBuffer(built) ? built : Buffer.from(built);
 }
 
 module.exports = {
-  loadTempData,
-  loadXML,
-  shuffle,
-  writeXML,
-  saveDataFile,
-  saveErrorDataFile,
-  saveCSV
+  AUDIT_HEADERS,
+  STATE_FILENAME,
+  AUDIT_CSV_FILENAME,
+  createDefaultState,
+  writeFileAtomic,
+  loadState,
+  saveStateAtomic,
+  recordToAuditRow,
+  buildAuditCsv,
+  writeAuditCsv,
+  buildAuditXlsxBuffer
 };

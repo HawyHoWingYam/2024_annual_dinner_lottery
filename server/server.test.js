@@ -1,0 +1,1091 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { parse: parseCsv } = require("csv-parse/sync");
+const xlsxModule = require("node-xlsx");
+
+const xlsx = xlsxModule && typeof xlsxModule.parse === "function" ? xlsxModule : xlsxModule.default;
+
+const { createApp } = require("./server");
+const csvData = require("./csvData");
+const { AUDIT_HEADERS } = require("./help");
+
+const REPO_DATA_DIR = path.join(__dirname, "data");
+const FORBIDDEN_STAGE_KEYS = new Set(["tier", "pool", "role", "ticketNo", "participantId"]);
+
+function assertNoForbiddenKeys(obj, pathPrefix = "$") {
+  if (!obj || typeof obj !== "object") return;
+  if (Array.isArray(obj)) {
+    obj.forEach((item, idx) => assertNoForbiddenKeys(item, `${pathPrefix}[${idx}]`));
+    return;
+  }
+  for (const [key, value] of Object.entries(obj)) {
+    assert.equal(
+      FORBIDDEN_STAGE_KEYS.has(key),
+      false,
+      `Forbidden stage field "${key}" leaked at ${pathPrefix}.${key}`
+    );
+    assertNoForbiddenKeys(value, `${pathPrefix}.${key}`);
+  }
+}
+
+function createTempFixture({ copyDefaultData = true } = {}) {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-server-test-"));
+  const dataDir = path.join(rootDir, "data");
+  const cacheDir = path.join(rootDir, "cache");
+  const staticDir = path.join(rootDir, "static");
+
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.mkdirSync(staticDir, { recursive: true });
+
+  fs.writeFileSync(path.join(staticDir, "index.html"), "<!doctype html><html><body>Stage</body></html>", "utf8");
+  fs.writeFileSync(path.join(staticDir, "admin.html"), "<!doctype html><html><body>Admin</body></html>", "utf8");
+
+  if (copyDefaultData) {
+    for (const filename of ["participants.csv", "prizes.csv", "pool_quotas.csv"]) {
+      fs.copyFileSync(path.join(REPO_DATA_DIR, filename), path.join(dataDir, filename));
+    }
+  }
+
+  return {
+    rootDir,
+    dataDir,
+    cacheDir,
+    staticDir,
+    cleanup() {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  };
+}
+
+async function startTestServer(options) {
+  const app = createApp(options);
+  const server = await new Promise(resolve => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  return {
+    app,
+    server,
+    baseUrl,
+    async close() {
+      await app.closeWatcher();
+      await new Promise((resolve, reject) => {
+        server.close(err => (err ? reject(err) : resolve()));
+      });
+    }
+  };
+}
+
+async function fetchJson(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...(options.headers || {})
+    }
+  });
+  const body = await res.json();
+  return { status: res.status, headers: res.headers, body };
+}
+
+test("static routes return text/html, /admin redirects, and /api handles CORS cleanly", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  const indexRes = await fetch(`${srv.baseUrl}/`);
+  assert.equal(indexRes.status, 200);
+  assert.match(indexRes.headers.get("content-type") || "", /text\/html/i);
+  assert.match(await indexRes.text(), /Stage/);
+
+  const adminRedirectRes = await fetch(`${srv.baseUrl}/admin`, { redirect: "manual" });
+  assert.equal(adminRedirectRes.status, 302);
+  assert.equal(adminRedirectRes.headers.get("location"), "/admin.html");
+
+  const adminPageRes = await fetch(`${srv.baseUrl}/admin.html`);
+  assert.equal(adminPageRes.status, 200);
+  assert.match(adminPageRes.headers.get("content-type") || "", /text\/html/i);
+  assert.match(await adminPageRes.text(), /Admin/);
+
+  const corsPreflight = await fetch(`${srv.baseUrl}/api/state`, { method: "OPTIONS" });
+  assert.equal(corsPreflight.status, 204);
+  assert.equal(corsPreflight.headers.get("access-control-allow-origin"), "*");
+});
+
+test("GET /api/state?view=stage leaks zero internal fields and view=admin returns full 700/250/7 health", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // Default view (no query param) and explicit view=stage
+  for (const url of [`${srv.baseUrl}/api/state`, `${srv.baseUrl}/api/state?view=stage`]) {
+    const { status, body } = await fetchJson(url);
+    assert.equal(status, 200);
+    assertNoForbiddenKeys(body);
+    assert.equal(body.version, 1);
+    assert.equal(body.selectedPrizeId, "P32");
+    assert.equal(body.undrawnCount, 32);
+    assert.equal(body.allCompleted, false);
+    assert.equal(body.healthOk, true);
+    assert.deepEqual(body.nextPrize, {
+      prizeId: "P32",
+      displayLabel: "第 1 輪",
+      itemName: "超市現金券",
+      count: 10,
+      validCount: 0,
+      remaining: 10,
+      nextDrawCount: 10,
+      isRedraw: false
+    });
+  }
+
+  // Admin view
+  const { status: adminStatus, body: adminBody } = await fetchJson(
+    `${srv.baseUrl}/api/state?view=admin`
+  );
+  assert.equal(adminStatus, 200);
+  assert.equal(adminBody.version, 1);
+  assert.equal(adminBody.selectedPrizeId, "P32");
+  assert.equal(adminBody.hasHistory, false);
+  assert.equal(adminBody.health.ok, true);
+  assert.deepEqual(adminBody.datasetSummary, {
+    participants: 700,
+    eligible: 700,
+    prizes: 32,
+    totalSlots: 250
+  });
+  assert.equal(adminBody.stats.pools.length, 7);
+  assert.equal(adminBody.stats.ft.totalQuota, 163);
+  assert.equal(adminBody.stats.ft.smallMediumCap, 148);
+  assert.equal(adminBody.stats.ft.remainingLargeGrandSlots, 15);
+  assert.deepEqual(adminBody.records, []);
+});
+
+test("draw, prize selection, version bumps, and persistence reload across fresh createApp instance", async t => {
+  const fixture = createTempFixture();
+  let srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    if (srv) await srv.close();
+    fixture.cleanup();
+  });
+
+  // Stage select-prize with direction +1 -> P31
+  const selNext = await fetchJson(`${srv.baseUrl}/api/stage/select-prize`, {
+    method: "POST",
+    body: JSON.stringify({ direction: 1 })
+  });
+  assert.equal(selNext.status, 200);
+  assert.equal(selNext.body.ok, true);
+  assertNoForbiddenKeys(selNext.body);
+  assert.equal(selNext.body.state.selectedPrizeId, "P31");
+  assert.equal(selNext.body.state.version, 2);
+
+  // Stage select-prize with direction -1 -> back to P32
+  const selPrev = await fetchJson(`${srv.baseUrl}/api/stage/select-prize`, {
+    method: "POST",
+    body: JSON.stringify({ direction: -1 })
+  });
+  assert.equal(selPrev.status, 200);
+  assert.equal(selPrev.body.state.selectedPrizeId, "P32");
+  assert.equal(selPrev.body.state.version, 3);
+
+  // Admin select-prize -> P30
+  const adminSel = await fetchJson(`${srv.baseUrl}/api/admin/select-prize`, {
+    method: "POST",
+    body: JSON.stringify({ prizeId: "P30" })
+  });
+  assert.equal(adminSel.status, 200);
+  assert.equal(adminSel.body.ok, true);
+  assert.equal(adminSel.body.state.selectedPrizeId, "P30");
+  assert.equal(adminSel.body.state.version, 4);
+
+  // Draw explicitly for P32
+  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({ prizeId: "P32" })
+  });
+  assert.equal(drawRes.status, 200);
+  assert.equal(drawRes.body.ok, true);
+  assertNoForbiddenKeys(drawRes.body);
+  assert.equal(drawRes.body.version, 5);
+  assert.deepEqual(drawRes.body.prize, {
+    prizeId: "P32",
+    displayLabel: "第 1 輪",
+    itemName: "超市現金券",
+    isRedraw: false
+  });
+  assert.equal(drawRes.body.winners.length, 10);
+  for (const w of drawRes.body.winners) {
+    assert.deepEqual(Object.keys(w).sort(), ["department", "name", "recordId", "subItem"]);
+  }
+  assert.deepEqual(
+    drawRes.body.winners.slice(0, 5).map(w => w.subItem),
+    Array(5).fill("惠康現金券 $100")
+  );
+  assert.deepEqual(
+    drawRes.body.winners.slice(5, 10).map(w => w.subItem),
+    Array(5).fill("百佳現金券 $100")
+  );
+  // Automatically advanced to bottom-most remaining prize (P31)
+  assert.equal(drawRes.body.state.selectedPrizeId, "P31");
+  assert.equal(drawRes.body.state.undrawnCount, 31);
+
+  // Attempting to select or re-draw completed P32 fails with 400
+  const badSelect = await fetchJson(`${srv.baseUrl}/api/admin/select-prize`, {
+    method: "POST",
+    body: JSON.stringify({ prizeId: "P32" })
+  });
+  assert.equal(badSelect.status, 400);
+
+  const badRedraw = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({ prizeId: "P32" })
+  });
+  assert.equal(badRedraw.status, 400);
+
+  // Verify persistence files on disk in temp cacheDir
+  assert.equal(fs.existsSync(path.join(fixture.cacheDir, "state.json")), true);
+  assert.equal(fs.existsSync(path.join(fixture.cacheDir, "lottery_results.csv")), true);
+
+  // Shut down and boot a fresh createApp instance on the same cacheDir/dataDir
+  await srv.close();
+  srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+
+  const reloadedAdmin = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  assert.equal(reloadedAdmin.status, 200);
+  assert.equal(reloadedAdmin.body.version, 5);
+  assert.equal(reloadedAdmin.body.selectedPrizeId, "P31");
+  assert.equal(reloadedAdmin.body.hasHistory, true);
+  assert.equal(reloadedAdmin.body.records.length, 10);
+  assert.equal(reloadedAdmin.body.stats.totals.totalValidWinners, 10);
+
+  const reloadedStage = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assert.equal(reloadedStage.status, 200);
+  assertNoForbiddenKeys(reloadedStage.body);
+  assert.equal(reloadedStage.body.version, 5);
+  assert.equal(reloadedStage.body.selectedPrizeId, "P31");
+  assert.equal(reloadedStage.body.undrawnCount, 31);
+});
+
+test("voiding winners refunds pool quota, re-opens prize, supports selectForRedraw, and permanently excludes voided tickets", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // Draw P32 (10 winners)
+  const draw1 = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+  assert.equal(draw1.status, 200);
+  assert.equal(draw1.body.prize.prizeId, "P32");
+  assert.equal(draw1.body.state.selectedPrizeId, "P31");
+
+  const adminAfterDraw = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  const firstWinner = adminAfterDraw.body.records[0];
+  const secondWinner = adminAfterDraw.body.records[1];
+  const poolBeforeVoid = adminAfterDraw.body.stats.pools.find(p => p.pool === firstWinner.pool);
+
+  // Void winner #1 with selectForRedraw: false
+  const void1 = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
+    method: "POST",
+    body: JSON.stringify({ recordId: firstWinner.recordId, selectForRedraw: false })
+  });
+  assert.equal(void1.status, 200);
+  assert.equal(void1.body.ok, true);
+  assert.equal(void1.body.voidedRecord.status, "VOIDED");
+  assert.ok(void1.body.voidedRecord.voidedAt);
+  // Selected prize remains P31 because selectForRedraw is false
+  assert.equal(void1.body.state.selectedPrizeId, "P31");
+
+  // Pool quota refunded by 1
+  const poolAfterVoid1 = void1.body.state.stats.pools.find(p => p.pool === firstWinner.pool);
+  assert.equal(poolAfterVoid1.validWinners, poolBeforeVoid.validWinners - 1);
+  assert.equal(poolAfterVoid1.voidedCount, poolBeforeVoid.voidedCount + 1);
+  assert.equal(poolAfterVoid1.remainingQuota, poolBeforeVoid.remainingQuota + 1);
+
+  const p32AfterVoid1 = void1.body.state.stats.prizes.find(p => p.prizeId === "P32");
+  assert.equal(p32AfterVoid1.status, "needs_redraw");
+  assert.equal(p32AfterVoid1.remaining, 1);
+  assert.equal(p32AfterVoid1.isRedraw, true);
+
+  // Re-voiding the same record returns 400
+  const dupVoid = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
+    method: "POST",
+    body: JSON.stringify({ recordId: firstWinner.recordId })
+  });
+  assert.equal(dupVoid.status, 400);
+
+  // Void winner #2 with selectForRedraw: true
+  const void2 = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
+    method: "POST",
+    body: JSON.stringify({ recordId: secondWinner.recordId, selectForRedraw: true })
+  });
+  assert.equal(void2.status, 200);
+  assert.equal(void2.body.state.selectedPrizeId, "P32");
+
+  // Stage view reflects redraw prompt with remaining = 2
+  const stageBeforeRedraw = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assertNoForbiddenKeys(stageBeforeRedraw.body);
+  assert.equal(stageBeforeRedraw.body.selectedPrizeId, "P32");
+  assert.equal(stageBeforeRedraw.body.nextPrize.isRedraw, true);
+  assert.equal(stageBeforeRedraw.body.nextPrize.remaining, 2);
+  assert.equal(stageBeforeRedraw.body.nextPrize.nextDrawCount, 2);
+
+  // Redraw P32 (draws 2 replacement winners)
+  const redrawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+  assert.equal(redrawRes.status, 200);
+  assertNoForbiddenKeys(redrawRes.body);
+  assert.equal(redrawRes.body.prize.prizeId, "P32");
+  assert.equal(redrawRes.body.prize.isRedraw, true);
+  assert.equal(redrawRes.body.winners.length, 2);
+  assert.equal(redrawRes.body.state.selectedPrizeId, "P31");
+
+  // Verify voided tickets were NEVER drawn again, newest-first ordering holds, and no ticket duplicated
+  const adminAfterRedraw = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  const records = adminAfterRedraw.body.records;
+  assert.equal(records.length, 12);
+  assert.equal(records[0].recordId, "REC-0012-P32");
+  assert.equal(records[11].recordId, "REC-0001-P32");
+  const validRecords = records.filter(r => r.status === "VALID");
+  const voidedRecords = records.filter(r => r.status === "VOIDED");
+  assert.equal(validRecords.length, 10);
+  assert.equal(voidedRecords.length, 2);
+
+  const allTickets = records.map(r => r.ticketNo);
+  assert.equal(new Set(allTickets).size, 12, "all 12 records must have distinct tickets (voided excluded permanently)");
+  assert.equal(
+    validRecords.some(r => r.ticketNo === firstWinner.ticketNo || r.ticketNo === secondWinner.ticketNo),
+    false
+  );
+});
+
+test("GET /api/admin/csv/template/:kind returns UTF-8 BOM text/csv for all 3 kinds and 400 for unknown", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  const parsers = {
+    participants: csvData.parseParticipantsCsv,
+    prizes: csvData.parsePrizesCsv,
+    pool_quotas: csvData.parsePoolQuotasCsv
+  };
+
+  for (const [kind, parser] of Object.entries(parsers)) {
+    const res = await fetch(`${srv.baseUrl}/api/admin/csv/template/${kind}`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") || "", /text\/csv/i);
+    assert.match(res.headers.get("content-type") || "", /charset=utf-8/i);
+    assert.match(res.headers.get("content-disposition") || "", new RegExp(`${kind}_template\\.csv`));
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    assert.equal(buf[0], 0xef);
+    assert.equal(buf[1], 0xbb);
+    assert.equal(buf[2], 0xbf);
+
+    const parsed = parser(buf.toString("utf8"));
+    assert.deepEqual(parsed.errors, []);
+    assert.ok(parsed.rows.length > 0);
+  }
+
+  const unknownRes = await fetch(`${srv.baseUrl}/api/admin/csv/template/invalid_kind`);
+  assert.equal(unknownRes.status, 400);
+});
+
+test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and enforce mid-event protections", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  const originalParticipantsCsv = fs.readFileSync(path.join(fixture.dataDir, "participants.csv"), "utf8");
+  const originalPrizesCsv = fs.readFileSync(path.join(fixture.dataDir, "prizes.csv"), "utf8");
+  const originalQuotasCsv = fs.readFileSync(path.join(fixture.dataDir, "pool_quotas.csv"), "utf8");
+
+  // 1. Invalid tier in prizes.csv -> blocked
+  const badTierCsv = originalPrizesCsv.replace(",Grand,1,1", ",SuperVIP,1,1");
+  const badTierVal = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: badTierCsv })
+  });
+  assert.equal(badTierVal.status, 200);
+  assert.equal(badTierVal.body.ok, false);
+  assert.ok(badTierVal.body.parseErrors.length > 0);
+
+  const badTierApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: badTierCsv })
+  });
+  assert.equal(badTierApply.status, 400);
+  assert.equal(badTierApply.body.ok, false);
+
+  // 2. Duplicate ticket_no in participants.csv -> blocked
+  const dupTicketCsv = `${originalParticipantsCsv.trimEnd()}\r\nTKT-0001,DUP-001,重複測試,營運部,OFFICE,FT,Y\r\n`;
+  const dupTicketVal = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "participants", csvText: dupTicketCsv })
+  });
+  assert.equal(dupTicketVal.status, 200);
+  assert.equal(dupTicketVal.body.ok, false);
+  assert.equal(dupTicketVal.body.health.ok, false);
+
+  // 3. Quota > eligible in pool_quotas.csv -> blocked
+  const overQuotaCsv = originalQuotasCsv.replace("Office PT,OFFICE,PT,2,", "Office PT,OFFICE,PT,10,");
+  const overQuotaApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "pool_quotas", csvText: overQuotaCsv })
+  });
+  assert.equal(overQuotaApply.status, 400);
+  assert.equal(overQuotaApply.body.ok, false);
+
+  // 4. FT quota < Large + Grand -> blocked
+  const tooManyGrandCsv = originalPrizesCsv.replace(
+    "P01,第 32 輪,iPhone 16 Pro Max 512GB,,Grand,1,1",
+    "P01,第 32 輪,iPhone 16 Pro Max 512GB,,Grand,180,10"
+  );
+  const tooManyGrandApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: tooManyGrandCsv })
+  });
+  assert.equal(tooManyGrandApply.status, 400);
+  assert.equal(tooManyGrandApply.body.ok, false);
+
+  // 4b. sub_items quantity sum !== count -> blocked, and previewHeaders includes sub_items
+  const badSubItemsCsv = originalPrizesCsv.replace(
+    "P32,第 1 輪,超市現金券,惠康現金券 $100:5|百佳現金券 $100:5,Small,10,10",
+    "P32,第 1 輪,超市現金券,惠康現金券 $100:4|百佳現金券 $100:5,Small,10,10"
+  );
+  const badSubItemsVal = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: badSubItemsCsv })
+  });
+  assert.equal(badSubItemsVal.status, 200);
+  assert.equal(badSubItemsVal.body.ok, false);
+  assert.deepEqual(badSubItemsVal.body.previewHeaders, csvData.CSV_HEADERS.prizes);
+  assert.equal(
+    badSubItemsVal.body.health.checks.find(c => c.key === "prize_sub_items").status,
+    "ERROR"
+  );
+
+  // 5. Valid participants upload before any draw hot-reloads immediately (701 participants)
+  const validExtraParticipantCsv = `${originalParticipantsCsv.trimEnd()}\r\nTKT-0701,OFT-999,林新加,營運部,OFFICE,FT,Y\r\n`;
+  const validVal = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "participants", csvText: validExtraParticipantCsv })
+  });
+  assert.equal(validVal.status, 200);
+  assert.equal(validVal.body.ok, true);
+  assert.equal(validVal.body.blockedByHistory, false);
+  assert.equal(validVal.body.totalRowCount, 701);
+  assert.equal(validVal.body.previewRows.length, 20);
+  assert.deepEqual(validVal.body.previewHeaders, csvData.CSV_HEADERS.participants);
+
+  const validApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "participants", csvText: validExtraParticipantCsv })
+  });
+  assert.equal(validApply.status, 200);
+  assert.equal(validApply.body.ok, true);
+  assert.equal(validApply.body.state.datasetSummary.participants, 701);
+  assert.equal(validApply.body.state.version, 2);
+
+  // Verify saved file on disk has UTF-8 BOM
+  const savedParticipantsBuf = fs.readFileSync(path.join(fixture.dataDir, "participants.csv"));
+  assert.equal(savedParticipantsBuf[0], 0xef);
+  assert.equal(savedParticipantsBuf[1], 0xbb);
+  assert.equal(savedParticipantsBuf[2], 0xbf);
+
+  // 6. Now perform a draw on P32 to enter mid-event state
+  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+  assert.equal(drawRes.status, 200);
+  assert.equal(drawRes.body.prize.prizeId, "P32");
+
+  // 7. Mid-event: uploading participants or pool_quotas MUST be blockedByHistory
+  for (const [kind, csvText] of [
+    ["participants", originalParticipantsCsv],
+    ["pool_quotas", originalQuotasCsv]
+  ]) {
+    const valRes = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+      method: "POST",
+      body: JSON.stringify({ kind, csvText })
+    });
+    assert.equal(valRes.status, 200);
+    assert.equal(valRes.body.ok, false);
+    assert.equal(valRes.body.blockedByHistory, true);
+
+    const applyRes = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+      method: "POST",
+      body: JSON.stringify({ kind, csvText })
+    });
+    assert.equal(applyRes.status, 400);
+    assert.equal(applyRes.body.ok, false);
+    assert.equal(applyRes.body.blockedByHistory, true);
+  }
+
+  // 8. Mid-event: editing undrawn prize P31 label & item_name succeeds while preserving existing records
+  const updatedP31Csv = originalPrizesCsv.replace(
+    "P31,第 2 輪,旅遊享受類,Klook 旅遊禮券 $500:1|迪士尼門票 2 張:1|KKday 餐飲 $500:1|Trip.com $500:1|永安旅遊禮券 $500:1,Small,5,5",
+    "P31,加碼第 2 輪,精選旅遊好禮,Klook 旅遊禮券 $500:1|迪士尼門票 2 張:1|KKday 餐飲 $500:1|Trip.com $500:1|永安旅遊禮券 $500:1,Small,5,5"
+  );
+  const p31Apply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: updatedP31Csv })
+  });
+  assert.equal(p31Apply.status, 200);
+  assert.equal(p31Apply.body.ok, true);
+  assert.equal(p31Apply.body.state.records.length, 10, "existing draw records must be preserved");
+
+  // Verify saved prizes.csv on disk retains sub_items column cleanly
+  const savedPrizesText = fs.readFileSync(path.join(fixture.dataDir, "prizes.csv"), "utf8");
+  assert.match(savedPrizesText, /sub_items/);
+  assert.match(savedPrizesText, /惠康現金券 \$100:5\|百佳現金券 \$100:5/);
+
+  const stageAfterRename = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assert.equal(stageAfterRename.body.nextPrize.prizeId, "P31");
+  assert.equal(stageAfterRename.body.nextPrize.displayLabel, "加碼第 2 輪");
+  assert.equal(stageAfterRename.body.nextPrize.itemName, "精選旅遊好禮");
+
+  // 9. Mid-event: deleting drawn P32, shrinking P32 count < validCount, changing P32 tier, or altering P32 sub_items MUST be blocked
+  const deletedP32Csv = updatedP31Csv
+    .split(/\r?\n/)
+    .filter(line => !line.startsWith("P32,"))
+    .join("\r\n");
+  const delApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: deletedP32Csv })
+  });
+  assert.equal(delApply.status, 400);
+  assert.equal(delApply.body.ok, false);
+
+  const shrunkP32Csv = updatedP31Csv.replace(
+    "P32,第 1 輪,超市現金券,惠康現金券 $100:5|百佳現金券 $100:5,Small,10,10",
+    "P32,第 1 輪,超市現金券,惠康現金券 $100:5|百佳現金券 $100:4,Small,9,9"
+  );
+  const shrinkApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: shrunkP32Csv })
+  });
+  assert.equal(shrinkApply.status, 400);
+  assert.equal(shrinkApply.body.ok, false);
+
+  const changedTierP32Csv = updatedP31Csv.replace(
+    "P32,第 1 輪,超市現金券,惠康現金券 $100:5|百佳現金券 $100:5,Small,10,10",
+    "P32,第 1 輪,超市現金券,惠康現金券 $100:5|百佳現金券 $100:5,Medium,10,10"
+  );
+  const tierApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: changedTierP32Csv })
+  });
+  assert.equal(tierApply.status, 400);
+  assert.equal(tierApply.body.ok, false);
+
+  const changedSubItemsP32Csv = updatedP31Csv.replace(
+    "P32,第 1 輪,超市現金券,惠康現金券 $100:5|百佳現金券 $100:5,Small,10,10",
+    "P32,第 1 輪,超市現金券,百佳現金券 $100:5|惠康現金券 $100:5,Small,10,10"
+  );
+  const subItemsApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: changedSubItemsP32Csv })
+  });
+  assert.equal(subItemsApply.status, 400);
+  assert.equal(subItemsApply.body.ok, false);
+});
+
+test("audit CSV and XLSX exports include UTF-8 BOM, exact 13 headers (A+B), and both VALID and VOIDED rows", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // Draw P32 (10 winners), void 1 with selectForRedraw: true, redraw 1 replacement -> 10 VALID + 1 VOIDED = 11 rows
+  await fetchJson(`${srv.baseUrl}/api/draw`, { method: "POST", body: JSON.stringify({}) });
+  const admin1 = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  const targetRecord = admin1.body.records[0];
+
+  await fetchJson(`${srv.baseUrl}/api/admin/void`, {
+    method: "POST",
+    body: JSON.stringify({ recordId: targetRecord.recordId, selectForRedraw: true })
+  });
+  await fetchJson(`${srv.baseUrl}/api/draw`, { method: "POST", body: JSON.stringify({}) });
+
+  // Export CSV
+  const csvRes = await fetch(`${srv.baseUrl}/api/admin/export/csv`);
+  assert.equal(csvRes.status, 200);
+  assert.match(csvRes.headers.get("content-type") || "", /text\/csv/i);
+  assert.match(csvRes.headers.get("content-disposition") || "", /lottery_audit_results\.csv/);
+
+  const csvBuf = Buffer.from(await csvRes.arrayBuffer());
+  assert.equal(csvBuf[0], 0xef);
+  assert.equal(csvBuf[1], 0xbb);
+  assert.equal(csvBuf[2], 0xbf);
+
+  const csvRows = parseCsv(csvBuf.toString("utf8"), { bom: true, skip_empty_lines: true });
+  assert.equal(AUDIT_HEADERS.length, 13);
+  assert.equal(AUDIT_HEADERS[2], "抽獎主題(A)");
+  assert.equal(AUDIT_HEADERS[3], "具體獎品(B)");
+  assert.deepEqual(csvRows[0], AUDIT_HEADERS);
+  assert.equal(csvRows.length, 12, "1 header row + 11 audit rows");
+
+  const validCsvRows = csvRows.slice(1).filter(r => r[10] === "VALID");
+  const voidedCsvRows = csvRows.slice(1).filter(r => r[10] === "VOIDED");
+  assert.equal(validCsvRows.length, 10);
+  assert.equal(voidedCsvRows.length, 1);
+  assert.equal(voidedCsvRows[0][2], "超市現金券");
+  assert.equal(voidedCsvRows[0][3], targetRecord.subItem);
+  assert.equal(voidedCsvRows[0][5], targetRecord.ticketNo);
+  assert.ok(voidedCsvRows[0][11], "VOIDED row has drawnAt");
+  assert.ok(voidedCsvRows[0][12], "VOIDED row has voidedAt");
+
+  // Export XLSX (must NOT write to process.cwd())
+  const cwdXlsxBefore = fs.readdirSync(process.cwd()).filter(f => f.endsWith(".xlsx"));
+  const xlsxRes = await fetch(`${srv.baseUrl}/api/admin/export/xlsx`);
+  assert.equal(xlsxRes.status, 200);
+  assert.match(
+    xlsxRes.headers.get("content-type") || "",
+    /application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet/i
+  );
+  assert.match(xlsxRes.headers.get("content-disposition") || "", /lottery_audit_results\.xlsx/);
+
+  const xlsxBuf = Buffer.from(await xlsxRes.arrayBuffer());
+  const parsedSheets = xlsx.parse(xlsxBuf);
+  assert.equal(parsedSheets.length, 1);
+  const sheetRows = parsedSheets[0].data;
+  assert.deepEqual(sheetRows[0], AUDIT_HEADERS);
+  assert.equal(sheetRows.length, 12);
+
+  // Verify CSV and XLSX rows match 100%
+  for (let i = 1; i < csvRows.length; i += 1) {
+    const normalizedXlsxRow = Array.from({ length: 13 }, (_, col) =>
+      sheetRows[i][col] === undefined || sheetRows[i][col] === null ? "" : String(sheetRows[i][col])
+    );
+    assert.deepEqual(normalizedXlsxRow, csvRows[i]);
+  }
+
+  const cwdXlsxAfter = fs.readdirSync(process.cwd()).filter(f => f.endsWith(".xlsx"));
+  assert.deepEqual(cwdXlsxAfter, cwdXlsxBefore, "export/xlsx must not write files into process.cwd()");
+});
+
+test("POST /api/admin/reset clears records, resets selectedPrizeId, rewrites empty audit CSV, and unlocks CSV uploads", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  await fetchJson(`${srv.baseUrl}/api/draw`, { method: "POST", body: JSON.stringify({}) });
+
+  const resetRes = await fetchJson(`${srv.baseUrl}/api/admin/reset`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+  assert.equal(resetRes.status, 200);
+  assert.equal(resetRes.body.ok, true);
+  assert.equal(resetRes.body.state.hasHistory, false);
+  assert.equal(resetRes.body.state.selectedPrizeId, "P32");
+  assert.deepEqual(resetRes.body.state.records, []);
+  assert.equal(resetRes.body.state.stats.totals.totalValidWinners, 0);
+
+  // Verify audit CSV on disk was rewritten as header-only with UTF-8 BOM
+  const auditBuf = fs.readFileSync(path.join(fixture.cacheDir, "lottery_results.csv"));
+  assert.equal(auditBuf[0], 0xef);
+  assert.equal(auditBuf[1], 0xbb);
+  assert.equal(auditBuf[2], 0xbf);
+  const auditRows = parseCsv(auditBuf.toString("utf8"), { bom: true, skip_empty_lines: true });
+  assert.deepEqual(auditRows, [AUDIT_HEADERS]);
+
+  // Uploading participants.csv is unlocked again
+  const participantsCsv = fs.readFileSync(path.join(fixture.dataDir, "participants.csv"), "utf8");
+  const valRes = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "participants", csvText: participantsCsv })
+  });
+  assert.equal(valRes.status, 200);
+  assert.equal(valRes.body.ok, true);
+  assert.equal(valRes.body.blockedByHistory, false);
+});
+
+test("blank prize label stays empty string in stage displayLabel and completing all prizes yields allCompleted=true", async t => {
+  const fixture = createTempFixture({ copyDefaultData: false });
+
+  fs.writeFileSync(
+    path.join(fixture.dataDir, "participants.csv"),
+    csvData.formatCsv(
+      csvData.CSV_HEADERS.participants,
+      [
+        ["T-1", "ID-1", "王一", "營運部", "OFFICE", "FT", "Y"],
+        ["T-2", "ID-2", "王二", "營運部", "OFFICE", "FT", "Y"]
+      ],
+      { bom: true }
+    ),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(fixture.dataDir, "prizes.csv"),
+    csvData.formatCsv(
+      csvData.CSV_HEADERS.prizes,
+      [["P01", "", "神秘大禮包", "", "Grand", 1, 1]],
+      { bom: true }
+    ),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(fixture.dataDir, "pool_quotas.csv"),
+    csvData.formatCsv(
+      csvData.CSV_HEADERS.pool_quotas,
+      [["Office FT", "OFFICE", "FT", 2, "Small|Medium|Large|Grand"]],
+      { bom: true }
+    ),
+    "utf8"
+  );
+
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  const beforeDraw = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assert.equal(beforeDraw.body.nextPrize.displayLabel, "");
+  assert.equal(beforeDraw.body.allCompleted, false);
+
+  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+  assert.equal(drawRes.status, 200);
+  assert.equal(drawRes.body.prize.displayLabel, "");
+  assert.equal(drawRes.body.winners[0].subItem, "");
+  assert.equal(drawRes.body.state.allCompleted, true);
+  assert.equal(drawRes.body.state.nextPrize, null);
+  assert.equal(drawRes.body.state.selectedPrizeId, null);
+  assert.equal(drawRes.body.state.undrawnCount, 0);
+
+  // Voiding the sole winner when selectedPrizeId is null automatically re-selects P01
+  const winnerRecordId = drawRes.body.winners[0].recordId;
+  const voidRes = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
+    method: "POST",
+    body: JSON.stringify({ recordId: winnerRecordId, selectForRedraw: false })
+  });
+  assert.equal(voidRes.status, 200);
+  assert.equal(voidRes.body.state.selectedPrizeId, "P01");
+});
+
+test("POST /api/draw -> void -> redraw preserves exact subItem slot on P31 (旅遊享受類) with zero stage leaks", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // Draw P31 (旅遊享受類: 5 distinct subItems)
+  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({ prizeId: "P31" })
+  });
+  assert.equal(drawRes.status, 200);
+  assertNoForbiddenKeys(drawRes.body);
+  assert.equal(drawRes.body.prize.itemName, "旅遊享受類");
+  assert.deepEqual(
+    drawRes.body.winners.map(w => w.subItem),
+    [
+      "Klook 旅遊禮券 $500",
+      "迪士尼門票 2 張",
+      "KKday 餐飲 $500",
+      "Trip.com $500",
+      "永安旅遊禮券 $500"
+    ]
+  );
+
+  // Void Winner #2 (迪士尼門票 2 張) with selectForRedraw: true
+  const disneyWinner = drawRes.body.winners[1];
+  const voidRes = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
+    method: "POST",
+    body: JSON.stringify({ recordId: disneyWinner.recordId, selectForRedraw: true })
+  });
+  assert.equal(voidRes.status, 200);
+  assert.equal(voidRes.body.voidedRecord.subItem, "迪士尼門票 2 張");
+  assert.equal(voidRes.body.state.selectedPrizeId, "P31");
+
+  // Redraw -> replacement MUST receive exact "迪士尼門票 2 張" without leaking internal fields
+  const redrawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+  assert.equal(redrawRes.status, 200);
+  assertNoForbiddenKeys(redrawRes.body);
+  assert.equal(redrawRes.body.prize.prizeId, "P31");
+  assert.equal(redrawRes.body.prize.isRedraw, true);
+  assert.equal(redrawRes.body.winners.length, 1);
+  assert.equal(redrawRes.body.winners[0].subItem, "迪士尼門票 2 張");
+  assert.notEqual(redrawRes.body.winners[0].recordId, disneyWinner.recordId);
+});
+
+test("awards CSV hot-reloads even with lottery history, interleaves cleanly with lottery state, and never leaks forbidden keys", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir,
+    random: () => 0.1
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // Perform a real lottery draw first so hasHistory === true
+  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
+    method: "POST",
+    body: JSON.stringify({ prizeId: "P32" })
+  });
+  assert.equal(drawRes.status, 200);
+  const nextPrizeBeforeAward = drawRes.body.state.selectedPrizeId;
+
+  // Download awards template (UTF-8 BOM)
+  const tplRes = await fetch(`${srv.baseUrl}/api/admin/csv/template/awards`);
+  assert.equal(tplRes.status, 200);
+  const tplBuf = Buffer.from(await tplRes.arrayBuffer());
+  assert.deepEqual(tplBuf.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
+  const tplText = tplBuf.toString("utf8");
+
+  // Validate & apply awards.csv even though lottery history exists
+  const validateRes = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "awards", csvText: tplText })
+  });
+  assert.equal(validateRes.status, 200);
+  assert.equal(validateRes.body.ok, true);
+  assert.equal(validateRes.body.blockedByHistory, false);
+
+  const applyRes = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "awards", csvText: tplText })
+  });
+  assert.equal(applyRes.status, 200);
+  assert.equal(applyRes.body.ok, true);
+  assert.equal(applyRes.body.state.awards.sections.length, 3);
+
+  // Switch stage into Award cover -> reveal -> navigate from stage -> exit back to lottery
+  const presentRes = await fetchJson(`${srv.baseUrl}/api/admin/awards/present`, {
+    method: "POST",
+    body: JSON.stringify({ sectionId: "AWD-03", skipCover: false })
+  });
+  assert.equal(presentRes.status, 200);
+  assert.equal(presentRes.body.state.stageMode, "award");
+  assert.equal(presentRes.body.state.awards.active.step, "cover");
+
+  let stageState = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assert.equal(stageState.status, 200);
+  assertNoForbiddenKeys(stageState.body);
+  assert.equal(stageState.body.stageMode, "award");
+  assert.equal(stageState.body.award.title, "年度傑出表現獎");
+  assert.equal(stageState.body.selectedPrizeId, nextPrizeBeforeAward);
+
+  // Stage keyboard advances from cover -> winner 1 -> winner 2
+  const stageAdvance1 = await fetchJson(`${srv.baseUrl}/api/stage/awards/navigate`, {
+    method: "POST",
+    body: JSON.stringify({ action: "advance" })
+  });
+  assert.equal(stageAdvance1.status, 200);
+  assertNoForbiddenKeys(stageAdvance1.body);
+  assert.equal(stageAdvance1.body.state.award.step, "winners");
+  assert.equal(stageAdvance1.body.state.award.winners.length, 1);
+
+  const stageAdvance2 = await fetchJson(`${srv.baseUrl}/api/stage/awards/navigate`, {
+    method: "POST",
+    body: JSON.stringify({ action: "next" })
+  });
+  assert.equal(stageAdvance2.body.state.award.page, 1);
+
+  // Exit award -> returns cleanly to untouched nextPrizeBeforeAward
+  const exitRes = await fetchJson(`${srv.baseUrl}/api/admin/awards/exit`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+  assert.equal(exitRes.status, 200);
+  assert.equal(exitRes.body.state.stageMode, "lottery");
+  assert.equal(exitRes.body.state.selectedPrizeId, nextPrizeBeforeAward);
+});
+
+test("video streaming upload, HTTP Range 206 playback, transport controls, linked award shortcut, and SSE push work end-to-end", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // Connect SSE listener before mutating state
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(`${srv.baseUrl}/api/events`, { signal: sseAbort.signal });
+  assert.equal(sseRes.status, 200);
+  assert.ok((sseRes.headers.get("content-type") || "").includes("text/event-stream"));
+  const sseReader = sseRes.body.getReader();
+  const firstChunk = await sseReader.read();
+  const firstText = Buffer.from(firstChunk.value).toString("utf8");
+  assert.ok(firstText.includes("event: connected"));
+
+  // Upload two sample video buffers via streaming upload
+  const fakeVideoA = Buffer.from("0123456789abcdef-video-a-payload");
+  const upA = await fetch(`${srv.baseUrl}/api/admin/videos/upload`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent("01_開場介紹.mp4")
+    },
+    body: fakeVideoA
+  });
+  assert.equal(upA.status, 200);
+  const upAJson = await upA.json();
+  assert.equal(upAJson.ok, true);
+  assert.equal(upAJson.filename, "01_開場介紹.mp4");
+
+  // Verify SSE pushed an update event immediately
+  const secondChunk = await sseReader.read();
+  const secondText = Buffer.from(secondChunk.value).toString("utf8");
+  assert.ok(secondText.includes("event: update"));
+  sseAbort.abort();
+
+  // Verify HTTP Range 206 streaming works on /server/data/videos/
+  const rangeRes = await fetch(`${srv.baseUrl}/server/data/videos/${encodeURIComponent("01_開場介紹.mp4")}`, {
+    headers: { Range: "bytes=0-7" }
+  });
+  assert.equal(rangeRes.status, 206);
+  const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+  assert.equal(rangeBuf.toString("utf8"), "01234567");
+
+  // Update playlist defaults & control playback + morph fullscreen <-> corner
+  const plRes = await fetchJson(`${srv.baseUrl}/api/admin/videos/playlist`, {
+    method: "PUT",
+    body: JSON.stringify({
+      items: [
+        {
+          filename: "01_開場介紹.mp4",
+          title: "年度聚餐開場",
+          defaultMode: "fullscreen",
+          defaultLoop: false,
+          defaultEndBehavior: "auto-hide"
+        }
+      ]
+    })
+  });
+  assert.equal(plRes.status, 200);
+  assert.equal(plRes.body.state.videos.items[0].title, "年度聚餐開場");
+
+  const playRes = await fetchJson(`${srv.baseUrl}/api/admin/videos/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "play" })
+  });
+  assert.equal(playRes.status, 200);
+  assert.equal(playRes.body.state.videos.active.active, true);
+  assert.equal(playRes.body.state.videos.active.mode, "fullscreen");
+
+  const morphRes = await fetchJson(`${srv.baseUrl}/api/admin/videos/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "config", mode: "corner", corner: "bottom-left", cornerSize: "sm" })
+  });
+  assert.equal(morphRes.status, 200);
+  assert.equal(morphRes.body.state.videos.active.mode, "corner");
+  assert.equal(morphRes.body.state.videos.active.corner, "bottom-left");
+
+  // Stage reports ended -> auto-hide transitions video to stopped
+  const telRes = await fetchJson(`${srv.baseUrl}/api/stage/video-telemetry`, {
+    method: "POST",
+    body: JSON.stringify({
+      filename: "01_開場介紹.mp4",
+      commandSeq: morphRes.body.state.videos.active.commandSeq,
+      ended: true
+    })
+  });
+  assert.equal(telRes.status, 200);
+  assert.equal(telRes.body.stateChanged, true);
+
+  const afterEndStage = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assertNoForbiddenKeys(afterEndStage.body);
+  assert.equal(afterEndStage.body.video.active, false);
+
+  // Delete video cleanly
+  const delRes = await fetchJson(`${srv.baseUrl}/api/admin/videos/${encodeURIComponent("01_開場介紹.mp4")}`, {
+    method: "DELETE"
+  });
+  assert.equal(delRes.status, 200);
+  assert.equal(delRes.body.state.videos.items.length, 0);
+});

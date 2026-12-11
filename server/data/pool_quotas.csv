@@ -1,0 +1,8 @@
+﻿pool,group,role,winner_quota,allowed_tiers
+Factory FT,FACTORY,FT,41,Small|Medium|Large|Grand
+Factory PT,FACTORY,PT,2,Small|Medium
+Shop FT,SHOP,FT,92,Small|Medium|Large|Grand
+Shop PT,SHOP,PT,74,Small|Medium
+Office FT,OFFICE,FT,30,Small|Medium|Large|Grand
+Office PT,OFFICE,PT,2,Small|Medium
+Guest,GUEST,Guest,9,Small|Medium

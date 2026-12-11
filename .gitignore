@@ -1,5 +1,30 @@
-#npm
+# npm / build
 node_modules/
 dist/
 temp.json
 error.json
+
+# runtime server cache & uploaded videos
+server/cache/
+server/data/videos/*
+!server/data/videos/.gitkeep
+
+# local MCP / tool caches & scratch screenshots
+.playwright-mcp/
+.firecrawl/
+.serena/
+exit-queue-check.png
+exit-queue-mobile-check.png
+
+# local design references, large media & intermediate assets
+artifacts/
+aimc/
+product/src/reference/
+product/src/worker/inspect-set-*.png
+product/src/worker/key_frames_set_*.png
+product/src/worker/set01-frame-*.png
+product/src/worker/set02-frame-*.png
+docs/*.pptx
+docs/*.xlsx
+docs/*.jpg
+tools.md
