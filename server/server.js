@@ -10,6 +10,8 @@ const csvData = require("./csvData");
 const help = require("./help");
 const mediaStore = require("./mediaStore");
 const showController = require("./showController");
+const ttsModule = require("./ttsService");
+const avatarBridgeModule = require("./avatarBridge");
 const {
   validateDataset,
   computeQuotaStats,
@@ -143,11 +145,21 @@ function createApp({
   cacheDir = path.join(__dirname, "cache"),
   staticDir,
   watchFiles = false,
-  random = Math.random
+  random = Math.random,
+  ttsService,
+  avatarBridge,
+  live2dStudioUrl = avatarBridgeModule.DEFAULT_STUDIO_URL,
+  awardInterWinnerPauseMs = 420,
+  lotteryCongratsDelayMs = 4700
 } = {}) {
   const resolvedDataDir = path.resolve(dataDir);
   const resolvedCacheDir = path.resolve(cacheDir);
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
+  const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
+  const activeTtsService =
+    ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir });
+  const activeAvatarBridge =
+    avatarBridge || avatarBridgeModule.createAvatarBridge({ studioUrl: live2dStudioUrl });
   const hasExplicitStaticDir = Boolean(staticDir);
   const resolvedStaticDir = hasExplicitStaticDir ? path.resolve(staticDir) : process.cwd();
   const fallbackDistDir = path.resolve(__dirname, "..", "product", "dist");
@@ -193,6 +205,249 @@ function createApp({
       version: state.version,
       showSeq: showState.showSeq
     });
+  }
+
+  let speechSequenceToken = 0;
+  let speechTimer = null;
+  let lotteryRevealTimer = null;
+  let speechCueSeq = 0;
+
+  function clearSpeechTimers() {
+    if (speechTimer) {
+      clearTimeout(speechTimer);
+      speechTimer = null;
+    }
+    if (lotteryRevealTimer) {
+      clearTimeout(lotteryRevealTimer);
+      lotteryRevealTimer = null;
+    }
+  }
+
+  function cancelActiveSpeech({ interruptAvatar = true, clearHighlight = true } = {}) {
+    speechSequenceToken += 1;
+    clearSpeechTimers();
+    if (clearHighlight && (showState.avatar.activeAwardHighlightIndex !== -1 || showState.avatar.speakingText)) {
+      const updated = showController.applyAvatarControl(showState, {
+        action: "set-award-highlight",
+        index: -1,
+        text: ""
+      });
+      if (updated.ok) {
+        showState = updated.showState;
+      }
+    }
+    if (interruptAvatar) {
+      activeAvatarBridge.interrupt().catch(() => {});
+      broadcastSse("avatar-interrupt", { showSeq: showState.showSeq });
+    }
+  }
+
+  function buildPropsMap(activeProps = []) {
+    const set = new Set(Array.isArray(activeProps) ? activeProps : []);
+    return {
+      prop_golden_onigiri: set.has("prop_golden_onigiri"),
+      prop_matsuri_fan: set.has("prop_matsuri_fan"),
+      prop_void_sweat: set.has("prop_void_sweat")
+    };
+  }
+
+  async function dispatchAvatarCue({
+    clipKey = "",
+    text = "",
+    expression = "happy",
+    props = [],
+    motionPreset = "award_announce",
+    silent = false,
+    synthesizeIfMissing = false
+  } = {}) {
+    if (!showState.avatar.enabled || showState.video.active) {
+      return { ok: false, suppressed: true, durationMs: 0 };
+    }
+
+    const voiceId = showState.avatar.voiceId;
+    let clip = null;
+    if (!silent && text) {
+      clip = activeTtsService.resolveCachedClip({ voiceId, clipKey, text });
+      if (!clip && synthesizeIfMissing) {
+        try {
+          clip = await activeTtsService.synthesizeToCache({
+            voiceId,
+            clipKey,
+            text,
+            timeoutMs: 4500
+          });
+        } catch (err) {
+          console.warn("[avatar-tts] On-demand synthesis fallback:", err.message || err);
+        }
+      }
+    }
+
+    const perfRes = await activeAvatarBridge.perform({
+      mode: "interrupt",
+      expression,
+      props: buildPropsMap(props),
+      text: silent ? "" : text,
+      audioBuffer: clip ? clip.buffer : null,
+      audioMime: clip ? clip.audioMime : "audio/mpeg",
+      motionPreset
+    });
+
+    const durationMs = clip ? clip.durationMs : (text && !silent ? 1400 : 600);
+
+    // If Live2D (:5173) is offline, send fallback audio URL over SSE so Stage HTML5 audio still reads the line!
+    if (!silent && clip && !perfRes.ok) {
+      speechCueSeq += 1;
+      const relPath = path.relative(activeTtsService.cacheDir, clip.filePath).split(path.sep).join("/");
+      if (!relPath.startsWith("..")) {
+        broadcastSse("avatar-speech", {
+          cueSeq: speechCueSeq,
+          text,
+          audioUrl: `/api/avatar/audio/${encodeURI(relPath)}`,
+          durationMs
+        });
+      }
+    }
+
+    return { ok: true, durationMs, live2dOnline: Boolean(perfRes.ok), hasAudio: Boolean(clip) };
+  }
+
+  function startAwardSpeechForCurrentState() {
+    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
+    if (
+      showState.stageMode !== "award" ||
+      !showState.avatar.enabled ||
+      showState.avatar.awardPresenterMode !== "aimc" ||
+      showState.video.active
+    ) {
+      return;
+    }
+
+    const activeView = showController.buildAwardStageView(awardsDataset.sections, showState.award);
+    if (!activeView) return;
+
+    const myToken = speechSequenceToken;
+
+    if (activeView.step === "cover") {
+      const coverText = ttsModule.buildAwardCoverScript(activeView);
+      const coverKey = ttsModule.buildAwardCoverKey(activeView.sectionId);
+      void dispatchAvatarCue({
+        clipKey: coverKey,
+        text: coverText,
+        expression: "happy",
+        props: ["prop_matsuri_fan"],
+        motionPreset: "greet_wave",
+        synthesizeIfMissing: false
+      });
+      return;
+    }
+
+    const winners = Array.isArray(activeView.winners) ? activeView.winners : [];
+    if (winners.length === 0) return;
+
+    const runWinnerStep = async idx => {
+      if (myToken !== speechSequenceToken) return;
+      if (
+        showState.stageMode !== "award" ||
+        !showState.avatar.enabled ||
+        showState.avatar.awardPresenterMode !== "aimc" ||
+        showState.video.active
+      ) {
+        return;
+      }
+
+      if (idx >= winners.length) {
+        const cleared = showController.applyAvatarControl(showState, {
+          action: "set-award-highlight",
+          index: -1,
+          text: ""
+        });
+        if (cleared.ok && cleared.showState !== showState) {
+          showState = cleared.showState;
+          broadcastStateChange("award-page-speech-done");
+        }
+        return;
+      }
+
+      const winner = winners[idx];
+      const globalIdx = (activeView.globalStartIndex || 0) + idx;
+      const line = ttsModule.buildAwardWinnerScript(winner);
+      const clipKey = ttsModule.buildAwardWinnerKey(activeView.sectionId, globalIdx, winner);
+
+      const hl = showController.applyAvatarControl(showState, {
+        action: "set-award-highlight",
+        index: idx,
+        text: line
+      });
+      if (hl.ok) {
+        showState = hl.showState;
+        broadcastStateChange("award-highlight");
+      }
+
+      const cueRes = await dispatchAvatarCue({
+        clipKey,
+        text: line,
+        expression: "happy",
+        props: activeView.perPage === 1 ? ["prop_golden_onigiri"] : [],
+        motionPreset: "award_announce",
+        synthesizeIfMissing: false
+      });
+
+      if (myToken !== speechSequenceToken) return;
+      const waitMs = Math.max(200, (cueRes.durationMs || 1200) + awardInterWinnerPauseMs);
+      speechTimer = setTimeout(() => {
+        speechTimer = null;
+        void runWinnerStep(idx + 1);
+      }, waitMs);
+      if (typeof speechTimer.unref === "function") {
+        speechTimer.unref();
+      }
+    };
+
+    void runWinnerStep(0);
+  }
+
+  function triggerLotteryDrawAvatarCues(prizeInfo, winnerCount) {
+    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
+    if (!showState.avatar.enabled || showState.video.active) return;
+
+    const myToken = speechSequenceToken;
+    const silent = Boolean(showState.avatar.lotteryVoiceMuted);
+    const openKey = prizeInfo.isRedraw
+      ? `lottery_redraw_${prizeInfo.prizeId}`
+      : `lottery_open_${prizeInfo.prizeId}`;
+    const openText = ttsModule.buildLotteryOpenScript(prizeInfo);
+
+    void dispatchAvatarCue({
+      clipKey: openKey,
+      text: openText,
+      expression: "starry",
+      props: ["prop_matsuri_fan"],
+      motionPreset: "roof_open_hype",
+      silent
+    });
+
+    if (lotteryCongratsDelayMs <= 0) return;
+    lotteryRevealTimer = setTimeout(() => {
+      lotteryRevealTimer = null;
+      if (myToken !== speechSequenceToken) return;
+      if (!showState.avatar.enabled || showState.video.active || showState.stageMode !== "lottery") return;
+      const congratsKey =
+        winnerCount === 1
+          ? `lottery_congrats_single_${prizeInfo.prizeId}`
+          : `lottery_congrats_multi_${prizeInfo.prizeId}`;
+      const congratsText = ttsModule.buildLotteryCongratsScript(prizeInfo, winnerCount);
+      void dispatchAvatarCue({
+        clipKey: congratsKey,
+        text: congratsText,
+        expression: "happy",
+        props: winnerCount === 1 ? ["prop_golden_onigiri"] : [],
+        motionPreset: "congrats_bow",
+        silent: Boolean(showState.avatar.lotteryVoiceMuted)
+      });
+    }, lotteryCongratsDelayMs);
+    if (typeof lotteryRevealTimer.unref === "function") {
+      lotteryRevealTimer.unref();
+    }
   }
 
   function getCurrentPlaylist() {
@@ -283,7 +538,8 @@ function createApp({
       allCompleted,
       healthOk: Boolean(health.ok),
       award: activeAward,
-      video: showController.buildStageVideoView(showState, playlist)
+      video: showController.buildStageVideoView(showState, playlist),
+      avatar: showController.buildStageAvatarView(showState, { studioUrl: activeAvatarBridge.studioUrl })
     };
   }
 
@@ -366,6 +622,17 @@ function createApp({
         items: playlist,
         active: showController.buildStageVideoView(showState, playlist),
         telemetry: showState.telemetry
+      },
+      avatar: {
+        ...showController.buildStageAvatarView(showState, { studioUrl: activeAvatarBridge.studioUrl }),
+        live2dHealth: activeAvatarBridge.getCachedStatus(),
+        voices: ttsModule.listVoiceProfiles(),
+        soundboard: ttsModule.SOUNDBOARD_PRESETS,
+        cacheCoverage: activeTtsService.inspectCacheCoverage({
+          voiceId: showState.avatar.voiceId,
+          awardsSections: awardsDataset.sections,
+          prizes: dataset.prizes
+        })
       }
     };
   }
@@ -581,17 +848,19 @@ function createApp({
     state.selectedPrizeId = findNextPrizeId(dataset.prizes, state.records, null);
     state.version += 1;
     persistState({ writeAudit: true });
+    const drawnPrizeMeta = {
+      prizeId: prizeBefore.prizeId,
+      displayLabel: prizeBefore.label || "",
+      itemName: prizeBefore.itemName,
+      isRedraw: Boolean(prizeBefore.isRedraw)
+    };
+    triggerLotteryDrawAvatarCues(drawnPrizeMeta, drawResult.drawnRecords.length);
     broadcastStateChange("draw");
 
     return res.json({
       ok: true,
       version: state.version,
-      prize: {
-        prizeId: prizeBefore.prizeId,
-        displayLabel: prizeBefore.label || "",
-        itemName: prizeBefore.itemName,
-        isRedraw: Boolean(prizeBefore.isRedraw)
-      },
+      prize: drawnPrizeMeta,
       winners: drawResult.drawnRecords.map(rec => ({
         recordId: rec.recordId,
         name: rec.name,
@@ -719,6 +988,17 @@ function createApp({
     }
     state.version += 1;
     persistState({ writeAudit: true });
+    if (showState.avatar.enabled && !showState.video.active && showState.stageMode === "lottery") {
+      const voidPreset = ttsModule.SOUNDBOARD_PRESETS.find(p => p.id === "void_redraw");
+      void dispatchAvatarCue({
+        clipKey: "soundboard_void_redraw",
+        text: voidPreset ? voidPreset.text : "",
+        expression: "pout",
+        props: ["prop_void_sweat"],
+        motionPreset: "void_shrug",
+        silent: Boolean(showState.avatar.lotteryVoiceMuted)
+      });
+    }
     broadcastStateChange("void");
 
     return res.json({
@@ -879,6 +1159,10 @@ function createApp({
   apiRouter.post("/admin/awards/present", (req, res) => {
     const body = req.body || {};
     const playlist = getCurrentPlaylist();
+    const shouldPlayLinkedVideo =
+      body.playLinkedVideo !== undefined
+        ? Boolean(body.playLinkedVideo)
+        : showState.avatar.awardPresenterMode === "video";
     const result = showController.presentAwardWithLinkedVideo(
       showState,
       awardsDataset.sections,
@@ -886,7 +1170,7 @@ function createApp({
       {
         sectionId: body.sectionId,
         skipCover: Boolean(body.skipCover),
-        playLinkedVideo: Boolean(body.playLinkedVideo),
+        playLinkedVideo: shouldPlayLinkedVideo,
         videoMode: body.videoMode || "corner"
       }
     );
@@ -895,6 +1179,7 @@ function createApp({
     }
     showState = result.showState;
     broadcastStateChange("award-present");
+    startAwardSpeechForCurrentState();
     return res.json({ ok: true, state: buildAdminState() });
   });
 
@@ -910,6 +1195,7 @@ function createApp({
     showState = result.showState;
     if (result.changed) {
       broadcastStateChange("award-navigate");
+      startAwardSpeechForCurrentState();
     }
     return res.json({ ok: true, changed: Boolean(result.changed), state: buildAdminState() });
   });
@@ -929,12 +1215,14 @@ function createApp({
     showState = result.showState;
     if (result.changed) {
       broadcastStateChange("stage-award-navigate");
+      startAwardSpeechForCurrentState();
     }
     return res.json({ ok: true, changed: Boolean(result.changed), state: buildStageState() });
   });
 
   apiRouter.post("/admin/awards/exit", (req, res) => {
     const stopVideo = Boolean(req.body && req.body.stopVideo);
+    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: false });
     const result = showController.exitAward(showState);
     showState = result.showState;
     let changed = Boolean(result.changed);
@@ -965,6 +1253,10 @@ function createApp({
       return res.status(400).json({ ok: false, error: result.error });
     }
     showState = result.showState;
+    if (showState.video.active) {
+      // Mutual exclusion: playing any backup/fullscreen video immediately mutes & suppresses AI MC
+      cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
+    }
     broadcastStateChange("video-control");
     return res.json({ ok: true, state: buildAdminState() });
   });
@@ -1111,6 +1403,138 @@ function createApp({
     return res.json({ ok: true, stateChanged: result.stateChanged });
   });
 
+  // 14. AI MC Director, TTS Pre-bake & Fallback Audio Endpoints
+  apiRouter.get("/admin/avatar/status", async (req, res) => {
+    const health = await activeAvatarBridge.checkStatus({ force: Boolean(req.query.force) });
+    return res.json({
+      ok: true,
+      live2dHealth: health,
+      cacheCoverage: activeTtsService.inspectCacheCoverage({
+        voiceId: showState.avatar.voiceId,
+        awardsSections: awardsDataset.sections,
+        prizes: dataset.prizes
+      })
+    });
+  });
+
+  apiRouter.post("/admin/avatar/control", async (req, res) => {
+    const body = req.body || {};
+    const result = showController.applyAvatarControl(showState, body);
+    if (!result.ok) {
+      return res.status(400).json({ ok: false, error: result.error });
+    }
+    showState = result.showState;
+    if (result.interruptRequired) {
+      cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
+    } else if (String(body.action || "").toLowerCase() === "set-expression") {
+      await activeAvatarBridge.setState({
+        expression: showState.avatar.expression,
+        props: buildPropsMap(showState.avatar.props)
+      });
+    }
+    broadcastStateChange("avatar-control");
+    return res.json({ ok: true, state: buildAdminState() });
+  });
+
+  apiRouter.post("/admin/avatar/speak", async (req, res) => {
+    const body = req.body || {};
+    if (!showState.avatar.enabled) {
+      const restored = showController.applyAvatarControl(showState, { action: "restore" });
+      if (restored.ok) showState = restored.showState;
+    }
+    if (showState.video.active) {
+      return res.status(400).json({ ok: false, error: "目前正在播放影片，請先暫停或關閉影片後再使用 AI MC 播報" });
+    }
+
+    const presetId = typeof body.presetId === "string" ? body.presetId.trim() : "";
+    let clipKey = "";
+    let text = "";
+    let expression = "happy";
+    let props = [];
+    let motionPreset = "greet_wave";
+
+    if (presetId) {
+      const preset = ttsModule.SOUNDBOARD_PRESETS.find(p => p.id === presetId);
+      if (!preset) {
+        return res.status(400).json({ ok: false, error: `找不到快捷聲卡：${presetId}` });
+      }
+      clipKey = `soundboard_${preset.id}`;
+      text = preset.text;
+      expression = preset.expression || "happy";
+      if (preset.id === "void_redraw") {
+        props = ["prop_void_sweat"];
+        motionPreset = "void_shrug";
+      } else if (preset.id === "bonus_hype" || preset.id === "countdown") {
+        props = ["prop_matsuri_fan"];
+        motionPreset = "roof_open_hype";
+      }
+    } else {
+      text = ttsModule.sanitizeNonTieredText(String(body.text || "").trim());
+      if (!text) {
+        return res.status(400).json({ ok: false, error: "請輸入要由 AI MC 播報的台詞" });
+      }
+      if (text.length > 220) {
+        return res.status(400).json({ ok: false, error: "單次臨時播報台詞請勿超過 220 字" });
+      }
+      expression = typeof body.expression === "string" ? body.expression : "happy";
+      motionPreset = "congrats_bow";
+    }
+
+    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: false });
+    const cueRes = await dispatchAvatarCue({
+      clipKey,
+      text,
+      expression,
+      props,
+      motionPreset,
+      silent: false,
+      synthesizeIfMissing: true
+    });
+    broadcastStateChange("avatar-speak");
+    return res.json({
+      ok: true,
+      spokenText: text,
+      durationMs: cueRes.durationMs,
+      live2dOnline: cueRes.live2dOnline,
+      state: buildAdminState()
+    });
+  });
+
+  apiRouter.post("/admin/avatar/prebake", async (req, res) => {
+    const body = req.body || {};
+    const targetVoices = body.allVoices
+      ? Object.keys(ttsModule.VOICE_PROFILES)
+      : [showState.avatar.voiceId];
+    const summary = await activeTtsService.prebakeDataset({
+      voiceIds: targetVoices,
+      awardsSections: awardsDataset.sections,
+      prizes: dataset.prizes,
+      concurrency: 3,
+      force: Boolean(body.force),
+      timeoutMs: 10000
+    });
+    return res.json({
+      ok: summary.ok,
+      summary,
+      state: buildAdminState()
+    });
+  });
+
+  apiRouter.get("/avatar/audio/*", (req, res) => {
+    const rawRel = String(req.params[0] || "").trim();
+    if (!rawRel || rawRel.includes("..") || !/\.(mp3|wav)$/i.test(rawRel)) {
+      return res.status(400).json({ ok: false, error: "無效的音訊路徑" });
+    }
+    const target = path.resolve(activeTtsService.cacheDir, rawRel);
+    const cacheRootWithSep = activeTtsService.cacheDir.endsWith(path.sep)
+      ? activeTtsService.cacheDir
+      : activeTtsService.cacheDir + path.sep;
+    if (!target.startsWith(cacheRootWithSep) || !fs.existsSync(target)) {
+      return res.status(404).json({ ok: false, error: "找不到對應的快取音訊檔" });
+    }
+    return res.sendFile(target);
+  });
+
   // Unknown /api routes -> clean 404 JSON
   apiRouter.use((req, res) => {
     res.status(404).json({ ok: false, error: `找不到 API 路徑：${req.originalUrl}` });
@@ -1255,6 +1679,7 @@ function createApp({
   }
 
   app.closeWatcher = async () => {
+    cancelActiveSpeech({ interruptAvatar: false, clearHighlight: false });
     clearInterval(sseHeartbeat);
     for (const res of sseClients) {
       try {

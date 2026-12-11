@@ -3,6 +3,10 @@ const { normalizeVideoMode, normalizeEndBehavior } = require("./mediaStore");
 const DEFAULT_AWARD_PER_PAGE = 10;
 const VALID_CORNERS = new Set(["bottom-right", "bottom-left", "top-right", "top-left"]);
 const VALID_CORNER_SIZES = new Set(["sm", "md", "lg"]);
+const VALID_AVATAR_SLOTS = new Set(["standby", "corner-right", "corner-left", "hidden"]);
+const VALID_AVATAR_EXPRESSIONS = new Set(["default", "happy", "wink", "starry", "pout", "focused", "smug"]);
+const VALID_AVATAR_PROPS = new Set(["prop_golden_onigiri", "prop_matsuri_fan", "prop_void_sweat"]);
+const VALID_AVATAR_VOICES = new Set(["female_lively", "female_warm", "male_host"]);
 
 function normalizeCorner(corner, fallback = "bottom-right") {
   const val = String(corner ?? "").trim().toLowerCase();
@@ -56,6 +60,18 @@ function createDefaultShowState() {
       autoplayMuted: false,
       stageAudioUnlocked: false,
       reportedAt: null
+    },
+    avatar: {
+      enabled: true,
+      mode: "auto",
+      slotOverride: null,
+      voiceId: "female_lively",
+      lotteryVoiceMuted: false,
+      awardPresenterMode: "aimc",
+      activeAwardHighlightIndex: -1,
+      speakingText: "",
+      expression: "default",
+      props: []
     }
   };
 }
@@ -99,6 +115,7 @@ function buildAwardStageView(sections = [], awardState = {}) {
     page,
     totalPages,
     perPage,
+    globalStartIndex: page * perPage,
     totalWinners: section.winners.length,
     winners: pageWinners.map(w => ({
       name: String(w.name || "").trim(),
@@ -130,6 +147,11 @@ function presentAwardSection(showState, sections = [], { sectionId, skipCover = 
       step: skipCover ? "winners" : "cover",
       page: 0,
       presentedSectionIds: Array.from(presented)
+    },
+    avatar: {
+      ...showState.avatar,
+      activeAwardHighlightIndex: -1,
+      speakingText: ""
     }
   };
 
@@ -208,6 +230,11 @@ function navigateAward(showState, sections = [], { action, page } = {}) {
         ...showState.award,
         step: nextStep,
         page: nextPage
+      },
+      avatar: {
+        ...showState.avatar,
+        activeAwardHighlightIndex: -1,
+        speakingText: ""
       }
     }
   };
@@ -223,7 +250,12 @@ function exitAward(showState) {
     showState: {
       ...showState,
       showSeq: showState.showSeq + 1,
-      stageMode: "lottery"
+      stageMode: "lottery",
+      avatar: {
+        ...showState.avatar,
+        activeAwardHighlightIndex: -1,
+        speakingText: ""
+      }
     }
   };
 }
@@ -739,10 +771,214 @@ function buildStageVideoView(showState, playlist = []) {
   };
 }
 
+function buildStageAvatarView(showState, { studioUrl = "http://127.0.0.1:5173" } = {}) {
+  const av = showState.avatar || {};
+  const suppressedByVideo = Boolean(showState.video && showState.video.active);
+  return {
+    enabled: Boolean(av.enabled),
+    suppressedByVideo,
+    mode: av.mode === "manual" ? "manual" : "auto",
+    slotOverride: av.slotOverride || null,
+    voiceId: av.voiceId || "female_lively",
+    lotteryVoiceMuted: Boolean(av.lotteryVoiceMuted),
+    awardPresenterMode: av.awardPresenterMode === "video" ? "video" : "aimc",
+    activeAwardHighlightIndex: Number.isInteger(av.activeAwardHighlightIndex)
+      ? av.activeAwardHighlightIndex
+      : -1,
+    speakingText: av.speakingText || "",
+    expression: av.expression || "default",
+    props: Array.isArray(av.props) ? av.props : [],
+    embedUrl: `${String(studioUrl).replace(/\/+$/, "")}/?mode=pet&character=onigiri_mc&stage=1`
+  };
+}
+
+function applyAvatarControl(showState, command = {}) {
+  const action = String(command.action || "").trim().toLowerCase();
+  const prev = showState.avatar;
+
+  if (action === "panic-hide") {
+    return {
+      ok: true,
+      interruptRequired: true,
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          enabled: false,
+          activeAwardHighlightIndex: -1,
+          speakingText: "",
+          expression: "default",
+          props: []
+        }
+      }
+    };
+  }
+
+  if (action === "restore" || action === "set-enabled") {
+    const nextEnabled = action === "restore" ? true : Boolean(command.enabled);
+    return {
+      ok: true,
+      interruptRequired: !nextEnabled,
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          enabled: nextEnabled,
+          activeAwardHighlightIndex: nextEnabled ? prev.activeAwardHighlightIndex : -1,
+          speakingText: nextEnabled ? prev.speakingText : ""
+        }
+      }
+    };
+  }
+
+  if (action === "set-slot") {
+    const rawSlot = command.slotOverride ? String(command.slotOverride).trim().toLowerCase() : "";
+    if (!rawSlot || rawSlot === "auto") {
+      return {
+        ok: true,
+        interruptRequired: false,
+        showState: {
+          ...showState,
+          showSeq: showState.showSeq + 1,
+          avatar: {
+            ...prev,
+            mode: "auto",
+            slotOverride: null
+          }
+        }
+      };
+    }
+    if (!VALID_AVATAR_SLOTS.has(rawSlot)) {
+      return { ok: false, error: `不支援的 AI MC 站位：${rawSlot}` };
+    }
+    return {
+      ok: true,
+      interruptRequired: rawSlot === "hidden",
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          enabled: true,
+          mode: "manual",
+          slotOverride: rawSlot
+        }
+      }
+    };
+  }
+
+  if (action === "set-voice") {
+    const vId = String(command.voiceId || "").trim();
+    if (!VALID_AVATAR_VOICES.has(vId)) {
+      return { ok: false, error: `不支援的 AI MC 聲線：${vId || "(空白)"}` };
+    }
+    return {
+      ok: true,
+      interruptRequired: false,
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          voiceId: vId
+        }
+      }
+    };
+  }
+
+  if (action === "set-lottery-mute") {
+    const muted = Boolean(command.muted);
+    return {
+      ok: true,
+      interruptRequired: muted && showState.stageMode === "lottery",
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          lotteryVoiceMuted: muted
+        }
+      }
+    };
+  }
+
+  if (action === "set-award-presenter") {
+    const mode = String(command.presenterMode || "").trim().toLowerCase();
+    if (mode !== "aimc" && mode !== "video") {
+      return { ok: false, error: `不支援的頒獎主持模式：${mode || "(空白)"}` };
+    }
+    return {
+      ok: true,
+      interruptRequired: mode === "video",
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          awardPresenterMode: mode,
+          activeAwardHighlightIndex: mode === "video" ? -1 : prev.activeAwardHighlightIndex,
+          speakingText: mode === "video" ? "" : prev.speakingText
+        }
+      }
+    };
+  }
+
+  if (action === "set-expression") {
+    const expr = String(command.expression || "default").trim().toLowerCase();
+    const safeExpr = VALID_AVATAR_EXPRESSIONS.has(expr) ? expr : "default";
+    const incomingProps = Array.isArray(command.props)
+      ? command.props.filter(p => VALID_AVATAR_PROPS.has(p))
+      : prev.props;
+    return {
+      ok: true,
+      interruptRequired: false,
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          enabled: true,
+          expression: safeExpr,
+          props: incomingProps
+        }
+      }
+    };
+  }
+
+  if (action === "set-award-highlight") {
+    const idx = Number.isInteger(command.index) ? command.index : -1;
+    const text = typeof command.text === "string" ? command.text : "";
+    if (prev.activeAwardHighlightIndex === idx && prev.speakingText === text) {
+      return { ok: true, interruptRequired: false, showState };
+    }
+    return {
+      ok: true,
+      interruptRequired: false,
+      showState: {
+        ...showState,
+        showSeq: showState.showSeq + 1,
+        avatar: {
+          ...prev,
+          activeAwardHighlightIndex: idx,
+          speakingText: text
+        }
+      }
+    };
+  }
+
+  return { ok: false, error: `不支援的 AI MC 控制動作：${action || "(空白)"}` };
+}
+
 module.exports = {
   DEFAULT_AWARD_PER_PAGE,
   VALID_CORNERS,
   VALID_CORNER_SIZES,
+  VALID_AVATAR_SLOTS,
+  VALID_AVATAR_EXPRESSIONS,
+  VALID_AVATAR_PROPS,
+  VALID_AVATAR_VOICES,
   normalizeCorner,
   normalizeCornerSize,
   clampVolume,
@@ -759,5 +995,7 @@ module.exports = {
   presentAwardWithLinkedVideo,
   reconcileVideoStateWithPlaylist,
   applyVideoTelemetry,
-  buildStageVideoView
+  buildStageVideoView,
+  buildStageAvatarView,
+  applyAvatarControl
 };

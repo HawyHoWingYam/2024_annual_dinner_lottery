@@ -1089,3 +1089,115 @@ test("video streaming upload, HTTP Range 206 playback, transport controls, linke
   assert.equal(delRes.status, 200);
   assert.equal(delRes.body.state.videos.items.length, 0);
 });
+
+test("AI MC award sequencer reads winners sequentially with card highlights and mutes immediately on video playback or PANIC HIDE", async t => {
+  const fixture = createTempFixture();
+  fs.writeFileSync(
+    path.join(fixture.dataDir, "awards.csv"),
+    "\uFEFFsection_id,section_title,subtitle,name,department,note,per_page,video_file\r\n" +
+      "AWD-01,長期服務獎,感謝同行,陳志明,廠房生產部,滿10年,2,backup.mp4\r\n" +
+      "AWD-01,長期服務獎,感謝同行,林詩韻,中環分店,滿10年,2,backup.mp4\r\n",
+    "utf8"
+  );
+  fs.mkdirSync(path.join(fixture.dataDir, "videos"), { recursive: true });
+  fs.writeFileSync(path.join(fixture.dataDir, "videos", "backup.mp4"), "0123456789abcdef", "utf8");
+
+  const performed = [];
+  let interruptCount = 0;
+  const fakeBridge = {
+    studioUrl: "http://127.0.0.1:5173",
+    async checkStatus() {
+      return { online: true, studioUrl: "http://127.0.0.1:5173", characterId: "onigiri_mc" };
+    },
+    getCachedStatus() {
+      return { online: true, studioUrl: "http://127.0.0.1:5173", characterId: "onigiri_mc" };
+    },
+    async setState() {
+      return { ok: true };
+    },
+    async perform(payload) {
+      performed.push(payload);
+      return { ok: true };
+    },
+    async interrupt() {
+      interruptCount += 1;
+      return { ok: true };
+    }
+  };
+
+  const { createTtsService } = require("./ttsService");
+  const fakeTts = createTtsService({
+    cacheDir: path.join(fixture.dataDir, "audio_cache"),
+    synthesizeSegment: async () => Buffer.alloc(600, 0x33) // ~450ms floor
+  });
+
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir,
+    avatarBridge: fakeBridge,
+    ttsService: fakeTts,
+    awardInterWinnerPauseMs: 40,
+    lotteryCongratsDelayMs: 0
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // Switch voice to male_host & prebake
+  const voiceSwitch = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-voice", voiceId: "male_host" })
+  });
+  assert.equal(voiceSwitch.status, 200);
+  assert.equal(voiceSwitch.body.state.avatar.voiceId, "male_host");
+
+  const prebakeRes = await fetchJson(`${srv.baseUrl}/api/admin/avatar/prebake`, {
+    method: "POST",
+    body: JSON.stringify({ allVoices: false })
+  });
+  assert.equal(prebakeRes.status, 200);
+  assert.equal(prebakeRes.body.ok, true);
+  assert.equal(prebakeRes.body.state.avatar.cacheCoverage.allAwardsReady, true);
+
+  // Present Award directly to winners page -> AI MC reads winner 0 then winner 1 (without auto-starting backup.mp4!)
+  const presentRes = await fetchJson(`${srv.baseUrl}/api/admin/awards/present`, {
+    method: "POST",
+    body: JSON.stringify({ sectionId: "AWD-01", skipCover: true })
+  });
+  assert.equal(presentRes.status, 200);
+  assert.equal(presentRes.body.state.videos.active.active, false);
+
+  await new Promise(r => setTimeout(r, 80));
+  const stageDuringFirst = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assertNoForbiddenKeys(stageDuringFirst.body);
+  assert.equal(stageDuringFirst.body.avatar.activeAwardHighlightIndex, 0);
+  assert.equal(performed[0].text, "廠房生產部，陳志明！");
+
+  // Wait for second winner + page end
+  await new Promise(r => setTimeout(r, 1100));
+  assert.equal(performed.length, 2);
+  assert.equal(performed[1].text, "中環分店，林詩韻！");
+  const stageAfterPageDone = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assert.equal(stageAfterPageDone.body.avatar.activeAwardHighlightIndex, -1);
+  assert.equal(stageAfterPageDone.body.award.page, 0, "stays on page 0 waiting for manual Next");
+
+  // Starting backup video immediately interrupts AI MC and sets suppressedByVideo = true
+  const playBackup = await fetchJson(`${srv.baseUrl}/api/admin/videos/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "load-play", filename: "backup.mp4", mode: "corner" })
+  });
+  assert.equal(playBackup.status, 200);
+  assert.ok(interruptCount >= 1);
+  const stageWithVideo = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assert.equal(stageWithVideo.body.avatar.suppressedByVideo, true);
+
+  // Panic Hide disables AI MC immediately
+  const panicRes = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "panic-hide" })
+  });
+  assert.equal(panicRes.status, 200);
+  assert.equal(panicRes.body.state.avatar.enabled, false);
+});
