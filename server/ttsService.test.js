@@ -34,9 +34,11 @@ test("splitMultilingualSegments keeps Cantonese+English together and splits Japa
 });
 
 test("ADR-0001 non-tiered speech sanitizer strips forbidden prize rank words", () => {
-  const clean = sanitizeNonTieredText("抽中今年嘅特等獎同頭獎 MacBook Pro");
+  const clean = sanitizeNonTieredText("抽中今年嘅特等獎、頭獎、A等獎同 Grand / Small MacBook Pro");
   assert.ok(!clean.includes("特等獎"));
   assert.ok(!clean.includes("頭獎"));
+  assert.ok(!clean.includes("A等獎"));
+  assert.ok(!/\b(?:Grand|Small)\b/i.test(clean));
   const openLine = buildLotteryOpenScript({ itemName: "MacBook Pro 14 吋", isRedraw: false });
   assert.ok(openLine.includes("MacBook Pro 14 吋"));
   assert.ok(!/特等獎|頭獎|一等獎|Grand/i.test(openLine));

@@ -44,12 +44,10 @@ const DEFAULT_VOICE_ID = "female_lively";
 const FORBIDDEN_TIER_PATTERNS = [
   /特等獎/g,
   /頭獎/g,
-  /一等獎/g,
-  /二等獎/g,
-  /三等獎/g,
-  /四等獎/g,
+  /[一二三四五A-E]\s*等獎/gi,
   /特別大獎/g,
-  /\bGrand\s*Prize\b/gi
+  /\b(?:Grand|First|Second|Third|Fourth)\s*Prize\b/gi,
+  /\b(?:Grand|Large|Medium|Small)\s*(?:Prize|Tier|Pool)?\b/gi
 ];
 
 const SOUNDBOARD_PRESETS = Object.freeze([

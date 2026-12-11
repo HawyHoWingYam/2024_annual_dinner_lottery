@@ -1,11 +1,12 @@
-import shutil
+import os
 import pathlib
 from collections import deque
 import numpy as np
 from PIL import Image, ImageFilter
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-ART_DIR = pathlib.Path(r"C:\Users\hawy.ho.HYAKUNOUSHA\.gemini\antigravity\brain\444c1e1f-fedb-4a0b-8994-f888c2f2165b")
+ART_DIR_ENV = os.environ.get("WORKER_ARTIFACTS_DIR", "").strip()
+ART_DIR = pathlib.Path(ART_DIR_ENV) if ART_DIR_ENV else None
 SHEETS_DIR = REPO_ROOT / "docs" / "character-sheets"
 SRC_WORKERS_DIR = REPO_ROOT / "assets-src" / "workers"
 SRC_MC_DIR = REPO_ROOT / "assets-src" / "onigiri_mc"
@@ -18,6 +19,10 @@ FOOT_BASELINE_Y = 490
 
 
 def latest_artifact(prefix: str) -> pathlib.Path:
+    if ART_DIR is None or not ART_DIR.exists():
+        raise FileNotFoundError(
+            f"Missing committed source asset for '{prefix}'. Place PNG grids in assets-src/workers/ or set WORKER_ARTIFACTS_DIR."
+        )
     matches = sorted(ART_DIR.glob(f"{prefix}_*.*"), key=lambda p: p.stat().st_mtime)
     if not matches:
         raise FileNotFoundError(f"Missing generated artifact for prefix: {prefix}")

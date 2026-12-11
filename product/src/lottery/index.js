@@ -20,6 +20,7 @@ const {
   directionForAction,
   formatNextDrawViewModel,
   formatRevealViewModel,
+  getEffectiveAvatarStageState,
   resolveAvatarStageViewModel
 } = require("./stageStateMachine.cjs");
 
@@ -61,6 +62,7 @@ const state = {
   revealSubStage: "idle",
   revealWinnerCount: 0,
   avatarEmbedMountedUrl: "",
+  avatarFrameReady: false,
   avatarLastPauseSent: null,
   avatarGazeTimer: null,
   lastFallbackCueSeq: -1,
@@ -1057,7 +1059,7 @@ function postMessageToAvatar(payload) {
 }
 
 function syncAwardSpeakingHighlight() {
-  const stageState = state.machine.stageState;
+  const stageState = getEffectiveAvatarStageState(state.machine);
   const activeIdx =
     state.awardVisible && stageState?.stageMode === "award" && stageState?.award?.step === "winners"
       ? (Number.isInteger(stageState?.avatar?.activeAwardHighlightIndex)
@@ -1071,27 +1073,39 @@ function syncAwardSpeakingHighlight() {
 }
 
 function syncAvatarLayer() {
+  const effectiveStageState = getEffectiveAvatarStageState(state.machine);
   const vm = resolveAvatarStageViewModel({
-    stageState: state.machine.stageState,
+    stageState: effectiveStageState,
     phase: state.machine.phase,
     revealSubStage: state.revealSubStage,
     revealWinnerCount: state.revealWinnerCount
   });
 
-  if (vm.visible && vm.embedUrl && state.avatarEmbedMountedUrl !== vm.embedUrl) {
+  if (!vm.shouldMountIframe) {
+    if (state.avatarEmbedMountedUrl) {
+      state.avatarEmbedMountedUrl = "";
+      state.avatarFrameReady = false;
+      state.avatarLastPauseSent = null;
+      dom.avatarIframe.src = "about:blank";
+    }
+  } else if (vm.embedUrl && state.avatarEmbedMountedUrl !== vm.embedUrl) {
     state.avatarEmbedMountedUrl = vm.embedUrl;
+    state.avatarFrameReady = false;
+    state.avatarLastPauseSent = null;
     dom.avatarIframe.src = vm.embedUrl;
   }
 
-  dom.avatarStageSlot.dataset.slot = vm.slot;
-  dom.avatarStageSlot.classList.toggle("is-hidden", !vm.visible);
-  dom.avatarStageSlot.setAttribute("aria-hidden", vm.visible ? "false" : "true");
+  const effectiveVisible = vm.visible && state.avatarFrameReady;
 
-  const singleShift = vm.visible && vm.slot === "reveal-single-side";
+  dom.avatarStageSlot.dataset.slot = effectiveVisible ? vm.slot : "hidden";
+  dom.avatarStageSlot.classList.toggle("is-hidden", !effectiveVisible);
+  dom.avatarStageSlot.setAttribute("aria-hidden", effectiveVisible ? "false" : "true");
+
+  const singleShift = effectiveVisible && vm.slot === "reveal-single-side";
   dom.winnerGrid?.classList.toggle("is-single-with-aimc", singleShift && state.machine.phase !== STAGE_PHASES.STANDBY);
   dom.awardGrid?.classList.toggle("is-single-with-aimc", singleShift && state.awardVisible);
 
-  if (vm.visible && vm.speakingText) {
+  if (effectiveVisible && vm.speakingText) {
     dom.avatarSpeechPill.hidden = false;
     dom.avatarSpeechPill.textContent = vm.speakingText;
   } else {
@@ -1099,16 +1113,17 @@ function syncAvatarLayer() {
     dom.avatarSpeechPill.textContent = "";
   }
 
-  if (state.avatarLastPauseSent !== vm.pauseRender) {
-    state.avatarLastPauseSent = vm.pauseRender;
-    postMessageToAvatar({ type: "AVATAR_RENDER_PAUSE", paused: vm.pauseRender });
+  const effectivePause = !effectiveVisible || vm.pauseRender;
+  if (state.avatarFrameReady && state.avatarLastPauseSent !== effectivePause) {
+    state.avatarLastPauseSent = effectivePause;
+    postMessageToAvatar({ type: "AVATAR_RENDER_PAUSE", paused: effectivePause });
   }
 
   syncAwardSpeakingHighlight();
 }
 
 function computeAndSendProceduralGaze() {
-  if (state.avatarLastPauseSent || dom.avatarStageSlot.classList.contains("is-hidden")) return;
+  if (!state.avatarFrameReady || state.avatarLastPauseSent || dom.avatarStageSlot.classList.contains("is-hidden")) return;
   const slot = dom.avatarStageSlot.dataset.slot;
   let gx = -0.15;
   let gy = 0.0;
@@ -1117,7 +1132,8 @@ function computeAndSendProceduralGaze() {
     gx = -0.22;
     gy = 0.82;
   } else if (state.awardVisible) {
-    const activeIdx = state.machine.stageState?.avatar?.activeAwardHighlightIndex ?? -1;
+    const liveStage = getEffectiveAvatarStageState(state.machine);
+    const activeIdx = liveStage?.avatar?.activeAwardHighlightIndex ?? -1;
     const card = activeIdx >= 0 ? dom.awardGrid?.children?.[activeIdx] : null;
     if (card) {
       const rect = card.getBoundingClientRect();
@@ -1535,11 +1551,17 @@ async function initialize() {
       runRestockCycle();
     }
     connectStageEvents();
+    window.addEventListener("message", event => {
+      if (event.source !== dom.avatarIframe?.contentWindow) return;
+      if (event.data && event.data.type === "AVATAR_STAGE_READY") {
+        state.avatarFrameReady = true;
+        state.avatarLastPauseSent = null;
+        syncAvatarLayer();
+      }
+    });
     dom.avatarIframe?.addEventListener("load", () => {
-      state.avatarLastPauseSent = null;
-      syncAvatarLayer();
-      if (state.stageAudioUnlocked) {
-        postMessageToAvatar({ type: "AVATAR_AUDIO_UNLOCK" });
+      if (state.avatarEmbedMountedUrl) {
+        postMessageToAvatar({ type: "AVATAR_STAGE_PING" });
       }
     });
     state.avatarGazeTimer = setInterval(computeAndSendProceduralGaze, 55);

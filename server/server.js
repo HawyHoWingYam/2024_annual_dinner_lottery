@@ -251,6 +251,32 @@ function createApp({
     };
   }
 
+  let live2dHealthProbeInFlight = false;
+
+  function resolveLive2dOnlineFlag() {
+    const cached = activeAvatarBridge.getCachedStatus();
+    return cached && cached.checkedAt > 0 ? Boolean(cached.online) : null;
+  }
+
+  function refreshLive2dHealthInBackground() {
+    if (live2dHealthProbeInFlight) return;
+    const cached = activeAvatarBridge.getCachedStatus();
+    if (cached && cached.checkedAt > 0 && Date.now() - cached.checkedAt < 3500) return;
+    const prevOnline = resolveLive2dOnlineFlag();
+    live2dHealthProbeInFlight = true;
+    activeAvatarBridge
+      .checkStatus({ timeoutMs: 450 })
+      .then(next => {
+        if (Boolean(next.online) !== prevOnline) {
+          broadcastStateChange("avatar-health");
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        live2dHealthProbeInFlight = false;
+      });
+  }
+
   async function dispatchAvatarCue({
     clipKey = "",
     text = "",
@@ -260,7 +286,9 @@ function createApp({
     silent = false,
     synthesizeIfMissing = false
   } = {}) {
-    if (!showState.avatar.enabled || showState.video.active) {
+    const manuallyHidden =
+      showState.avatar.mode === "manual" && showState.avatar.slotOverride === "hidden";
+    if (!showState.avatar.enabled || manuallyHidden || showState.video.active) {
       return { ok: false, suppressed: true, durationMs: 0 };
     }
 
@@ -539,7 +567,10 @@ function createApp({
       healthOk: Boolean(health.ok),
       award: activeAward,
       video: showController.buildStageVideoView(showState, playlist),
-      avatar: showController.buildStageAvatarView(showState, { studioUrl: activeAvatarBridge.studioUrl })
+      avatar: showController.buildStageAvatarView(showState, {
+        studioUrl: activeAvatarBridge.studioUrl,
+        live2dOnline: resolveLive2dOnlineFlag()
+      })
     };
   }
 
@@ -624,7 +655,10 @@ function createApp({
         telemetry: showState.telemetry
       },
       avatar: {
-        ...showController.buildStageAvatarView(showState, { studioUrl: activeAvatarBridge.studioUrl }),
+        ...showController.buildStageAvatarView(showState, {
+          studioUrl: activeAvatarBridge.studioUrl,
+          live2dOnline: resolveLive2dOnlineFlag()
+        }),
         live2dHealth: activeAvatarBridge.getCachedStatus(),
         voices: ttsModule.listVoiceProfiles(),
         soundboard: ttsModule.SOUNDBOARD_PRESETS,
@@ -784,6 +818,7 @@ function createApp({
 
   // 1. GET /api/state?view=stage|admin
   apiRouter.get("/state", (req, res) => {
+    refreshLive2dHealthInBackground();
     const view = String(req.query.view || "stage").trim().toLowerCase();
     if (view === "admin") {
       return res.json(buildAdminState());

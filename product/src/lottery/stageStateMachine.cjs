@@ -260,6 +260,18 @@ function formatRevealViewModel(prize) {
   };
 }
 
+function getEffectiveAvatarStageState(machine) {
+  const base = machine?.stageState || null;
+  const pending = machine?.pendingStageState || null;
+  if (!pending) return base;
+  if (!base) return pending;
+  return {
+    ...base,
+    video: pending.video !== undefined ? pending.video : base.video,
+    avatar: pending.avatar !== undefined ? pending.avatar : base.avatar
+  };
+}
+
 function resolveAvatarStageViewModel({
   stageState,
   phase = STAGE_PHASES.STANDBY,
@@ -267,6 +279,8 @@ function resolveAvatarStageViewModel({
   revealWinnerCount = 0
 } = {}) {
   const av = stageState?.avatar;
+  const isOffline = av?.online === false;
+  const shouldMountIframe = Boolean(av && av.enabled && !isOffline);
   const videoActive = Boolean(stageState?.video?.active || av?.suppressedByVideo);
   const embedUrl = av?.embedUrl || "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1";
   const highlightIdx = Number.isInteger(av?.activeAwardHighlightIndex)
@@ -274,9 +288,10 @@ function resolveAvatarStageViewModel({
     : -1;
   const speakingText = String(av?.speakingText || "").trim();
 
-  if (!av || !av.enabled || videoActive) {
+  if (!av || !av.enabled || isOffline || videoActive) {
     return {
       visible: false,
+      shouldMountIframe,
       pauseRender: true,
       slot: "hidden",
       activeAwardHighlightIndex: -1,
@@ -288,6 +303,7 @@ function resolveAvatarStageViewModel({
   if (revealSubStage === "rain") {
     return {
       visible: false,
+      shouldMountIframe,
       pauseRender: true,
       slot: "hidden",
       activeAwardHighlightIndex: -1,
@@ -300,6 +316,7 @@ function resolveAvatarStageViewModel({
     if (av.slotOverride === "hidden") {
       return {
         visible: false,
+        shouldMountIframe,
         pauseRender: true,
         slot: "hidden",
         activeAwardHighlightIndex: -1,
@@ -309,6 +326,7 @@ function resolveAvatarStageViewModel({
     }
     return {
       visible: true,
+      shouldMountIframe,
       pauseRender: false,
       slot: av.slotOverride,
       activeAwardHighlightIndex: highlightIdx,
@@ -320,6 +338,7 @@ function resolveAvatarStageViewModel({
   if (phase === STAGE_PHASES.DRAWING || (phase === STAGE_PHASES.ANIMATING && revealSubStage === "roof")) {
     return {
       visible: true,
+      shouldMountIframe,
       pauseRender: false,
       slot: "roof-hype",
       activeAwardHighlightIndex: -1,
@@ -335,6 +354,7 @@ function resolveAvatarStageViewModel({
   ) {
     return {
       visible: true,
+      shouldMountIframe,
       pauseRender: false,
       slot: revealWinnerCount === 1 ? "reveal-single-side" : "corner-right",
       activeAwardHighlightIndex: -1,
@@ -347,6 +367,7 @@ function resolveAvatarStageViewModel({
     if (stageState.award.step === "cover") {
       return {
         visible: true,
+        shouldMountIframe,
         pauseRender: false,
         slot: "award-cover-side",
         activeAwardHighlightIndex: -1,
@@ -357,6 +378,7 @@ function resolveAvatarStageViewModel({
     const pageWinners = Array.isArray(stageState.award.winners) ? stageState.award.winners.length : 0;
     return {
       visible: true,
+      shouldMountIframe,
       pauseRender: false,
       slot: pageWinners === 1 ? "reveal-single-side" : "corner-right",
       activeAwardHighlightIndex: highlightIdx,
@@ -367,6 +389,7 @@ function resolveAvatarStageViewModel({
 
   return {
     visible: true,
+    shouldMountIframe,
     pauseRender: false,
     slot: "standby",
     activeAwardHighlightIndex: -1,
@@ -394,5 +417,6 @@ module.exports = {
   directionForAction,
   formatNextDrawViewModel,
   formatRevealViewModel,
+  getEffectiveAvatarStageState,
   resolveAvatarStageViewModel
 };

@@ -310,4 +310,50 @@ test("resolveAvatarStageViewModel pauses WebGL during fullscreen rain/video and 
   });
   assert.equal(videoSuppressed.visible, false);
   assert.equal(videoSuppressed.pauseRender, true);
+  assert.equal(videoSuppressed.shouldMountIframe, true);
+
+  // Offline Live2D studio cleanly unmounts/hides iframe so no ERR_CONNECTION_REFUSED appears
+  const offlineVm = resolveAvatarStageViewModel({
+    stageState: {
+      stageMode: "lottery",
+      avatar: { ...baseAvatar, online: false }
+    },
+    phase: STAGE_PHASES.HOLDING,
+    revealSubStage: "cards",
+    revealWinnerCount: 1
+  });
+  assert.equal(offlineVm.visible, false);
+  assert.equal(offlineVm.shouldMountIframe, false);
+  assert.equal(offlineVm.slot, "hidden");
+
+  // Pending stage state during HOLDING immediately propagates PANIC HIDE and Video Deck state
+  const { getEffectiveAvatarStageState } = require("./stageStateMachine.cjs");
+  let holdingMachine = createStageMachine({
+    version: 1,
+    showSeq: 1,
+    stageMode: "lottery",
+    avatar: baseAvatar,
+    video: { active: false }
+  });
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.DRAWING);
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.ANIMATING);
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.LOCKOUT);
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.HOLDING);
+  const deferred = receiveStageState(holdingMachine, {
+    version: 1,
+    showSeq: 2,
+    stageMode: "lottery",
+    avatar: { ...baseAvatar, enabled: false },
+    video: { active: true, mode: "corner" }
+  });
+  const effectiveDuringHolding = getEffectiveAvatarStageState(deferred.machine);
+  const panicDuringHoldingVm = resolveAvatarStageViewModel({
+    stageState: effectiveDuringHolding,
+    phase: deferred.machine.phase,
+    revealSubStage: "cards",
+    revealWinnerCount: 1
+  });
+  assert.equal(panicDuringHoldingVm.visible, false);
+  assert.equal(panicDuringHoldingVm.shouldMountIframe, false);
+  assert.equal(panicDuringHoldingVm.pauseRender, true);
 });

@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import pathlib
 from collections import deque
 import numpy as np
@@ -8,7 +9,8 @@ from PIL import Image, ImageDraw, ImageFilter
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LIVE2D_ROOT = REPO_ROOT.parent / "langcore-live2d-studio"
 SRC_SHEET = REPO_ROOT / "assets-src" / "onigiri_mc" / "parts_chroma_sheet.png"
-SCRATCH_DIR = pathlib.Path(r"C:\Users\hawy.ho.HYAKUNOUSHA\.gemini\antigravity\brain\444c1e1f-fedb-4a0b-8994-f888c2f2165b\scratch")
+QA_OUT_ENV = os.environ.get("QA_OUT_DIR", "").strip()
+QA_OUT_DIR = pathlib.Path(QA_OUT_ENV) if QA_OUT_ENV else None
 
 PACK_PUBLIC_DIR = LIVE2D_ROOT / "public" / "characters" / "onigiri_mc"
 PARTS_OUT_DIR = PACK_PUBLIC_DIR / "parts"
@@ -326,72 +328,14 @@ def make_sweat_prop(w: int = 88, h: int = 116) -> Image.Image:
     return ss_finish(im, w, h)
 
 
-def split_riceball_and_tuxedo(torso_rgba: Image.Image) -> tuple[Image.Image, Image.Image, int]:
-    """
-    Separates the 3D faceless rice-ball + tuxedo torso into:
-    1) face_base: upper white rice-ball PLUS a 150px rice-grain lower overlap cushion so tilting never reveals a gap.
-    2) jacket_torso: lower black-and-gold nori tuxedo + white 2-button shirt + 'AI MC' badge.
-    Returns (face_img, jacket_img, jacket_offset_y).
-    """
-    w, h = torso_rgba.size
-    arr = np.array(torso_rgba, dtype=np.uint8)
-    r, g, b, a = arr[:, :, 0].astype(np.int16), arr[:, :, 1].astype(np.int16), arr[:, :, 2].astype(np.int16), arr[:, :, 3]
-
-    # Detect where the tuxedo / dark collar starts (~50% down the torso)
-    collar_start_y = int(h * 0.48)
-    for y in range(int(h * 0.40), int(h * 0.65)):
-        dark_cnt = ((a[y] > 40) & (r[y] < 100) & (g[y] < 100) & (b[y] < 100)).sum()
-        if dark_cnt > w * 0.14:
-            collar_start_y = max(0, y - 8)
-            break
-
-    # 1. Build jacket_torso from collar_start_y..h:
-    # Keep dark tuxedo, gold trim, nameplate, AND central white dress-shirt V-zone between tuxedo lapels!
-    j_arr = arr[collar_start_y:h].copy()
-    jh, jw, _ = j_arr.shape
-    jr, jg, jb, ja = j_arr[:, :, 0].astype(np.int16), j_arr[:, :, 1].astype(np.int16), j_arr[:, :, 2].astype(np.int16), j_arr[:, :, 3]
-    is_non_rice = (jr < 178) | (jg < 175) | (jb < 165) | ((jr - jb) > 26)
-
-    jacket_mask = np.zeros((jh, jw), dtype=bool)
-    for y in range(jh):
-        xs = np.where((ja[y] > 32) & is_non_rice[y])[0]
-        if len(xs) >= 2:
-            # Everything horizontally spanned between outer left lapel/hem and outer right lapel/hem belongs to tuxedo+shirt!
-            x_min, x_max = int(xs.min()), int(xs.max())
-            jacket_mask[y, x_min : x_max + 1] = ja[y, x_min : x_max + 1] > 24
-
-    j_alpha = np.where(jacket_mask, ja, 0).astype(np.uint8)
-    j_alpha_img = Image.fromarray(j_alpha, "L").filter(ImageFilter.GaussianBlur(radius=0.8))
-    jacket_rgba = Image.fromarray(j_arr, "RGBA")
-    jacket_rgba.putalpha(j_alpha_img)
-
-    # 2. Build face_base covering 0 .. min(h, collar_start_y + 165):
-    # Fill the lower cushion region (where tuxedo was) with real rice-grain texture mirrored from upper rice ball!
-    face_h = min(h, collar_start_y + 165)
-    f_arr = arr[0:face_h].copy()
-    donor_band = arr[max(40, collar_start_y - 145) : collar_start_y - 5].copy()
-    dh = donor_band.shape[0]
-    for y in range(collar_start_y - 4, face_h):
-        dy = (y - (collar_start_y - 4)) % dh
-        donor_row = donor_band[dh - 1 - dy]
-        # Replace tuxedo pixels inside the silhouette with white rice-grain texture, tapering alpha gently near bottom
-        taper = 1.0 - max(0.0, (y - (collar_start_y + 95)) / 72.0)
-        row_mask = f_arr[y, :, 3] > 24
-        # Sample central rice texture horizontally
-        f_arr[y, row_mask, 0:3] = donor_row[row_mask, 0:3]
-        f_arr[y, row_mask, 3] = np.clip(f_arr[y, row_mask, 3] * taper, 0, 255).astype(np.uint8)
-
-    face_rgba = Image.fromarray(f_arr, "RGBA")
-    return face_rgba, jacket_rgba, collar_start_y
-
-
 def main() -> None:
     if not SRC_SHEET.exists():
-        raise FileNotFoundError(f"Missing {SRC_SHEET} - run build_worker_sprites.py first")
+        raise FileNotFoundError(f"Missing {SRC_SHEET} - place parts_chroma_sheet.png in assets-src/onigiri_mc/")
 
     PARTS_OUT_DIR.mkdir(parents=True, exist_ok=True)
     PACK_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+    if QA_OUT_DIR is not None:
+        QA_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     sheet_rgba = chroma_key_rgba(Image.open(SRC_SHEET))
     comps = find_components(sheet_rgba)
@@ -616,6 +560,7 @@ def main() -> None:
                     "zh-TW": "金箔好運飯糰",
                     "en": "Golden Onigiri",
                     "ja": "金箔おむすび",
+                    "ko": "금박 주먹밥",
                 },
                 "keywords": "金饭团 开奖 好运 golden onigiri prize",
             },
@@ -628,6 +573,7 @@ def main() -> None:
                     "zh-TW": "祭典應援扇",
                     "en": "Matsuri Fan",
                     "ja": "祭りうちわ",
+                    "ko": "축제 응원 부채",
                 },
                 "keywords": "应援 扇子 祭典 蓄力 matsuri fan cheer",
             },
@@ -640,6 +586,7 @@ def main() -> None:
                     "zh-TW": "補抽汗滴",
                     "en": "Redraw Sweat",
                     "ja": "再抽選あせ",
+                    "ko": "재추첨 땀방울",
                 },
                 "keywords": "汗滴 补抽 缺席 sweat redraw void",
             },
@@ -674,25 +621,32 @@ def main() -> None:
                 "featureHint": "ステンシル瞳＆AIUEOリップシンク・シルクハット物理＆小道具3種",
                 "keywords": "おむすび おにぎり 司会 百農社 華御結 onigiri mc",
             },
+            "ko": {
+                "name": "주먹밥 사회자 AI MC",
+                "studioTitle": "백농사 AI MC Studio",
+                "tagline": "하나무스비 연례 만찬 3D 주먹밥 마스코트 호스트",
+                "featureHint": "스텐실 시선 추적 및 AIUEO 립싱크, 중절모 물리 효과와 소품 3종",
+                "keywords": "주먹밥 오니기리 사회자 호스트 onigiri mc",
+            },
         },
     }
     PACK_JSON_PATH.write_text(json.dumps(pack_json, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # Render composite avatar.png + dual-background QA preview (#12151C dark & #F3EAD7 stage cream)
+    # Render composite avatar.png + optional dual-background QA preview (#12151C dark & #F3EAD7 stage cream)
     comp = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
     for _, img_layer, pos in sorted(composite_layers, key=lambda x: x[0]):
         comp.alpha_composite(img_layer, dest=pos)
-    # Also draw closed smile on static avatar preview
     comp.save(PACK_PUBLIC_DIR / "avatar.png", "PNG")
 
-    qa = Image.new("RGB", (CANVAS_W * 2, CANVAS_H), (18, 21, 28))
-    dark_bg = Image.new("RGBA", (CANVAS_W, CANVAS_H), (18, 21, 28, 255))
-    dark_bg.alpha_composite(comp)
-    cream_bg = Image.new("RGBA", (CANVAS_W, CANVAS_H), (243, 234, 215, 255))
-    cream_bg.alpha_composite(comp)
-    qa.paste(dark_bg.convert("RGB"), (0, 0))
-    qa.paste(cream_bg.convert("RGB"), (CANVAS_W, 0))
-    qa.resize((864, 576), Image.Resampling.LANCZOS).save(SCRATCH_DIR / "onigiri_mc_composite_check.png", "PNG")
+    if QA_OUT_DIR is not None:
+        qa = Image.new("RGB", (CANVAS_W * 2, CANVAS_H), (18, 21, 28))
+        dark_bg = Image.new("RGBA", (CANVAS_W, CANVAS_H), (18, 21, 28, 255))
+        dark_bg.alpha_composite(comp)
+        cream_bg = Image.new("RGBA", (CANVAS_W, CANVAS_H), (243, 234, 215, 255))
+        cream_bg.alpha_composite(comp)
+        qa.paste(dark_bg.convert("RGB"), (0, 0))
+        qa.paste(cream_bg.convert("RGB"), (CANVAS_W, 0))
+        qa.resize((864, 576), Image.Resampling.LANCZOS).save(QA_OUT_DIR / "onigiri_mc_composite_check.png", "PNG")
     print(f"[build_onigiri_mc_rig] Successfully generated {len(parts_manifest)} parts into {PACK_PUBLIC_DIR}")
 
 

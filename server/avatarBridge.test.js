@@ -75,4 +75,10 @@ test("avatarBridge sends base64 audio, keyframes, and auto-selects onigiri_mc wh
   assert.equal(lastReq.body.expression, "surprised");
   assert.equal(lastReq.body.speech.audioBase64, Buffer.from("hello-audio").toString("base64"));
   assert.ok(lastReq.body.keyframes.length > 0);
+
+  const intr = await bridge.interrupt();
+  assert.equal(intr.ok, true);
+  const resetReq = requests[requests.length - 1];
+  assert.equal(resetReq.url, "http://127.0.0.1:5173/api/agent/state");
+  assert.equal(resetReq.body.expression, "default");
 });

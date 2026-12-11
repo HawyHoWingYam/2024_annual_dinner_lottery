@@ -771,11 +771,15 @@ function buildStageVideoView(showState, playlist = []) {
   };
 }
 
-function buildStageAvatarView(showState, { studioUrl = "http://127.0.0.1:5173" } = {}) {
+function buildStageAvatarView(
+  showState,
+  { studioUrl = "http://127.0.0.1:5173", live2dOnline = null } = {}
+) {
   const av = showState.avatar || {};
   const suppressedByVideo = Boolean(showState.video && showState.video.active);
   return {
     enabled: Boolean(av.enabled),
+    online: typeof live2dOnline === "boolean" ? live2dOnline : null,
     suppressedByVideo,
     mode: av.mode === "manual" ? "manual" : "auto",
     slotOverride: av.slotOverride || null,

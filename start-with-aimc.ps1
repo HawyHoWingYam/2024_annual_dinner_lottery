@@ -41,6 +41,6 @@ try {
   Pop-Location
   if ($live2dProc -and -not $live2dProc.HasExited) {
     Write-Host "正在關閉相鄰 Live2D 引擎服務..." -ForegroundColor Yellow
-    Stop-Process -Id $live2dProc.Id -Force -ErrorAction SilentlyContinue
+    & taskkill /PID $live2dProc.Id /T /F 2>$null | Out-Null
   }
 }

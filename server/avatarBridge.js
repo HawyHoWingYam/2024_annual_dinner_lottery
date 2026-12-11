@@ -237,7 +237,7 @@ function createAvatarBridge({
           method: "POST",
           body: {
             state: "idle",
-            expression: "neutral",
+            expression: mapLogicalExpressionToStudio("neutral"),
             props: {
               prop_golden_onigiri: false,
               prop_matsuri_fan: false,
