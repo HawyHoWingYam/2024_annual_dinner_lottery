@@ -19,7 +19,9 @@ const {
   resolveOverlayClickAction,
   directionForAction,
   formatNextDrawViewModel,
-  formatRevealViewModel
+  formatRevealViewModel,
+  getEffectiveAvatarStageState,
+  resolveAvatarStageViewModel
 } = require("./stageStateMachine.cjs");
 
 const app = document.querySelector("#app");
@@ -53,7 +55,17 @@ const state = {
   autoplayMuted: false,
   lastPreloadUrl: "",
   workers: [],
+  nextWorkerSpawnIndex: 0,
   restockCycles: 0,
+  servingWorker: null,
+  rackExchanging: false,
+  revealSubStage: "idle",
+  revealWinnerCount: 0,
+  avatarEmbedMountedUrl: "",
+  avatarFrameReady: false,
+  avatarLastPauseSent: null,
+  avatarGazeTimer: null,
+  lastFallbackCueSeq: -1,
   rainScene: null
 };
 
@@ -124,6 +136,11 @@ app.innerHTML = `
     </div>
     <video id="stageVideoPreload" class="stage-video-preload" preload="metadata" muted aria-hidden="true"></video>
   </section>
+  <aside id="avatarStageSlot" class="avatar-stage-slot is-hidden" data-slot="hidden" aria-hidden="true">
+    <iframe id="avatarIframe" class="avatar-iframe" allow="autoplay" title="百農社 AI MC"></iframe>
+    <div id="avatarSpeechPill" class="avatar-speech-pill" hidden></div>
+  </aside>
+  <audio id="avatarFallbackAudio" preload="none" hidden></audio>
   <div id="toast" class="toast is-hidden" role="status"></div>`;
 
 const dom = {
@@ -156,13 +173,31 @@ const dom = {
   videoFrame: document.querySelector("#videoFrame"),
   stageVideo: document.querySelector("#stageVideo"),
   stageVideoPreload: document.querySelector("#stageVideoPreload"),
+  avatarStageSlot: document.querySelector("#avatarStageSlot"),
+  avatarIframe: document.querySelector("#avatarIframe"),
+  avatarSpeechPill: document.querySelector("#avatarSpeechPill"),
+  avatarFallbackAudio: document.querySelector("#avatarFallbackAudio"),
   lineStatus: document.querySelector("#lineStatus"),
   toast: document.querySelector("#toast")
 };
 
-const holdingFrames = Array.from({ length: 8 }, (_, index) => `anim-walk-${String(index + 1).padStart(2, "0")}`);
-const emptyWalkFrames = Array.from({ length: 8 }, (_, index) => `anim-carry-${String(index + 1).padStart(2, "0")}`);
-const putFrames = Array.from({ length: 6 }, (_, index) => `anim-put-${String(index + 1).padStart(2, "0")}`);
+const WORKER_SPRITE_SETS = Object.freeze({
+  female: Object.freeze({
+    holding: Array.from({ length: 8 }, (_, i) => `female-walk-${String(i + 1).padStart(2, "0")}.webp`),
+    put: Array.from({ length: 6 }, (_, i) => `female-put-${String(i + 1).padStart(2, "0")}.webp`),
+    waveExit: Array.from({ length: 8 }, (_, i) => `female-wave-${String(i + 1).padStart(2, "0")}.webp`)
+  }),
+  male: Object.freeze({
+    holding: Array.from({ length: 8 }, (_, i) => `male-walk-${String(i + 1).padStart(2, "0")}.webp`),
+    put: Array.from({ length: 6 }, (_, i) => `male-put-${String(i + 1).padStart(2, "0")}.webp`),
+    waveExit: Array.from({ length: 8 }, (_, i) => `male-wave-${String(i + 1).padStart(2, "0")}.webp`)
+  })
+});
+
+function getWorkerFrames(worker) {
+  const gender = worker?.dataset?.gender === "male" ? "male" : "female";
+  return WORKER_SPRITE_SETS[gender];
+}
 const WALK_FRAME_RATE = 12;
 const rainSprite = new Image();
 rainSprite.src = "img/onigiri-rain.svg";
@@ -225,15 +260,16 @@ function render(options = {}) {
   state.lastRenderedPrizeKey = nextKey;
 }
 
-function setWorkerFrame(worker, frame) {
+function setWorkerFrame(worker, frameFile) {
   const sprite = worker.querySelector(".worker-sprite");
-  worker.classList.toggle("is-putting", frame.startsWith("anim-put-"));
-  const source = `worker/${frame}.png`;
+  worker.classList.toggle("is-putting", frameFile.includes("-put-"));
+  const source = `worker/${frameFile}`;
   if (sprite.getAttribute("src") !== source) sprite.src = source;
 }
 
-function frameUpdater(frames, worker) {
+function frameUpdater(frameType, worker) {
   return function() {
+    const frames = getWorkerFrames(worker)[frameType];
     const frameIndex = Math.floor(this.time() * WALK_FRAME_RATE) % frames.length;
     setWorkerFrame(worker, frames[frameIndex]);
   };
@@ -250,11 +286,12 @@ function resumeRestockAnimations() {
 }
 
 function createWorkerExit(worker, exitX, duration) {
+  worker.classList.add("is-waving-exit");
   const timeline = gsap.to(worker, {
     x: exitX,
     duration,
     ease: "none",
-    onUpdate: frameUpdater(emptyWalkFrames, worker),
+    onUpdate: frameUpdater("waveExit", worker),
     onComplete: () => {
       worker.remove();
       state.exitTimelines = state.exitTimelines.filter(activeTimeline => activeTimeline !== timeline);
@@ -295,24 +332,38 @@ function placeRiceball() {
 function workerQueueX(index, sceneWidth) { return sceneWidth * (.025 + index * .075); }
 
 function createQueuedWorker(index, sceneWidth) {
+  const gender = state.nextWorkerSpawnIndex % 2 === 0 ? "female" : "male";
+  state.nextWorkerSpawnIndex += 1;
   const worker = document.createElement("div");
   worker.className = "restock-worker is-waiting";
+  worker.dataset.gender = gender;
   worker.style.animationDelay = `${-index * .24}s`;
+  const frames = WORKER_SPRITE_SETS[gender].holding;
   const sprite = document.createElement("img");
-  sprite.className = "worker-sprite"; sprite.src = `worker/${holdingFrames[index % holdingFrames.length]}.png`; sprite.alt = "";
-  worker.append(sprite); dom.workerLine.append(worker);
+  sprite.className = "worker-sprite";
+  sprite.src = `worker/${frames[index % frames.length]}`;
+  sprite.alt = "";
+  worker.append(sprite);
+  dom.workerLine.append(worker);
   gsap.set(worker, { x: workerQueueX(index, sceneWidth), autoAlpha: 1, scale: .94, y: 2 });
   return worker;
 }
 
 function createWorkerLine() {
   dom.workerLine.replaceChildren();
+  state.nextWorkerSpawnIndex = 0;
   const sceneWidth = dom.workerLine.closest(".shop-scene").clientWidth;
-  state.workers = Array.from({ length: 6 }, (_, index) => createQueuedWorker(index, sceneWidth));
+  // Build queue from right-most (serving next) to left-most so alternating F/M stays strictly F-M-F-M as new workers spawn!
+  const slots = new Array(6);
+  for (let idx = 5; idx >= 0; idx -= 1) {
+    slots[idx] = createQueuedWorker(idx, sceneWidth);
+  }
+  state.workers = slots;
 }
 
 function exchangeRack(onComplete) {
   if (!state.currentRack) return null;
+  state.rackExchanging = true;
   const oldRack = state.currentRack;
   const freshRack = createRack();
   dom.rackBay.append(freshRack);
@@ -323,6 +374,7 @@ function exchangeRack(onComplete) {
   dom.lineStatus.textContent = "滿架退出中，店員稍候";
 
   const timeline = gsap.timeline({ onComplete: () => {
+    state.rackExchanging = false;
     oldRack.remove();
     freshRack.classList.add("is-current-rack");
     state.currentRack = freshRack;
@@ -360,22 +412,26 @@ function runRestockCycle() {
   const exitX = sceneWidth + workerWidth;
   const approachDuration = .86;
   const placeAt = .88;
+  const putFrameList = getWorkerFrames(worker).put;
   const putFrameInterval = 1 / WALK_FRAME_RATE;
-  const putCompleteAt = placeAt + (putFrames.length - 1) * putFrameInterval;
+  const putCompleteAt = placeAt + (putFrameList.length - 1) * putFrameInterval;
   const exitStartAt = putCompleteAt + putFrameInterval + .08;
   const nextCycleDelay = .12;
   const cycleInterval = exitStartAt + nextCycleDelay;
   const queueSpacing = workerQueueX(1, sceneWidth) - workerQueueX(0, sceneWidth);
   const exitDuration = (exitX - shelfX) / queueSpacing * cycleInterval;
   worker.classList.remove("is-waiting"); worker.classList.add("is-serving");
-  setWorkerFrame(worker, holdingFrames[0]);
+  state.servingWorker = worker;
+  setWorkerFrame(worker, getWorkerFrames(worker).holding[0]);
   dom.lineStatus.textContent = "店員排隊補貨中";
 
   const nextWorker = createQueuedWorker(0, sceneWidth);
   const nextWorkerWidth = nextWorker.getBoundingClientRect().width || sceneWidth * .1;
   gsap.set(nextWorker, { x: -nextWorkerWidth * 1.1, autoAlpha: 0, scale: .94, y: 2 });
-  setWorkerFrame(nextWorker, holdingFrames[state.restockCycles % holdingFrames.length]);
+  const nextHoldingFrames = getWorkerFrames(nextWorker).holding;
+  setWorkerFrame(nextWorker, nextHoldingFrames[state.restockCycles % nextHoldingFrames.length]);
   const timeline = gsap.timeline({ onComplete: () => {
+    state.servingWorker = null;
     state.workers = [nextWorker, ...waiting];
     state.restockCycles += 1;
     state.restockTimeline = null;
@@ -390,18 +446,18 @@ function runRestockCycle() {
       state.restockTimeline = gsap.delayedCall(nextCycleDelay, runRestockCycle);
     }
   }});
-  timeline.to(worker, { x: shelfX, duration: approachDuration, ease: "power2.out", onUpdate: frameUpdater(holdingFrames, worker) }, 0);
-  putFrames.forEach((frame, index) => {
+  timeline.to(worker, { x: shelfX, duration: approachDuration, ease: "power2.out", onUpdate: frameUpdater("holding", worker) }, 0);
+  putFrameList.forEach((frame, index) => {
     const frameAt = placeAt + index * putFrameInterval;
     timeline.call(() => setWorkerFrame(worker, frame), [], frameAt);
     if (index === 4) timeline.call(placeRiceball, [], frameAt);
   });
-  timeline.call(() => setWorkerFrame(worker, emptyWalkFrames[0]), [], exitStartAt - .01)
+  timeline.call(() => setWorkerFrame(worker, getWorkerFrames(worker).waveExit[0]), [], exitStartAt - .01)
     .call(() => createWorkerExit(worker, exitX, exitDuration), [], exitStartAt);
   waiting.forEach((waitingWorker, index) => {
-    timeline.to(waitingWorker, { x: workerQueueX(index + 1, sceneWidth), duration: exitStartAt, ease: "none", onUpdate: frameUpdater(holdingFrames, waitingWorker) }, 0);
+    timeline.to(waitingWorker, { x: workerQueueX(index + 1, sceneWidth), duration: exitStartAt, ease: "none", onUpdate: frameUpdater("holding", waitingWorker) }, 0);
   });
-  timeline.to(nextWorker, { x: workerQueueX(0, sceneWidth), autoAlpha: 1, duration: exitStartAt, ease: "none", onUpdate: frameUpdater(holdingFrames, nextWorker) }, 0);
+  timeline.to(nextWorker, { x: workerQueueX(0, sceneWidth), autoAlpha: 1, duration: exitStartAt, ease: "none", onUpdate: frameUpdater("holding", nextWorker) }, 0);
   state.restockTimeline = timeline;
 }
 
@@ -994,7 +1050,122 @@ function syncVideoLayer(videoState) {
   }
 }
 
+function postMessageToAvatar(payload) {
+  try {
+    dom.avatarIframe?.contentWindow?.postMessage(payload, "*");
+  } catch (_) {
+    // Ignore cross-window errors before load
+  }
+}
+
+function syncAwardSpeakingHighlight() {
+  const stageState = getEffectiveAvatarStageState(state.machine);
+  const activeIdx =
+    state.awardVisible && stageState?.stageMode === "award" && stageState?.award?.step === "winners"
+      ? (Number.isInteger(stageState?.avatar?.activeAwardHighlightIndex)
+          ? stageState.avatar.activeAwardHighlightIndex
+          : -1)
+      : -1;
+  const cards = dom.awardGrid ? Array.from(dom.awardGrid.children) : [];
+  cards.forEach((card, idx) => {
+    card.classList.toggle("is-speaking-highlight", idx === activeIdx);
+  });
+}
+
+function syncAvatarLayer() {
+  const effectiveStageState = getEffectiveAvatarStageState(state.machine);
+  const vm = resolveAvatarStageViewModel({
+    stageState: effectiveStageState,
+    phase: state.machine.phase,
+    revealSubStage: state.revealSubStage,
+    revealWinnerCount: state.revealWinnerCount
+  });
+
+  if (!vm.shouldMountIframe) {
+    if (state.avatarEmbedMountedUrl) {
+      state.avatarEmbedMountedUrl = "";
+      state.avatarFrameReady = false;
+      state.avatarLastPauseSent = null;
+      dom.avatarIframe.src = "about:blank";
+    }
+  } else if (vm.embedUrl && state.avatarEmbedMountedUrl !== vm.embedUrl) {
+    state.avatarEmbedMountedUrl = vm.embedUrl;
+    state.avatarFrameReady = false;
+    state.avatarLastPauseSent = null;
+    dom.avatarIframe.src = vm.embedUrl;
+  }
+
+  const effectiveVisible = vm.visible && state.avatarFrameReady;
+
+  dom.avatarStageSlot.dataset.slot = effectiveVisible ? vm.slot : "hidden";
+  dom.avatarStageSlot.classList.toggle("is-hidden", !effectiveVisible);
+  dom.avatarStageSlot.setAttribute("aria-hidden", effectiveVisible ? "false" : "true");
+
+  const singleShift = effectiveVisible && vm.slot === "reveal-single-side";
+  dom.winnerGrid?.classList.toggle("is-single-with-aimc", singleShift && state.machine.phase !== STAGE_PHASES.STANDBY);
+  dom.awardGrid?.classList.toggle("is-single-with-aimc", singleShift && state.awardVisible);
+
+  if (effectiveVisible && vm.speakingText) {
+    dom.avatarSpeechPill.hidden = false;
+    dom.avatarSpeechPill.textContent = vm.speakingText;
+  } else {
+    dom.avatarSpeechPill.hidden = true;
+    dom.avatarSpeechPill.textContent = "";
+  }
+
+  const effectivePause = !effectiveVisible || vm.pauseRender;
+  if (state.avatarFrameReady && state.avatarLastPauseSent !== effectivePause) {
+    state.avatarLastPauseSent = effectivePause;
+    postMessageToAvatar({ type: "AVATAR_RENDER_PAUSE", paused: effectivePause });
+  }
+
+  syncAwardSpeakingHighlight();
+}
+
+function computeAndSendProceduralGaze() {
+  if (!state.avatarFrameReady || state.avatarLastPauseSent || dom.avatarStageSlot.classList.contains("is-hidden")) return;
+  const slot = dom.avatarStageSlot.dataset.slot;
+  let gx = -0.15;
+  let gy = 0.0;
+
+  if (slot === "roof-hype") {
+    gx = -0.22;
+    gy = 0.82;
+  } else if (state.awardVisible) {
+    const liveStage = getEffectiveAvatarStageState(state.machine);
+    const activeIdx = liveStage?.avatar?.activeAwardHighlightIndex ?? -1;
+    const card = activeIdx >= 0 ? dom.awardGrid?.children?.[activeIdx] : null;
+    if (card) {
+      const rect = card.getBoundingClientRect();
+      const slotRect = dom.avatarStageSlot.getBoundingClientRect();
+      const dx = (rect.left + rect.width * 0.5 - (slotRect.left + slotRect.width * 0.5)) / Math.max(1, window.innerWidth * 0.65);
+      const dy = ((slotRect.top + slotRect.height * 0.45) - (rect.top + rect.height * 0.5)) / Math.max(1, window.innerHeight * 0.65);
+      gx = Math.max(-0.95, Math.min(0.95, dx));
+      gy = Math.max(-0.85, Math.min(0.85, dy));
+    } else {
+      gx = -0.35;
+      gy = 0.25;
+    }
+  } else if (state.rackExchanging) {
+    gx = -0.38;
+    gy = -0.48;
+  } else if (state.servingWorker) {
+    const wRect = state.servingWorker.getBoundingClientRect();
+    const sRect = dom.avatarStageSlot.getBoundingClientRect();
+    const dx = (wRect.left + wRect.width * 0.5 - (sRect.left + sRect.width * 0.5)) / Math.max(1, window.innerWidth * 0.6);
+    gx = Math.max(-0.9, Math.min(0.5, dx));
+    gy = -0.12;
+  } else {
+    const t = performance.now() / 1000;
+    gx = -0.22 + Math.sin(t * 0.85) * 0.16;
+    gy = Math.sin(t * 0.6) * 0.08;
+  }
+
+  postMessageToAvatar({ type: "AVATAR_GAZE", x: gx, y: gy });
+}
+
 function handleAudioUnlockGesture() {
+  postMessageToAvatar({ type: "AVATAR_AUDIO_UNLOCK" });
   if (state.stageAudioUnlocked && !state.autoplayMuted) return;
   state.stageAudioUnlocked = true;
   const activeVideo = state.latestVideoState;
@@ -1022,6 +1193,7 @@ function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
     // Operator switched to Award while lottery winners were holding -> dismiss smoothly into Award
     dismissReveal();
   }
+  syncAvatarLayer();
 }
 
 function openReveal(prize, winners) {
@@ -1031,6 +1203,9 @@ function openReveal(prize, winners) {
   gsap.killTweensOf(dom.revealBottom);
   pauseRestockAnimations();
   dom.hatch.classList.add("is-open");
+  state.revealWinnerCount = Array.isArray(winners) ? winners.length : 0;
+  state.revealSubStage = "roof";
+  syncAvatarLayer();
 
   const heading = formatRevealViewModel(prize);
   dom.revealTitle.textContent = heading.title;
@@ -1098,8 +1273,16 @@ function openReveal(prize, winners) {
 
   timeline.to(dom.drawWash, { autoAlpha: reducedMotion ? .96 : .28, duration: reducedMotion ? .12 : .3, ease: "power1.out" }, 0)
     .to(dom.rainField, { autoAlpha: 1, duration: reducedMotion ? .08 : .22, ease: "power1.out" }, sprayStart)
+    .call(() => {
+      state.revealSubStage = "rain";
+      syncAvatarLayer();
+    }, [], rainStart)
     .to(dom.drawWash, { autoAlpha: 1, duration: reducedMotion ? .12 : .48, ease: "power1.out" }, rainStart)
     .to(dom.rainField, { autoAlpha: 0, duration: reducedMotion ? .12 : .46, ease: "power2.out" }, rainEnd)
+    .call(() => {
+      state.revealSubStage = "cards";
+      syncAvatarLayer();
+    }, [], cardsStart)
     .to(dom.winnerReveal, { autoAlpha: 1, duration: reducedMotion ? .12 : .28, ease: "power1.out" }, cardsStart)
     .to(dom.winnerGrid.children, { y: 0, scale: 1, autoAlpha: 1, duration: settleDuration, stagger: settleStagger, ease: reducedMotion ? "power1.out" : "back.out(1.65)" }, cardsStart)
     .to(winnerNames, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.7)" }, namesStart);
@@ -1136,9 +1319,12 @@ function dismissReveal() {
       delete dom.winnerGrid.dataset.layout;
       delete dom.winnerGrid.dataset.hasSubItems;
       dom.hatch.classList.remove("is-open");
+      state.revealSubStage = "idle";
+      state.revealWinnerCount = 0;
       state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
       render();
       syncAwardLayer(state.machine.stageState);
+      syncAvatarLayer();
       if (!state.awardVisible) {
         dom.lineStatus.textContent = "店員繼續補貨中";
         resumeRestockAnimations();
@@ -1265,6 +1451,26 @@ function connectStageEvents() {
   source.addEventListener("connected", () => {
     pollStageState();
   });
+  source.addEventListener("avatar-speech", event => {
+    try {
+      const data = JSON.parse(event.data || "{}");
+      if (!data.audioUrl || data.cueSeq === state.lastFallbackCueSeq) return;
+      state.lastFallbackCueSeq = data.cueSeq;
+      if (dom.avatarFallbackAudio) {
+        dom.avatarFallbackAudio.pause();
+        dom.avatarFallbackAudio.src = data.audioUrl;
+        dom.avatarFallbackAudio.play().catch(() => {});
+      }
+    } catch (_) {
+      // Ignore malformed SSE payload
+    }
+  });
+  source.addEventListener("avatar-interrupt", () => {
+    if (dom.avatarFallbackAudio && !dom.avatarFallbackAudio.paused) {
+      dom.avatarFallbackAudio.pause();
+      dom.avatarFallbackAudio.currentTime = 0;
+    }
+  });
   state.eventSource = source;
 }
 
@@ -1345,6 +1551,20 @@ async function initialize() {
       runRestockCycle();
     }
     connectStageEvents();
+    window.addEventListener("message", event => {
+      if (event.source !== dom.avatarIframe?.contentWindow) return;
+      if (event.data && event.data.type === "AVATAR_STAGE_READY") {
+        state.avatarFrameReady = true;
+        state.avatarLastPauseSent = null;
+        syncAvatarLayer();
+      }
+    });
+    dom.avatarIframe?.addEventListener("load", () => {
+      if (state.avatarEmbedMountedUrl) {
+        postMessageToAvatar({ type: "AVATAR_STAGE_PING" });
+      }
+    });
+    state.avatarGazeTimer = setInterval(computeAndSendProceduralGaze, 55);
     state.pollTimer = setInterval(pollStageState, STAGE_POLL_INTERVAL_MS);
     state.telemetryTimer = setInterval(() => {
       if (state.videoVisible && !dom.stageVideo.paused) {

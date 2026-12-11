@@ -1545,6 +1545,82 @@ summary:focus-visible,
   font-weight: 600;
 }
 
+.award-winner-chip.is-speaking-chip {
+  border-color: #c98820;
+  background: #fff4d2;
+  box-shadow: 0 0 0 2px #e6ac3c45;
+}
+
+.award-presenter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+  border: 1.5px solid var(--edge-strong);
+  border-radius: 10px;
+  background: #fdf9ef;
+}
+
+.award-cache-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aimc-deck.is-aimc-disabled {
+  opacity: 0.76;
+  border-style: dashed;
+}
+
+.aimc-hotkeys-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 14px 18px;
+  padding-top: 14px;
+  margin-top: 14px;
+  border-top: 1px solid var(--edge);
+}
+
+.aimc-adhoc-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 13px 16px;
+  border: 1.5px solid var(--edge-strong);
+  border-radius: 10px;
+  background: #fbf7ec;
+}
+
+.aimc-adhoc-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.aimc-adhoc-label span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.aimc-adhoc-controls {
+  flex: 1;
+  min-width: 280px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.aimc-adhoc-input {
+  flex: 1;
+}
+
 .award-live-controls {
   display: flex;
   align-items: center;

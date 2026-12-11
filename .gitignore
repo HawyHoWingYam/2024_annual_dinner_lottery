@@ -26,5 +26,6 @@ product/src/worker/set01-frame-*.png
 product/src/worker/set02-frame-*.png
 docs/*.pptx
 docs/*.xlsx
+docs/*.docx
 docs/*.jpg
 tools.md

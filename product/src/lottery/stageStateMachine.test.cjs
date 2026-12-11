@@ -251,3 +251,109 @@ test("award mode and fullscreen video protect against accidental lottery draw ke
   assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowRight" }, { videoFullscreen: true }), "ignore");
   assert.equal(shouldSwallowKey(STAGE_PHASES.STANDBY, { code: "Space" }, { videoFullscreen: true }), true);
 });
+
+test("resolveAvatarStageViewModel pauses WebGL during fullscreen rain/video and picks safe non-obstructing slots", () => {
+  const { resolveAvatarStageViewModel } = require("./stageStateMachine.cjs");
+  const baseAvatar = {
+    enabled: true,
+    suppressedByVideo: false,
+    mode: "auto",
+    slotOverride: null,
+    activeAwardHighlightIndex: -1,
+    speakingText: "",
+    embedUrl: "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1"
+  };
+
+  // Standby
+  const standbyVm = resolveAvatarStageViewModel({
+    stageState: { stageMode: "lottery", avatar: baseAvatar },
+    phase: STAGE_PHASES.STANDBY
+  });
+  assert.equal(standbyVm.visible, true);
+  assert.equal(standbyVm.pauseRender, false);
+  assert.equal(standbyVm.slot, "standby");
+
+  // Fullscreen rice-rain pauses WebGL render loop for modest PCs
+  const rainVm = resolveAvatarStageViewModel({
+    stageState: { stageMode: "lottery", avatar: baseAvatar },
+    phase: STAGE_PHASES.ANIMATING,
+    revealSubStage: "rain"
+  });
+  assert.equal(rainVm.visible, false);
+  assert.equal(rainVm.pauseRender, true);
+
+  // 1-winner vs 10-winner reveal slot selection
+  const singleWinnerVm = resolveAvatarStageViewModel({
+    stageState: { stageMode: "lottery", avatar: baseAvatar },
+    phase: STAGE_PHASES.HOLDING,
+    revealSubStage: "cards",
+    revealWinnerCount: 1
+  });
+  assert.equal(singleWinnerVm.slot, "reveal-single-side");
+
+  const multiWinnerVm = resolveAvatarStageViewModel({
+    stageState: { stageMode: "lottery", avatar: baseAvatar },
+    phase: STAGE_PHASES.HOLDING,
+    revealSubStage: "cards",
+    revealWinnerCount: 10
+  });
+  assert.equal(multiWinnerVm.slot, "corner-right");
+
+  // Video active (backup Corner PiP or fullscreen) immediately hides & pauses AI MC
+  const videoSuppressed = resolveAvatarStageViewModel({
+    stageState: {
+      stageMode: "award",
+      video: { active: true, mode: "corner" },
+      avatar: baseAvatar
+    },
+    phase: STAGE_PHASES.STANDBY
+  });
+  assert.equal(videoSuppressed.visible, false);
+  assert.equal(videoSuppressed.pauseRender, true);
+  assert.equal(videoSuppressed.shouldMountIframe, true);
+
+  // Offline Live2D studio cleanly unmounts/hides iframe so no ERR_CONNECTION_REFUSED appears
+  const offlineVm = resolveAvatarStageViewModel({
+    stageState: {
+      stageMode: "lottery",
+      avatar: { ...baseAvatar, online: false }
+    },
+    phase: STAGE_PHASES.HOLDING,
+    revealSubStage: "cards",
+    revealWinnerCount: 1
+  });
+  assert.equal(offlineVm.visible, false);
+  assert.equal(offlineVm.shouldMountIframe, false);
+  assert.equal(offlineVm.slot, "hidden");
+
+  // Pending stage state during HOLDING immediately propagates PANIC HIDE and Video Deck state
+  const { getEffectiveAvatarStageState } = require("./stageStateMachine.cjs");
+  let holdingMachine = createStageMachine({
+    version: 1,
+    showSeq: 1,
+    stageMode: "lottery",
+    avatar: baseAvatar,
+    video: { active: false }
+  });
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.DRAWING);
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.ANIMATING);
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.LOCKOUT);
+  holdingMachine = transitionPhase(holdingMachine, STAGE_PHASES.HOLDING);
+  const deferred = receiveStageState(holdingMachine, {
+    version: 1,
+    showSeq: 2,
+    stageMode: "lottery",
+    avatar: { ...baseAvatar, enabled: false },
+    video: { active: true, mode: "corner" }
+  });
+  const effectiveDuringHolding = getEffectiveAvatarStageState(deferred.machine);
+  const panicDuringHoldingVm = resolveAvatarStageViewModel({
+    stageState: effectiveDuringHolding,
+    phase: deferred.machine.phase,
+    revealSubStage: "cards",
+    revealWinnerCount: 1
+  });
+  assert.equal(panicDuringHoldingVm.visible, false);
+  assert.equal(panicDuringHoldingVm.shouldMountIframe, false);
+  assert.equal(panicDuringHoldingVm.pauseRender, true);
+});

@@ -445,6 +445,10 @@ function mountShell() {
           頒獎環節控管
           <span id="nav-count-awards" class="nav-count">0</span>
         </a>
+        <a class="nav-pill" href="#aimc">
+          AI MC 導播
+          <span id="nav-count-aimc" class="nav-count">在線</span>
+        </a>
         <a class="nav-pill" href="#videos">
           影片播控與清單
           <span id="nav-count-videos" class="nav-count">0</span>
@@ -539,6 +543,7 @@ function mountShell() {
             </div>
           </div>
 
+          <div id="award-presenter-toolbar" class="award-presenter-toolbar"></div>
           <div id="award-active-spotlight"></div>
 
           <div class="table-wrap is-scrollable">
@@ -556,6 +561,52 @@ function mountShell() {
               <tbody id="awards-table-body"></tbody>
             </table>
           </div>
+        </section>
+
+        <!-- Section 1.55: AI MC Live2D Director & Multilingual TTS Console -->
+        <section id="aimc" class="panel">
+          <div class="panel-head">
+            <div>
+              <div class="panel-kicker">3D ONIGIRI AI MC · LIVE2D &amp; MULTILINGUAL TTS</div>
+              <h2 class="panel-title">AI MC 虛擬主持導播台（粵・英・日雙聲道）</h2>
+              <p class="panel-subtitle">
+                預設自動跟隨抽獎與頒獎狀態（頒獎逐人唸出部門與姓名並高亮飯糰、抽獎僅播無分級氣氛短句）；任何影片播放時自動靜音避讓，亦支援一鍵緊急隱藏。
+              </p>
+            </div>
+            <div class="panel-head-actions">
+              <button type="button" class="btn btn-secondary btn-sm" data-action="avatar-check-health">
+                檢查 Live2D 連線
+              </button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="avatar-prebake" data-all-voices="false">
+                補齊當前聲線快取
+              </button>
+              <button type="button" id="btn-aimc-panic-top" class="btn btn-danger btn-sm" data-action="avatar-cmd" data-cmd="panic-hide">
+                🚨 PANIC MUTE &amp; HIDE
+              </button>
+            </div>
+          </div>
+
+          <div id="aimc-director-body"></div>
+
+          <form id="aimc-adhoc-form" class="aimc-adhoc-bar">
+            <div class="aimc-adhoc-label">
+              <strong>老闆臨時加碼 ／ 即興播報（支援粵語、英文、或以 [JA]...[/JA] 夾日文）</strong>
+              <span>自動過濾分級字眼並寫入本地快取，即時驅動 AI MC 30fps 口型播報</span>
+            </div>
+            <div class="aimc-adhoc-controls">
+              <input
+                id="aimc-adhoc-input"
+                class="inline-input aimc-adhoc-input"
+                type="text"
+                maxlength="220"
+                placeholder="例如：嘩！多謝西田社長特別加碼現金禮券！[JA]ありがとうございます！[/JA]"
+                autocomplete="off"
+              />
+              <button type="submit" id="aimc-adhoc-submit" class="btn btn-primary btn-sm">
+                即時合成並播報
+              </button>
+            </div>
+          </form>
         </section>
 
         <!-- Section 1.6: Seamless Video Deck & Playlist Manager -->
@@ -840,6 +891,27 @@ function bindEvents() {
     } else if (action === "video-delete") {
       const filename = actionEl.dataset.filename;
       if (filename) handleDeleteVideo(filename);
+    } else if (action === "avatar-cmd") {
+      const cmd = actionEl.dataset.cmd;
+      if (!cmd) return;
+      const payload = { action: cmd };
+      if (actionEl.dataset.slotOverride !== undefined) payload.slotOverride = actionEl.dataset.slotOverride;
+      if (actionEl.dataset.voiceId) payload.voiceId = actionEl.dataset.voiceId;
+      if (actionEl.dataset.presenterMode) payload.presenterMode = actionEl.dataset.presenterMode;
+      if (actionEl.dataset.muted !== undefined) payload.muted = actionEl.dataset.muted === "true";
+      if (actionEl.dataset.enabled !== undefined) payload.enabled = actionEl.dataset.enabled === "true";
+      if (actionEl.dataset.expression) payload.expression = actionEl.dataset.expression;
+      if (actionEl.dataset.prop) payload.props = [actionEl.dataset.prop];
+      else if (actionEl.dataset.clearProps === "true") payload.props = [];
+      handleAvatarControl(payload);
+    } else if (action === "avatar-speak-preset") {
+      const presetId = actionEl.dataset.presetId;
+      if (presetId) handleAvatarSpeak({ presetId });
+    } else if (action === "avatar-prebake") {
+      const allVoices = actionEl.dataset.allVoices === "true";
+      handleAvatarPrebake({ allVoices });
+    } else if (action === "avatar-check-health") {
+      handleAvatarCheckHealth();
     }
   });
 
@@ -863,6 +935,10 @@ function bindEvents() {
       if (Number.isFinite(pct)) {
         handleVideoControl({ action: "config", volume: pct / 100, muted: pct <= 0 }, { silent: true });
       }
+    } else if (target.id === "aimc-voice-select") {
+      if (target.value) {
+        handleAvatarControl({ action: "set-voice", voiceId: target.value });
+      }
     }
   });
 
@@ -882,6 +958,20 @@ function bindEvents() {
   const clearPresentedBtn = document.getElementById("btn-clear-presented");
   if (clearPresentedBtn) {
     clearPresentedBtn.addEventListener("click", handleClearPresentedAwards);
+  }
+
+  const adhocForm = document.getElementById("aimc-adhoc-form");
+  if (adhocForm) {
+    adhocForm.addEventListener("submit", event => {
+      event.preventDefault();
+      const inputEl = document.getElementById("aimc-adhoc-input");
+      const text = inputEl ? inputEl.value.trim() : "";
+      if (!text) {
+        showToast("請先輸入要播報的台詞", "error");
+        return;
+      }
+      handleAvatarSpeak({ text, clearInputEl: inputEl });
+    });
   }
 
   const videoUploadInput = document.getElementById("video-upload-input");
@@ -1080,6 +1170,24 @@ function renderNavCounts() {
     csvBadge.hidden = !state.hasHistory;
     csvBadge.textContent = "已開獎保護";
     csvBadge.className = "nav-count is-warn";
+  }
+
+  const aimcBadge = document.getElementById("nav-count-aimc");
+  if (aimcBadge) {
+    const av = state.avatar || {};
+    if (!av.enabled) {
+      aimcBadge.textContent = "已隱藏";
+      aimcBadge.className = "nav-count is-warn";
+    } else if (av.suppressedByVideo) {
+      aimcBadge.textContent = "讓位影片";
+      aimcBadge.className = "nav-count";
+    } else if (av.live2dHealth?.online) {
+      aimcBadge.textContent = "Live2D 在線";
+      aimcBadge.className = "nav-count is-live";
+    } else {
+      aimcBadge.textContent = "語音備援";
+      aimcBadge.className = "nav-count";
+    }
   }
 }
 
@@ -2049,20 +2157,51 @@ function renderAwardsSection() {
   if (!state) return;
 
   const spotlight = document.getElementById("award-active-spotlight");
+  const presenterToolbar = document.getElementById("award-presenter-toolbar");
   const tbody = document.getElementById("awards-table-body");
   const awardsData = state.awards || {};
   const sections = Array.isArray(awardsData.sections) ? awardsData.sections : [];
   const activeAward = state.stageMode === "award" ? awardsData.active : null;
   const videoActive = Boolean(state.videos?.active?.active);
+  const av = state.avatar || {};
+  const cov = av.cacheCoverage || {};
+  const presenterMode = av.awardPresenterMode === "video" ? "video" : "aimc";
+
+  if (presenterToolbar) {
+    presenterToolbar.innerHTML = `
+      <div class="award-presenter-bar">
+        <div class="deck-group">
+          <span class="deck-group-label">頒獎預設主持方式（切換影片時 AI MC 自動靜音避讓）</span>
+          <div class="seg-group">
+            <button type="button" class="seg-btn ${presenterMode === "aimc" ? "is-active" : ""}" data-action="avatar-cmd" data-cmd="set-award-presenter" data-presenter-mode="aimc">
+              🍙 AI MC 自動唸名＋高亮飯糰（預設）
+            </button>
+            <button type="button" class="seg-btn ${presenterMode === "video" ? "is-active" : ""}" data-action="avatar-cmd" data-cmd="set-award-presenter" data-presenter-mode="video">
+              🎬 備援關聯影片播控
+            </button>
+          </div>
+        </div>
+        <div class="award-cache-status">
+          <span class="badge ${cov.allAwardsReady ? "badge-ok" : "badge-warn"}">
+            ${cov.allAwardsReady ? "✓" : "⚠"} 頒獎本地語音快取：${cov.readyAwards ?? 0} / ${cov.awardExpected ?? 0} 句就緒
+          </span>
+          <button type="button" class="btn btn-secondary btn-xs" data-action="avatar-prebake" data-all-voices="false">
+            重新檢查／補齊快取
+          </button>
+        </div>
+      </div>
+    `;
+  }
 
   if (spotlight) {
     if (activeAward) {
+      const activeHl = Number.isInteger(av.activeAwardHighlightIndex) ? av.activeAwardHighlightIndex : -1;
       const winnerChips =
         activeAward.step === "winners" && Array.isArray(activeAward.winners) && activeAward.winners.length > 0
           ? `<div class="award-preview-chips">${activeAward.winners
               .map(
-                w =>
-                  `<span class="award-winner-chip">${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
+                (w, idx) =>
+                  `<span class="award-winner-chip ${idx === activeHl ? "is-speaking-chip" : ""}">${idx === activeHl ? "🔊 " : ""}${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
               )
               .join("")}</div>`
           : `<div class="panel-subtitle" style="margin:6px 0 0;">目前大螢幕正顯示「獎項標題封面頁」（共 ${activeAward.totalWinners} 位得獎人，分 ${activeAward.totalPages} 頁）。準備好時請點擊「揭曉名單」。</div>`;
@@ -2372,6 +2511,128 @@ function renderVideosSection() {
     .join("");
 }
 
+function renderAimcSection() {
+  const container = document.getElementById("aimc-director-body");
+  if (!container || !ui.state) return;
+
+  const av = ui.state.avatar || {};
+  const health = av.live2dHealth || {};
+  const voices = Array.isArray(av.voices) ? av.voices : [];
+  const soundboard = Array.isArray(av.soundboard) ? av.soundboard : [];
+  const cov = av.cacheCoverage || {};
+  const enabled = Boolean(av.enabled);
+  const currentSlot = av.mode === "manual" && av.slotOverride ? av.slotOverride : "auto";
+
+  const panicTopBtn = document.getElementById("btn-aimc-panic-top");
+  if (panicTopBtn) {
+    if (enabled) {
+      panicTopBtn.textContent = "🚨 PANIC MUTE & HIDE";
+      panicTopBtn.className = "btn btn-danger btn-sm";
+      panicTopBtn.dataset.cmd = "panic-hide";
+    } else {
+      panicTopBtn.textContent = "🍙 恢復顯示 AI MC";
+      panicTopBtn.className = "btn btn-primary btn-sm";
+      panicTopBtn.dataset.cmd = "restore";
+    }
+  }
+
+  const voiceOptionsHtml = voices
+    .map(
+      v =>
+        `<option value="${escapeHtml(v.id)}" ${v.id === av.voiceId ? "selected" : ""}>${escapeHtml(v.label)}</option>`
+    )
+    .join("");
+
+  const slotButtons = [
+    { key: "auto", label: "AUTO 自動跟隨" },
+    { key: "standby", label: "店前迎賓位" },
+    { key: "corner-right", label: "右下角標" },
+    { key: "corner-left", label: "左下角標" },
+    { key: "hidden", label: "暫時隱藏" }
+  ]
+    .map(
+      s =>
+        `<button type="button" class="seg-btn ${currentSlot === s.key ? "is-active" : ""}" data-action="avatar-cmd" data-cmd="set-slot" data-slot-override="${s.key}">${escapeHtml(s.label)}</button>`
+    )
+    .join("");
+
+  const exprButtons = [
+    { label: "😊 開心歡呼", expr: "happy", prop: "" },
+    { label: "😉 俏皮眨眼", expr: "wink", prop: "" },
+    { label: "🤩 星芒驚喜", expr: "starry", prop: "" },
+    { label: "🍙 手捧金飯糰", expr: "happy", prop: "prop_golden_onigiri" },
+    { label: "🪭 祭典應援扇", expr: "starry", prop: "prop_matsuri_fan" },
+    { label: "💧 補抽汗滴", expr: "pout", prop: "prop_void_sweat" }
+  ]
+    .map(
+      b =>
+        `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${b.expr}" ${b.prop ? `data-prop="${b.prop}"` : `data-clear-props="true"`}>${b.label}</button>`
+    )
+    .join("");
+
+  const soundboardHtml = soundboard
+    .map(
+      p =>
+        `<button type="button" class="btn btn-accent btn-sm" data-action="avatar-speak-preset" data-preset-id="${escapeHtml(p.id)}" title="${escapeHtml(p.text)}">🔊 ${escapeHtml(p.label)}</button>`
+    )
+    .join("");
+
+  container.innerHTML = `
+    <div class="video-deck aimc-deck ${!enabled ? "is-aimc-disabled" : ""}">
+      <div class="video-deck-top">
+        <div class="video-now-playing">
+          <div class="video-now-title">
+            <span class="badge ${!enabled ? "badge-warn" : health.online ? "badge-ok" : "badge-neutral"}">
+              ${!enabled ? "已手動隱藏 (PANIC HIDE)" : health.online ? "Live2D 引擎在線 (:5173)" : "Live2D 未連線 · 舞台純語音備援就緒"}
+            </span>
+            ${av.suppressedByVideo ? `<span class="badge badge-teal">🎬 目前正自動避讓影片播放</span>` : ""}
+            <span class="badge ${cov.allReady ? "badge-ok" : "badge-warn"}">
+              全場語音快取：${cov.readyTotal ?? 0} / ${cov.totalExpected ?? 0} 句
+            </span>
+            ${av.speakingText ? `<span class="badge badge-teal">🔊 正在播報：${escapeHtml(av.speakingText)}</span>` : ""}
+          </div>
+          <div class="cell-sub">
+            相鄰引擎位址：<code class="mono">${escapeHtml(health.studioUrl || "http://127.0.0.1:5173")}</code>（執行根目錄 <code class="mono">.\\start-with-aimc.ps1</code> 即可一鍵雙開）
+          </div>
+        </div>
+        <div class="video-transport-btns">
+          <button
+            type="button"
+            class="btn btn-sm ${av.lotteryVoiceMuted ? "btn-secondary" : "btn-primary"}"
+            data-action="avatar-cmd"
+            data-cmd="set-lottery-mute"
+            data-muted="${av.lotteryVoiceMuted ? "false" : "true"}"
+          >
+            ${av.lotteryVoiceMuted ? "🔇 抽獎氣氛語音：已靜音（僅頒獎唸名）" : "🔊 抽獎氣氛語音：開啟（不唸人名）"}
+          </button>
+        </div>
+      </div>
+
+      <div class="video-deck-controls">
+        <div class="deck-group">
+          <label class="deck-group-label" for="aimc-voice-select">主持聲線選擇（男女雙聲道 · 粵/英/日）</label>
+          <select id="aimc-voice-select" class="inline-select">${voiceOptionsHtml}</select>
+        </div>
+        <div class="deck-group">
+          <span class="deck-group-label">舞台站位調度</span>
+          <div class="seg-group">${slotButtons}</div>
+        </div>
+      </div>
+
+      <div class="aimc-hotkeys-grid">
+        <div class="deck-group">
+          <span class="deck-group-label">六鍵表情與年會道具熱鍵</span>
+          <div class="row-action-group">${exprButtons}</div>
+        </div>
+        <div class="deck-group">
+          <span class="deck-group-label">六鍵零延遲預錄快捷聲卡</span>
+          <div class="row-action-group">${soundboardHtml}</div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderLiveDock() {
   const dock = document.getElementById("live-dock");
   if (!dock || !ui.state) return;
@@ -2405,6 +2666,21 @@ function renderLiveDock() {
             `
             : ""
         }
+      </div>
+
+      <div class="dock-cluster dock-aimc-cluster">
+        <span class="live-chip ${state.avatar?.enabled && !state.avatar?.suppressedByVideo ? "is-lottery" : "is-idle"}">
+          ${!state.avatar?.enabled ? "AI MC 隱藏" : state.avatar?.suppressedByVideo ? "AI MC 避讓" : "AI MC"}
+        </span>
+        <button
+          type="button"
+          class="btn btn-xs ${state.avatar?.enabled ? "btn-danger" : "btn-primary"}"
+          data-action="avatar-cmd"
+          data-cmd="${state.avatar?.enabled ? "panic-hide" : "restore"}"
+          title="一鍵靜音並隱藏／恢復 AI MC"
+        >
+          ${state.avatar?.enabled ? "🚨 緊急隱藏 MC" : "🍙 恢復 MC"}
+        </button>
       </div>
 
       <div class="dock-cluster dock-video-cluster">
@@ -2474,6 +2750,7 @@ function renderAll() {
   renderLiveStageBanner();
   renderDashboardSection();
   renderAwardsSection();
+  renderAimcSection();
   renderVideosSection();
   renderPrizeSection();
   renderRecordsSection();
@@ -2979,6 +3256,86 @@ async function handleVideoControl(payload, { silent = false } = {}) {
   }
 }
 
+async function handleAvatarControl(payload) {
+  const { httpOk, data, networkError } = await apiRequest("/api/admin/avatar/control", {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+  if (networkError || !httpOk || !data?.ok) {
+    showToast(data?.error || networkError || "AI MC 控制指令失敗", "error");
+    return;
+  }
+  if (data.state) {
+    ui.state = data.state;
+    ui.lastSyncAt = new Date();
+    renderAll();
+  }
+  if (payload.action === "panic-hide") {
+    showToast("已立即靜音並隱藏舞台 AI MC", "info", 2200);
+  }
+}
+
+async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null } = {}) {
+  const { httpOk, data, networkError } = await apiRequest("/api/admin/avatar/speak", {
+    method: "POST",
+    body: JSON.stringify(presetId ? { presetId } : { text })
+  });
+  if (networkError || !httpOk || !data?.ok) {
+    showToast(data?.error || networkError || "AI MC 語音播報失敗", "error");
+    return;
+  }
+  if (clearInputEl) clearInputEl.value = "";
+  if (data.state) {
+    ui.state = data.state;
+    ui.lastSyncAt = new Date();
+    renderAll();
+  }
+  showToast(`AI MC 播報中：「${data.spokenText || text}」`, "success", 2600);
+}
+
+async function handleAvatarPrebake({ allVoices = false } = {}) {
+  showToast("正在檢查並補齊本地粵英日語音快取…", "info", 2400);
+  const { httpOk, data, networkError } = await apiRequest("/api/admin/avatar/prebake", {
+    method: "POST",
+    body: JSON.stringify({ allVoices })
+  });
+  if (networkError || !httpOk || !data?.ok) {
+    showToast(data?.error || networkError || "語音快取生成失敗", "error");
+    return;
+  }
+  if (data.state) {
+    ui.state = data.state;
+    ui.lastSyncAt = new Date();
+    renderAll();
+  }
+  const s = data.summary || {};
+  showToast(
+    `語音快取檢查完成：新增合成 ${s.synthesizedCount || 0} 句、快取命中 ${s.cachedCount || 0} 句`,
+    "success",
+    3200
+  );
+}
+
+async function handleAvatarCheckHealth() {
+  const { httpOk, data, networkError } = await apiRequest("/api/admin/avatar/status?force=1");
+  if (networkError || !httpOk || !data?.ok) {
+    showToast(data?.error || networkError || "檢查 Live2D 狀態失敗", "error");
+    return;
+  }
+  if (ui.state?.avatar && data.live2dHealth) {
+    ui.state.avatar.live2dHealth = data.live2dHealth;
+    if (data.cacheCoverage) ui.state.avatar.cacheCoverage = data.cacheCoverage;
+    renderAll();
+  }
+  showToast(
+    data.live2dHealth?.online
+      ? "Live2D 引擎 (:5173) 連線正常！"
+      : "目前未偵測到 :5173 Live2D 引擎，舞台將自動使用本地語音備援",
+    data.live2dHealth?.online ? "success" : "info",
+    2800
+  );
+}
+
 async function savePlaylistItems(nextItems) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/videos/playlist", {
     method: "PUT",
@@ -3105,6 +3462,7 @@ async function handleUploadVideos(files) {
 async function init() {
   mountShell();
   await fetchAdminState({ forceRender: true });
+  handleAvatarCheckHealth().catch(() => {});
   connectAdminEvents();
   scheduleNextPoll();
 }

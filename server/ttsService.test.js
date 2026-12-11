@@ -1,0 +1,145 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const {
+  VOICE_PROFILES,
+  normalizeVoiceId,
+  sanitizeNonTieredText,
+  splitMultilingualSegments,
+  estimateAudioDurationMs,
+  buildAwardWinnerScript,
+  buildLotteryOpenScript,
+  buildExpectedClipPlan,
+  createTtsService
+} = require("./ttsService");
+
+test("splitMultilingualSegments keeps Cantonese+English together and splits Japanese Kana or [JA] tags", () => {
+  const yueEn = splitMultilingualSegments("恭喜 FinTech R&D 部門嘅 Michelle Chan！");
+  assert.deepEqual(yueEn, [{ lang: "yue", text: "恭喜 FinTech R&D 部門嘅 Michelle Chan！" }]);
+
+  const tagged = splitMultilingualSegments("各位晚上好！[JA]皆様、こんばんは！[/JA]祝大家滿載而歸！");
+  assert.deepEqual(tagged, [
+    { lang: "yue", text: "各位晚上好！" },
+    { lang: "ja", text: "皆様、こんばんは！" },
+    { lang: "yue", text: "祝大家滿載而歸！" }
+  ]);
+
+  const autoKana = splitMultilingualSegments("多謝大家支持。本日はありがとうございます！一齊開獎啦！");
+  assert.equal(autoKana.length, 3);
+  assert.equal(autoKana[0].lang, "yue");
+  assert.equal(autoKana[1].lang, "ja");
+  assert.equal(autoKana[2].lang, "yue");
+});
+
+test("ADR-0001 non-tiered speech sanitizer strips forbidden prize rank words", () => {
+  const clean = sanitizeNonTieredText("抽中今年嘅特等獎、頭獎、A等獎同 Grand / Small MacBook Pro");
+  assert.ok(!clean.includes("特等獎"));
+  assert.ok(!clean.includes("頭獎"));
+  assert.ok(!clean.includes("A等獎"));
+  assert.ok(!/\b(?:Grand|Small)\b/i.test(clean));
+  const openLine = buildLotteryOpenScript({ itemName: "MacBook Pro 14 吋", isRedraw: false });
+  assert.ok(openLine.includes("MacBook Pro 14 吋"));
+  assert.ok(!/特等獎|頭獎|一等獎|Grand/i.test(openLine));
+});
+
+test("createTtsService synthesizes multilingual segments with matching gender voices, caches, and respects overrides", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tts-test-"));
+  const calls = [];
+  const fakeSynthesize = async ({ text, voice, lang }) => {
+    calls.push({ text, voice, lang });
+    return Buffer.alloc(6000, 0x55); // 6000 bytes = 1000ms at 48kbps
+  };
+
+  try {
+    const tts = createTtsService({ cacheDir: tmpDir, synthesizeSegment: fakeSynthesize });
+    const res = await tts.synthesizeToCache({
+      voiceId: "male_host",
+      clipKey: "soundboard_welcome",
+      text: "大家好！[JA]こんばんは！[/JA]"
+    });
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].voice, VOICE_PROFILES.male_host.cantoneseVoice);
+    assert.equal(calls[1].voice, VOICE_PROFILES.male_host.japaneseVoice);
+    assert.equal(res.durationMs, 2000);
+    assert.equal(res.source, "synthesized");
+
+    // Second lookup hits local cache without calling synthesizer
+    const hit = await tts.synthesizeToCache({
+      voiceId: "male_host",
+      clipKey: "soundboard_welcome",
+      text: "大家好！[JA]こんばんは！[/JA]"
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(hit.source, "cache");
+
+    // Override file takes precedence over cache
+    const overrideDir = path.join(tmpDir, "overrides", "male_host");
+    fs.mkdirSync(overrideDir, { recursive: true });
+    fs.writeFileSync(path.join(overrideDir, "soundboard_welcome.mp3"), Buffer.alloc(12000, 0xaa));
+
+    const over = tts.resolveCachedClip({
+      voiceId: "male_host",
+      clipKey: "soundboard_welcome",
+      text: "大家好！[JA]こんばんは！[/JA]"
+    });
+    assert.equal(over.source, "override");
+    assert.equal(over.durationMs, 2000);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("buildExpectedClipPlan and inspectCacheCoverage track award winner readiness per voice", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tts-plan-"));
+  try {
+    const sections = [
+      {
+        sectionId: "AWD-01",
+        title: "長期服務獎",
+        subtitle: "十年同行",
+        winners: [{ name: "陳志明", department: "廠房生產部" }]
+      }
+    ];
+    const prizes = [{ prizeId: "P01", itemName: "iPhone 16 Pro Max 512GB" }];
+    const tts = createTtsService({
+      cacheDir: tmpDir,
+      synthesizeSegment: async () => Buffer.alloc(4800, 0x11)
+    });
+
+    const before = tts.inspectCacheCoverage({
+      voiceId: normalizeVoiceId("female_lively"),
+      awardsSections: sections,
+      prizes
+    });
+    assert.equal(before.allAwardsReady, false);
+    assert.equal(before.awardExpected, 2);
+
+    const summary = await tts.prebakeDataset({
+      voiceIds: ["female_lively", "male_host"],
+      awardsSections: sections,
+      prizes
+    });
+    assert.equal(summary.ok, true);
+
+    const afterFemale = tts.inspectCacheCoverage({
+      voiceId: "female_lively",
+      awardsSections: sections,
+      prizes
+    });
+    const afterMale = tts.inspectCacheCoverage({
+      voiceId: "male_host",
+      awardsSections: sections,
+      prizes
+    });
+    assert.equal(afterFemale.allReady, true);
+    assert.equal(afterMale.allReady, true);
+    assert.equal(buildAwardWinnerScript(sections[0].winners[0]), "廠房生產部，陳志明！");
+    assert.ok(estimateAudioDurationMs(Buffer.alloc(9000)) === 1500);
+    assert.ok(buildExpectedClipPlan({ awardsSections: sections, prizes }).length > 6);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

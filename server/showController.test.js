@@ -196,3 +196,30 @@ test("presentAwardWithLinkedVideo atomically enters award winners and starts lin
   assert.equal(res.showState.video.filename, "readout.mp4");
   assert.equal(res.showState.video.mode, "corner");
 });
+
+test("applyAvatarControl supports panic-hide, voice selection, award presenter mode, and video suppression", () => {
+  const { applyAvatarControl, buildStageAvatarView } = require("./showController");
+  let show = createDefaultShowState();
+  assert.equal(show.avatar.enabled, true);
+  assert.equal(show.avatar.voiceId, "female_lively");
+  assert.equal(show.avatar.awardPresenterMode, "aimc");
+
+  const voiceRes = applyAvatarControl(show, { action: "set-voice", voiceId: "male_host" });
+  assert.equal(voiceRes.ok, true);
+  show = voiceRes.showState;
+  assert.equal(show.avatar.voiceId, "male_host");
+
+  const panicRes = applyAvatarControl(show, { action: "panic-hide" });
+  assert.equal(panicRes.ok, true);
+  assert.equal(panicRes.interruptRequired, true);
+  show = panicRes.showState;
+  assert.equal(show.avatar.enabled, false);
+
+  const restoreRes = applyAvatarControl(show, { action: "restore" });
+  show = restoreRes.showState;
+  assert.equal(show.avatar.enabled, true);
+
+  const stageAvatar = buildStageAvatarView(show, { studioUrl: "http://127.0.0.1:5173" });
+  assert.equal(stageAvatar.suppressedByVideo, false);
+  assert.match(stageAvatar.embedUrl, /character=onigiri_mc&stage=1/);
+});
