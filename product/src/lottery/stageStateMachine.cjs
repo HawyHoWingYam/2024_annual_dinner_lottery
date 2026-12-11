@@ -260,6 +260,121 @@ function formatRevealViewModel(prize) {
   };
 }
 
+function resolveAvatarStageViewModel({
+  stageState,
+  phase = STAGE_PHASES.STANDBY,
+  revealSubStage = "idle",
+  revealWinnerCount = 0
+} = {}) {
+  const av = stageState?.avatar;
+  const videoActive = Boolean(stageState?.video?.active || av?.suppressedByVideo);
+  const embedUrl = av?.embedUrl || "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1";
+  const highlightIdx = Number.isInteger(av?.activeAwardHighlightIndex)
+    ? av.activeAwardHighlightIndex
+    : -1;
+  const speakingText = String(av?.speakingText || "").trim();
+
+  if (!av || !av.enabled || videoActive) {
+    return {
+      visible: false,
+      pauseRender: true,
+      slot: "hidden",
+      activeAwardHighlightIndex: -1,
+      speakingText: "",
+      embedUrl
+    };
+  }
+
+  if (revealSubStage === "rain") {
+    return {
+      visible: false,
+      pauseRender: true,
+      slot: "hidden",
+      activeAwardHighlightIndex: -1,
+      speakingText: "",
+      embedUrl
+    };
+  }
+
+  if (av.mode === "manual" && av.slotOverride) {
+    if (av.slotOverride === "hidden") {
+      return {
+        visible: false,
+        pauseRender: true,
+        slot: "hidden",
+        activeAwardHighlightIndex: -1,
+        speakingText: "",
+        embedUrl
+      };
+    }
+    return {
+      visible: true,
+      pauseRender: false,
+      slot: av.slotOverride,
+      activeAwardHighlightIndex: highlightIdx,
+      speakingText,
+      embedUrl
+    };
+  }
+
+  if (phase === STAGE_PHASES.DRAWING || (phase === STAGE_PHASES.ANIMATING && revealSubStage === "roof")) {
+    return {
+      visible: true,
+      pauseRender: false,
+      slot: "roof-hype",
+      activeAwardHighlightIndex: -1,
+      speakingText: "",
+      embedUrl
+    };
+  }
+
+  if (
+    phase === STAGE_PHASES.HOLDING ||
+    phase === STAGE_PHASES.LOCKOUT ||
+    (phase === STAGE_PHASES.ANIMATING && revealSubStage === "cards")
+  ) {
+    return {
+      visible: true,
+      pauseRender: false,
+      slot: revealWinnerCount === 1 ? "reveal-single-side" : "corner-right",
+      activeAwardHighlightIndex: -1,
+      speakingText: "",
+      embedUrl
+    };
+  }
+
+  if (phase === STAGE_PHASES.STANDBY && stageState?.stageMode === "award" && stageState?.award) {
+    if (stageState.award.step === "cover") {
+      return {
+        visible: true,
+        pauseRender: false,
+        slot: "award-cover-side",
+        activeAwardHighlightIndex: -1,
+        speakingText,
+        embedUrl
+      };
+    }
+    const pageWinners = Array.isArray(stageState.award.winners) ? stageState.award.winners.length : 0;
+    return {
+      visible: true,
+      pauseRender: false,
+      slot: pageWinners === 1 ? "reveal-single-side" : "corner-right",
+      activeAwardHighlightIndex: highlightIdx,
+      speakingText,
+      embedUrl
+    };
+  }
+
+  return {
+    visible: true,
+    pauseRender: false,
+    slot: "standby",
+    activeAwardHighlightIndex: -1,
+    speakingText: "",
+    embedUrl
+  };
+}
+
 module.exports = {
   STAGE_PHASES,
   LOCKOUT_DURATION_MS,
@@ -278,5 +393,6 @@ module.exports = {
   resolveOverlayClickAction,
   directionForAction,
   formatNextDrawViewModel,
-  formatRevealViewModel
+  formatRevealViewModel,
+  resolveAvatarStageViewModel
 };
