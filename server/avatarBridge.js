@@ -1,6 +1,117 @@
 const DEFAULT_STUDIO_URL = process.env.LIVE2D_STUDIO_URL || "http://127.0.0.1:5173";
 const TARGET_CHARACTER_ID = "onigiri_mc";
 
+const ALL_AVATAR_PROPS = Object.freeze([
+  "prop_golden_onigiri",
+  "prop_trophy",
+  "prop_void_sweat",
+  "prop_matsuri_fan",
+  "prop_cheer_glowstick",
+  "prop_headband_ganbatte",
+  "prop_feast_rice_chopsticks",
+  "prop_hana_onigiri_snack",
+  "prop_full_tea_cup",
+  "prop_party_popper",
+  "prop_party_shades",
+  "prop_floating_hearts_notes",
+  "prop_glowstick_R",
+  "prop_glowstick_L",
+  "prop_feast_bowl_plain"
+]);
+
+const ALL_ARM_R_PARTS = Object.freeze([
+  "arm_R",
+  "arm_R_idle",
+  "arm_R_cheer",
+  "arm_R_thumbsup",
+  "arm_R_wave",
+  "arm_R_chopsticks"
+]);
+
+const ALL_ARM_L_PARTS = Object.freeze([
+  "arm_L",
+  "arm_L_idle",
+  "arm_L_cheer",
+  "arm_L_thumbsup",
+  "arm_L_finger_heart",
+  "arm_L_mini_heart"
+]);
+
+const ALL_ARM_BOTH_PARTS = Object.freeze([
+  "arm_both_heart",
+  "arm_both_heart_hollow",
+  "arm_both_heart_glow",
+  "arm_both_onigiri"
+]);
+
+const ALL_POSE_PARTS = Object.freeze([
+  ...ALL_ARM_R_PARTS,
+  ...ALL_ARM_L_PARTS,
+  ...ALL_ARM_BOTH_PARTS,
+  "headdress_top_hat"
+]);
+
+const PROP_AUTO_ARM_R = Object.freeze({
+  prop_glowstick_R: "arm_R_cheer",
+  prop_feast_bowl_plain: "arm_R_chopsticks"
+});
+
+const PROP_AUTO_ARM_L = Object.freeze({
+  prop_golden_onigiri: "arm_L",
+  prop_trophy: "arm_L",
+  prop_matsuri_fan: "arm_L_cheer",
+  prop_cheer_glowstick: "arm_L_cheer",
+  prop_feast_rice_chopsticks: "arm_L",
+  prop_hana_onigiri_snack: "arm_L",
+  prop_full_tea_cup: "arm_L",
+  prop_party_popper: "arm_L_cheer",
+  prop_glowstick_L: "arm_L_cheer",
+  prop_feast_bowl_plain: "arm_L"
+});
+
+function buildAvatarPartsPatch(activeIds = []) {
+  const set = new Set(Array.isArray(activeIds) ? activeIds : []);
+  const patch = {};
+  for (const propId of ALL_AVATAR_PROPS) {
+    patch[propId] = set.has(propId);
+  }
+
+  const explicitBoth = ALL_ARM_BOTH_PARTS.find(id => set.has(id)) || null;
+  if (explicitBoth) {
+    for (const id of ALL_ARM_R_PARTS) patch[id] = false;
+    for (const id of ALL_ARM_L_PARTS) patch[id] = false;
+    for (const id of ALL_ARM_BOTH_PARTS) patch[id] = id === explicitBoth;
+  } else {
+    for (const id of ALL_ARM_BOTH_PARTS) patch[id] = false;
+    let targetR = ALL_ARM_R_PARTS.find(id => set.has(id)) || null;
+    let targetL = ALL_ARM_L_PARTS.find(id => set.has(id)) || null;
+    if (!targetR) {
+      for (const propId of set) {
+        if (PROP_AUTO_ARM_R[propId]) {
+          targetR = PROP_AUTO_ARM_R[propId];
+          break;
+        }
+      }
+    }
+    if (!targetL) {
+      for (const propId of set) {
+        if (PROP_AUTO_ARM_L[propId]) {
+          targetL = PROP_AUTO_ARM_L[propId];
+          break;
+        }
+      }
+    }
+    targetR = targetR || "arm_R";
+    targetL = targetL || "arm_L";
+    for (const id of ALL_ARM_R_PARTS) patch[id] = id === targetR;
+    for (const id of ALL_ARM_L_PARTS) patch[id] = id === targetL;
+  }
+
+  // Headband always hides the top hat; removing the headband cleanly restores it
+  patch.headdress_top_hat = !set.has("prop_headband_ganbatte");
+  return patch;
+}
+
 const MOTION_PRESETS = Object.freeze({
   greet_wave: Object.freeze([
     { t: 0.0, params: { ParamAngleZ: 0, ParamArmL: 0.1, ParamArmR: 0.25 } },
@@ -10,28 +121,59 @@ const MOTION_PRESETS = Object.freeze({
     { t: 1.65, ease: "easeOut", params: { ParamAngleZ: 0, ParamAngleY: 0, ParamArmL: 0.05, ParamArmR: 0.1 } }
   ]),
   roof_open_hype: Object.freeze([
-    { t: 0.0, params: { ParamAngleY: 0, ParamEyeBallY: 0, ParamArmL: 0 } },
-    { t: 0.4, ease: "easeOut", params: { ParamAngleY: 14, ParamEyeBallY: 0.82, ParamArmL: 0.78, ParamArmR: 0.45 } },
-    { t: 1.8, ease: "easeInOut", params: { ParamAngleY: 12, ParamAngleZ: 5, ParamEyeBallY: 0.75, ParamArmL: 0.65 } },
-    { t: 2.4, ease: "easeOut", params: { ParamAngleY: 0, ParamAngleZ: 0, ParamEyeBallY: 0, ParamArmL: 0.1 } }
+    { t: 0.0, params: { ParamAngleY: 0, ParamEyeBallY: 0, ParamArmL: 0, ParamBodyY: 0 } },
+    { t: 0.4, ease: "easeOut", params: { ParamAngleY: 14, ParamEyeBallY: 0.82, ParamArmL: 0.85, ParamArmR: 0.65, ParamBodyY: 0.55 } },
+    { t: 1.8, ease: "easeInOut", params: { ParamAngleY: 12, ParamAngleZ: 5, ParamEyeBallY: 0.75, ParamArmL: 0.72, ParamBodyY: 0.2 } },
+    { t: 2.4, ease: "easeOut", params: { ParamAngleY: 0, ParamAngleZ: 0, ParamEyeBallY: 0, ParamArmL: 0.1, ParamBodyY: 0 } }
   ]),
   congrats_bow: Object.freeze([
-    { t: 0.0, params: { ParamAngleY: 0, ParamBodyAngleZ: 0, ParamArmR: 0.35 } },
-    { t: 0.45, ease: "easeInOut", params: { ParamAngleY: -8, ParamBodyAngleZ: -5, ParamArmL: 0.6, ParamArmR: 0.5 } },
-    { t: 1.0, ease: "easeOut", params: { ParamAngleY: 6, ParamBodyAngleZ: 4, ParamArmL: 0.82, ParamArmR: 0.45 } },
-    { t: 1.7, ease: "easeOut", params: { ParamAngleY: 0, ParamBodyAngleZ: 0, ParamArmL: 0.1, ParamArmR: 0.15 } }
+    { t: 0.0, params: { ParamAngleY: 0, ParamBodyAngleZ: 0, ParamArmR: 0.35, ParamHatLift: 0, ParamHatTilt: 0 } },
+    { t: 0.45, ease: "easeInOut", params: { ParamAngleY: -8, ParamBodyAngleY: -7, ParamBodyAngleZ: -5, ParamArmL: 0.6, ParamArmR: 0.3, ParamHatLift: 0.62, ParamHatTilt: 0.68, ParamHatOffsetX: 0.42 } },
+    { t: 1.0, ease: "easeOut", params: { ParamAngleY: 6, ParamBodyAngleY: 2, ParamBodyAngleZ: 4, ParamArmL: 0.85, ParamArmR: 0.35, ParamHatLift: 0.25, ParamHatTilt: 0.2, ParamHatOffsetX: 0.12 } },
+    { t: 1.7, ease: "easeOut", params: { ParamAngleY: 0, ParamBodyAngleY: 0, ParamBodyAngleZ: 0, ParamArmL: 0.1, ParamArmR: 0.15, ParamHatLift: 0, ParamHatTilt: 0, ParamHatOffsetX: 0 } }
+  ]),
+  hat_tip_bow: Object.freeze([
+    { t: 0.0, params: { ParamBodyAngleY: 0, ParamHatLift: 0, ParamHatTilt: 0, ParamHatOffsetX: 0 } },
+    { t: 0.38, ease: "easeOut", params: { ParamBodyAngleY: -7.5, ParamAngleY: -6, ParamHatLift: 0.82, ParamHatTilt: 0.85, ParamHatOffsetX: 0.55, ParamBodyY: -0.25 } },
+    { t: 1.05, ease: "easeInOut", params: { ParamBodyAngleY: -6.5, ParamAngleY: -4, ParamHatLift: 0.78, ParamHatTilt: 0.78, ParamHatOffsetX: 0.52, ParamBodyY: -0.18 } },
+    { t: 1.65, ease: "easeOut", params: { ParamBodyAngleY: 0, ParamAngleY: 2, ParamHatLift: 0, ParamHatTilt: 0, ParamHatOffsetX: 0, ParamBodyY: 0.15 } },
+    { t: 1.95, ease: "easeOut", params: { ParamAngleY: 0, ParamBodyY: 0 } }
+  ]),
+  dance_groove: Object.freeze([
+    { t: 0.0, params: { ParamBodyAngleZ: 0, ParamBodyY: -0.35, ParamArmL: 0.3, ParamArmR: -0.2, ParamLegL: 0, ParamLegR: 0 } },
+    { t: 0.35, ease: "easeOut", params: { ParamBodyAngleZ: 9, ParamAngleZ: 8, ParamBodyY: 0.58, ParamArmL: 0.92, ParamArmR: -0.55, ParamLegL: 0.88, ParamLegR: 0.05 } },
+    { t: 0.7, ease: "easeInOut", params: { ParamBodyAngleZ: 0, ParamAngleZ: 0, ParamBodyY: -0.42, ParamArmL: 0.1, ParamArmR: 0.1, ParamLegL: 0, ParamLegR: 0 } },
+    { t: 1.05, ease: "easeOut", params: { ParamBodyAngleZ: -9, ParamAngleZ: -8, ParamBodyY: 0.58, ParamArmL: -0.55, ParamArmR: 0.92, ParamLegL: 0.05, ParamLegR: 0.88 } },
+    { t: 1.4, ease: "easeInOut", params: { ParamBodyAngleZ: 0, ParamAngleZ: 0, ParamBodyY: -0.4, ParamArmL: 0.15, ParamArmR: 0.15, ParamLegL: 0, ParamLegR: 0 } },
+    { t: 1.75, ease: "easeOut", params: { ParamBodyAngleZ: 7, ParamAngleZ: 7, ParamBodyY: 0.65, ParamArmL: 0.95, ParamArmR: 0.95, ParamLegL: 0.75, ParamLegR: 0.15, ParamHatLift: 0.38 } },
+    { t: 2.25, ease: "easeOut", params: { ParamBodyAngleZ: 0, ParamAngleZ: 0, ParamBodyY: 0, ParamArmL: 0.08, ParamArmR: 0.08, ParamLegL: 0, ParamLegR: 0, ParamHatLift: 0 } }
+  ]),
+  double_cheer: Object.freeze([
+    { t: 0.0, params: { ParamBodyY: -0.3, ParamArmL: 0.2, ParamArmR: 0.2 } },
+    { t: 0.35, ease: "easeOut", params: { ParamBodyY: 0.72, ParamArmL: 0.96, ParamArmR: 0.96, ParamLegL: 0.65, ParamLegR: 0.65, ParamHatLift: 0.45 } },
+    { t: 0.75, ease: "easeInOut", params: { ParamBodyY: -0.35, ParamArmL: 0.55, ParamArmR: 0.55, ParamLegL: 0, ParamLegR: 0, ParamHatLift: 0 } },
+    { t: 1.15, ease: "easeOut", params: { ParamBodyY: 0.68, ParamArmL: 0.96, ParamArmR: 0.96, ParamLegL: 0.55, ParamLegR: 0.55, ParamHatLift: 0.35 } },
+    { t: 1.65, ease: "easeOut", params: { ParamBodyY: 0, ParamArmL: 0.15, ParamArmR: 0.15, ParamLegL: 0, ParamLegR: 0, ParamHatLift: 0 } }
+  ]),
+  feast_chew: Object.freeze([
+    { t: 0.0, params: { ParamArmR: 0.1, ParamMouthOpenY: 0.65, ParamCheekPuff: 0.1 } },
+    { t: 0.35, ease: "easeInOut", params: { ParamArmR: 0.42, ParamMouthOpenY: 0.85, ParamCheekPuff: 0.05, ParamAngleY: -3 } },
+    { t: 0.7, ease: "easeInOut", params: { ParamArmR: 0.12, ParamMouthOpenY: 0.12, ParamCheekPuff: 0.62, ParamAngleZ: 4 } },
+    { t: 1.05, ease: "easeInOut", params: { ParamArmR: 0.15, ParamMouthOpenY: 0.45, ParamCheekPuff: 0.45, ParamAngleZ: -4 } },
+    { t: 1.45, ease: "easeInOut", params: { ParamArmR: 0.4, ParamMouthOpenY: 0.75, ParamCheekPuff: 0.15, ParamAngleZ: 3 } },
+    { t: 1.85, ease: "easeOut", params: { ParamArmR: 0.1, ParamMouthOpenY: 0.2, ParamCheekPuff: 0.35, ParamAngleZ: 0, ParamAngleY: 0 } }
   ]),
   award_announce: Object.freeze([
-    { t: 0.0, params: { ParamArmR: 0.45, ParamAngleY: 2 } },
-    { t: 0.4, ease: "easeOut", params: { ParamArmR: 0.58, ParamAngleY: 6, ParamAngleZ: 4, ParamArmL: 0.42 } },
-    { t: 1.2, ease: "easeInOut", params: { ParamArmR: 0.48, ParamAngleY: -3, ParamAngleZ: -3, ParamArmL: 0.18 } },
-    { t: 1.8, ease: "easeOut", params: { ParamArmR: 0.25, ParamAngleY: 0, ParamAngleZ: 0, ParamArmL: 0.08 } }
+    { t: 0.0, params: { ParamArmR: 0.25, ParamAngleY: 2 } },
+    { t: 0.4, ease: "easeOut", params: { ParamArmR: 0.34, ParamAngleY: 6, ParamAngleZ: 4, ParamArmL: 0.52 } },
+    { t: 1.2, ease: "easeInOut", params: { ParamArmR: 0.28, ParamAngleY: -3, ParamAngleZ: -3, ParamArmL: 0.2 } },
+    { t: 1.8, ease: "easeOut", params: { ParamArmR: 0.15, ParamAngleY: 0, ParamAngleZ: 0, ParamArmL: 0.08 } }
   ]),
   void_shrug: Object.freeze([
-    { t: 0.0, params: { ParamAngleZ: 0, ParamAngleX: 0 } },
-    { t: 0.3, ease: "easeInOut", params: { ParamAngleZ: -10, ParamAngleX: -12, ParamArmL: 0.45 } },
-    { t: 0.7, ease: "easeInOut", params: { ParamAngleZ: 9, ParamAngleX: 12, ParamArmL: 0.35 } },
-    { t: 1.1, ease: "easeInOut", params: { ParamAngleZ: -6, ParamAngleX: -6 } },
+    { t: 0.0, params: { ParamAngleZ: 0, ParamAngleX: 0, ParamHatLift: 0 } },
+    { t: 0.3, ease: "easeInOut", params: { ParamAngleZ: -10, ParamAngleX: -12, ParamArmL: 0.45, ParamHatLift: 0.55, ParamHatTilt: 0.35 } },
+    { t: 0.7, ease: "easeInOut", params: { ParamAngleZ: 9, ParamAngleX: 12, ParamArmL: 0.35, ParamHatLift: 0.2, ParamHatTilt: -0.2 } },
+    { t: 1.1, ease: "easeInOut", params: { ParamAngleZ: -6, ParamAngleX: -6, ParamHatLift: 0, ParamHatTilt: 0 } },
     { t: 1.5, ease: "easeOut", params: { ParamAngleZ: 0, ParamAngleX: 0, ParamArmL: 0.05 } }
   ])
 });
@@ -46,6 +188,24 @@ function mapLogicalExpressionToStudio(expression) {
     case "starry":
     case "surprised":
       return "surprised";
+    case "shocked":
+      return "shocked";
+    case "cry":
+    case "crying":
+      return "cry";
+    case "heart_eyes":
+    case "heart":
+      return "heart_eyes";
+    case "money_eyes":
+    case "money":
+      return "money_eyes";
+    case "feast_happy":
+    case "feast":
+    case "drool":
+      return "feast_happy";
+    case "feast_full":
+    case "full":
+      return "feast_full";
     case "pout":
     case "shy":
       return "shy";
@@ -238,11 +398,7 @@ function createAvatarBridge({
           body: {
             state: "idle",
             expression: mapLogicalExpressionToStudio("neutral"),
-            props: {
-              prop_golden_onigiri: false,
-              prop_matsuri_fan: false,
-              prop_void_sweat: false
-            }
+            props: buildAvatarPartsPatch(["arm_R", "arm_L", "headdress_top_hat"])
           },
           timeoutMs: 1200
         }).catch(() => {});
@@ -273,6 +429,10 @@ function createAvatarBridge({
 module.exports = {
   DEFAULT_STUDIO_URL,
   TARGET_CHARACTER_ID,
+  ALL_AVATAR_PROPS,
+  ALL_POSE_PARTS,
+  buildAvatarPartsPatch,
   MOTION_PRESETS,
+  mapLogicalExpressionToStudio,
   createAvatarBridge
 };

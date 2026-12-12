@@ -243,12 +243,7 @@ function createApp({
   }
 
   function buildPropsMap(activeProps = []) {
-    const set = new Set(Array.isArray(activeProps) ? activeProps : []);
-    return {
-      prop_golden_onigiri: set.has("prop_golden_onigiri"),
-      prop_matsuri_fan: set.has("prop_matsuri_fan"),
-      prop_void_sweat: set.has("prop_void_sweat")
-    };
+    return avatarBridgeModule.buildAvatarPartsPatch(activeProps);
   }
 
   let live2dHealthProbeInFlight = false;
@@ -1462,10 +1457,20 @@ function createApp({
     if (result.interruptRequired) {
       cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
     } else if (String(body.action || "").toLowerCase() === "set-expression") {
-      await activeAvatarBridge.setState({
-        expression: showState.avatar.expression,
-        props: buildPropsMap(showState.avatar.props)
-      });
+      const motionPreset = typeof body.motionPreset === "string" ? body.motionPreset.trim() : "";
+      if (motionPreset && avatarBridgeModule.MOTION_PRESETS[motionPreset]) {
+        await activeAvatarBridge.perform({
+          mode: "interrupt",
+          expression: showState.avatar.expression,
+          props: buildPropsMap(showState.avatar.props),
+          motionPreset
+        });
+      } else {
+        await activeAvatarBridge.setState({
+          expression: showState.avatar.expression,
+          props: buildPropsMap(showState.avatar.props)
+        });
+      }
     }
     broadcastStateChange("avatar-control");
     return res.json({ ok: true, state: buildAdminState() });

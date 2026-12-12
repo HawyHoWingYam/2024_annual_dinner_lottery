@@ -901,8 +901,14 @@ function bindEvents() {
       if (actionEl.dataset.muted !== undefined) payload.muted = actionEl.dataset.muted === "true";
       if (actionEl.dataset.enabled !== undefined) payload.enabled = actionEl.dataset.enabled === "true";
       if (actionEl.dataset.expression) payload.expression = actionEl.dataset.expression;
-      if (actionEl.dataset.prop) payload.props = [actionEl.dataset.prop];
-      else if (actionEl.dataset.clearProps === "true") payload.props = [];
+      if (actionEl.dataset.motion) payload.motionPreset = actionEl.dataset.motion;
+      if (actionEl.dataset.props) {
+        payload.props = actionEl.dataset.props.split(",").map(s => s.trim()).filter(Boolean);
+      } else if (actionEl.dataset.prop) {
+        payload.props = [actionEl.dataset.prop];
+      } else if (actionEl.dataset.clearProps === "true") {
+        payload.props = [];
+      }
       handleAvatarControl(payload);
     } else if (action === "avatar-speak-preset") {
       const presetId = actionEl.dataset.presetId;
@@ -2556,19 +2562,58 @@ function renderAimcSection() {
     )
     .join("");
 
-  const exprButtons = [
-    { label: "😊 開心歡呼", expr: "happy", prop: "" },
-    { label: "😉 俏皮眨眼", expr: "wink", prop: "" },
-    { label: "🤩 星芒驚喜", expr: "starry", prop: "" },
-    { label: "🍙 手捧金飯糰", expr: "happy", prop: "prop_golden_onigiri" },
+  const renderHotkeyList = list =>
+    list
+      .map(b => {
+        const propsAttr = b.props
+          ? `data-props="${escapeHtml(b.props)}"`
+          : b.prop
+            ? `data-prop="${escapeHtml(b.prop)}"`
+            : `data-clear-props="true"`;
+        const motionAttr = b.motion ? `data-motion="${escapeHtml(b.motion)}"` : "";
+        return `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${escapeHtml(b.expr)}" ${propsAttr} ${motionAttr}>${b.label}</button>`;
+      })
+      .join("");
+
+  const poseButtons = renderHotkeyList([
+    { label: "🎤 主持標配", expr: "happy", props: "arm_R,arm_L,headdress_top_hat" },
+    { label: "😌 雙手待機", expr: "default", props: "arm_R_idle,arm_L_idle,headdress_top_hat" },
+    { label: "🙌 雙手歡呼", expr: "starry", props: "arm_R_cheer,arm_L_cheer", motion: "double_cheer" },
+    { label: "👍 雙手比讚", expr: "happy", props: "arm_R_thumbsup,arm_L_thumbsup" },
+    { label: "🫰 手指比心", expr: "heart_eyes", props: "arm_R,arm_L_finger_heart" },
+    { label: "❤️ 雙手捧心", expr: "heart_eyes", props: "arm_both_heart,prop_floating_hearts_notes" },
+    { label: "🫶 空心大比心", expr: "heart_eyes", props: "arm_both_heart_hollow,prop_floating_hearts_notes" },
+    { label: "💖 閃耀大比心", expr: "heart_eyes", props: "arm_both_heart_glow,prop_floating_hearts_notes" },
+    { label: "🍙 華御結三角", expr: "starry", props: "arm_both_onigiri" },
+    { label: "🎩 脫帽鞠躬", expr: "happy", props: "arm_R,arm_L,headdress_top_hat", motion: "hat_tip_bow" },
+    { label: "💃 Q彈律動舞", expr: "happy", props: "arm_R_cheer,arm_L_cheer", motion: "dance_groove" }
+  ]);
+
+  const exprButtons = renderHotkeyList([
+    { label: "😊 開心大笑", expr: "happy" },
+    { label: "😉 俏皮眨眼", expr: "wink" },
+    { label: "🤩 發光金星眼", expr: "starry" },
+    { label: "😳 驚嚇大白眼", expr: "shocked", prop: "prop_void_sweat", motion: "void_shrug" },
+    { label: "😭 哭哭瀑布淚", expr: "cry", props: "arm_R_idle,arm_L_idle" },
+    { label: "😍 粉紅愛心眼", expr: "heart_eyes", prop: "prop_floating_hearts_notes" },
+    { label: "🤑 金幣錢錢眼", expr: "money_eyes" },
+    { label: "🤤 開飯吃貨", expr: "feast_happy", prop: "prop_feast_rice_chopsticks" },
+    { label: "😌 吃飽滿足", expr: "feast_full", props: "arm_R_idle,arm_L,prop_full_tea_cup" }
+  ]);
+
+  const propButtons = renderHotkeyList([
+    { label: "🍙 金箔飯糰", expr: "happy", prop: "prop_golden_onigiri" },
+    { label: "🏆 迷你金獎盃", expr: "starry", prop: "prop_trophy" },
     { label: "🪭 祭典應援扇", expr: "starry", prop: "prop_matsuri_fan" },
-    { label: "💧 補抽汗滴", expr: "pout", prop: "prop_void_sweat" }
-  ]
-    .map(
-      b =>
-        `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${b.expr}" ${b.prop ? `data-prop="${b.prop}"` : `data-clear-props="true"`}>${b.label}</button>`
-    )
-    .join("");
+    { label: "✨ 雙支應援棒", expr: "starry", prop: "prop_cheer_glowstick" },
+    { label: "🔴🟡 雙棒打Call", expr: "starry", props: "prop_glowstick_R,prop_glowstick_L,prop_headband_ganbatte", motion: "dance_groove" },
+    { label: "🎌 必勝頭帶", expr: "happy", prop: "prop_headband_ganbatte" },
+    { label: "🥢 拿筷子吃飯", expr: "feast_happy", prop: "prop_feast_bowl_plain", motion: "feast_chew" },
+    { label: "🍙 華御結御結", expr: "feast_happy", prop: "prop_hana_onigiri_snack" },
+    { label: "🎉 派對拉炮", expr: "happy", prop: "prop_party_popper" },
+    { label: "🕶️ 派對墨鏡", expr: "smug", prop: "prop_party_shades" },
+    { label: "🧹 清空道具", expr: "default", props: "arm_R,arm_L,headdress_top_hat" }
+  ]);
 
   const soundboardHtml = soundboard
     .map(
@@ -2621,8 +2666,16 @@ function renderAimcSection() {
 
       <div class="aimc-hotkeys-grid">
         <div class="deck-group">
-          <span class="deck-group-label">六鍵表情與年會道具熱鍵</span>
+          <span class="deck-group-label">姿勢、招牌手勢與活體律動（含脫帽／跳舞）</span>
+          <div class="row-action-group">${poseButtons}</div>
+        </div>
+        <div class="deck-group">
+          <span class="deck-group-label">戲劇化 3D 表情組</span>
           <div class="row-action-group">${exprButtons}</div>
+        </div>
+        <div class="deck-group">
+          <span class="deck-group-label">開獎・應援・開飯吃飽・派對 3D 道具組</span>
+          <div class="row-action-group">${propButtons}</div>
         </div>
         <div class="deck-group">
           <span class="deck-group-label">六鍵零延遲預錄快捷聲卡</span>

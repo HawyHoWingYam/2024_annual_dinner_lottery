@@ -4,8 +4,55 @@ const DEFAULT_AWARD_PER_PAGE = 10;
 const VALID_CORNERS = new Set(["bottom-right", "bottom-left", "top-right", "top-left"]);
 const VALID_CORNER_SIZES = new Set(["sm", "md", "lg"]);
 const VALID_AVATAR_SLOTS = new Set(["standby", "corner-right", "corner-left", "hidden"]);
-const VALID_AVATAR_EXPRESSIONS = new Set(["default", "happy", "wink", "starry", "pout", "focused", "smug"]);
-const VALID_AVATAR_PROPS = new Set(["prop_golden_onigiri", "prop_matsuri_fan", "prop_void_sweat"]);
+const VALID_AVATAR_EXPRESSIONS = new Set([
+  "default",
+  "happy",
+  "wink",
+  "starry",
+  "shocked",
+  "cry",
+  "heart_eyes",
+  "money_eyes",
+  "feast_happy",
+  "feast_full",
+  "pout",
+  "focused",
+  "smug"
+]);
+const VALID_AVATAR_PROPS = new Set([
+  "prop_golden_onigiri",
+  "prop_trophy",
+  "prop_void_sweat",
+  "prop_matsuri_fan",
+  "prop_cheer_glowstick",
+  "prop_headband_ganbatte",
+  "prop_feast_rice_chopsticks",
+  "prop_hana_onigiri_snack",
+  "prop_full_tea_cup",
+  "prop_party_popper",
+  "prop_party_shades",
+  "prop_floating_hearts_notes",
+  "prop_glowstick_R",
+  "prop_glowstick_L",
+  "prop_feast_bowl_plain",
+  "arm_R",
+  "arm_R_idle",
+  "arm_R_cheer",
+  "arm_R_thumbsup",
+  "arm_R_wave",
+  "arm_R_chopsticks",
+  "arm_L",
+  "arm_L_idle",
+  "arm_L_cheer",
+  "arm_L_thumbsup",
+  "arm_L_finger_heart",
+  "arm_L_mini_heart",
+  "arm_both_heart",
+  "arm_both_heart_hollow",
+  "arm_both_heart_glow",
+  "arm_both_onigiri",
+  "headdress_top_hat"
+]);
 const VALID_AVATAR_VOICES = new Set(["female_lively", "female_warm", "male_host"]);
 
 function normalizeCorner(corner, fallback = "bottom-right") {

@@ -1,6 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createAvatarBridge } = require("./avatarBridge");
+const {
+  ALL_AVATAR_PROPS,
+  MOTION_PRESETS,
+  buildAvatarPartsPatch,
+  mapLogicalExpressionToStudio,
+  createAvatarBridge
+} = require("./avatarBridge");
 
 test("avatarBridge degrades gracefully without throwing when sibling Live2D studio is offline", async () => {
   const bridge = createAvatarBridge({
@@ -81,4 +87,50 @@ test("avatarBridge sends base64 audio, keyframes, and auto-selects onigiri_mc wh
   const resetReq = requests[requests.length - 1];
   assert.equal(resetReq.url, "http://127.0.0.1:5173/api/agent/state");
   assert.equal(resetReq.body.expression, "default");
+  assert.equal(resetReq.body.props.arm_R, true);
+  assert.equal(resetReq.body.props.arm_L, true);
+  assert.equal(resetReq.body.props.prop_golden_onigiri, false);
+});
+
+test("avatarBridge supports v2 dramatic expressions, 15 props, and dance/hat/feast motion presets", () => {
+  assert.equal(ALL_AVATAR_PROPS.length, 15);
+  assert.equal(mapLogicalExpressionToStudio("shocked"), "shocked");
+  assert.equal(mapLogicalExpressionToStudio("cry"), "cry");
+  assert.equal(mapLogicalExpressionToStudio("heart_eyes"), "heart_eyes");
+  assert.equal(mapLogicalExpressionToStudio("money_eyes"), "money_eyes");
+  assert.equal(mapLogicalExpressionToStudio("feast_happy"), "feast_happy");
+  assert.equal(mapLogicalExpressionToStudio("feast_full"), "feast_full");
+
+  const patch = buildAvatarPartsPatch(["prop_feast_bowl_plain", "arm_both_onigiri"]);
+  assert.equal(patch.prop_feast_bowl_plain, true);
+  assert.equal(patch.prop_golden_onigiri, false);
+  assert.equal(patch.arm_both_onigiri, true);
+  assert.equal(patch.arm_R, false);
+  assert.equal(patch.arm_L, false);
+  assert.equal(patch.arm_R_chopsticks, false);
+  assert.equal(patch.headdress_top_hat, true);
+
+  // Clearing props explicitly turns off chopsticks & paired arms and restores default host arms + top hat
+  const clearPatch = buildAvatarPartsPatch([]);
+  assert.equal(clearPatch.arm_R, true);
+  assert.equal(clearPatch.arm_L, true);
+  assert.equal(clearPatch.arm_R_chopsticks, false);
+  assert.equal(clearPatch.arm_both_onigiri, false);
+  assert.equal(clearPatch.arm_both_heart_glow, false);
+  assert.equal(clearPatch.headdress_top_hat, true);
+
+  // Feast bowl alone auto-switches right arm to chopsticks; headband hides top hat cleanly
+  const eatPatch = buildAvatarPartsPatch(["prop_feast_bowl_plain"]);
+  assert.equal(eatPatch.arm_R_chopsticks, true);
+  assert.equal(eatPatch.arm_R, false);
+  assert.equal(eatPatch.arm_L, true);
+
+  const headbandPatch = buildAvatarPartsPatch(["prop_headband_ganbatte", "prop_glowstick_R", "prop_glowstick_L"]);
+  assert.equal(headbandPatch.headdress_top_hat, false);
+  assert.equal(headbandPatch.arm_R_cheer, true);
+  assert.equal(headbandPatch.arm_L_cheer, true);
+
+  assert.ok(MOTION_PRESETS.dance_groove.length >= 5);
+  assert.ok(MOTION_PRESETS.hat_tip_bow.length >= 4);
+  assert.ok(MOTION_PRESETS.feast_chew.length >= 4);
 });
