@@ -65,7 +65,7 @@ test("avatarBridge sends base64 audio, keyframes, and auto-selects onigiri_mc wh
   assert.equal(status.online, true);
   assert.equal(status.characterId, "onigiri_mc");
   assert.equal(requests[1].url, "http://127.0.0.1:5173/api/agent/state");
-  assert.deepEqual(requests[1].body, { character: "onigiri_mc" });
+  assert.deepEqual(requests[1].body, { characterId: "onigiri_mc" });
 
   const perf = await bridge.perform({
     mode: "interrupt",
@@ -133,4 +133,134 @@ test("avatarBridge supports v2 dramatic expressions, 15 props, and dance/hat/fea
   assert.ok(MOTION_PRESETS.dance_groove.length >= 5);
   assert.ok(MOTION_PRESETS.hat_tip_bow.length >= 4);
   assert.ok(MOTION_PRESETS.feast_chew.length >= 4);
+});
+
+test("avatarBridge resolves primary client via primaryClientId (clientId/id) / clients[].primary and sends characterId in setState", async () => {
+  const requests = [];
+  const bridge = createAvatarBridge({
+    studioUrl: "http://127.0.0.1:5182",
+    fetchImpl: async (url, opts = {}) => {
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      requests.push({ url, method: opts.method || "GET", body });
+      if (url.endsWith("/api/agent/status")) {
+        return {
+          ok: true,
+          json: async () => ({
+            primaryClientId: "pet-2",
+            clients: [
+              {
+                clientId: "studio-1",
+                role: "studio",
+                characterId: "onigiri_mc",
+                availableCharacters: ["langcore", "onigiri_mc"],
+                expressions: ["default"],
+                props: []
+              },
+              {
+                clientId: "pet-2",
+                role: "pet",
+                characterId: "langcore",
+                availableCharacters: ["langcore", "onigiri_mc"],
+                expressions: ["default", "happy", "shocked"],
+                props: [{ id: "prop_golden_onigiri", visible: false }]
+              }
+            ]
+          })
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ ok: true })
+      };
+    }
+  });
+
+  // studio-1 connected first (already onigiri_mc), pet-2 matches primaryClientId via clientId WITHOUT primary:true -> must inspect pet-2 and switch via characterId
+  const status = await bridge.checkStatus({ force: true });
+  assert.equal(status.online, true);
+  assert.equal(status.characterId, "onigiri_mc");
+  assert.deepEqual(status.expressions, ["default", "happy", "shocked"]);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url, "http://127.0.0.1:5182/api/agent/state");
+  assert.deepEqual(requests[1].body, { characterId: "onigiri_mc" });
+
+  // Also test legacy clients[].id matching without primary:true
+  const bridgeLegacyId = createAvatarBridge({
+    studioUrl: "http://127.0.0.1:5182",
+    fetchImpl: async url => {
+      if (url.endsWith("/api/agent/status")) {
+        return {
+          ok: true,
+          json: async () => ({
+            primaryClientId: "pet-legacy",
+            clients: [
+              { id: "studio-legacy", role: "studio", characterId: "langcore", expressions: ["default"] },
+              {
+                id: "pet-legacy",
+                role: "pet",
+                characterId: "onigiri_mc",
+                availableCharacters: ["onigiri_mc"],
+                expressions: ["default", "cry"]
+              }
+            ]
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+  });
+  const statusLegacyId = await bridgeLegacyId.checkStatus({ force: true });
+  assert.equal(statusLegacyId.characterId, "onigiri_mc");
+  assert.deepEqual(statusLegacyId.expressions, ["default", "cry"]);
+
+  // Also test clients[].primary fallback when primaryClientId is absent
+  const requestsNoId = [];
+  const bridgePrimaryFlag = createAvatarBridge({
+    studioUrl: "http://127.0.0.1:5182",
+    fetchImpl: async (url, opts = {}) => {
+      const body = opts.body ? JSON.parse(opts.body) : null;
+      requestsNoId.push({ url, method: opts.method || "GET", body });
+      if (url.endsWith("/api/agent/status")) {
+        return {
+          ok: true,
+          json: async () => ({
+            clients: [
+              {
+                role: "studio",
+                primary: false,
+                characterId: "langcore",
+                availableCharacters: ["langcore"],
+                expressions: ["default"]
+              },
+              {
+                role: "pet",
+                primary: true,
+                characterId: "onigiri_mc",
+                availableCharacters: ["langcore", "onigiri_mc"],
+                expressions: ["default", "feast_happy"]
+              }
+            ]
+          })
+        };
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+  });
+  const statusFlag = await bridgePrimaryFlag.checkStatus({ force: true });
+  assert.equal(statusFlag.characterId, "onigiri_mc");
+  assert.deepEqual(statusFlag.expressions, ["default", "feast_happy"]);
+  assert.equal(requestsNoId.length, 1);
+
+  // setState accepts both { character } and { characterId } and always posts payload.characterId
+  await bridge.setState({ character: "onigiri_mc", expression: "starry" });
+  assert.deepEqual(requests[requests.length - 1].body, {
+    expression: "surprised",
+    characterId: "onigiri_mc"
+  });
+
+  await bridge.setState({ characterId: "onigiri_mc", state: "idle" });
+  assert.deepEqual(requests[requests.length - 1].body, {
+    state: "idle",
+    characterId: "onigiri_mc"
+  });
 });

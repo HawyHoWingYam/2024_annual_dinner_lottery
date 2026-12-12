@@ -700,12 +700,12 @@ def main() -> None:
         ("09d_eyes_heart.png", "heart", "Heart Eye", "粉紅愛心眼", 36, False, 0.96),
         ("09e_eyes_money.png", "money", "Money Dollar Eye", "金幣錢錢眼", 38, True, 1.32),
     ]
-    alt_eye_modes = ["normal", "starry"]
+    eye_r_alt_ids: list[str] = []
+    eye_l_alt_ids: list[str] = []
     for fn, mode_key, nm, nm_zh, z_base, rescale_to_eye, mult in alt_eye_specs:
         im_alt = load_rgba_png(fn, required=False)
         if im_alt is None:
             continue
-        alt_eye_modes.append(mode_key)
         for idx, (side_prefix, half_box, target_c, target_h, dst_c) in enumerate((
             ("eye_R", (0, 0, SRC_W // 2, SRC_H), eye_r_src, eye_r_h_src * mult, dst_eye_r),
             ("eye_L", (SRC_W // 2, 0, SRC_W, SRC_H), eye_l_src, eye_l_h_src * mult, dst_eye_l),
@@ -723,7 +723,12 @@ def main() -> None:
                 a_img, ax, ay = crop_and_scale_canvas_layer(sub_full, extra_scale=mult, anchor_src=(scx, scy), target_src=(scx, scy))
             else:
                 a_img, ax, ay = crop_and_scale_canvas_layer(sub_full)
-            add_part(a_img, f"{side_prefix}_alt_{mode_key}", f"{side_prefix} {nm}", nm_zh, "face", z_base + idx, ax, ay, dst_c, 8, 8, visible=False)
+            part_id = f"{side_prefix}_alt_{mode_key}"
+            add_part(a_img, part_id, f"{side_prefix} {nm}", nm_zh, "face", z_base + idx, ax, ay, dst_c, 8, 8, visible=False)
+            if side_prefix == "eye_R":
+                eye_r_alt_ids.append(part_id)
+            else:
+                eye_l_alt_ids.append(part_id)
 
     # Closed happy eyes & closed smile mouth from 07_face_closed_smile.png
     cl_r_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
@@ -759,18 +764,18 @@ def main() -> None:
     mcl_img, mcl_x, mcl_y = crop_and_scale_canvas_layer(m_cl_full)
     add_part(mcl_img, "mouth_closed", "3D Closed Happy Smile", "3D閉嘴微笑線", "face", 45, mcl_x, mcl_y, dst_mouth, 8, 4)
 
-    alt_mouth_modes = ["normal"]
+    mouth_alt_ids: list[str] = []
     im_cry_m = load_rgba_png("09f_mouth_cry_wavy.png", required=False)
     if im_cry_m is not None:
         cm_img, cm_x, cm_y = crop_and_scale_canvas_layer(im_cry_m)
         add_part(cm_img, "mouth_alt_cry_wavy", "3D Wavy Crying Mouth", "3D委屈波浪哭嘴", "face", 46, cm_x, cm_y, dst_mouth, 8, 6, visible=False)
-        alt_mouth_modes.append("cry_wavy")
+        mouth_alt_ids.append("mouth_alt_cry_wavy")
 
     im_drool_m = load_rgba_png("09g_mouth_feast_drool.png", required=False)
     if im_drool_m is not None:
         dm_img, dm_x, dm_y = crop_and_scale_canvas_layer(im_drool_m)
         add_part(dm_img, "mouth_alt_feast_drool", "3D Foodie Drool Mouth", "3D吃貨流口水嘴", "face", 47, dm_x, dm_y, dst_mouth, 8, 6, visible=False)
-        alt_mouth_modes.append("feast_drool")
+        mouth_alt_ids.append("mouth_alt_feast_drool")
 
     # === 48-49: 3D Eyebrows ===
     br_img, br_x, br_y = crop_and_scale_canvas_layer(brow_r_full)
@@ -950,8 +955,9 @@ def main() -> None:
         "arm_R": {"defaultPartId": "arm_R", "partIds": arm_r_ids},
         "arm_L": {"defaultPartId": "arm_L", "partIds": arm_l_ids},
         "arm_both": {"defaultPartId": "", "exclusiveWith": ["arm_R", "arm_L"], "partIds": arm_both_ids},
-        "eye_mode": {"defaultPartId": "normal", "partIds": alt_eye_modes},
-        "mouth_mode": {"defaultPartId": "normal", "partIds": alt_mouth_modes},
+        "eye_R_alt": {"defaultPartId": "", "partIds": eye_r_alt_ids},
+        "eye_L_alt": {"defaultPartId": "", "partIds": eye_l_alt_ids},
+        "mouth_alt": {"defaultPartId": "", "partIds": mouth_alt_ids},
     }
 
     rig_manifest = {

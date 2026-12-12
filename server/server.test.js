@@ -1201,3 +1201,157 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
   assert.equal(panicRes.status, 200);
   assert.equal(panicRes.body.state.avatar.enabled, false);
 });
+
+test("AI MC /speak rejects manual hidden slot (400), set-expression skips bridge calls during active video, /favicon.ico returns 204, and watchFiles canonicalizes temp dirs", async t => {
+  const fixture = createTempFixture();
+  fs.mkdirSync(path.join(fixture.dataDir, "videos"), { recursive: true });
+  fs.writeFileSync(path.join(fixture.dataDir, "videos", "clip.mp4"), "0123456789abcdef", "utf8");
+
+  const bridgeSetStates = [];
+  const bridgePerforms = [];
+  const fakeBridge = {
+    studioUrl: "http://127.0.0.1:5182",
+    async checkStatus() {
+      return { online: true, studioUrl: "http://127.0.0.1:5182", characterId: "onigiri_mc" };
+    },
+    getCachedStatus() {
+      return { online: true, studioUrl: "http://127.0.0.1:5182", characterId: "onigiri_mc" };
+    },
+    async setState(payload) {
+      bridgeSetStates.push(payload);
+      return { ok: true };
+    },
+    async perform(payload) {
+      bridgePerforms.push(payload);
+      return { ok: true };
+    },
+    async interrupt() {
+      return { ok: true };
+    }
+  };
+
+  const { createTtsService } = require("./ttsService");
+  const fakeTts = createTtsService({
+    cacheDir: path.join(fixture.dataDir, "audio_cache"),
+    synthesizeSegment: async () => Buffer.alloc(600, 0x33)
+  });
+
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir,
+    watchFiles: true,
+    avatarBridge: fakeBridge,
+    ttsService: fakeTts
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // P2-10: /favicon.ico returns 204 instead of 404
+  const favRes = await fetch(`${srv.baseUrl}/favicon.ico`);
+  assert.equal(favRes.status, 204);
+
+  // P2-10: uploading a video under watchFiles:true on Windows temp dir succeeds without libuv crash
+  const uploadRes = await fetch(`${srv.baseUrl}/api/admin/videos/upload`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent("watcher_probe.mp4")
+    },
+    body: Buffer.from("0123456789abcdef")
+  });
+  assert.equal(uploadRes.status, 200);
+
+  // P2-7: manual hidden slot rejects /api/admin/avatar/speak with 400 and does not call perform
+  const hideSlot = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-slot", slotOverride: "hidden" })
+  });
+  assert.equal(hideSlot.status, 200);
+  assert.equal(hideSlot.body.state.avatar.mode, "manual");
+  assert.equal(hideSlot.body.state.avatar.slotOverride, "hidden");
+
+  const blockedSpeak = await fetchJson(`${srv.baseUrl}/api/admin/avatar/speak`, {
+    method: "POST",
+    body: JSON.stringify({ presetId: "welcome" })
+  });
+  assert.equal(blockedSpeak.status, 400);
+  assert.equal(blockedSpeak.body.ok, false);
+  assert.equal(
+    blockedSpeak.body.error,
+    "目前 AI MC 站位為「暫時隱藏」，請先切回 AUTO 或其他顯示站位再進行播報"
+  );
+  assert.equal(bridgePerforms.length, 0);
+
+  // Restore AUTO slot -> /speak works cleanly again
+  const autoSlot = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-slot", slotOverride: "auto" })
+  });
+  assert.equal(autoSlot.status, 200);
+  const okSpeak = await fetchJson(`${srv.baseUrl}/api/admin/avatar/speak`, {
+    method: "POST",
+    body: JSON.stringify({ presetId: "welcome" })
+  });
+  assert.equal(okSpeak.status, 200);
+  assert.equal(okSpeak.body.ok, true);
+  assert.equal(bridgePerforms.length, 1);
+
+  // P2-8: set-expression updates showState but skips bridge forwarding while video is active
+  const playClip = await fetchJson(`${srv.baseUrl}/api/admin/videos/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "load-play", filename: "clip.mp4", mode: "fullscreen" })
+  });
+  assert.equal(playClip.status, 200);
+  const performsBeforeVideoExpr = bridgePerforms.length;
+  const statesBeforeVideoExpr = bridgeSetStates.length;
+
+  const exprDuringVideo = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({
+      action: "set-expression",
+      expression: "starry",
+      props: ["prop_matsuri_fan"],
+      motionPreset: "dance_groove"
+    })
+  });
+  assert.equal(exprDuringVideo.status, 200);
+  assert.equal(exprDuringVideo.body.state.avatar.expression, "starry");
+  assert.equal(bridgePerforms.length, performsBeforeVideoExpr);
+  assert.equal(bridgeSetStates.length, statesBeforeVideoExpr);
+
+  const exprStateOnlyDuringVideo = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-expression", expression: "happy" })
+  });
+  assert.equal(exprStateOnlyDuringVideo.status, 200);
+  assert.equal(exprStateOnlyDuringVideo.body.state.avatar.expression, "happy");
+  assert.equal(bridgeSetStates.length, statesBeforeVideoExpr);
+
+  // Stop video -> set-expression forwards to bridge normally again (both setState and perform)
+  await fetchJson(`${srv.baseUrl}/api/admin/videos/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "stop" })
+  });
+  const exprNormal = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-expression", expression: "happy" })
+  });
+  assert.equal(exprNormal.status, 200);
+  assert.equal(bridgeSetStates.length, statesBeforeVideoExpr + 1);
+  assert.equal(bridgeSetStates[bridgeSetStates.length - 1].expression, "happy");
+
+  const exprWithMotion = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({
+      action: "set-expression",
+      expression: "starry",
+      motionPreset: "dance_groove"
+    })
+  });
+  assert.equal(exprWithMotion.status, 200);
+  assert.equal(bridgePerforms.length, performsBeforeVideoExpr + 1);
+  assert.equal(bridgePerforms[bridgePerforms.length - 1].motionPreset, "dance_groove");
+});

@@ -140,6 +140,25 @@ function datasetFingerprint(ds) {
   });
 }
 
+function resolveCanonicalDir(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const realpath =
+    typeof fs.realpathSync.native === "function" ? fs.realpathSync.native : fs.realpathSync;
+  try {
+    return realpath(resolved);
+  } catch (_) {
+    try {
+      const parent = path.dirname(resolved);
+      if (parent && parent !== resolved) {
+        return path.join(realpath(parent), path.basename(resolved));
+      }
+    } catch (_) {
+      // Fall back to path.resolve
+    }
+    return resolved;
+  }
+}
+
 function createApp({
   dataDir = path.join(__dirname, "data"),
   cacheDir = path.join(__dirname, "cache"),
@@ -152,8 +171,8 @@ function createApp({
   awardInterWinnerPauseMs = 420,
   lotteryCongratsDelayMs = 4700
 } = {}) {
-  const resolvedDataDir = path.resolve(dataDir);
-  const resolvedCacheDir = path.resolve(cacheDir);
+  const resolvedDataDir = resolveCanonicalDir(dataDir);
+  const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
   const activeTtsService =
@@ -1457,19 +1476,21 @@ function createApp({
     if (result.interruptRequired) {
       cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
     } else if (String(body.action || "").toLowerCase() === "set-expression") {
-      const motionPreset = typeof body.motionPreset === "string" ? body.motionPreset.trim() : "";
-      if (motionPreset && avatarBridgeModule.MOTION_PRESETS[motionPreset]) {
-        await activeAvatarBridge.perform({
-          mode: "interrupt",
-          expression: showState.avatar.expression,
-          props: buildPropsMap(showState.avatar.props),
-          motionPreset
-        });
-      } else {
-        await activeAvatarBridge.setState({
-          expression: showState.avatar.expression,
-          props: buildPropsMap(showState.avatar.props)
-        });
+      if (!showState.video.active && showState.avatar.enabled) {
+        const motionPreset = typeof body.motionPreset === "string" ? body.motionPreset.trim() : "";
+        if (motionPreset && avatarBridgeModule.MOTION_PRESETS[motionPreset]) {
+          await activeAvatarBridge.perform({
+            mode: "interrupt",
+            expression: showState.avatar.expression,
+            props: buildPropsMap(showState.avatar.props),
+            motionPreset
+          });
+        } else {
+          await activeAvatarBridge.setState({
+            expression: showState.avatar.expression,
+            props: buildPropsMap(showState.avatar.props)
+          });
+        }
       }
     }
     broadcastStateChange("avatar-control");
@@ -1478,12 +1499,18 @@ function createApp({
 
   apiRouter.post("/admin/avatar/speak", async (req, res) => {
     const body = req.body || {};
+    if (showState.video.active) {
+      return res.status(400).json({ ok: false, error: "目前正在播放影片，請先暫停或關閉影片後再使用 AI MC 播報" });
+    }
+    if (showState.avatar.mode === "manual" && showState.avatar.slotOverride === "hidden") {
+      return res.status(400).json({
+        ok: false,
+        error: "目前 AI MC 站位為「暫時隱藏」，請先切回 AUTO 或其他顯示站位再進行播報"
+      });
+    }
     if (!showState.avatar.enabled) {
       const restored = showController.applyAvatarControl(showState, { action: "restore" });
       if (restored.ok) showState = restored.showState;
-    }
-    if (showState.video.active) {
-      return res.status(400).json({ ok: false, error: "目前正在播放影片，請先暫停或關閉影片後再使用 AI MC 播報" });
     }
 
     const presetId = typeof body.presetId === "string" ? body.presetId.trim() : "";
@@ -1589,6 +1616,11 @@ function createApp({
   // Admin shortcut redirect
   app.get("/admin", (req, res) => {
     res.redirect(302, "/admin.html");
+  });
+
+  // Avoid noisy /favicon.ico 404s in Stage/Admin browser consoles
+  app.get("/favicon.ico", (req, res) => {
+    res.status(204).end();
   });
 
   // Serve root index.html cleanly

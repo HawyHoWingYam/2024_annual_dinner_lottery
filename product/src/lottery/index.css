@@ -945,11 +945,11 @@ button {
 }
 
 .avatar-stage-slot[data-slot="corner-right"] {
-  transform: translate3d(0.4vw, 1.2vh, 0) scale(0.40);
+  transform: translate3d(0.6vw, 1.0vh, 0) scale(0.36);
 }
 
 .avatar-stage-slot[data-slot="corner-left"] {
-  transform: translate3d(calc(-97.6vw + 480px * 0.40), 1.2vh, 0) scale(0.40);
+  transform: translate3d(calc(-97.6vw + 480px * 0.36), 1.0vh, 0) scale(0.36);
 }
 
 .avatar-iframe {
@@ -1400,55 +1400,63 @@ button:focus-visible {
   .winner-grid[data-layout="6"],
   .winner-grid[data-layout="6"][data-has-sub-items="true"] {
     --columns: 3;
-    gap: 1.2vh 1.6vw;
-    --ball: min(27vw, 31vh);
+    gap: 1.1vh 1.6vw;
+    --ball: min(26vw, 28vh);
+    padding: 0.4vh 0 16vh;
   }
   .winner-grid[data-layout="6"][data-has-sub-items="false"] {
     --columns: 3;
-    gap: 1.4vh 1.6vw;
-    --ball: min(28vw, 38vh);
+    gap: 1.3vh 1.6vw;
+    --ball: min(27vw, 35vh);
+    padding: 0.4vh 0 12vh;
   }
   .winner-grid[data-layout="7"],
   .winner-grid[data-layout="8"],
   .winner-grid[data-layout="7"][data-has-sub-items="true"],
   .winner-grid[data-layout="8"][data-has-sub-items="true"] {
     --columns: 4;
-    gap: 1.2vh 1.2vw;
-    --ball: min(22.4vw, 31vh);
+    gap: 1.1vh 1.2vw;
+    --ball: min(21.4vw, 28vh);
+    padding: 0.4vh 0 16vh;
   }
   .winner-grid[data-layout="7"][data-has-sub-items="false"],
   .winner-grid[data-layout="8"][data-has-sub-items="false"] {
     --columns: 4;
-    gap: 1.3vh 1.2vw;
-    --ball: min(22.6vw, 38vh);
+    gap: 1.2vh 1.2vw;
+    --ball: min(22vw, 35vh);
+    padding: 0.4vh 0 12vh;
   }
   .winner-grid[data-layout="9"],
   .winner-grid[data-layout="10"],
   .winner-grid[data-layout="9"][data-has-sub-items="true"],
   .winner-grid[data-layout="10"][data-has-sub-items="true"] {
     --columns: 5;
-    gap: 1.2vh 0.9vw;
-    --ball: min(18.6vw, 31vh);
+    gap: 1.1vh 0.9vw;
+    --ball: min(17.6vw, 28vh);
+    padding: 0.4vh 0 17vh;
   }
   .winner-grid[data-layout="9"][data-has-sub-items="false"],
   .winner-grid[data-layout="10"][data-has-sub-items="false"] {
     --columns: 5;
-    gap: 1.4vh 0.9vw;
-    --ball: min(18.6vw, 39vh);
+    gap: 1.3vh 0.9vw;
+    --ball: min(18.2vw, 35.5vh);
+    padding: 0.4vh 0 12vh;
   }
   .winner-grid[data-layout="11"],
   .winner-grid[data-layout="12"],
   .winner-grid[data-layout="11"][data-has-sub-items="true"],
   .winner-grid[data-layout="12"][data-has-sub-items="true"] {
     --columns: 6;
-    gap: 1.1vh 0.8vw;
-    --ball: min(15.4vw, 29.5vh);
+    gap: 1vh 0.8vw;
+    --ball: min(15.2vw, 27.5vh);
+    padding: 0.4vh 0 16vh;
   }
   .winner-grid[data-layout="11"][data-has-sub-items="false"],
   .winner-grid[data-layout="12"][data-has-sub-items="false"] {
     --columns: 6;
-    gap: 1.3vh 0.8vw;
-    --ball: min(15.4vw, 37vh);
+    gap: 1.2vh 0.8vw;
+    --ball: min(15.2vw, 35vh);
+    padding: 0.4vh 0 12vh;
   }
   #awardGrid[data-layout="1"][data-has-sub-items="true"] {
     --ball: min(70vw, 66vh);
@@ -1456,7 +1464,8 @@ button:focus-visible {
   .winner-grid[data-layout="dense"] {
     --columns: 6;
     gap: 1vh 0.8vw;
-    --ball: min(15vw, 26vh);
+    --ball: min(15vw, 25vh);
+    padding: 0.4vh 0 16vh;
   }
   .winner-grid[data-layout] {
     grid-template-columns: repeat(var(--columns), minmax(0, var(--ball)));

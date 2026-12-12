@@ -2622,13 +2622,25 @@ function renderAimcSection() {
     )
     .join("");
 
+  let studioEndpointLabel = ":5173";
+  try {
+    const parsedStudioUrl = new URL(health.studioUrl || "http://127.0.0.1:5173");
+    if (parsedStudioUrl.port) {
+      studioEndpointLabel = `:${parsedStudioUrl.port}`;
+    } else if (parsedStudioUrl.host) {
+      studioEndpointLabel = parsedStudioUrl.host;
+    }
+  } catch (_) {
+    studioEndpointLabel = ":5173";
+  }
+
   container.innerHTML = `
     <div class="video-deck aimc-deck ${!enabled ? "is-aimc-disabled" : ""}">
       <div class="video-deck-top">
         <div class="video-now-playing">
           <div class="video-now-title">
             <span class="badge ${!enabled ? "badge-warn" : health.online ? "badge-ok" : "badge-neutral"}">
-              ${!enabled ? "已手動隱藏 (PANIC HIDE)" : health.online ? "Live2D 引擎在線 (:5173)" : "Live2D 未連線 · 舞台純語音備援就緒"}
+              ${!enabled ? "已手動隱藏 (PANIC HIDE)" : health.online ? `Live2D 引擎在線 (${escapeHtml(studioEndpointLabel)})` : "Live2D 未連線 · 舞台純語音備援就緒"}
             </span>
             ${av.suppressedByVideo ? `<span class="badge badge-teal">🎬 目前正自動避讓影片播放</span>` : ""}
             <span class="badge ${cov.allReady ? "badge-ok" : "badge-warn"}">

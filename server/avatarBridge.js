@@ -266,14 +266,26 @@ function createAvatarBridge({
     }
     try {
       const data = await requestJson("/api/agent/status", { method: "GET", timeoutMs });
-      const primary = data?.primary || data?.clients?.[0] || data || {};
+      const primary =
+        (Array.isArray(data?.clients)
+          ? data.clients.find(
+              c =>
+                c &&
+                ((data.primaryClientId != null &&
+                  (c.clientId === data.primaryClientId || c.id === data.primaryClientId)) ||
+                  Boolean(c.primary))
+            ) || data.clients[0]
+          : null) ||
+        data?.primary ||
+        data ||
+        {};
       const available = Array.isArray(primary.availableCharacters) ? primary.availableCharacters : [];
       const activeChar = primary.characterId || null;
 
       if (activeChar && activeChar !== TARGET_CHARACTER_ID && available.includes(TARGET_CHARACTER_ID)) {
         await requestJson("/api/agent/state", {
           method: "POST",
-          body: { character: TARGET_CHARACTER_ID },
+          body: { characterId: TARGET_CHARACTER_ID },
           timeoutMs
         }).catch(() => {});
       }
@@ -303,12 +315,13 @@ function createAvatarBridge({
     return cachedHealth;
   }
 
-  async function setState({ state, expression, props, character } = {}) {
+  async function setState({ state, expression, props, characterId, character } = {}) {
     const payload = {};
     if (state) payload.state = state;
     if (expression) payload.expression = mapLogicalExpressionToStudio(expression);
     if (props && typeof props === "object") payload.props = props;
-    if (character) payload.character = character;
+    const resolvedCharacterId = characterId || character;
+    if (resolvedCharacterId) payload.characterId = resolvedCharacterId;
     try {
       const res = await requestJson("/api/agent/state", {
         method: "POST",
