@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function harness() {
+function harness(blockSize = 832) {
   const messages = [];
   const blocks = [];
   let Processor;
@@ -18,7 +18,7 @@ function harness() {
       Processor = code;
     }
   });
-  const worklet = new Processor({ processorOptions: {blockSize:832} });
+  const worklet = new Processor({ processorOptions: {blockSize} });
   const channel = { postMessage: m => blocks.push(m) };
   worklet.port.onmessage({ data: {port:channel} });
   function run(ms) {
@@ -28,7 +28,7 @@ function harness() {
     return { dst, active };
   }
   function wet(value) {
-    channel.onmessage({data: new Float32Array(832).fill(value).buffer});
+    channel.onmessage({data: new Float32Array(blockSize).fill(value).buffer});
   }
   const stop = () => worklet.port.onmessage({data:"stop"});
   return { run, wet, messages, blocks, stop, worklet };
@@ -96,4 +96,23 @@ test("converted output is bounded if the service returns a burst after a stall",
   assert.equal(s.worklet.underruns,5);
   s.stop();
   assert.equal(s.worklet.queue.length,0);
+});
+
+test("26 ms converter tolerates a delayed first response and a pair arriving at once", () => {
+  const s = harness(416);
+  assert.ok(s.run(76).dst.every(v=>v===0));
+  assert.equal(s.blocks.length,2);
+  s.wet(-.6);
+  s.wet(-.3);
+  const until = s.run(6);
+  assert.ok(until.dst.every(v=>v===0));
+  const decoded = s.run(52).dst;
+  assert.ok(decoded[0]<0 && decoded[0]>-.6);
+  assert.ok(Math.abs(decoded[400]+.6)<1e-5);
+  assert.ok(Math.abs(decoded.at(-1)+.3)<1e-5);
+  assert.equal(s.worklet.underruns,0);
+  assert.equal(s.worklet.queue.length,0);
+  assert.equal(s.blocks.length,5);
+  s.stop();
+  assert.equal(s.run(1).active,false);
 });

@@ -57,3 +57,9 @@ $out = "artifacts/llvc-block-lab/comparison-" + (Get-Date -Format "yyyyMMdd-HHmm
 ```
 
 最後一項需要 `artifacts/voice-pilot-v1/matched/` 內原來六份公開試音檔及相同雜湊。報告分開列出純推理、完整轉換、狀態和聲音差異。可加 `--loops 3` 連續重複三輪。若要量度虛擬咪輸入至瀏覽器後級訊號，可另跑 `e2e/rehearsal.py --suite latency` 並提供合成粵語 `--mic-wav`。實體咪到會場喇叭的延遲仍須現場量度。
+
+## Windows 音訊排程與延遲口徑
+
+即時變聲連線在實際轉換時，以 [Windows 多媒體排程](https://learn.microsoft.com/en-us/windows/win32/procthread/multimedia-class-scheduler-service) 登記目前的 Audio 執行緒，交回或斷線時[解除登記](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avrevertmmthreadcharacteristics)。不改機器或其他程序的設定。系統不提供該服務時仍按預設排程執行。離線運算和試咪握手不佔用即時登記。
+
+`latency` 測試使用 48 kHz 瀏覽器音訊時間，輸入為預先排定的粵語片段。量度端只從主輸出增益之後的訊號計算 512 點滑動 RMS，每個音訊處理區塊傳送一次能量值，沒有第二個喇叭輸出。測試的前兩個起音另列，之後每把聲各量 24 次。查看 `latency.json` 的 `missingIncludingWarmup`、`glitches`、`review` 和 `errors`。程序成功結束並不表示量度達標。瀏覽器提供的輸出延遲估值獨立列出，實體咪、場地音響及觀眾席均未納入軟件量度。

@@ -1,6 +1,7 @@
 """Offline CPU voice conversion for the projection. Never records microphone audio."""
 import argparse
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -199,6 +200,36 @@ class ReferenceTimbre:
         return ready.reshape(-1)
 
 
+@contextmanager
+def live_audio_task():
+    """Register only the active converter thread as Windows multimedia audio.
+
+    No process priority, registry or machine setting is changed. Other OSes,
+    unavailable MMCSS, and offline renders keep their normal scheduling.
+    """
+    registration = None
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        try:
+            avrt = ctypes.WinDLL("avrt.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+            register = avrt.AvSetMmThreadCharacteristicsW
+            register.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            register.restype = wintypes.HANDLE
+            release = avrt.AvRevertMmThreadCharacteristics
+            release.argtypes = [wintypes.HANDLE]
+            release.restype = wintypes.BOOL
+            index = wintypes.DWORD()
+            registration = register("Audio", ctypes.byref(index))
+        except (OSError, AttributeError):
+            pass
+    try:
+        yield bool(registration)
+    finally:
+        if registration:
+            release(registration)
+
+
 class Stream:
     """One fresh recurrent state per handover. Only the model output leaves the worker."""
 
@@ -326,17 +357,18 @@ async def run_service(profiles, port, stage_port, reference):
             if check:
                 await asyncio.wait_for(socket.wait_closed(), timeout=20)
                 return
-            expected = 1
-            while True:
-                data = await asyncio.wait_for(socket.recv(), timeout=9)
-                if not isinstance(data, bytes) or len(data) != 4 + 4 * stream.n:
-                    return await socket.close(1003)
-                if struct.unpack_from("<I", data)[0] != expected:
-                    return await socket.close(1008)
-                pcm = np.frombuffer(data, dtype="<f4", offset=4)
-                processed = stream.convert(pcm)
-                await socket.send(struct.pack("<I", expected) + processed.tobytes())
-                expected += 1
+            with live_audio_task():
+                expected = 1
+                while True:
+                    data = await asyncio.wait_for(socket.recv(), timeout=9)
+                    if not isinstance(data, bytes) or len(data) != 4 + 4 * stream.n:
+                        return await socket.close(1003)
+                    if struct.unpack_from("<I", data)[0] != expected:
+                        return await socket.close(1008)
+                    pcm = np.frombuffer(data, dtype="<f4", offset=4)
+                    processed = stream.convert(pcm)
+                    await socket.send(struct.pack("<I", expected) + processed.tobytes())
+                    expected += 1
         except (ConnectionClosed, TimeoutError):
             pass
         except RuntimeError:

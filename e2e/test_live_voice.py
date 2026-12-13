@@ -40,6 +40,27 @@ try:
 except ModuleNotFoundError as missing:
     raise unittest.SkipTest("Use the local requirements-voice.txt environment") from missing
 
+class MultimediaScheduling(unittest.TestCase):
+    def test_default_on_other_platforms(self):
+        with patch.object(voice.sys, "platform", "linux"), voice.live_audio_task() as enabled:
+            self.assertFalse(enabled)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows-only audio registration")
+    def test_audio_registration_reverted_even_on_stream_failure(self):
+        with patch("ctypes.WinDLL") as load:
+            avrt = load.return_value
+            avrt.AvSetMmThreadCharacteristicsW.return_value = 101
+            with self.assertRaisesRegex(ValueError,"cancelled"):
+                with voice.live_audio_task() as enabled:
+                    self.assertTrue(enabled)
+                    raise ValueError("cancelled")
+            avrt.AvRevertMmThreadCharacteristics.assert_called_once_with(101)
+            avrt.AvSetMmThreadCharacteristicsW.return_value = 0
+            with voice.live_audio_task() as enabled:
+                self.assertFalse(enabled)
+            avrt.AvRevertMmThreadCharacteristics.assert_called_once()
+
+
 ROLE = "female_lively"
 MALE = "male_host"
 SAMPLE_RATE = 16000
