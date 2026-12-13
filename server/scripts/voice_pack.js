@@ -9,9 +9,10 @@ const production = require("../voiceProduction");
 const usage = [
   "node server/scripts/voice_pack.js <command> [options]",
   "  prepare   --version ID --out WORK (--model ID | --edge --cache DIR | --edge-beats [--cache DIR])",
-  "            (--data DIR | --fixture | --pilot --cache DIR)",
+  "            (--data DIR | --fixture [--public-only] | --pilot --cache DIR)",
   "            [--voices LIST] [--personalities LIST] [--emotions LIST] [--original]",
-  "  review    --work WORK [--out HTML] [--public-preview]",
+  "  review    --work WORK [--data DIR] [--out HTML] [--public-preview | --inline-local]",
+  "  coverage  --work WORK [--data DIR] [--review JSON] [--voices LIST] [--personalities LIST] [--emotions LIST]",
   "  build     --work WORK --review JSON --out PACK (--data DIR | --fixture)",
   "  install   --pack PACK --cache DIR (--data DIR | --fixture) [--edge]",
   "  verify    --cache DIR (--data DIR | --fixture) [--edge]",
@@ -23,7 +24,7 @@ const usage = [
 
 async function main(argv) {
   const strings = ["model", "version", "cache", "data", "work", "out", "review", "pack", "voices", "personalities", "emotions"];
-  const flags = ["fixture", "edge", "edge-beats", "public-preview", "pilot", "original", "help"];
+  const flags = ["fixture", "edge", "edge-beats", "public-only", "public-preview", "inline-local", "pilot", "original", "help"];
   const {values: args, positionals} = parseArgs({
     args: argv, allowPositionals: true,
     options: Object.fromEntries([
@@ -34,13 +35,14 @@ async function main(argv) {
   const [command] = positionals;
   if (args.help || !command) return usage;
   const required = {
-    prepare: ["version", "out"], review: ["work"], build: ["work", "review", "out"],
+    prepare: ["version", "out"], coverage: ["work"], review: ["work"], build: ["work", "review", "out"],
     install: ["pack", "cache"], export: ["out", "cache"], verify: ["cache"], rollback: ["cache"], status: ["cache"]
   };
   if (positionals.length !== 1 || !Object.hasOwn(required, command)) throw new Error(usage);
   for (const key of required[command]) if (!args[key]) throw new Error("欠缺 --" + key);
+  if (args["public-only"] && command !== "prepare") throw new Error("--public-only 只適用於 prepare。");
   if (args.pilot && command !== "prepare") throw new Error("--pilot 只適用於 prepare。");
-  if (["prepare", "review", "build"].includes(command)) return production[command](args);
+  if (["prepare", "review", "coverage", "build"].includes(command)) return production[command](args);
   const cache = path.resolve(args.cache);
   if (args.fixture && ["install","rollback"].includes(command) &&
       cache.toLowerCase() === path.resolve(__dirname,"..","data","audio_cache").toLowerCase()) {

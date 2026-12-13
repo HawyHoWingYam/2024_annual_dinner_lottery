@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const {parseAwardsCsv, parsePrizesCsv} = require("./csvData");
-const {digest, computeClipHash, selectRole, DEFAULT_PERSONALITY, DEFAULT_EMOTION, splitMultilingualSegments} = require("./speechPlan");
+const {digest, computeClipHash, selectRole, scriptHash, DEFAULT_PERSONALITY, DEFAULT_EMOTION, splitMultilingualSegments} = require("./speechPlan");
 const {audioInfo, timedSegments, validateSegments, languageChunks} = require("./audioFormat");
 const {stageFolder, audioFileName, prepareJobs, validateManifest, readBytes, reviewToken} = require("./audioPacks");
 
@@ -78,8 +78,14 @@ async function prepare(options) {
   if (pilot && edge) throw new Error("試音需同時比較兩個方案，請移除 --edge。");
   const beats = options["edge-beats"];
   if (beats && (pilot || edge || options.original)) throw new Error("節拍版不可與其他模式混用。");
+  const publicOnly = options["public-only"];
+  if (publicOnly && (!fixture || !beats || options.data || cache)) {
+    throw new Error("純公開對白請只用 --fixture --edge-beats，不要指定演出資料或快取。");
+  }
   const roles = pilot ? roleChoices({}) : roleChoices(options);
-  const jobs = prepareJobs(loadShow(options), {
+  const data = loadShow(options);
+  if (publicOnly) data.awardsSections[0].winners = [];
+  const jobs = prepareJobs(data, {
     version, model, roles, channel: edge ? "edge" : "roles",
     style: beats ? "edge-beats" : pilot || options.original ? "original" : "expressive"
   });
@@ -88,6 +94,7 @@ async function prepare(options) {
     jobs.entries = jobs.entries.filter(row => PILOT.has(row.key));
   }
   jobs.fixture = Boolean(fixture);
+  if (publicOnly) jobs.publicOnly = true;
   const unique = uniqueTakes(jobs.entries);
   return stageFolder(out, async dir => {
     const takes = path.join(dir, "takes");
@@ -149,42 +156,153 @@ function readTake(work, row, baseline = false, pilot = false) {
   return {bytes, metadata, token, relative: kind + "/" + row.takeId + "." + ext};
 }
 
-function review({work, out, "public-preview":preview = false}) {
+function checkSource(jobs, options) {
+  if (jobs.pilot) return false;
+  if (jobs.fixture && options.data) throw new Error("試音資料與正式名單不可混用。");
+  if (!jobs.fixture && options.fixture) throw new Error("請指定原本的演出名單。");
+  if (!jobs.fixture && !options.data) return false;
+  const data = jobs.fixture ? loadShow({fixture:true}) : loadShow({data:options.data});
+  if (jobs.publicOnly) data.awardsSections[0].winners = [];
+  const expected = prepareJobs(data,jobs);
+  const key = row => JSON.stringify([row.key,row.voiceId,row.personality,row.emotion]);
+  const index = new Map(expected.entries.map(row=>[key(row),row]));
+  const complete = jobs.entries.length === expected.entries.length && jobs.entries.every(row=>{
+    const ref = index.get(key(row));
+    index.delete(key(row));
+    return ref && Object.keys(ref).every(k=>row[k] === ref[k]);
+  });
+  if (!complete || expected.planHash !== jobs.planHash || jobs.roles.length !== expected.roles.length) {
+    throw new Error("原始稿、名單、角色或讀音已變更，請重新準備工作及核對。");
+  }
+  return true;
+}
+
+// A single short utterance may serve multiple cues. Preserve each original
+// display script for the reviewer, while preventing unrelated takes from merging.
+function usages(entries) {
+  const uses = new Map();
+  for (const [number,row] of entries.entries()) {
+    const group = uses.get(row.takeId) || [];
+    const first = group[0]?.row;
+    if (scriptHash(row.text,row.pronunciation) !== row.scriptHash ||
+      (first && ["category","voiceId","personality","emotion","spokenText","instruction","motionPreset"]
+        .some(key => first[key] !== row[key]))) throw new Error("稿件或共用錄音標記不符。");
+    group.push({row,number:number+1});
+    uses.set(row.takeId,group);
+  }
+  return uses;
+}
+
+function coverage(options) {
+  const jobs = readJson(path.join(options.work,"jobs.json"));
+  const checked = checkSource(jobs,options);
+  const shared = usages(jobs.entries);
+  const states = new Map();
+  const missing = [];
+  const receipt = options.review ? readJson(options.review) : {};
+  const approved = new Set(receipt.approved || []);
+  const flags = new Set((receipt.flags || []).map(f=>f.token));
+  for (const row of uniqueTakes(jobs.entries)) {
+    try {
+      const {token} = readTake(options.work,row);
+      states.set(row.takeId, flags.has(token) ? "flagged" : approved.has(token) ? "approved" : "pending");
+    } catch {
+      states.set(row.takeId,"unavailable");
+      missing.push(row.takeId);
+    }
+  }
+  const targets = options.voices || options.personalities || options.emotions ? roleChoices(options) : jobs.roles;
+  const edge = jobs.channel === "edge";
+  const roles = targets.map(role=>{
+    const matches = row => row.voiceId === role.voiceId &&
+      (edge || (row.personality === role.personality && row.emotion === role.emotion));
+    const prepared = jobs.roles.some(matches);
+    const entries = prepared ? jobs.entries.filter(row=>matches(row) ||
+      (row.category === "award-winner" && row.voiceId === role.voiceId)) : [];
+    const counts = {unavailable:0,pending:0,approved:0,flagged:0};
+    for (const id of new Set(entries.map(row=>row.takeId))) counts[states.get(id)]++;
+    return {...role, prepared, cues:entries.length, readyForReview:prepared && entries.length>0 && counts.unavailable===0, ...counts};
+  });
+  return {version:jobs.version,sourceChecked:checked,channel:jobs.channel,roles,
+    totalCues:jobs.entries.length,uniqueTakes:states.size,sharedTakes:[...shared.values()].filter(g=>g.length>1).length,
+    unavailableTakeIds:missing};
+}
+
+function requirePrivateOutput(work, destination) {
+  const root = fs.realpathSync(path.resolve(__dirname, "..", "artifacts"));
+  const folder = fs.realpathSync(work);
+  const relative = path.relative(root, folder);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative) ||
+      path.relative(folder,fs.realpathSync(path.dirname(destination))) !== "" ||
+      path.extname(destination).toLowerCase() !== ".html") {
+    throw new Error("內嵌核音頁只可放在本機 artifacts 下的原工作資料夾。");
+  }
+}
+
+function review(options) {
+  const {work, out, "public-preview":preview = false, "inline-local":inline = false} = options;
   const jobs = readJson(path.join(work, "jobs.json"));
+  if (jobs.publicOnly && !preview) throw new Error("純公開對白只支援 --public-preview，不提供核准功能。");
   if (preview && (!jobs.fixture || jobs.style !== "edge-beats")) throw new Error("公開試聽只適用於示範節拍版。");
+  const checked = checkSource(jobs,options);
+  const references = usages(jobs.entries);
+  const relativePreview = preview && (jobs.publicOnly || jobs.roles.length>4);
+  const destination = out || path.join(work,"review.html");
+  if (relativePreview && path.resolve(path.dirname(destination)) !== path.resolve(work)) {
+    throw new Error("多組對照頁要與 takes 放在同一工作資料夾。");
+  }
+  if (inline) {
+    if (preview || jobs.pilot) throw new Error("內嵌核音頁不可與公開頁混用。");
+    requirePrivateOutput(work,destination);
+  }
   const cards = [];
   const metricsFile = path.join(work, "metrics.json");
-  const metrics = jobs.pilot && fs.existsSync(metricsFile) ? readJson(metricsFile) : null;
+  const metrics = fs.existsSync(metricsFile) ? readJson(metricsFile) : [];
+  const byTake = new Map(metrics.map(m => [m.takeId, m]));
   for (const row of uniqueTakes(jobs.entries)) {
     if (preview && row.category === "award-winner") continue;
     const trials = (jobs.pilot ? [true, false] : [false]).map(baseline => {
       const {bytes, metadata, token, relative} = readTake(work, row, baseline, jobs.pilot);
       const matched = metrics?.find(m => m.voiceId === row.voiceId && m.cue === row.key)?.[baseline ? "baseline" : "trial"];
-      if (metrics && (!matched || matched.sha256 !== metadata.sha256)) throw new Error("試聽音檔與響度報告不符。");
+      if (jobs.pilot && metrics.length && (!matched || matched.sha256 !== metadata.sha256)) throw new Error("試聽音檔與響度報告不符。");
+      const measured = byTake.get(row.takeId);
+      const verified = measured && measured.sha256 === metadata.sha256;
       return {
         file: relative, baseline, ...metadata, token,
-        audio: jobs.pilot || preview ? bytes.toString("base64") : undefined,
-        lufs: matched?.lufs
+        audio: jobs.pilot || (preview && !relativePreview) || inline ? bytes.toString("base64") : undefined,
+        lufs: matched?.lufs ?? (verified ? measured.lufs : undefined),
+        adjustment: verified ? measured.localAdaptation : undefined
       };
     });
     cards.push({
-      key: row.key, voice: row.voiceId, personality: row.personality, emotion: row.emotion,
+      key: row.key, category: row.category, takeId: row.takeId,
+      uses: preview || jobs.pilot ? [] : references.get(row.takeId).map(({row,number})=>({number,text:row.text})),
+      voice: row.voiceId, personality: row.personality, emotion: row.emotion,
       text: preview ? row.spokenText : row.text, spoken: row.spokenText, trials
     });
   }
-  const html = require("./voiceReview")(cards, Boolean(jobs.pilot), preview);
-  fs.writeFileSync(out || path.join(work, "review.html"), html, {flag: "wx"});
+  const html = relativePreview ? require("./publicVoiceComparison")(cards)
+    : jobs.pilot || preview ? require("./voiceReview")(cards, Boolean(jobs.pilot), preview)
+    : require("./localVoiceReview")(cards, {
+      inline, checked, roles:jobs.roles, version:jobs.version, channel:jobs.channel,
+      session:digest(JSON.stringify([jobs.version,jobs.channel,jobs.model,jobs.planHash]))
+    });
+  fs.writeFileSync(destination, html, {flag: "wx"});
   return {cards: cards.length, pilot: Boolean(jobs.pilot)};
 }
 
 async function build(options) {
   const {out, work, review: receipt} = options;
   const jobs = readJson(path.join(work, "jobs.json"));
-  if (jobs.pilot || Boolean(jobs.fixture) !== Boolean(options.fixture)) {
+  if (jobs.pilot || jobs.publicOnly || Boolean(jobs.fixture) !== Boolean(options.fixture)) {
     throw new Error("試音工作不能製作正式音庫。");
   }
   const data = loadShow(options);
-  const approvals = new Set(readJson(receipt).approved);
+  const record = readJson(receipt);
+  const approvals = new Set(record.approved);
+  if (Array.isArray(record.flags)) {
+    for (const issue of record.flags) approvals.delete(issue.token);
+  }
   return stageFolder(out, async dir => {
     const audio = path.join(dir, "audio");
     fs.mkdirSync(audio);
@@ -205,4 +323,4 @@ async function build(options) {
   });
 }
 
-module.exports = { loadShow, roleChoices, prepare, review, build, readTake, uniqueTakes };
+module.exports = { loadShow, roleChoices, prepare, review, coverage, build, readTake, uniqueTakes };
