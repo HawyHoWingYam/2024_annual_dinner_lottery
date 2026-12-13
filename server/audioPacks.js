@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const fsp = fs.promises;
 const path = require("node:path");
 const crypto = require("node:crypto");
+const os = require("node:os");
 const {
   digest, selectRole, performance, scriptHash, getPronunciation, buildExpectedClipPlan, planSignature,
   DEFAULT_PERSONALITY, DEFAULT_EMOTION, publicCaption
@@ -221,15 +222,88 @@ async function stageFolder(target, write) {
   }
 }
 
+// Every owner gets a unique empty child. Only the process that successfully
+// removes that exact child can rmdir its parent. A delayed second reaper will
+// find its old child missing, even if the same channel has been acquired again.
+// Never rename, replace, or recursively remove a possibly live lock.
+async function acquireChange(root, channel) {
+  const lock = path.join(root, ".change-" + channel);
+  const stat = fs.statSync(root, {bigint:true});
+  const host = os.hostname();
+  const local = digest(JSON.stringify([host, fs.realpathSync(root), String(stat.dev), String(stat.ino)])).slice(0,24);
+  const token = crypto.randomBytes(12).toString("hex");
+  const owner = path.join(lock, `owner-v1-${local}-${process.pid}-${token}`);
+  const recovery = "無法確認音庫鎖的本機持有人已結束。請稍後重試，若持續出現請按 docs/audio-recovery.md 復原。";
+  const busy = "音庫正在變更，或持有人仍在執行。請等待完成再試。如持續出現請參閱 docs/audio-recovery.md。";
+  try {
+    await fsp.mkdir(lock);
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err;
+    let old, pid;
+    try {
+      requireFolder(lock);
+      const contents = fs.readdirSync(lock);
+      const match = contents.length === 1 && /^owner-v1-([0-9a-f]{24})-([1-9][0-9]{0,9})-[0-9a-f]{24}$/.exec(contents[0]);
+      requireThat(host && stat.ino && match && match[1] === local && Number(match[2]) <= 0x7fffffff);
+      old = path.join(lock, contents[0]);
+      pid = Number(match[2]);
+      requireFolder(old);
+    } catch { throw new Error(recovery); }
+    // Signal zero checks process existence only. Neither age nor failure to
+    // inspect a process (e.g. EPERM) establishes that its owner is dead.
+    let dead = false;
+    try { process.kill(pid, 0); }
+    catch (probe) {
+      if (probe.code !== "ESRCH") throw new Error(recovery);
+      dead = true;
+    }
+    if (!dead) throw new Error(busy);
+    try {
+      await fsp.rmdir(old);
+      await fsp.rmdir(lock);
+      await fsp.mkdir(lock);
+    } catch { throw new Error(recovery); }
+  }
+  try { await fsp.mkdir(owner); }
+  catch (error) {
+    await fsp.rmdir(lock).catch(() => {});
+    throw error;
+  }
+  return {
+    temp: path.join(root, ".pointer-" + channel + "-" + token + ".tmp"),
+    async release() {
+      await fsp.rmdir(owner);
+      await fsp.rmdir(lock);
+    }
+  };
+}
+
 function createPackStore(cacheDir) {
   const root = path.join(cacheDir, "packs");
   const pointer = channel => path.join(root, channel + ".json");
   const directory = (channel, version) => path.join(root, channel + "-" + versionId(version));
   const state = {};
-  const unavailable = new Set();
+
+  function readPointer(channel) {
+    requireFolder(root);
+    const {active, previous} = JSON.parse(readBytes(pointer(channel), 2048).toString("utf8"));
+    function reference(ref) {
+      requireThat(typeof ref?.hash === "string" && HEX.test(ref.hash));
+      return {version: versionId(ref.version), hash: ref.hash};
+    }
+    return {active:reference(active), previous:previous == null ? null : reference(previous)};
+  }
+
+  function installedManifest(channel, ref) {
+    const manifest = readManifest(directory(channel, ref.version), ref.hash);
+    requireThat(manifest.channel === channel && manifest.version === ref.version && manifest.schema === SCHEMA);
+    requireThat(!manifest.synthetic || fs.existsSync(path.join(cacheDir, ".synthetic-testing")));
+    return manifest;
+  }
 
   function reload(channel) {
     const file = pointer(channel);
+    let prior;
     try {
       if (!fs.existsSync(file)) {
         const orphaned = fs.existsSync(root) && fs.readdirSync(root).some(name => name.startsWith(channel + "-"));
@@ -237,14 +311,10 @@ function createPackStore(cacheDir) {
         state[channel] = {};
         return;
       }
-      requireFolder(root);
-      const {active, previous} = JSON.parse(readBytes(file, 2048).toString("utf8"));
-      requireThat(HEX.test(active?.hash) && (!previous || HEX.test(previous.hash)));
-      if (previous) versionId(previous.version);
+      const {active, previous} = readPointer(channel);
+      prior = previous;
       const folder = directory(channel, active.version);
-      const manifest = readManifest(folder, active.hash);
-      requireThat(manifest.channel === channel && manifest.version === active.version && manifest.schema === SCHEMA);
-      requireThat(!manifest.synthetic || fs.existsSync(path.join(cacheDir, ".synthetic-testing")));
+      const manifest = installedManifest(channel, active);
       requireFolder(path.join(folder, "audio"));
       manifest.roles = manifest.roles.map(selectRole);
       const entries = new Map();
@@ -255,20 +325,23 @@ function createPackStore(cacheDir) {
         requireThat(!entries.has(key));
         entries.set(key,row);
       }
-      state[channel] = {active, previous, manifest, entries, folder};
+      // A copied name can have identical bytes in the two independent packs.
+      // Quarantine only the copy in this specific channel and revision.
+      state[channel] = {active, previous, manifest, entries, folder, unavailable:new Set()};
     } catch {
       // A corrupt active pack must not silently start using other voices.
-      state[channel] = {error: "音庫索引無效。請核對版本後恢復。"};
+      state[channel] = {previous:prior, error: "音庫索引無效。請核對版本後恢復。"};
     }
   }
 
   function refreshPacks() {
-    unavailable.clear();
     CHANNELS.forEach(reload);
     return getPackStatus();
   }
 
   function getPackStatus() {
+    const errorFor = pack => pack.error || (pack.unavailable?.size ? "音檔已變動，請重新驗證。" : null);
+    const rolesError = errorFor(state.roles), edgeError = errorFor(state.edge);
     return {
       activeVersion: state.roles.active?.version ?? null,
       previousVersion: state.roles.previous?.version ?? null,
@@ -277,7 +350,7 @@ function createPackStore(cacheDir) {
       roles: state.roles.manifest?.roles || [],
       edgeRoles: state.edge.manifest?.roles || [],
       model: state.roles.manifest?.model ?? null,
-      error: state.roles.error || state.edge.error || (unavailable.size ? "音檔已變動，請重新驗證。" : null)
+      rolesError, edgeError, error: rolesError || edgeError
     };
   }
 
@@ -287,7 +360,7 @@ function createPackStore(cacheDir) {
   }
 
   function lookup(req, audio = true) {
-    const {entries, folder, active} = state[channelFor(req)];
+    const {entries, folder, active, unavailable} = state[channelFor(req)];
     if (!active || !req.clipKey) return null;
     const item = entries.get(entryKey(req.clipKey, selectRole(req), req.edgeOnly));
     if (!item || unavailable.has(item.sha256) ||
@@ -318,9 +391,7 @@ function createPackStore(cacheDir) {
   async function change(channel, work) {
     await fsp.mkdir(root, {recursive: true});
     requireFolder(root);
-    const lock = path.join(root, ".change-" + channel);
-    await fsp.mkdir(lock);
-    const temp = path.join(lock, crypto.randomUUID());
+    const {temp, release} = await acquireChange(root, channel);
     try {
       reload(channel);
       const next = await work(state[channel]);
@@ -329,7 +400,7 @@ function createPackStore(cacheDir) {
       return refreshPacks();
     } finally {
       await fsp.unlink(temp).catch(() => {});
-      await fsp.rmdir(lock).catch(() => {});
+      await release();
     }
   }
 
@@ -345,7 +416,7 @@ function createPackStore(cacheDir) {
         await verifyAudio(source, unique.values(), folder);
         await fsp.writeFile(path.join(folder, "manifest.json"), bytes, {flag: "wx"});
       });
-      return { active: {version: manifest.version, hash: digest(bytes)}, previous: current.active || null };
+      return { active: {version: manifest.version, hash: digest(bytes)}, previous: current.active || current.previous || null };
     });
   }
 
@@ -369,10 +440,10 @@ function createPackStore(cacheDir) {
       const previous = current.previous;
       requireThat(previous, "未有可回退版本。");
       const source = directory(channel, previous.version);
-      const manifest = readManifest(source, previous.hash);
+      const manifest = installedManifest(channel, previous);
       const unique = validateManifest(manifest, data);
       await verifyAudio(source, unique.values());
-      return {active: previous, previous: current.active};
+      return {active: previous, previous: current.active || null};
     });
   }
 
