@@ -40,8 +40,32 @@ function writeFixture(dataDir) {
   }
 }
 
-async function prepareFixture(folder, {demoVoices = false, demoBackup = false} = {}) {
+function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false} = {}) {
+  const marker = path.join(root, "demo-voices");
+  const packs = path.join(root, "data/audio_cache/packs");
+  const mismatch = "Start a new rehearsal to change its voice library";
+  assert(!demoWhole || demoVoices, "Whole-phrase playback needs the matching synthetic demo");
+  assert.equal(fs.existsSync(marker), demoVoices, mismatch);
+  if (!demoVoices) {
+    if (fs.existsSync(packs)) assert(!fs.readdirSync(packs).some(name => name.startsWith("roles-demo-")), mismatch);
+    return;
+  }
+  const { VERSION } = demoWhole ? require("../server/testing/demoWhole") : require("../server/testing/demoSpeech");
+  assert(fs.lstatSync(marker).isFile() && fs.readFileSync(marker, "utf8") === VERSION, mismatch);
+  // The marker, selected pack and actual directory must all name the same
+  // isolated library. A stale pointer must never turn a resume into a swap.
+  assert.deepEqual(fs.readdirSync(packs).filter(name => name.startsWith("roles-")), ["roles-" + VERSION], mismatch);
+  const { active, previous } = JSON.parse(fs.readFileSync(path.join(packs, "roles.json"), "utf8"));
+  assert(!previous && active?.version === VERSION, mismatch);
+  const bytes = fs.readFileSync(path.join(packs, "roles-" + VERSION, "manifest.json"));
+  assert.equal(speech.digest(bytes), active.hash, mismatch);
+  const manifest = JSON.parse(bytes);
+  assert(manifest.synthetic === true && manifest.version === VERSION && manifest.channel === "roles", mismatch);
+}
+
+async function prepareFixture(folder, {demoVoices = false, demoBackup = false, demoWhole = false} = {}) {
   assert(!demoBackup || demoVoices, "Spoken backup needs the matching synthetic demo");
+  assert(!demoWhole || demoVoices, "Whole-phrase playback needs the matching synthetic demo");
   const root = path.resolve(os.tmpdir(), path.basename(folder));
   assert.equal(fs.realpathSync.native(root), fs.realpathSync.native(folder));
   assert.match(path.basename(root), /^mc-e2e-[\w-]+$/);
@@ -77,7 +101,11 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false} =
     } else {
       await buildFixturePack(base);
     }
-    if (demoVoices) {
+    if (demoWhole) {
+      const { installDemoWhole, VERSION } = require("../server/testing/demoWhole");
+      await installDemoWhole(base.cacheDir, base, path.resolve(__dirname, "../artifacts", VERSION));
+      fs.writeFileSync(demoMarker, VERSION, {flag:"wx"});
+    } else if (demoVoices) {
       const { installDemo, VERSION } = require("../server/testing/demoSpeech");
       await installDemo(base.cacheDir, base, path.resolve(__dirname, "../artifacts", VERSION));
       fs.writeFileSync(demoMarker, VERSION, {flag:"wx"});
@@ -87,24 +115,26 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false} =
   } else {
     assert.equal(demoBackup, fs.existsSync(backupMarker), "Start a new rehearsal to change its backup library");
     if (demoBackup) assert.equal(fs.readFileSync(backupMarker, "utf8"), require("../server/testing/demoBackup").VERSION);
-    assert.equal(demoVoices, fs.existsSync(demoMarker), "Start a new rehearsal to change its voice library");
-    if (demoVoices) assert.equal(fs.readFileSync(demoMarker, "utf8"), require("../server/testing/demoSpeech").VERSION);
   }
+  checkVoiceLibrary(root, {demoVoices, demoWhole});
   return { dataDir, cacheDir };
 }
 
 async function boot() {
   const [folder, dist, port, studioPort, vcPort, inference = "cpu", suite] = process.argv.slice(2);
   assert.equal(fs.existsSync(path.join(dist, "mc-voice-worklet.js")), true);
-  const demoVoices = ["demo","dress","crew"].includes(suite);
-  const { dataDir, cacheDir } = await prepareFixture(folder, {demoVoices, demoBackup:suite === "crew"});
+  const demoVoices = ["demo","dress","crew","whole"].includes(suite);
+  const rehearsal = demoVoices ? {demoVoices, enableDevices:suite !== "demo",
+    ...(["crew","whole"].includes(suite) ? {demoBackup:true} : {}),
+    ...(suite === "whole" ? {demoWhole:true} : {})} : null;
+  const { dataDir, cacheDir } = await prepareFixture(folder, rehearsal || {});
   assert(["auto", "cpu"].includes(inference));
   process.env.MC_INFERENCE = inference;
   process.env.MC_NO_STUDIO = suite === "consistency" ? "1" : "0";
   process.env.MC_NO_VOICE = "0";
   process.env.MC_VOICE_PORT = String(Number(vcPort));
   const app = createApp({ dataDir, cacheDir, staticDir:dist, watchFiles:true,
-    rehearsal:demoVoices ? {demoVoices, enableDevices:suite !== "demo", ...(suite === "crew" ? {demoBackup:true} : {})} : null,
+    rehearsal,
     live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });
   const server = app.listen(Number(port), "127.0.0.1", () => console.log("READY " + server.address().port));
   if (suite === "rig") {
@@ -125,5 +155,5 @@ async function boot() {
     server.close(() => process.exit(0));
   });
 }
-module.exports = { prepareFixture };
+module.exports = { prepareFixture, checkVoiceLibrary };
 if (require.main === module) boot().catch(err => { console.error(err); process.exit(1); });

@@ -180,6 +180,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       "隔離綵排",
       d.rehearsal.demoBackup ? "男女聲 70 組試聽，3A 粵語備播" :
         d.rehearsal.demoVoices ? "男女聲 70 組試聽，備援為測試音" : "所有對白為測試音",
+      ...(d.rehearsal.demoWhole ? ["全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼"] : []),
       devicesBlocked ? "咪及鏡頭已鎖定。試用裝置請加 -EnableDevices 重開" : "按需要手動啟用裝置"
     ].join("　·　"));
     const backup = root.querySelector('[data-direct="set-mode"][data-mode="audio"]');

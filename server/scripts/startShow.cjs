@@ -30,7 +30,7 @@ function check(condition, reason) {
 }
 
 function config(argv) {
-  const flags = ["rehearsal", "demo-voices", "demo-backup", "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
+  const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-backup", "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
     "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
@@ -43,8 +43,9 @@ function config(argv) {
     check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(opts[key]), "Use local paths only");
   }
   check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"]), "Rehearsal forbids event data or cache paths");
-  check(opts.rehearsal || !(opts["demo-voices"] || opts["demo-backup"] || opts["enable-devices"]),
-    "Use --rehearsal with --demo-voices, --demo-backup or --enable-devices");
+  check(opts.rehearsal || !(opts["demo-voices"] || opts["demo-whole"] || opts["demo-backup"] || opts["enable-devices"]),
+    "Use --rehearsal with --demo-voices, --demo-whole, --demo-backup or --enable-devices");
+  check(!opts["demo-whole"] || opts["demo-voices"], "Use --demo-voices with --demo-whole");
   check(!opts["demo-backup"] || opts["demo-voices"], "Use --demo-voices with --demo-backup");
   check(opts.rehearsal || !opts["rehearsal-dir"], "Use --rehearsal with --rehearsal-dir");
   check(Boolean(opts["data-dir"]) === Boolean(opts["cache-dir"]), "Provide both --data-dir and --cache-dir");
@@ -64,7 +65,8 @@ function config(argv) {
   check(new Set(ports).size === ports.length, "Active ports must be different");
   return {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
-    demoVoices: !!opts["demo-voices"], demoBackup: !!opts["demo-backup"], enableDevices: !!opts["enable-devices"],
+    demoVoices: !!opts["demo-voices"], demoWhole: !!opts["demo-whole"],
+    demoBackup: !!opts["demo-backup"], enableDevices: !!opts["enable-devices"],
     offline: !!(opts.rehearsal || opts.offline),
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
     noBuild: !!opts["no-build"], rebuild: !!opts.rebuild,
@@ -106,7 +108,7 @@ function hashTree(dir, roots, source = false) {
   return hash.digest("hex");
 }
 
-function checkDist(dir) {
+function checkDist(dir, demoWhole = false) {
   check(directory(dir), "Front-end build is missing");
   const files = ["index.html", "admin.html", "lottery.js", "admin.js", "img/onigiri-winner.svg",
     "worker/female-walk-01.webp", "worker/male-walk-01.webp", "mc-voice-worker.js", "mc-voice-worklet.js"];
@@ -130,6 +132,7 @@ function checkDist(dir) {
     admin.includes("voiceDisabled") && admin.includes("studioDisabled") && admin.includes("rehearsalNotice") &&
     admin.includes("mc-offline") && admin.includes("panicRevision") && admin.includes("expectedFailure"),
     "Incompatible Stage or Admin bundle");
+  check(!demoWhole || admin.includes("demoWhole"), "Admin bundle lacks the whole-phrase notice. Rebuild the front-end");
   check(fs.readFileSync(path.join(dir, "mc-voice-worker.js"), "utf8").includes("onigiri.llvc.1") &&
     fs.readFileSync(path.join(dir, "mc-voice-worklet.js"), "utf8").includes("onigiri-converter"),
     "Voice worker version mismatch. Rebuild the front-end");
@@ -142,7 +145,7 @@ function frontend(c) {
     }
   }
   if (c.dist) {
-    checkDist(c.dist);
+    checkDist(c.dist, c.demoWhole);
     return { mode: "external", dir: c.dist };
   }
   const key = hashTree(PRODUCT, ["package-lock.json", "package.json", "webpack.config.js", "postcss.config.js",
@@ -156,7 +159,7 @@ function frontend(c) {
         if (!directory(folder) || !regular(path.join(folder, "ready.json"))) continue;
         const meta = json(path.join(folder, "ready.json"));
         if (meta.key !== key) continue;
-        checkDist(dir);
+        checkDist(dir, c.demoWhole);
         if (hashTree(dir, ["."]) === meta.output) return { mode: "reused", dir, key };
       } catch { /* Ignore an incomplete previous build. */ }
     }
@@ -172,7 +175,7 @@ function frontend(c) {
     cwd: PRODUCT, windowsHide: true, timeout: 120000, encoding: "utf8", env: { ...process.env, NODE_ENV: "production" }
   });
   check(result.status === 0, "Webpack failed. Check product dependencies and build configuration");
-  checkDist(dir);
+  checkDist(dir, c.demoWhole);
   fs.writeFileSync(path.join(folder, "ready.json"), JSON.stringify({ key, output: hashTree(dir, ["."]) }),
     { flag: "wx", flush: true });
   return { mode: "built", dir, key };
@@ -287,9 +290,17 @@ function cacheLocation(dir) {
     path.join(fs.realpathSync.native(path.dirname(dir)), path.basename(dir));
 }
 
-function checkRehearsal(dir, demoVoices, demoBackup) {
+function checkDemoSources({ demoVoices, demoBackup, demoWhole }) {
   if (demoBackup) require("../testing/demoBackup").preflightDemoBackup();
-  if (demoVoices) {
+  if (demoWhole) {
+    const { VERSION, preflightDemoWhole } = require("../testing/demoWhole");
+    const error = "Missing or invalid " + VERSION + ". Run node server/scripts/demo_whole.cjs --check";
+    let library;
+    try { library = preflightDemoWhole(); }
+    catch { check(false, error); }
+    check(library?.version === VERSION && library.synthetic && library.channel === "roles" &&
+      library.roles === 70 && library.entries === 1580 && library.assets === 802 && library.replacements === 6, error);
+  } else if (demoVoices) {
     const { VERSION } = require("../testing/demoSpeech");
     const folder = path.join(ROOT, "artifacts", VERSION);
     const file = path.join(folder, "manifest.json");
@@ -298,6 +309,9 @@ function checkRehearsal(dir, demoVoices, demoBackup) {
     check(demo.synthetic === true && demo.demoModel === VERSION && demo.version === VERSION &&
       demo.roles?.length === 70 && demo.channel === "roles", "Wrong offline demo library");
   }
+}
+
+function checkRehearsal(dir, c) {
   if (!dir) return;
   check(/^mc-e2e-[\w-]+$/.test(path.basename(dir)) &&
     fs.realpathSync.native(path.dirname(dir)) === fs.realpathSync.native(os.tmpdir()),
@@ -314,14 +328,12 @@ function checkRehearsal(dir, demoVoices, demoBackup) {
     }
   }
   checkTree(dir);
-  const marker = path.join(dir, "demo-voices");
   const backup = path.join(dir, "demo-backup");
-  check(fs.existsSync(backup) === demoBackup &&
-    (!demoBackup || (regular(backup) && fs.readFileSync(backup, "utf8") === require("../testing/demoBackup").VERSION)),
+  check(fs.existsSync(backup) === c.demoBackup &&
+    (!c.demoBackup || (regular(backup) && fs.readFileSync(backup, "utf8") === require("../testing/demoBackup").VERSION)),
     "Start a new rehearsal to change its backup library");
-  check(fs.existsSync(marker) === demoVoices &&
-    (!demoVoices || (regular(marker) && fs.readFileSync(marker, "utf8") === require("../testing/demoSpeech").VERSION)),
-    "Start a new rehearsal to change its voice library");
+  try { require("../../e2e/show-server.cjs").checkVoiceLibrary(dir, c); }
+  catch { check(false, "Start a new rehearsal to change its voice library"); }
   check(regular(path.join(dir, "synthetic.only")) &&
     fs.readFileSync(path.join(dir, "synthetic.only"), "utf8") === "isolated" &&
     regular(path.join(dir, "data/audio_cache/.synthetic-testing")), "Not an isolated rehearsal");
@@ -352,8 +364,10 @@ async function prepareData(c) {
   if (!c.rehearsal) return { dataDir: c.dataDir, cacheDir: c.cacheDir };
   const root = c.rehearsalDir || fs.mkdtempSync(path.join(os.tmpdir(), "mc-e2e-"));
   if (!fs.existsSync(root)) fs.mkdirSync(root);
-  checkRehearsal(root, c.demoVoices, c.demoBackup);
-  const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root, {demoVoices:c.demoVoices, demoBackup:c.demoBackup});
+  checkRehearsal(root, c);
+  const rehearsal = {demoVoices:c.demoVoices, enableDevices:c.enableDevices,
+    ...(c.demoBackup ? {demoBackup:true} : {}), ...(c.demoWhole ? {demoWhole:true} : {})};
+  const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root, rehearsal);
   check(fixture.dataDir && fixture.cacheDir, "Missing rehearsal paths");
   fs.mkdirSync(fixture.cacheDir, { recursive: true });
   const wav = path.join(fixture.dataDir, "audio_cache", "launcher-tone.wav");
@@ -363,7 +377,7 @@ async function prepareData(c) {
     cacheDir: path.join(fixture.dataDir, "audio_cache"),
     synthesizeSegment: async () => { throw new Error("Offline rehearsal"); }
   });
-  return { ...fixture, ttsService, root, rehearsal:{demoVoices:c.demoVoices, enableDevices:c.enableDevices, ...(c.demoBackup ? {demoBackup:true} : {})} };
+  return { ...fixture, ttsService, root, rehearsal };
 }
 
 // The sibling runs in its own process. Use only the Vite frontend plugins
@@ -378,7 +392,9 @@ const VITE = [
   "  ['favicon-no-content','langcore-agent-driver-bridge'].includes(p?.name));",
   "const [port,policy,cacheDir]=process.argv.slice(1);",
   "server=await createServer({configFile:false,base:'./',plugins,worker:{format:'es'},cacheDir,logLevel:'error',",
-  "  server:{host:'127.0.0.1',strictPort:true,port:Number(port),open:false,",
+  // Editing an unrelated Studio page during a show must never reload
+  // the live iframe. A performance uses one version until restart.
+  "  server:{host:'127.0.0.1',strictPort:true,port:Number(port),open:false,hmr:false,watch:null,",
   "  fs:{allow:[process.cwd(),cacheDir]},headers:policy?{'Permissions-Policy':policy}:{}}});",
   "await server.listen();",
   "console.log(JSON.stringify({ready:true,engine:'Vite',port:server.httpServer.address().port,version}));"
@@ -500,7 +516,13 @@ async function checkStage(c, dir) {
   if (c.rehearsal) {
     check(admin.director.rehearsal?.demoVoices === c.demoVoices && admin.director.rehearsal?.enableDevices === c.enableDevices &&
       Boolean(admin.director.rehearsal?.demoBackup) === c.demoBackup &&
+      Boolean(admin.director.rehearsal?.demoWhole) === c.demoWhole &&
       !stage.director.rehearsal, "Mismatched rehearsal flags");
+    if (c.demoVoices) {
+      const expected = c.demoWhole ? require("../testing/demoWhole").VERSION : require("../testing/demoSpeech").VERSION;
+      check(admin.director.pack?.activeVersion === expected && !admin.director.pack.error,
+        "Spoken rehearsal voice library failed validation");
+    }
     if (c.demoBackup) {
       check(admin.director.pack?.edgeVersion === require("../testing/demoBackup").VERSION && !admin.director.pack.error,
         "Spoken rehearsal backup failed validation");
@@ -533,9 +555,13 @@ async function main(argv) {
       MC_VOICE_PORT: String(c.voicePort), MC_INFERENCE: "cpu", LIVE2D_STUDIO_URL: url(c.studioPort)
     });
     const { createApp } = require("../server");
-    if (c.rehearsal) checkRehearsal(c.rehearsalDir, c.demoVoices, c.demoBackup);
+    if (c.rehearsal) {
+      checkRehearsal(c.rehearsalDir, c);
+      checkDemoSources(c);
+    }
     const info = {
-      offline: c.offline, rehearsal: c.rehearsal, demoVoices: c.demoVoices, demoBackup: c.demoBackup, enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
+      offline: c.offline, rehearsal: c.rehearsal, demoVoices: c.demoVoices, demoBackup: c.demoBackup,
+      ...(c.demoWhole ? {demoWhole:true} : {}), enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
       eventData: c.rehearsal ? "synthetic" : verifyData(c), build: frontend(c)
     };
@@ -570,6 +596,7 @@ async function main(argv) {
         : "REHEARSAL ONLY - no physical camera or microphone.");
       console.log(c.demoBackup ? "Offline demo - 70 voice combinations with synthetic Cantonese backup." :
         c.demoVoices ? "Offline demo - 70 voice combinations. Backup uses test tones." : "Test tones only.");
+      if (c.demoWhole) console.log("Whole-phrase rehearsal - lively + excited. Countdown, congratulations and bonus.");
     }
     if (c.offline) console.log("Offline playback - no network speech synthesis or pre-baking.");
     console.log("Stage   " + base + "/");

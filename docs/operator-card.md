@@ -11,6 +11,7 @@
 | 只走抽獎和頒獎流程，用虛構資料及測試音 | `.\start-show.ps1 -Rehearsal -NoStudio -NoVoice` |
 | 飯糰及粵語示範人聲，需先準備[示範音庫](demo-speech.md) | `.\start-show.ps1 -Rehearsal -DemoVoices` |
 | 一併試聽 3A 人聲，需準備[額外示範備播](demo-speech.md#示範備播) | `.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup` |
+| 試聽[男女聲 6 句全句演繹](demo-whole.md)，選元氣及興奮，再按 Shift + C、H 或 A | `.\start-show.ps1 -Rehearsal -DemoVoices -DemoWhole` |
 | 同一套示範，容許操作員手動啟用本機咪及鏡頭 | `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices` |
 | 正式活動，核對[備份](event-backup.md)、名單、結果筆數及本機音庫後才用 | `.\start-show.ps1 -Offline` |
 

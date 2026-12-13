@@ -48,7 +48,14 @@ function directory(dir) {
 
 function checkCache(cacheDir) {
   const cache = path.resolve(cacheDir);
-  const temp = path.resolve(os.tmpdir());
+  // Windows may expose %TEMP% with an 8.3 user name. createApp has
+  // already expanded that name. Permit just those two spellings of the
+  // system folder, without following links below it to derive the root.
+  const original = path.resolve(os.tmpdir());
+  const temp = path.dirname(path.dirname(path.dirname(cache)));
+  if (temp!==original && temp!==fs.realpathSync.native(original)) {
+    throw new Error("示範只可在隔離的 mc-e2e 臨時目錄啟用。");
+  }
   const parts = path.relative(temp,cache).split(path.sep);
   if (parts.length!==3 || !/^mc-e2e-[\w-]+$/.test(parts[0]) ||
       parts[1]!=="data" || parts[2]!=="audio_cache") {
@@ -96,4 +103,4 @@ async function installDemo(cacheDir,{awardsSections,prizes},source) {
   return createPackStore(cacheDir).importPack(folder,data);
 }
 
-module.exports = {installDemo,exampleShow,demoJobs,VERSION,VOICES};
+module.exports = {installDemo,exampleShow,demoJobs,checkCache,VERSION,VOICES};

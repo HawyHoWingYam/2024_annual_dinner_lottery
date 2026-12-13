@@ -33,7 +33,7 @@ const loaded = await loadConfigFromFile({command:'serve',mode:'development'},'co
 const plugins = loaded.config.plugins.filter(p => Array.isArray(p) ||
  ['favicon-no-content','langcore-agent-driver-bridge'].includes(p?.name));
 const server=await createServer({configFile:false,base:'./',plugins,logLevel:'error',
- server:{host:'127.0.0.1',port:Number(process.argv[1]),strictPort:true,open:false}});
+ server:{host:'127.0.0.1',port:Number(process.argv[1]),strictPort:true,open:false,hmr:false,watch:null}});
 await server.listen();
 console.log('READY '+server.httpServer.address().port);
 process.stdin.once('data',async()=>{await server.close();process.exit(0)});

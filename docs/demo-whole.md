@@ -1,0 +1,119 @@
+# 飯糰粵語全句試演
+
+這次只比較 **女聲、男聲各三句**。固定性格「元氣」和情緒「興奮」，聽倒數、祝賀、加碼。兩版都是合成示範，A、B 只標示來源。請逐句記下哪個版本較自然，也可保留「未能分辨」或「兩版都要重做」的意見。
+
+已有 `artifacts/onigiri-whole.html` 可直接試聽。要試控台和投影，按下文啟動隔離綵排。只有缺少成品時才需要建包。
+
+## 離線聽 A/B
+
+用 Edge 或 Chromium 在本機開啟 `artifacts/onigiri-whole.html`。先選一把聲和一張聲卡，保持音量不變。以下括號內是頁面控制項的識別碼。
+
+| 操作 | 播放內容 |
+| --- | --- |
+| 聽 A（`#compare`） | 原節奏版 `demo-speech-v1` |
+| 聽 B（`#play`） | AI 全句版 `demo-whole-v1` |
+| 連續比較（`#pair`） | 同一把聲、同一段稿，先 A 後 B |
+| 停止（`#stop` 或 `Esc`） | 停止頁面播放 |
+
+聽完同一把聲的三句，再換另一把聲。先聽粵語的重音、停連和尾音，再看飯糰開口、收口和手勢是否配合。這個頁面會顯示版本。如要獨立盲聽，請用[盲聽評審](listening.md)。私人頁及音檔留在本機。
+
+## 啟動隔離綵排
+
+在抽獎專案根目錄開 PowerShell。以下用已備妥的全句包，保留飯糰，停用即時變聲服務。咪及鏡頭預設鎖定。每一步成功才做下一步。
+
+```powershell
+node server/scripts/demo_whole.cjs --check
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoWhole -NoVoice -CheckOnly
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoWhole -NoVoice
+```
+
+需要對照 **3A 粵語備播**，先用 `node server/scripts/demo_backup.cjs --check` 核對備播包，再在上面兩條 PowerShell 啟動指令都加 `-DemoBackup`。未加時 3A 只播測試音。詳見[示範備播](demo-speech.md)。
+
+1. 等終端顯示 `ready`，按列出的 Admin 網址開管理台，按「開啟獨立投影」。在主投影空白位置按一下解鎖聲音，保持投影可見。
+2. 後台應見「隔離綵排」及 **「全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼」**。展開「咪高峰、鏡頭與演出監測」，核對角色音庫為 `demo-whole-v1`，確認主投影已連接、聲音已解鎖、音檔沒有缺漏。使用粵語備播時，另核對 `demo-backup-v1`。綵排標記只在後台顯示。
+3. 在沒有進行中的抽獎或頒獎環節時，先按 `Shift+5` 選手動聲卡。設定聲線、性格「元氣」、情緒「興奮」。如果看見「待切換」，請等當前輪次或頒獎環節完成、主持交還及當句播完，核對目前聲線後才試。
+4. 點一下後台空白處，讓焦點離開輸入框和選單。按下表每次播一句，待收口才按下一鍵。三句聽完換聲線，再核對性格及情緒。
+
+| 聲卡 | 女聲 `female_lively` | 男聲 `male_host` | 留意 |
+| --- | --- | --- | --- |
+| 倒數 `countdown` | Shift+C | Shift+C | 問句後有沒有留位，三個數字是否清楚，最後兩字有沒有趕拍 |
+| 祝賀 `congrats` | Shift+H | Shift+H | 恭喜與邀請鼓掌之間的停頓，尾音會否突然下墜 |
+| 加碼 `bonus_hype` | Shift+A | Shift+A | 感嘆詞有沒有搶拍，後半句是否愈講愈急或像叫喊 |
+
+這三張聲卡只播提示，不觸發抽獎。其他性格或情緒、獎品專屬開場及祝賀、補抽、頒獎讀名和 3A 備播均保留原有錄音。六段全句的口型時間軸為估算，請留意第一個字及句尾。
+
+**要立即停聲時按 `Shift+X` 或後台「急停」。** 等候「投影已確認靜音」。若未能確認，先核對實際輸出。按「恢復至待命」後仍會停聲，核對設定後才再按聲卡。離線試聽頁的 `Esc` 只控制該頁。綵排完畢，在啟動視窗輸入 `stop` 後按 Enter，等候 `stopped`。
+
+## 啟動失敗或要重開
+
+- `-DemoWhole` 必須同時有 `-Rehearsal` 和 `-DemoVoices`。正式場次拒絕此選項。隔離綵排不接受 `-DataDir` 或 `-CacheDir`，也不會上網補音。
+- 要接續上次綵排，沿用相同的示範及備播旗標，另加 `-RehearsalDir` 和上次 `ready` 列出的 `rehearsalDir`。啟動器會核對場次的 `demo-voices` 標記、角色庫版本及索引摘要。切換原節奏版、全句版或 3A 來源時，省略 `-RehearsalDir` 開新場。不要改寫標記或把兩套角色庫混在同一場。
+- 缺檔、版本不符或後台沒顯示全句標記時，先停止試演。核對 `--check` 和[啟動器設定](start-show.md)。若指定了舊 `-DistDir`，請用支援全句標記的前端版本。要單獨聽原節奏版，可另開 `.\start-show.ps1 -Rehearsal -DemoVoices -NoVoice`。
+
+## 製作人建包
+
+如已有 `artifacts/demo-whole-v1/`，直接用 `--check`。建包指令會拒絕覆蓋現有版本。製作時需要[原節奏示範庫](demo-speech.md) `artifacts/demo-speech-v1/`、[全句比較頁](expressive-comparison.md) `artifacts/expressive-compare-01/` 以及本機混音 Python 環境。只接受同一批次有製作紀錄的 `kind=whole`。按比較頁實際試聽選擇，保留 `review.html` 和 `metrics.json`。
+
+選擇檔固定為 `artifacts/voice-picks-01.json`，最小格式如下。每段用配平後的 `sha256`，不要填試聽字母、種子、`sourceSha256` 或 `jobSha256`。
+
+| 欄位 | 內容 |
+| --- | --- |
+| `schema` | 整數 `1` |
+| `comparisonId` | 同一份 `metrics.json` 的 `id`，64 個小寫十六進制字元 |
+| `picks` | 恰好六個物件，兩把聲各有上述三個場景，各配搭只準出現一次 |
+| 每項 `voiceId`、`scene` | `female_lively` 或 `male_host`，配 `countdown`、`congrats` 或 `bonus_hype` |
+| 每項 `personality`、`emotion` | 固定填 `lively` 和 `excited` |
+| 每項 `sha256` | 該組所選版本的 64 位小寫十六進制摘要，六個摘要須互不相同 |
+
+如未有選擇檔，可用下列 PowerShell 逐項輸入試聽後選定的版本標籤。指令只列出相應聲線及聲卡的全句選項，不會代選或覆寫舊檔。
+
+```powershell
+$round = Get-Content -LiteralPath "artifacts/expressive-compare-01/metrics.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+$picks = foreach ($voice in "female_lively", "male_host") {
+    foreach ($scene in "countdown", "congrats", "bonus_hype") {
+        $group = @($round.groups | Where-Object { $_.voiceId -eq $voice -and $_.scene -eq $scene })
+        if ($group.Count -ne 1) { throw "請核對比較頁的 $voice / $scene" }
+        $clips = @($group[0].versions | Where-Object { $_.kind -eq "whole" -and $_.jobSha256 })
+        if (-not $clips.Count) { throw "未有可選全句，請核對製作紀錄" }
+        $clips | Select-Object label, sha256 | Format-Table -AutoSize | Out-Host
+        $label = Read-Host "$voice / $scene 已選版本標籤"
+        $chosen = @($clips | Where-Object { $_.label -ceq $label })
+        if ($chosen.Count -ne 1) { throw "請核對版本標籤" }
+        [ordered]@{
+            voiceId = $voice
+            scene = $scene
+            personality = "lively"
+            emotion = "excited"
+            sha256 = $chosen[0].sha256
+        }
+    }
+}
+if ($picks.Count -ne 6) { throw "請先選齊六段" }
+[ordered]@{
+    schema = 1
+    comparisonId = $round.id
+    picks = @($picks)
+} | ConvertTo-Json -Depth 6 | Out-File -FilePath "artifacts/voice-picks-01.json" -Encoding utf8 -NoClobber -ErrorAction Stop
+```
+
+```powershell
+node server/scripts/demo_whole.cjs build --comparison artifacts/expressive-compare-01 --selection artifacts/voice-picks-01.json
+node server/scripts/demo_whole.cjs --check
+```
+
+核對輸出中的 `version` 為 `demo-whole-v1`、`synthetic` 為 `true`、`channel` 為 `roles`，以及 `comparisonId` 與選擇檔相符。預期有 70 組配搭、1,580 個播報位置、802 個音檔和 6 項替換。只有六段入選，全包檢查仍會核對其餘錄音及摘要。`--check` 可直接檢查已建好的獨立包，毋須重新合成。
+
+## 私人頁及軟件覆測
+
+使用支援 `whole` 的配套 Studio，備齊原節奏及全句示範庫。以下指令在抽獎專案根目錄執行。已有私人頁可跳過重建。瀏覽器覆測需要本機 Playwright、相配的瀏覽器及未使用的輸出目錄。投影覆測另需已建置的 `artifacts/e2e-static/`、原選擇檔及 `demo-backup-v1`。
+
+```powershell
+node --test server/demoWhole.test.js
+node ../langcore-live2d-studio/scripts/build-stage-rehearsal.mjs server/avatarBridge.js onigiri-whole.html whole
+python -B -X utf8 e2e/whole_preview.py --page artifacts/onigiri-whole.html --out artifacts/whole-preview-01
+python -B -X utf8 e2e/whole.py --dist artifacts/e2e-static --out artifacts/whole-01
+```
+
+私人頁覆測的報告在 `artifacts/whole-preview-01/result.json`。投影覆測會核對六段全句，另抽查其他配搭、虛構讀名及 3A 備播各一次，報告在 `artifacts/whole-01/summary.json`。軟件可核對實際解碼的音檔、音量及角色渲染，粵語是否自然仍需人耳覆聽。
+
+**試演包只供隔離綵排，沒有正式核音效力。** `synthetic-unreviewed` 表示這批合成示範仍未核准。要用於正式場次，請另建[待核候選版本](voice-candidate.md)，依[正式音庫流程](voice-production.md)逐項覆聽、核准及匯入。不要把試演包複製到正式快取。

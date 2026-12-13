@@ -186,6 +186,17 @@ function createApp({
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
+  if (rehearsal?.demoWhole) {
+    // Only the temporary, versioned fixture may advertise the whole-phrase
+    // trial, including when a caller starts createApp without the launcher.
+    const root = require("./testing/demoSpeech").checkCache(resolvedAudioCacheDir);
+    const marker = path.join(root, "demo-voices");
+    if (rehearsal.demoVoices !== true || resolvedCacheDir !== path.join(root, "results") ||
+        !fs.lstatSync(marker, {throwIfNoEntry:false})?.isFile() ||
+        fs.readFileSync(marker, "utf8") !== require("./testing/demoWhole").VERSION) {
+      throw new Error("Whole-phrase playback requires its isolated demo rehearsal");
+    }
+  }
   const offlinePlayback = Boolean(rehearsal || offline);
   const activeTtsService =
     ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir, offline: offlinePlayback });

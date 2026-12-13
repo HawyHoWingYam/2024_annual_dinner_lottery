@@ -128,6 +128,32 @@ function register(jobs,byTake,byHash,remember) {
   }
 }
 
+// Shared offline verification for an already checked selection. Callers own
+// the source policy: production workspaces and synthetic rehearsals must
+// never open one another's jobs, recordings or review receipts.
+function selectedClips(jobs,choices,comparison,python,load=loadVerified) {
+  const rows=choices.picks.map(pick=>target(jobs,pick));
+  check(new Set(rows.map(r=>r.takeId)).size===rows.length &&
+        new Set(choices.picks.map(p=>p.sha256)).size===rows.length,"不可重複選取同一用途或音檔。");
+  // Only public identifiers go to Python. Never pass the private work path,
+  // reviewer comments, scripts, or even the full selection file.
+  const picks=choices.picks.map(({voiceId,scene,sha256})=>({voiceId,scene,sha256}));
+  const verified=load(comparison,{comparisonId:choices.comparisonId,picks},python);
+  check(verified.comparisonId===choices.comparisonId && verified.clips.length===rows.length);
+  const selected=new Map();
+  rows.forEach((row,i)=>{
+    const clip=verified.clips[i], pick=picks[i];
+    validateClip(clip);
+    const bytes=Buffer.from(clip.audio,"base64");
+    const info=audioInfo(bytes,"wav");
+    check(clip.voiceId===row.voiceId && clip.scene===pick.scene && clip.text===row.spokenText &&
+      clip.sha256===pick.sha256 && digest(bytes)===clip.sha256 && info.durationMs===clip.durationMs &&
+      info.rate===24000 && info.channels===1,"配平音檔、原稿或聲線不符。");
+    selected.set(row.takeId,{bytes,clip});
+  });
+  return selected;
+}
+
 async function candidate(options, {root=ROOT, load=loadVerified}={}) {
   const production=require("./voiceProduction");
   const work=local(root,options.work), comparison=local(root,options.comparison);
@@ -143,25 +169,7 @@ async function candidate(options, {root=ROOT, load=loadVerified}={}) {
   check(choices.schema===1 && choices.baseVersion===jobs.version && choices.planHash===jobs.planHash &&
     HEX(choices.comparisonId) && Array.isArray(choices.picks) && choices.picks.length>0 &&
     choices.picks.length<=24,"底稿版本、排程摘要、試音批次或數量不符。");
-  const rows=choices.picks.map(pick=>target(jobs,pick));
-  check(new Set(rows.map(r=>r.takeId)).size===rows.length &&
-        new Set(choices.picks.map(p=>p.sha256)).size===rows.length,"不可重複選取同一用途或音檔。");
-  // Only public identifiers go to Python. Never pass the private work path,
-  // reviewer comments, scripts, or even the full selection file.
-  const picks=choices.picks.map(({voiceId,scene,sha256})=>({voiceId,scene,sha256}));
-  const verified=load(comparison,{comparisonId:choices.comparisonId,picks},options.python);
-  check(verified.comparisonId===choices.comparisonId && verified.clips.length===rows.length);
-  const selected=new Map();
-  rows.forEach((row,i)=>{
-    const clip=verified.clips[i], pick=picks[i];
-    validateClip(clip);
-    const bytes=Buffer.from(clip.audio,"base64");
-    const info=audioInfo(bytes,"wav");
-    check(clip.voiceId===row.voiceId && clip.scene===pick.scene && clip.text===row.spokenText &&
-      clip.sha256===pick.sha256 && digest(bytes)===clip.sha256 && info.durationMs===clip.durationMs &&
-      info.rate===24000 && info.channels===1,"配平音檔、原稿或聲線不符。");
-    selected.set(row.takeId,{bytes,clip});
-  });
+  const selected=selectedClips(jobs,choices,comparison,options.python,load);
 
   const reader=production.takeReader(work,jobs);
   return stageFolder(out,async folder=>{
@@ -204,4 +212,4 @@ async function candidate(options, {root=ROOT, load=loadVerified}={}) {
   });
 }
 
-module.exports = {candidate,register};
+module.exports = {candidate,register,selectedClips};

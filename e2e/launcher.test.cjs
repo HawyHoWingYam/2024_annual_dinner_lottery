@@ -133,6 +133,50 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
   await available(p);
 });
 
+test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a service", async t => {
+  for (const extra of [[], ["--demo-voices"], ["--demo-voices", "--demo-backup"]]) {
+    assert.match(invoke([...offline, "--check-only", "--demo-whole", ...extra]).reason, /--rehearsal/);
+  }
+  assert.match(invoke([...offline, "--rehearsal", "--demo-whole", "--check-only"]).reason, /--demo-voices/);
+  const dir = fixture(t);
+  const args = [...offline, "--rehearsal", "--demo-voices", "--demo-whole", "--check-only"];
+  assert.match(invoke([...args, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
+  if (process.platform === "win32") {
+    const check = ["-Rehearsal", "-DemoWhole", "-CheckOnly", "-NoStudio", "-NoVoice"];
+    assert.match(invoke(check, 1, true).reason, /--demo-voices/);
+  }
+  const { prepareFixture } = require("./show-server.cjs");
+  await assert.rejects(prepareFixture(dir, { demoWhole: true }), /needs the matching synthetic demo/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("resuming a whole-phrase rehearsal checks both the version marker and the installed role index", t => {
+  const { checkVoiceLibrary } = require("./show-server.cjs");
+  const { digest } = require("../server/speechPlan");
+  const dir = fixture(t);
+  const packs = path.join(dir, "data/audio_cache/packs");
+  const version = "demo-whole-v1";
+  const flags = { demoVoices:true, demoWhole:true };
+  const selected = path.join(packs, "roles-" + version);
+  fs.mkdirSync(selected, { recursive:true });
+  fs.writeFileSync(path.join(dir, "demo-voices"), version, {flag:"wx"});
+  const manifest = JSON.stringify({ synthetic:true, channel:"roles", version });
+  fs.writeFileSync(path.join(selected, "manifest.json"), manifest, {flag:"wx"});
+  const active = { version, hash:digest(manifest) };
+  const pointer = path.join(packs, "roles.json");
+  fs.writeFileSync(pointer, JSON.stringify({ active }), {flag:"wx"});
+  checkVoiceLibrary(dir, flags);
+  assert.throws(() => checkVoiceLibrary(dir, {demoVoices:true}), /change its voice library/);
+  assert.throws(() => checkVoiceLibrary(dir, {}), /change its voice library/);
+  for (const changed of [{ ...active, version:"demo-speech-v1" }, { ...active, hash:"0".repeat(64) }]) {
+    fs.writeFileSync(pointer, JSON.stringify({ active:changed }));
+    assert.throws(() => checkVoiceLibrary(dir, flags), /change its voice library/);
+  }
+  fs.writeFileSync(pointer, JSON.stringify({ active }));
+  fs.mkdirSync(path.join(packs, "roles-demo-speech-v1"));
+  assert.throws(() => checkVoiceLibrary(dir, flags), /change its voice library/);
+});
+
 test("occupied ports are never reused or stopped", async t => {
   const dir = fixture(t);
   const other = await listen();
@@ -279,6 +323,34 @@ test("spoken backup is opt-in, read back on restart and never swapped for a tone
     assert.match(invoke(options(p,dir,[...offline,"--demo-voices","--check-only"])).reason,/change its backup library/);
     assert.equal(fs.readFileSync(path.join(dir,"demo-backup"),"utf8"), "demo-backup-v1");
     assert.equal(fs.existsSync(path.join(dir,"data/audio_cache/packs/edge-synthetic-1")),false);
+  });
+
+test("whole-phrase rehearsal starts and resumes with its selected backup only",
+  {skip:process.env.RUN_LAUNCHER_WHOLE !== "1"}, async t => {
+    for (const backup of [false, true]) {
+      const dir = fixture(t);
+      const p = await available();
+      const flags = [...offline, "--demo-voices", "--demo-whole", ...(backup ? ["--demo-backup"] : [])];
+      const preflight = invoke(options(p, dir, [...flags, "--check-only"]), 0);
+      assert.equal(preflight.demoWhole, true);
+      assert.deepEqual(fs.readdirSync(dir), []);
+      for (const extra of [[], ["--no-build"]]) {
+        await launch(p, dir, [...flags, ...extra], async (info, api) => {
+          assert.equal(info.demoWhole, true);
+          const {director:d} = await api("state?view=admin");
+          assert.deepEqual(d.rehearsal, {demoVoices:true, demoWhole:true,
+            ...(backup ? {demoBackup:true} : {}), enableDevices:false});
+          assert.equal(d.pack.activeVersion, "demo-whole-v1");
+          assert.equal(d.pack.edgeVersion, backup ? "demo-backup-v1" : "synthetic-1");
+          assert.equal(d.pack.error, null);
+          assert.equal((await api("state")).director.rehearsal, undefined);
+        });
+      }
+      const withoutWhole = flags.filter(f => f !== "--demo-whole");
+      assert.match(invoke(options(p, dir, [...withoutWhole, "--check-only"])).reason, /change its voice library/);
+      assert.equal(fs.readFileSync(path.join(dir, "demo-voices"), "utf8"), "demo-whole-v1");
+      assert.equal(fs.existsSync(path.join(dir, "data/audio_cache/packs/roles-demo-speech-v1")), false);
+    }
   });
 
 const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
