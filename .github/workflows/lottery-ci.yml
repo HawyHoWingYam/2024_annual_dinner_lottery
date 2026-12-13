@@ -1,0 +1,82 @@
+name: Lottery checks
+
+on:
+  push:
+    branches: [feat/issue-5-onigiri-mc-v2]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lottery-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Tests and build on Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /product/
+            /server/*.js
+            /server/package*.json
+            /server/scripts/*.js
+            /server/testing/
+            /server/data/prizes.csv
+            /server/data/pool_quotas.csv
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Prepare synthetic participants and awards
+        run: node server/testing/prepareCiData.cjs
+      - name: Install locked dependencies
+        run: |
+          npm --prefix server ci --ignore-scripts --no-audit --no-fund
+          npm --prefix product ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix server test
+      - run: npm --prefix product test
+      - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
+
+  stage:
+    name: Stage and Admin in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /product/
+            /server/*.js
+            /server/package*.json
+            /server/testing/
+            /e2e/rehearsal.py
+            /e2e/show-server.cjs
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install locked dependencies and Chromium
+        run: |
+          npm --prefix server ci --ignore-scripts --no-audit --no-fund
+          npm --prefix product ci --ignore-scripts --no-audit --no-fund
+          python -m pip install playwright==1.58.0
+          python -m playwright install --with-deps chromium
+      - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
+      - name: Launch isolated synthetic show without Studio or voice models
+        run: python e2e/rehearsal.py --suite stage --out artifacts/ci
