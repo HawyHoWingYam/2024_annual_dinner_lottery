@@ -4,34 +4,7 @@ const { presentationKeyframes } = require("./introduce.cjs");
 const CAMERA_MODES = new Set(["face", "upper", "full"]);
 const hidden = new Set(["audio", "video", "human"]);
 
-function frameMeter(stats) {
-  let last = 0;
-  let epoch = 0;
-  let deltas = [];
-  let stalls = 0;
-  function measure(t) {
-    if (!document.hidden && last) {
-      const dt = t - last;
-      deltas.push(dt);
-      if (dt > 100) stalls++;
-    }
-    last = document.hidden ? 0 : t;
-    if (t - epoch > 1500 && deltas.length) {
-      const total = deltas.reduce((n, ms) => n + ms, 0);
-      deltas.sort((a, b) => a - b);
-      stats.stageFps = deltas.length * 1000 / total;
-      stats.stageP95 = deltas[Math.ceil(deltas.length * .95) - 1];
-      stats.stageP99 = deltas[Math.ceil(deltas.length * .99) - 1];
-      stats.stageMax = deltas[deltas.length - 1];
-      stats.stageStalls = stalls;
-      epoch = t;
-      deltas = [];
-    }
-    requestAnimationFrame(measure);
-  }
-  document.addEventListener("visibilitychange", () => { last = 0; });
-  requestAnimationFrame(measure);
-}
+const { frameMeter } = require("./frameMeter.cjs");
 
 export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, phase }) {
   const stageId = crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
@@ -77,7 +50,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     selected: () => ({ ...selected, port: latest?.director?.vcPort }),
     status: info => { Object.assign(stats, info); announce(); }
   });
-  frameMeter(stats);
+  frameMeter(stats, announce);
 
   async function send(url, data, timeout = 1800) {
     const response = await fetch(url, {
@@ -293,7 +266,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       const r = await send("/api/stage/presence", { claim: true, instanceId: epoch, receivedSeq: lastSeq,
         activeLive: route?.live && !route.checking ? route.cue.cueId : null, stats: {
         ...stats, rigReady, selected, phase: phase(),
-        warning: [deviceWarning, stats.warning, rigWarning].filter(Boolean).join(" · ")
+        warning: [document.hidden && "主投影分頁已隱藏，請切回舞台畫面", deviceWarning, stats.warning, rigWarning].filter(Boolean).join(" · ")
       } });
       if (!online) return;
       if (!r.primary) {
