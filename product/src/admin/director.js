@@ -176,9 +176,20 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     });
     if (d.rehearsal) text("rehearsalNotice", [
       "隔離綵排",
-      d.rehearsal.demoVoices ? "男女聲 70 組試聽，備援為測試音" : "所有對白為測試音",
+      d.rehearsal.demoBackup ? "男女聲 70 組試聽，3A 粵語備播" :
+        d.rehearsal.demoVoices ? "男女聲 70 組試聽，備援為測試音" : "所有對白為測試音",
       devicesBlocked ? "咪及鏡頭已鎖定。試用裝置請加 -EnableDevices 重開" : "按需要手動啟用裝置"
     ].join("　·　"));
+    const backup = root.querySelector('[data-direct="set-mode"][data-mode="audio"]');
+    if (backup) {
+      const [, actual, description] = MODES.find(([id]) => id === "audio");
+      const label = d.rehearsal ? (d.rehearsal.demoBackup ? "3A 粵語備播" : "3A 測試音") : actual;
+      const info = d.rehearsal ? (d.rehearsal.demoBackup ? "虛構名單及主持對白" : "只發出綵排提示音") : description;
+      for (const [tag, value] of [["span", label], ["small", info]]) {
+        const node = backup.querySelector(tag);
+        if (node.textContent !== value) node.textContent = value;
+      }
+    }
     const busy = Boolean(d.active || d.live !== "off");
     const active = Boolean(st.connected && a.enabled && !a.suppressedByVideo);
     const pendingMic = d.pendingLive || d.pendingMode === "live";
@@ -194,7 +205,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     live.dataset.state = disabled ? "panic" : isLive ? "live" : "ready";
     text("mc-callout", status);
     text("mc-dock-status", status);
-    text("mc-voice-now", [modeName(d.mode), voice[a.voiceId], mood(d.personalities, d.personality),
+    text("mc-voice-now", [d.mode === "audio" && d.rehearsal
+      ? (d.rehearsal.demoBackup ? "3A 粵語備播" : "3A 測試音") : modeName(d.mode), voice[a.voiceId], mood(d.personalities, d.personality),
       mood(d.emotions, d.emotion)].join("　/　"));
     const flags = [
       ["mc-owner", "主投影", st.connected, "未連接"],
@@ -269,7 +281,9 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const fps = (f, pct, peak) => `${format(f)} fps · P95 ${format(pct)} ms · 最長 ${format(peak)} ms`;
     text("mc-stage-fps", fps(st.stageFps, st.stageP95, st.stageMax));
     text("mc-actor-fps", fps(st.fps, st.p95, st.maxFrame));
-    text("mc-perf", st.connected ? `主投影 ${format(st.stageFps)} fps　·　角色 ${format(st.fps)} fps` : "未連接投影");
+    const pace = n => Number.isFinite(n) ? format(n) + " fps" : "量度中";
+    const actorPace = d.noRig ? "已隱藏" : st.rigReady ? pace(st.fps) : "未就緒";
+    text("mc-perf", st.connected ? `主投影 ${pace(st.stageFps)}　·　角色 ${actorPace}` : "未連接投影");
     const regionAge = d.mode === "full" ? "　左腳 " + format(st.leftFootAgeMs) + "　右腳 " + format(st.rightFootAgeMs) : "";
     const bodyAge = d.mode === "face" ? "" : "　左手 " + format(st.leftHandAgeMs) + "　右手 " + format(st.rightHandAgeMs) + "　身體 " + format(st.poseAgeMs) + regionAge;
     text("mc-tracking", camera ? "鏡頭 " + format(st.cameraFps) + " fps　·　已略過 " + format(st.dropped) +

@@ -30,7 +30,7 @@ function check(condition, reason) {
 }
 
 function config(argv) {
-  const flags = ["rehearsal", "demo-voices", "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
+  const flags = ["rehearsal", "demo-voices", "demo-backup", "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
     "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
@@ -43,8 +43,9 @@ function config(argv) {
     check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(opts[key]), "Use local paths only");
   }
   check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"]), "Rehearsal forbids event data or cache paths");
-  check(opts.rehearsal || !(opts["demo-voices"] || opts["enable-devices"]),
-    "Use --rehearsal with --demo-voices or --enable-devices");
+  check(opts.rehearsal || !(opts["demo-voices"] || opts["demo-backup"] || opts["enable-devices"]),
+    "Use --rehearsal with --demo-voices, --demo-backup or --enable-devices");
+  check(!opts["demo-backup"] || opts["demo-voices"], "Use --demo-voices with --demo-backup");
   check(opts.rehearsal || !opts["rehearsal-dir"], "Use --rehearsal with --rehearsal-dir");
   check(Boolean(opts["data-dir"]) === Boolean(opts["cache-dir"]), "Provide both --data-dir and --cache-dir");
   check(!opts.rebuild || !(opts["no-build"] || opts["dist-dir"]), "Rebuild needs a new managed output directory");
@@ -63,7 +64,7 @@ function config(argv) {
   check(new Set(ports).size === ports.length, "Active ports must be different");
   return {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
-    demoVoices: !!opts["demo-voices"], enableDevices: !!opts["enable-devices"],
+    demoVoices: !!opts["demo-voices"], demoBackup: !!opts["demo-backup"], enableDevices: !!opts["enable-devices"],
     offline: !!(opts.rehearsal || opts.offline),
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
     noBuild: !!opts["no-build"], rebuild: !!opts.rebuild,
@@ -286,7 +287,8 @@ function cacheLocation(dir) {
     path.join(fs.realpathSync.native(path.dirname(dir)), path.basename(dir));
 }
 
-function checkRehearsal(dir, demoVoices) {
+function checkRehearsal(dir, demoVoices, demoBackup) {
+  if (demoBackup) require("../testing/demoBackup").preflightDemoBackup();
   if (demoVoices) {
     const { VERSION } = require("../testing/demoSpeech");
     const folder = path.join(ROOT, "artifacts", VERSION);
@@ -313,6 +315,10 @@ function checkRehearsal(dir, demoVoices) {
   }
   checkTree(dir);
   const marker = path.join(dir, "demo-voices");
+  const backup = path.join(dir, "demo-backup");
+  check(fs.existsSync(backup) === demoBackup &&
+    (!demoBackup || (regular(backup) && fs.readFileSync(backup, "utf8") === require("../testing/demoBackup").VERSION)),
+    "Start a new rehearsal to change its backup library");
   check(fs.existsSync(marker) === demoVoices &&
     (!demoVoices || (regular(marker) && fs.readFileSync(marker, "utf8") === require("../testing/demoSpeech").VERSION)),
     "Start a new rehearsal to change its voice library");
@@ -346,8 +352,8 @@ async function prepareData(c) {
   if (!c.rehearsal) return { dataDir: c.dataDir, cacheDir: c.cacheDir };
   const root = c.rehearsalDir || fs.mkdtempSync(path.join(os.tmpdir(), "mc-e2e-"));
   if (!fs.existsSync(root)) fs.mkdirSync(root);
-  checkRehearsal(root, c.demoVoices);
-  const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root, {demoVoices:c.demoVoices});
+  checkRehearsal(root, c.demoVoices, c.demoBackup);
+  const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root, {demoVoices:c.demoVoices, demoBackup:c.demoBackup});
   check(fixture.dataDir && fixture.cacheDir, "Missing rehearsal paths");
   fs.mkdirSync(fixture.cacheDir, { recursive: true });
   const wav = path.join(fixture.dataDir, "audio_cache", "launcher-tone.wav");
@@ -357,7 +363,7 @@ async function prepareData(c) {
     cacheDir: path.join(fixture.dataDir, "audio_cache"),
     synthesizeSegment: async () => { throw new Error("Offline rehearsal"); }
   });
-  return { ...fixture, ttsService, root, rehearsal:{demoVoices:c.demoVoices, enableDevices:c.enableDevices} };
+  return { ...fixture, ttsService, root, rehearsal:{demoVoices:c.demoVoices, enableDevices:c.enableDevices, ...(c.demoBackup ? {demoBackup:true} : {})} };
 }
 
 // The sibling runs in its own process. Use only the Vite frontend plugins
@@ -493,7 +499,12 @@ async function checkStage(c, dir) {
     "Lottery identity, state or version mismatch");
   if (c.rehearsal) {
     check(admin.director.rehearsal?.demoVoices === c.demoVoices && admin.director.rehearsal?.enableDevices === c.enableDevices &&
+      Boolean(admin.director.rehearsal?.demoBackup) === c.demoBackup &&
       !stage.director.rehearsal, "Mismatched rehearsal flags");
+    if (c.demoBackup) {
+      check(admin.director.pack?.edgeVersion === require("../testing/demoBackup").VERSION && !admin.director.pack.error,
+        "Spoken rehearsal backup failed validation");
+    }
     check((await get(c.lotteryPort, "/api/avatar/audio/launcher-tone.wav", "bytes")).equals(tone()),
       "Rehearsal WAV check failed");
   }
@@ -522,9 +533,9 @@ async function main(argv) {
       MC_VOICE_PORT: String(c.voicePort), MC_INFERENCE: "cpu", LIVE2D_STUDIO_URL: url(c.studioPort)
     });
     const { createApp } = require("../server");
-    if (c.rehearsal) checkRehearsal(c.rehearsalDir, c.demoVoices);
+    if (c.rehearsal) checkRehearsal(c.rehearsalDir, c.demoVoices, c.demoBackup);
     const info = {
-      offline: c.offline, rehearsal: c.rehearsal, demoVoices: c.demoVoices, enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
+      offline: c.offline, rehearsal: c.rehearsal, demoVoices: c.demoVoices, demoBackup: c.demoBackup, enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
       eventData: c.rehearsal ? "synthetic" : verifyData(c), build: frontend(c)
     };
@@ -557,7 +568,8 @@ async function main(argv) {
     if (c.rehearsal) {
       console.log(c.enableDevices ? "REHEARSAL ONLY - devices require manual activation."
         : "REHEARSAL ONLY - no physical camera or microphone.");
-      console.log(c.demoVoices ? "Offline demo - 70 voice combinations. Backup uses test tones." : "Test tones only.");
+      console.log(c.demoBackup ? "Offline demo - 70 voice combinations with synthetic Cantonese backup." :
+        c.demoVoices ? "Offline demo - 70 voice combinations. Backup uses test tones." : "Test tones only.");
     }
     if (c.offline) console.log("Offline playback - no network speech synthesis or pre-baking.");
     console.log("Stage   " + base + "/");

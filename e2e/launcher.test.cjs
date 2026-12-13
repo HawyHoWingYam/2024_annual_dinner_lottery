@@ -116,9 +116,10 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
     assert.equal(event.rehearsal, true);
     assert.deepEqual(event.ports, [p[0]]);
   }
-  for (const flag of ["--demo-voices","--enable-devices"]) {
+  for (const flag of ["--demo-voices","--demo-backup","--enable-devices"]) {
     assert.match(invoke([flag, "--check-only", ...offline]).reason, /--rehearsal/);
   }
+  assert.match(invoke([...base, "--demo-backup"]).reason, /--demo-voices/);
   assert.match(invoke([...base, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
   assert.match(invoke([...base, "--rebuild", "--no-build"]).reason, /Rebuild/);
   assert.match(invoke([...base, "--profiles", dir]).reason, /profiles/);
@@ -258,6 +259,26 @@ test("a synthetic Cantonese rehearsal can restart, but cannot become a tone or e
     }
     assert.match(invoke(options(p,dir,[...offline,"--check-only"])).reason,/change its voice library/);
     assert.equal(fs.readFileSync(path.join(dir,"demo-voices"),"utf8"), "demo-speech-v1");
+  });
+
+test("spoken backup is opt-in, read back on restart and never swapped for a tone",
+  {skip:process.env.RUN_LAUNCHER_BACKUP !== "1"}, async t => {
+    const dir = fixture(t);
+    const p = await available();
+    const flags = [...offline, "--demo-voices", "--demo-backup"];
+    for (const extra of [[], ["--no-build"]]) {
+      await launch(p, dir, [...flags,...extra], async (info, api) => {
+        assert.equal(info.demoBackup, true);
+        const {director:d} = await api("state?view=admin");
+        assert.deepEqual(d.rehearsal, {demoVoices:true, demoBackup:true, enableDevices:false});
+        assert.equal(d.pack.edgeVersion, "demo-backup-v1");
+        assert.equal(d.pack.activeVersion, "demo-speech-v1");
+        assert.equal((await api("state")).director.rehearsal, undefined);
+      });
+    }
+    assert.match(invoke(options(p,dir,[...offline,"--demo-voices","--check-only"])).reason,/change its backup library/);
+    assert.equal(fs.readFileSync(path.join(dir,"demo-backup"),"utf8"), "demo-backup-v1");
+    assert.equal(fs.existsSync(path.join(dir,"data/audio_cache/packs/edge-synthetic-1")),false);
   });
 
 const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");

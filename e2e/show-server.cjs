@@ -40,7 +40,8 @@ function writeFixture(dataDir) {
   }
 }
 
-async function prepareFixture(folder, {demoVoices = false} = {}) {
+async function prepareFixture(folder, {demoVoices = false, demoBackup = false} = {}) {
+  assert(!demoBackup || demoVoices, "Spoken backup needs the matching synthetic demo");
   const root = path.resolve(os.tmpdir(), path.basename(folder));
   assert.equal(fs.realpathSync.native(root), fs.realpathSync.native(folder));
   assert.match(path.basename(root), /^mc-e2e-[\w-]+$/);
@@ -48,6 +49,7 @@ async function prepareFixture(folder, {demoVoices = false} = {}) {
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "results");
   const demoMarker = path.join(root, "demo-voices");
+  const backupMarker = path.join(root, "demo-backup");
   if (!fs.existsSync(path.join(root, "synthetic.only"))) {
     assert.deepEqual(fs.readdirSync(root), []);
     fs.writeFileSync(path.join(root, "synthetic.only"), "isolated", {flag:"wx"});
@@ -65,7 +67,16 @@ async function prepareFixture(folder, {demoVoices = false} = {}) {
       { voiceId, personality:"lively", emotion:"happy" },
       { voiceId, personality:"warm", emotion:"neutral" }
     ]);
-    await buildFixturePack(base);
+    if (demoBackup) {
+      // Never mix the tone and speech backups, even in the inactive slot.
+      const backup = require("../server/testing/demoBackup");
+      fs.mkdirSync(base.cacheDir, {recursive:true});
+      fs.writeFileSync(path.join(base.cacheDir, ".synthetic-testing"), "synthetic", {flag:"wx"});
+      await backup.installDemoBackup(base.cacheDir, base);
+      fs.writeFileSync(backupMarker, backup.VERSION, {flag:"wx"});
+    } else {
+      await buildFixturePack(base);
+    }
     if (demoVoices) {
       const { installDemo, VERSION } = require("../server/testing/demoSpeech");
       await installDemo(base.cacheDir, base, path.resolve(__dirname, "../artifacts", VERSION));
@@ -74,6 +85,8 @@ async function prepareFixture(folder, {demoVoices = false} = {}) {
       await buildFixturePack({...base, roles, edgeOnly:false});
     }
   } else {
+    assert.equal(demoBackup, fs.existsSync(backupMarker), "Start a new rehearsal to change its backup library");
+    if (demoBackup) assert.equal(fs.readFileSync(backupMarker, "utf8"), require("../server/testing/demoBackup").VERSION);
     assert.equal(demoVoices, fs.existsSync(demoMarker), "Start a new rehearsal to change its voice library");
     if (demoVoices) assert.equal(fs.readFileSync(demoMarker, "utf8"), require("../server/testing/demoSpeech").VERSION);
   }
@@ -83,15 +96,15 @@ async function prepareFixture(folder, {demoVoices = false} = {}) {
 async function boot() {
   const [folder, dist, port, studioPort, vcPort, inference = "cpu", suite] = process.argv.slice(2);
   assert.equal(fs.existsSync(path.join(dist, "mc-voice-worklet.js")), true);
-  const demoVoices = ["demo","dress"].includes(suite);
-  const { dataDir, cacheDir } = await prepareFixture(folder, {demoVoices});
+  const demoVoices = ["demo","dress","crew"].includes(suite);
+  const { dataDir, cacheDir } = await prepareFixture(folder, {demoVoices, demoBackup:suite === "crew"});
   assert(["auto", "cpu"].includes(inference));
   process.env.MC_INFERENCE = inference;
   process.env.MC_NO_STUDIO = suite === "consistency" ? "1" : "0";
   process.env.MC_NO_VOICE = "0";
   process.env.MC_VOICE_PORT = String(Number(vcPort));
   const app = createApp({ dataDir, cacheDir, staticDir:dist, watchFiles:true,
-    rehearsal:demoVoices ? {demoVoices, enableDevices:suite === "dress"} : null,
+    rehearsal:demoVoices ? {demoVoices, enableDevices:suite !== "demo", ...(suite === "crew" ? {demoBackup:true} : {})} : null,
     live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });
   const server = app.listen(Number(port), "127.0.0.1", () => console.log("READY " + server.address().port));
   if (suite === "rig") {

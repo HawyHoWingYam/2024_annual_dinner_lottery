@@ -2,6 +2,7 @@
 param(
     [switch]$Rehearsal,
     [switch]$DemoVoices,
+    [switch]$DemoBackup,
     [switch]$EnableDevices,
     [switch]$Offline,
     [switch]$CheckOnly,
@@ -27,6 +28,7 @@ $node = (Get-Command -Name node -CommandType Application -ErrorAction Stop | Sel
 $cli = @('--lottery-port', "$LotteryPort", '--studio-port', "$StudioPort", '--voice-port', "$VoicePort")
 if ($Rehearsal) { $cli += '--rehearsal' }
 if ($DemoVoices) { $cli += '--demo-voices' }
+if ($DemoBackup) { $cli += '--demo-backup' }
 if ($EnableDevices) { $cli += '--enable-devices' }
 if ($Offline) { $cli += '--offline' }
 if ($CheckOnly) { $cli += '--check-only' }

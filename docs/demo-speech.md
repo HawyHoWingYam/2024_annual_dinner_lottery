@@ -13,6 +13,33 @@
 
 在抽獎專案執行 `.\start-show.ps1 -Rehearsal -DemoVoices`。等候 `ready`，開啟終端列出的 Stage 及 Admin 網址，在投影手動解鎖，管理台會顯示「隔離綵排」。試用聲卡及頒獎姓名時可切換性格和情緒。詳見 [Windows 啟動器](start-show.md)。
 
+## 示範備播
+
+用 `-Rehearsal -DemoVoices -DemoBackup` 可在同一綵排對照主版與 3A。主版是 70 組分拍錄音。3A 直接播兩把聲的原稿 MP3，保留獎品名稱，不跟性格及情緒另錄，也不依賴 Studio。兩條路徑均需操作員手動選擇。
+
+已備妥兩套示範音庫可直接在抽獎專案執行以下步驟。
+
+```powershell
+node server/scripts/demo_backup.cjs --check
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup -CheckOnly
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup
+```
+
+啟動後先確認後台顯示示範備播及裝置鎖定。先聽倒數，再手動揀 3A，試開獎及宣讀姓名。要測試即時變聲，須另加 `-EnableDevices` 並手動接手。換掉任何一個示範選項時必須開新場次，避免沿用舊備播。缺檔或音檔資料不符時，請先修復示範庫，不會靜默改播測試音。
+
+### 缺少 MP3 時才製作
+
+先依下文建立主版並保留 `artifacts/demo-speech-v1/names/`。用 `node server/scripts/demo_backup.cjs --dry-run` 核對計劃，過程不連網。只有在同意送出固定公開稿時才執行 `node server/scripts/demo_backup.cjs --publicEdge`。全新一批有 20 條固定內容 × 2 把聲，中日混合句分段，共 44 次公開合成請求。32 份虛構讀名直接重用本機 MP3，不從正式場次讀取或送出姓名。請先確認服務條款適合使用場景。
+
+成品 `artifacts/demo-backup-v1/` 有 72 個獨立檔，供 84 個用途使用。意外中斷時，原料不變可用同一命令繼續。指令不覆蓋已完成清單。測試完整性識別碼只供合成場次，`reviewStatus` 仍是 `synthetic-unreviewed`。毋須把測試庫複製到正式快取。
+
+```powershell
+node --test server/demoBackup.test.js
+python -B -X utf8 e2e/crew.py --dist artifacts/e2e-static --out artifacts/crew-demo-01
+```
+
+第二行需要兩套示範音庫、前端建置、配對 Studio、測試瀏覽器及本機變聲服務環境。只使用虛擬輸入，逐一驗證兩種人手配置、六種角色模式及三個應急選項。單獨驗證 70 組主版及預設測試音，見下面的雙窗測試。要用同一句話比較角色和表情，可開[離線試音室](voice-preview.md)。
+
 ## 啟動器接入
 
 先讓原有 `buildFixturePack` 建立隔離場次的測試備援，再載入人聲主版。以下片段在 `e2e/show-server.cjs` 的首次初始化流程使用。`base.cacheDir` 指向臨時場次的 `data/audio_cache`，勿傳入抽獎結果目錄。

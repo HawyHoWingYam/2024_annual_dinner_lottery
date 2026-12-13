@@ -10,10 +10,11 @@
 | --- | --- |
 | 只走抽獎和頒獎流程，用虛構資料及測試音 | `.\start-show.ps1 -Rehearsal -NoStudio -NoVoice` |
 | 飯糰及粵語示範人聲，需先準備[示範音庫](demo-speech.md) | `.\start-show.ps1 -Rehearsal -DemoVoices` |
+| 一併試聽 3A 人聲，需準備[額外示範備播](demo-speech.md#示範備播) | `.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup` |
 | 同一套示範，容許操作員手動啟用本機咪及鏡頭 | `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices` |
 | 正式活動，核對[備份](event-backup.md)、名單、結果筆數及本機音庫後才用 | `.\start-show.ps1 -Offline` |
 
-`-Rehearsal` 每次預設開新測試場。省略 `-DemoVoices` 只播測試音，示範場的 3A 備援亦為測試音。預設會檢查 Studio 和變聲服務，若只用角色與現成對白可加 `-NoVoice`。正式場自訂路徑須同時指定 `-DataDir` 和 `-CacheDir`，檢查與啟動沿用同一組。
+`-Rehearsal` 每次預設開新測試場。省略 `-DemoVoices` 只播測試音，3A 預設為測試音。加 `-DemoBackup` 時，3A 只播固定虛構場次的備播 MP3。預設會檢查 Studio 和變聲服務，若只用角色與現成對白可加 `-NoVoice`。正式場自訂路徑須同時指定 `-DataDir` 和 `-CacheDir`，檢查與啟動沿用同一組。
 
 1. 等候終端顯示 `ready`，保留視窗。在同一部電腦開一個[主投影](http://127.0.0.1:18888/)，點空白角落解鎖音訊。避開獎品牌和開抽區。自訂埠時用終端網址。
 2. 開[飯糰導播台](http://127.0.0.1:18888/admin.html#aimc)。核對「主投影 · 就緒」「音訊 · 就緒」，用角色時亦要看到「飯糰 · 就緒」。綵排要見「隔離綵排」。正式場要見「語音 · 限本機」、正確活動資料，並確認沒有綵排標記。
