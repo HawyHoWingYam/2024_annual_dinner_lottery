@@ -49,6 +49,36 @@ async ({wav, count, warmup, threshold}) => {
   const buffer = ctx.createBuffer(1, cursor, rate);
   for (const position of positions) buffer.copyToChannel(clip,0,position);
 
+  // A zero-output audio-thread meter avoids event-loop gaps while the other
+  // windows paint. Only aggregate power leaves the worklet. No PCM is saved.
+  const meterSource = `
+    class OutputPower extends AudioWorkletProcessor {
+      constructor() {
+        super();
+        this.ring = new Float64Array(512);
+        this.pos = this.sum = 0;
+        this.active = true;
+        this.port.onmessage = () => { this.active = false; };
+      }
+      process(inputs) {
+        if (!this.active) return false;
+        const input = inputs[0]?.[0];
+        if (!input) return true;
+        for (let i = 0; i < input.length; i++) {
+          const p = input[i] * input[i];
+          this.sum += p - this.ring[this.pos];
+          this.ring[this.pos] = p;
+          this.pos = (this.pos + 1) % this.ring.length;
+        }
+        this.port.postMessage([currentFrame + input.length, Math.sqrt(Math.max(0,this.sum) / this.ring.length)]);
+        return true;
+      }
+    }
+    registerProcessor("post-gain-power", OutputPower);
+  `;
+  const url = URL.createObjectURL(new Blob([meterSource], {type:"text/javascript"}));
+  try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+
   const issued = [];
   let sink, source, active;
   const connect = AudioNode.prototype.connect;
@@ -83,20 +113,14 @@ async ({wav, count, warmup, threshold}) => {
     if (active || !sink?.stream.active || path.workletInputs!==1 || path.limiterInputs!==1)
       throw Error("Missing exclusive conversion route");
     const samples = [];
-    const data = new Float32Array(size);
-    const timer = setInterval(() => {
-      const at = Math.round(ctx.currentTime*rate);
-      if (samples.length && samples.at(-1)[0]===ms(at)) return;
-      monitor.getFloatTimeDomainData(data);
-      let power = 0;
-      for (let i=0; i<data.length; i++) power += data[i]**2;
-      samples.push([ms(at), Math.round(Math.sqrt(power/size)*1e7)/1e7]);
-    },4);
+    const meter = new AudioWorkletNode(ctx,"post-gain-power",{numberOfOutputs:0,channelCount:1,channelCountMode:"explicit"});
+    meter.port.onmessage = ({data:[frame,rms]}) => samples.push([ms(frame), Math.round(rms*1e7)/1e7]);
+    monitor.connect(meter);
     source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(sink);
     const base = Math.ceil(ctx.currentTime*rate)+Math.round(.7*rate);
-    active = {timer, samples, ended:false, markers:positions.map(p=>ms(base+p+onset))};
+    active = {meter, samples, ended:false, markers:positions.map(p=>ms(base+p+onset))};
     source.onended = () => { if (active) active.ended = true; };
     source.start(base/rate);
     return Math.ceil(ms(cursor)+700);
@@ -104,8 +128,11 @@ async ({wav, count, warmup, threshold}) => {
 
   function finish() {
     if (!active) return null;
-    const {timer, samples, markers, ended} = active;
-    clearInterval(timer);
+    const {meter, samples, markers, ended} = active;
+    monitor.disconnect(meter);
+    meter.port.postMessage("stop");
+    meter.port.onmessage = null;
+    meter.port.close();
     source.onended = null;
     if (!ended) source.stop();
     source.disconnect();
@@ -121,6 +148,6 @@ async ({wav, count, warmup, threshold}) => {
     routes:()=>issued.map(({workletInputs,limiterInputs,stream})=>
       ({workletInputs,limiterInputs,active:stream.active}))
   };
-  return {rate, windowSamples:size, threshold, clipStartMs:ms(begin),
+  return {rate, meter:"post-gain-worklet", windowSamples:size, threshold, clipStartMs:ms(begin),
           clipDurationMs:ms(clip.length), inputOnsetMs:ms(onset)};
 }

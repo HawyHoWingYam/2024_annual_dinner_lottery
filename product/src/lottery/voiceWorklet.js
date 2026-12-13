@@ -17,8 +17,9 @@ class OnigiriVoice extends AudioWorkletProcessor {
     this.running = true;
     // Time playout from the last sample of the FIRST microphone block. Starting
     // a fresh delay timer on every packet arrival permanently adds latency on
-    // an isolated late reply. A shorter model needs less extra headroom.
-    this.reserve = Math.round(sampleRate * (this.blockSize >= 800 ? 0.040 : 0.034));
+    // an isolated late reply. The 26 ms graph can absorb one late packet
+    // without extending the overall delay of the original 52 ms graph.
+    this.reserve = Math.round(sampleRate * (this.blockSize >= 800 ? 0.040 : 0.056));
     this.prebuffer = -1;
     this.excess = 0;
     this.quietSamples = 0;
