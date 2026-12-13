@@ -1,4 +1,5 @@
 import { createMcAudio } from "./mcAudio";
+const { presentationKeyframes } = require("./introduce.cjs");
 
 const CAMERA_MODES = new Set(["face", "upper", "full"]);
 const hidden = new Set(["audio", "video", "human"]);
@@ -68,6 +69,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let rigWarning = "";
   let deviceWarning = "";
   let activeVisual;
+  let rejoinCue;
   const stats = { audioReady: false, liveReady: false, silent: true, cameraActive: false };
   const owns = () => primary && performance.now() < leaseDeadline && online;
   const audio = createMcAudio({
@@ -105,20 +107,32 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!mounted || !frameLoaded || !iframe.contentWindow) return;
     iframe.contentWindow.postMessage(payload, new URL(mounted).origin);
   }
+  function directedFrames(visual) {
+    return presentationKeyframes(visual, iframe, CAMERA_MODES.has(visual.mode || latest?.director?.mode));
+  }
   function frame(cue, status, timeMs, durationMs, level) {
+    if (cue === rejoinCue && status !== "playing") rejoinCue = null;
     if (!rigReady || !owns() || cue.noRig) return;
+    // A lost WebGL context or stalled visual feed clears Studio's cue.
+    // Rejoin on the next *actual* sample of this same audio route. Never
+    // replay sound, restore a gesture, request a device or send an audio ACK.
+    if (status === "playing" && cue === rejoinCue && audio.active()?.cue === cue) {
+      rejoinCue = null;
+      status = "started";
+    }
     if (status === "started") activeVisual = { seq: ++localSeq, cueId: cue.cueId };
     if (!activeVisual || activeVisual.cueId !== cue.cueId) return;
     const start = status === "started" ? {
       text: cue.text || "", live: !!cue.live, silent: !!cue.silent, nameReading: !!cue.nameReading,
       segments: cue.segments, personality: cue.personality, emotion: cue.emotion,
-      expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props, keyframes: cue.keyframes
+      expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props, keyframes: directedFrames(cue)
     } : {};
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });
     if (status !== "started" && status !== "playing") activeVisual = null;
   }
   function stopVisual(stopCamera) {
     activeVisual = null;
+    rejoinCue = null;
     cameraConfig = null;
     lastVisual = null;
     post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera });
@@ -130,7 +144,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (stopCamera) cameraConfig = null;
     if (startCamera && !rigReady) cameraConfig = { mode: data.mode, until: performance.now() + 5500 };
     if (!rigReady || !owns()) return;
-    post({ ...visual, type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
+    post({ ...visual, keyframes: directedFrames(visual), type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
       calibrate, deviceId: selected.camera || undefined });
   }
   function markRig(value, message = "") {
@@ -150,6 +164,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     cameraConfig = null;
     config({ mode: d.mode || "auto", personality: d.personality, emotion: d.emotion,
       ...lastVisual, startCamera });
+    const item = audio.active();
+    if (item && !item.done && !item.checking && !item.cue.silent && !item.cue.noRig &&
+        Number.isFinite(item.start)) rejoinCue = item.cue;
   }
   function retry() {
     clearTimeout(probeTimer);
@@ -172,6 +189,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     clearTimeout(probeTimer);
     rigReady = false;
     activeVisual = null;
+    rejoinCue = null;
     attempts = 0;
     stats.cameraActive = false;
     if (!url && prev) {
@@ -196,12 +214,21 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (m.type === "AVATAR_STAGE_READY") ready();
     if (m.type === "AVATAR_STAGE_NOT_READY") {
       stats.cameraActive = false;
+      activeVisual = null;
+      rejoinCue = null;
       cameraConfig = null;
       lastVisual = null;
       markRig(false, m.status === "context-lost" ? "角色畫面中斷，等候首幀" : "角色載入失敗");
     }
     if (m.type !== "AVATAR_STAGE_STATUS") return;
-    if (m.status === "camera-devices" && Array.isArray(m.devices)) {
+    if (m.status === "error" && m.detail === "audio-frame-timeout" && activeVisual &&
+        m.seq === activeVisual.seq && m.cueId === activeVisual.cueId) {
+      const item = audio.active();
+      if (item?.cue.cueId === m.cueId && !item.done && !item.cue.silent) {
+        activeVisual = null;
+        rejoinCue = item.cue;
+      }
+    } else if (m.status === "camera-devices" && Array.isArray(m.devices)) {
       // Camera identifiers are scoped to the Studio origin.
       stats.devices = (stats.devices || []).filter(d => d.kind !== "videoinput")
         .concat(m.devices.filter(d => d.kind === "videoinput"));

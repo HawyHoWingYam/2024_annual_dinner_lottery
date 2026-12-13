@@ -234,7 +234,12 @@ def run_rig_recovery(show):
     assert [e["cueId"] for e in events if e.get("sse") and e["type"] == "play"] == cues
     assert [e["cueId"] for e in events if e.get("event") == "started" and not e.get("retry")] == cues
     assert [e["cueId"] for e in events if e.get("event") == "ended"] == [cue]
-    assert [e["id"] for e in show.get_log("visuals") if e.get("status") == "started"] == cues
+    starts = [e["id"] for e in show.get_log("visuals") if e.get("status") == "started"]
+    # The short countdown may have ended by the first restored frame. If it
+    # is still playing a new visual sequence rejoins its existing audio clock.
+    position = cues.index(cue)
+    assert starts in (cues, cues[:position] + [cue] + cues[position:]), starts
+    metrics["rejoinedVisual"] = starts.count(cue) == 2
     assert not [e for e in events if e.get("event") in ("failed", "live-started")]
     assert not show.get_log("media")
     outputs, starts = stage.evaluate("[rigCheck.outputs,rigCheck.starts]")

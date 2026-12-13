@@ -235,6 +235,8 @@ class Show(StageCases):
         return data
 
     def control(self, action, **props):
+        if action == "restore" and "panicRevision" not in props:
+            props["panicRevision"] = self.api()["director"]["panicRevision"]
         return self.api("/admin/avatar/control", {"action": action, **props})["state"]
 
     def note(self, step, **data):
@@ -572,7 +574,8 @@ def main():
     parser.add_argument("--mic-wav", type=Path, help="Optional synthetic WAV for Chromium fake input")
     parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video",
                         "safety", "outage", "modes", "recovery", "soak", "handoffs", "lipsync",
-                        "consistency", "latency", "concurrency", "demo", "dress", "rig"], default="smoke")
+                        "consistency", "latency", "concurrency", "demo", "dress", "rig", "shortcuts",
+                        "continuity", "resync", "introduce"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
     parser.add_argument("--inference", choices=["cpu", "auto"], default="cpu",
                         help="CPU projection detectors or Studio's standard WebGL preference")
@@ -583,18 +586,30 @@ def main():
         try:
             offline = args.suite in ("stage", "video", "recovery", "concurrency")
             show.launch(pw, with_rig=not offline and args.suite not in ("voice", "outage", "consistency"),
-                        voice=not offline and args.suite not in ("demo", "rig"))
+                        voice=not offline and args.suite not in ("demo", "rig", "shortcuts", "introduce"))
             if args.suite == "demo":
                 from demo import run_demo
                 run_demo(show)
             if args.suite == "dress":
                 from dress import run_dress
                 run_dress(show)
-            if args.suite not in ("smoke", "voice", "demo", "dress"):
+            if args.suite == "shortcuts":
+                from shortcuts import run_shortcuts
+                run_shortcuts(show)
+            if args.suite not in ("smoke", "voice", "demo", "dress", "shortcuts"):
                 show.extra_pages()
             if args.suite == "rig":
                 from rig_recovery import run_rig_recovery
                 run_rig_recovery(show)
+            if args.suite == "continuity":
+                from continuity import run_continuity
+                run_continuity(show)
+            if args.suite == "resync":
+                from resync import run_resync
+                run_resync(show)
+            if args.suite == "introduce":
+                from introduce import run_introduce
+                run_introduce(show)
             if args.suite == "outage":
                 show.outage()
             if args.suite == "modes":
