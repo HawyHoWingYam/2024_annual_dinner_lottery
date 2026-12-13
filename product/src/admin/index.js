@@ -3216,10 +3216,15 @@ async function handleApplyCsv() {
   }
 }
 
+function awardExpectation() {
+  const current = ui.state?.director?.progress?.revision;
+  return current ? { expectedAwardRevision: current } : { expectedShowSeq: ui.state?.showSeq };
+}
+
 async function handlePresentAward({ sectionId, skipCover = false, playLinkedVideo, displayOnly = false, videoMode = "corner" }) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/present", {
     method: "POST",
-    body: JSON.stringify({ sectionId, skipCover, displayOnly, playLinkedVideo: displayOnly ? false : playLinkedVideo, videoMode, expectedShowSeq: ui.state?.showSeq })
+    body: JSON.stringify({ sectionId, skipCover, displayOnly, playLinkedVideo: displayOnly ? false : playLinkedVideo, videoMode, ...awardExpectation() })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "切換頒獎畫面失敗", "error");
@@ -3243,7 +3248,7 @@ async function handlePresentAward({ sectionId, skipCover = false, playLinkedVide
 async function handleNavigateAward(action) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/navigate", {
     method: "POST",
-    body: JSON.stringify({ action, expectedShowSeq: ui.state?.showSeq })
+    body: JSON.stringify({ action, ...awardExpectation() })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "頒獎翻頁失敗", "error");
@@ -3259,7 +3264,7 @@ async function handleNavigateAward(action) {
 async function handleExitAward({ stopVideo = false } = {}) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/exit", {
     method: "POST",
-    body: JSON.stringify({ stopVideo })
+    body: JSON.stringify({ stopVideo, ...awardExpectation() })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "返回抽獎舞台失敗", "error");

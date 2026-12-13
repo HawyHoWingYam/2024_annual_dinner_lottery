@@ -577,6 +577,38 @@ scenario("A13 changing to live or manual during speech waits for the current lin
   }
 });
 
+scenario("A13 handback can cancel an outstanding request and never starts a microphone later", t => {
+  for (const mode of [false, true]) {
+    const h = setup(t);
+    h.page();
+    h.ack("started");
+    if (mode) h.mode("live");
+    else h.control("takeover");
+    h.control("return");
+    h.ack("ended");
+    h.tick(200);
+    assert.equal(h.events("live-start").length, 0);
+    assert.equal(h.view().mode, "auto");
+    assert.equal(h.events("play").length, 2);
+    assert.equal(h.view().progress.next, 1);
+  }
+});
+
+scenario("A05 A21 panic does not trap a revealed round on the projection", t => {
+  const h = setup(t);
+  h.director.round("saved", draw);
+  h.director.round("started", draw);
+  h.director.round("revealed", draw);
+  h.control("panic-hide");
+  h.control("dismiss", { roundId: draw.roundId, attempt: 1 });
+  assert.equal(h.last("operator").action, "dismiss");
+  assert.equal(h.avatar().enabled, false);
+  assert.equal(h.cmd("takeover").ok, false);
+  h.director.round("completed", draw);
+  assert.equal(h.avatar().enabled, false);
+  assert.equal(h.view().active, null);
+});
+
 scenario("A13 a failed live start or missing end confirmation never silently resumes the list", t => {
   for (const failure of ["no-start", "no-end", "engine"]) {
     const h = setup(t);

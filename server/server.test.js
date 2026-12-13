@@ -952,10 +952,16 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
   assert.equal(stageState.body.award.title, "年度傑出表現獎");
   assert.equal(stageState.body.selectedPrizeId, nextPrizeBeforeAward);
 
+  const action = (path, data) => fetchJson(srv.baseUrl + "/api/" + path, { method: "POST", body: JSON.stringify(data) });
+  assert.equal((await action("stage/awards/navigate", { stageId: "preview", action: "next" })).status, 409);
+  assert.equal((await action("admin/awards/present", { sectionId: "AWD-01", expectedShowSeq: -1 })).status, 409);
+  const queued = await action("admin/avatar/control", { action: "set-role", voiceId: "male_host", personality: "warm" });
+  assert.equal(queued.body.state.avatar.voiceId, "female_lively");
+  assert.equal(queued.body.state.director.pendingRole.voiceId, "male_host");
   // Stage keyboard advances from cover -> winner 1 -> winner 2
   const stageAdvance1 = await fetchJson(`${srv.baseUrl}/api/stage/awards/navigate`, {
     method: "POST",
-    body: JSON.stringify({ action: "advance" })
+    body: JSON.stringify({ action: "advance", stageId: "test-projection", expectedAwardRevision: stageState.body.awardRevision })
   });
   assert.equal(stageAdvance1.status, 200);
   assertNoForbiddenKeys(stageAdvance1.body);
@@ -964,10 +970,16 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
 
   const stageAdvance2 = await fetchJson(`${srv.baseUrl}/api/stage/awards/navigate`, {
     method: "POST",
-    body: JSON.stringify({ action: "next" })
+    body: JSON.stringify({ action: "next", stageId: "test-projection", expectedAwardRevision: stageAdvance1.body.state.awardRevision })
   });
   assert.equal(stageAdvance2.body.state.award.page, 1);
 
+  for (const path of ["admin/awards/navigate", "admin/awards/exit", "admin/awards/present"]) {
+    const stale = await action(path, { action: "prev", sectionId: "AWD-01", expectedAwardRevision: stageState.body.awardRevision });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.state.awards.active.page, 1);
+  }
+  assert.equal(stageAdvance2.body.state.avatar.voiceId, "female_lively");
   // Exit award -> returns cleanly to untouched nextPrizeBeforeAward
   const exitRes = await fetchJson(`${srv.baseUrl}/api/admin/awards/exit`, {
     method: "POST",
@@ -976,6 +988,15 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
   assert.equal(exitRes.status, 200);
   assert.equal(exitRes.body.state.stageMode, "lottery");
   assert.equal(exitRes.body.state.selectedPrizeId, nextPrizeBeforeAward);
+  assert.equal(exitRes.body.state.avatar.voiceId, "male_host");
+  assert.equal(exitRes.body.state.director.personality, "warm");
+  assert.equal(exitRes.body.state.director.pendingRole, null);
+  const only = await action("admin/awards/present", { sectionId: "AWD-03", skipCover: true, playLinkedVideo: false });
+  assert.equal(only.body.state.director.paused, true);
+  const moved = await action("admin/awards/navigate", { action: "next", expectedAwardRevision: only.body.state.director.progress.revision });
+  assert.equal(moved.body.state.awards.active.page, 1);
+  assert.equal(moved.body.state.director.active, null);
+  assert.equal(moved.body.state.director.paused, true);
 });
 
 test("video streaming upload, HTTP Range 206 playback, transport controls, linked award shortcut, and SSE push work end-to-end", async t => {

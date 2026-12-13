@@ -299,7 +299,7 @@ function createDirector({
     notify("mc-ended");
     return true;
   }
-  function page({ edited = false, displayOnly = false } = {}) {
+  function page({ edited = false, displayOnly } = {}) {
     const state = getShow();
     const sections = getAwards();
     const current = state.stageMode === "award" && show.buildAwardStageView(sections, state.award);
@@ -311,7 +311,8 @@ function createDirector({
       applyRole();
     }
     if (!current) return;
-    segment = { kind: "award", id: current.sectionId };
+    const onlyDisplay = displayOnly === undefined ? Boolean(segment?.displayOnly) : Boolean(displayOnly);
+    segment = { kind: "award", id: current.sectionId, displayOnly: onlyDisplay };
     const section = sections.find(s => s.sectionId === current.sectionId);
     const items = current.step === "cover"
       ? [{ kind: "cover", text: tts.buildAwardCoverScript(current), clipKey: tts.buildAwardCoverKey(current.sectionId),
@@ -326,7 +327,7 @@ function createDirector({
           };
         });
     sequence = { items, next: 0, revision: randomUUID(), needsReview: edited, sectionId: current.sectionId, step: current.step, page: current.page };
-    if (edited || displayOnly || blocked() || av().awardPresenterMode !== "aimc" || NO_SPEECH.has(mode)) {
+    if (edited || onlyDisplay || blocked() || av().awardPresenterMode !== "aimc" || NO_SPEECH.has(mode)) {
       if (wasLive) returnHold = true;
       paused = true;
       if (edited) message = "名單已更新，請核對並指定繼續位置";
@@ -396,6 +397,7 @@ function createDirector({
     }
     if (live !== "off") return ok();
     pendingInsert = null;
+    pendingMode = null;
     if (active) {
       pendingLive = true;
       notify();
@@ -421,8 +423,9 @@ function createDirector({
     stop(cleanError(reason));
   }
   function returnLive() {
-    if (pendingLive && live === "off") {
+    if ((pendingLive || pendingMode === "live") && live === "off") {
       pendingLive = false;
+      if (pendingMode === "live") pendingMode = null;
       notify();
       return ok();
     }
@@ -459,7 +462,7 @@ function createDirector({
     configure({ startCamera: CAMERA.has(mode), stopCamera: !CAMERA.has(mode) });
     notify("mc-mode");
     if (next === "live" && live === "off") return startLive();
-    if (next === "auto" && !lastFailed && !sequence?.needsReview && !NO_RIG.has(previous) && !blocked()) {
+    if (next === "auto" && !lastFailed && !sequence?.needsReview && !segment?.displayOnly && !NO_RIG.has(previous) && !blocked()) {
       paused = false;
       continueFlow();
     }
@@ -556,7 +559,7 @@ function createDirector({
       notify();
       return ok();
     }
-    if (!av().enabled) return fail("緊急停止中，請先按獨立恢復鍵");
+    if (!av().enabled && action !== "dismiss") return fail("緊急停止中，請先按獨立恢復鍵");
     switch (action) {
       case "set-mode": return switchMode(cmd.mode);
       case "takeover": return startLive();

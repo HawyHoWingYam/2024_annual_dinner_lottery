@@ -376,7 +376,7 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
-    const { mode, noRig, personality, emotion, revision } = director.view();
+    const { mode, noRig, personality, emotion, revision, progress } = director.view();
 
     return {
       director: { mode, noRig, personality, emotion, revision, vcPort: Number(process.env.MC_VOICE_PORT) || 19982 },
@@ -389,6 +389,7 @@ function createApp({
       allCompleted,
       healthOk: Boolean(health.ok),
       ...roundView(health),
+      awardRevision: progress?.revision || null,
       award: lotteryRounds.publicAward(activeAward),
       video: showController.buildStageVideoView(showState, playlist),
       avatar: showController.buildStageAvatarView(showState, {
@@ -976,8 +977,26 @@ function createApp({
     return res.send(buffer);
   });
 
+  // Page changes have a separate revision from per-name highlights. A late
+  // button press must not skip another page or exit the following section.
+  function currentAwardRequest(req, res, fromStage = false) {
+    const body = req.body || {};
+    const revision = director.view().progress?.revision;
+    const stale = body.expectedAwardRevision != null
+      ? !revision || revision !== body.expectedAwardRevision
+      : body.expectedShowSeq != null && body.expectedShowSeq !== showState.showSeq;
+    if (fromStage && (body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+      res.status(409).json({ ok: false, error: "只接受正式主投影翻頁" });
+      return false;
+    }
+    if (!stale) return true;
+    res.status(409).json({ ok: false, error: "舞台已改變，請核對最新一頁", state: fromStage ? buildStageState() : buildAdminState() });
+    return false;
+  }
+
   // 12. Award Presentation Endpoints
   apiRouter.post("/admin/awards/present", (req, res) => {
+    if (!currentAwardRequest(req, res)) return;
     const body = req.body || {};
     const playlist = getCurrentPlaylist();
     if (lotteryStore.active()) return res.status(409).json({ ok: false, error: "請先確認本輪揭曉完成" });
@@ -999,12 +1018,13 @@ function createApp({
       return res.status(400).json({ ok: false, error: result.error });
     }
     showState = result.showState;
+    director.page({ displayOnly: Boolean(body.displayOnly || body.playLinkedVideo === false || shouldPlayLinkedVideo) });
     broadcastStateChange("award-present");
-    director.page({ displayOnly: Boolean(body.displayOnly) });
     return res.json({ ok: true, state: buildAdminState() });
   });
 
   apiRouter.post("/admin/awards/navigate", (req, res) => {
+    if (!currentAwardRequest(req, res)) return;
     const body = req.body || {};
     const result = showController.navigateAward(showState, awardsDataset.sections, {
       action: body.action,
@@ -1015,13 +1035,14 @@ function createApp({
     }
     showState = result.showState;
     if (result.changed) {
+      director.page({ displayOnly: body.displayOnly });
       broadcastStateChange("award-navigate");
-      director.page({ displayOnly: Boolean(body.displayOnly) });
     }
     return res.json({ ok: true, changed: Boolean(result.changed), state: buildAdminState() });
   });
 
   apiRouter.post("/stage/awards/navigate", (req, res) => {
+    if (!currentAwardRequest(req, res, true)) return;
     const body = req.body || {};
     const action =
       body.action ||
@@ -1035,17 +1056,18 @@ function createApp({
     }
     showState = result.showState;
     if (result.changed) {
+      director.page({ displayOnly: body.displayOnly });
       broadcastStateChange("stage-award-navigate");
-      director.page({ displayOnly: Boolean(body.displayOnly) });
     }
     return res.json({ ok: true, changed: Boolean(result.changed), state: buildStageState() });
   });
 
   apiRouter.post("/admin/awards/exit", (req, res) => {
+    if (!currentAwardRequest(req, res)) return;
     const stopVideo = Boolean(req.body && req.body.stopVideo);
     const result = showController.exitAward(showState);
-    if (result.changed) director.exitAward();
     showState = result.showState;
+    if (result.changed) director.exitAward();
     let changed = Boolean(result.changed);
     if (stopVideo && showState.video.active) {
       const stopped = showController.applyVideoControl(showState, getCurrentPlaylist(), { action: "stop" });

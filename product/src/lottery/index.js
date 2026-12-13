@@ -3,7 +3,7 @@ import { createProjection } from "./projection";
 const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
 const { mcShortcut } = require("./mcKeys.cjs");
 import { gsap } from "gsap";
-const { revealLayoutForCount, awardLayoutForCount } = require("./revealLayout.cjs");
+const { revealLayoutForCount, awardLayoutForCount, projectionLayout } = require("./revealLayout.cjs");
 const { SLOT_COUNT } = require("./logisticsModel.cjs");
 const { roofBurstDuration, fullScreenRainDuration } = require("./animationConfig.cjs");
 const {
@@ -141,8 +141,8 @@ app.innerHTML = `
   </section>
   <aside id="avatarStageSlot" class="avatar-stage-slot is-hidden" data-slot="hidden" aria-hidden="true">
     <iframe id="avatarIframe" class="avatar-iframe" allow="autoplay; camera" referrerpolicy="origin" title="百農社 AI MC"></iframe>
-    <div id="avatarSpeechPill" class="avatar-speech-pill" hidden></div>
   </aside>
+  <div id="avatarSpeechPill" class="avatar-speech-pill" hidden></div>
   <div id="toast" class="toast is-hidden" role="status"></div>`;
 
 const dom = {
@@ -660,6 +660,7 @@ function textLengthScale(text, normalMax = 4) {
 }
 
 function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForCount, boxField = "subItem" } = {}) {
+  layoutKey = null;
   const count = winners.length;
   const layout = layoutResolver(count);
   if (layout) gridEl.dataset.layout = layout;
@@ -1108,6 +1109,29 @@ function syncAwardSpeakingHighlight() {
   });
 }
 
+let layoutKey;
+function syncProjectionLayout() {
+  const activeGrid = state.awardVisible ? dom.awardGrid : dom.winnerGrid;
+  const count = state.awardVisible && dom.awardReveal.hidden ? 0 : activeGrid.childElementCount;
+  const notes = activeGrid.dataset.hasSubItems === "true";
+  const slot = dom.avatarStageSlot.dataset.slot;
+  const video = state.latestVideoState;
+  const key = [innerWidth, innerHeight, count, notes, slot, video?.active, video?.corner, video?.mode, video?.cornerSize].join("|");
+  if (layoutKey === key) return;
+  layoutKey = key;
+  const l = projectionLayout({ width: innerWidth, height: innerHeight, count, notes, slot, video });
+  Array.from(activeGrid.children).forEach((card, i) => {
+    card.style.left = l.offset && i >= count - (count % l.columns) ? l.offset + "px" : "";
+  });
+  const root = document.documentElement;
+  root.dataset.presentationSide = l.left ? "left" : l.right ? "right" : "none";
+  root.dataset.presentationMedia = video?.active && video.mode === "corner" ? "corner" : "portrait";
+  Object.entries(l).forEach(([key, value]) => {
+    root.style.setProperty("--projection-" + key, ["scale", "columns"].includes(key) ? String(value) : value + "px");
+  });
+}
+window.addEventListener("resize", syncProjectionLayout);
+
 function syncAvatarLayer() {
   const effectiveStageState = getEffectiveAvatarStageState(state.machine);
   const vm = resolveAvatarStageViewModel({
@@ -1131,13 +1155,11 @@ function syncAvatarLayer() {
   dom.avatarStageSlot.classList.toggle("is-hidden", !effectiveVisible);
   dom.avatarStageSlot.setAttribute("aria-hidden", effectiveVisible ? "false" : "true");
 
-  const singleShift = effectiveVisible && vm.slot === "reveal-single-side";
-  dom.winnerGrid?.classList.toggle("is-single-with-aimc", singleShift && state.machine.phase !== STAGE_PHASES.STANDBY);
-  dom.awardGrid?.classList.toggle("is-single-with-aimc", singleShift && state.awardVisible);
+  syncProjectionLayout();
 
   if (effectiveVisible && vm.speakingText) {
     dom.avatarSpeechPill.hidden = false;
-    dom.avatarSpeechPill.textContent = vm.speakingText;
+    if (dom.avatarSpeechPill.textContent !== vm.speakingText) dom.avatarSpeechPill.textContent = vm.speakingText;
   } else {
     dom.avatarSpeechPill.hidden = true;
     dom.avatarSpeechPill.textContent = "";
@@ -1422,7 +1444,7 @@ async function navigateStageAward(action) {
   state.navigatingAward = true;
   state.mutationSeq += 1;
   try {
-    const result = await postJson("/api/stage/awards/navigate", { action, stageId: projection.stageId, expectedShowSeq: state.machine.stageState.showSeq });
+    const result = await postJson("/api/stage/awards/navigate", { action, stageId: projection.stageId, expectedAwardRevision: state.machine.stageState.awardRevision, expectedShowSeq: state.machine.stageState.showSeq });
     state.mutationSeq += 1;
     if (result?.state) {
       applyIncomingStageState(result.state);
