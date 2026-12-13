@@ -7,6 +7,24 @@ import re
 PROBE = """
 (() => {
   const probe = window.rigCheck = {ready:[], pauses:[], renders:0, outputs:0, starts:0};
+  if (window===parent) {
+    const realFetch=window.fetch;
+    measurements.renderTimes=[];
+    measurements.reports=[];
+    window.fetch = function(url,opts) {
+      const result=realFetch.apply(this,arguments);
+      if (url==='/api/stage/mc') {
+        const {event,cueId,seq,retry}=JSON.parse(opts.body);
+        const rec={ms:Date.now(),event,cueId,seq,retry};
+        measurements.reports.push(rec);
+        result.then(async response=>{
+          rec.response=Date.now(); rec.status=response.status;
+          rec.accepted=(await response.clone().json()).accepted;
+        }).catch(e=>{rec.failure=String(e);});
+      }
+      return result;
+    };
+  }
   const connect = AudioNode.prototype.connect;
   AudioNode.prototype.connect = function(dest, ...args) {
     const result = connect.call(this,dest,...args);
@@ -29,7 +47,11 @@ PROBE = """
     if (!frame?.src || event.source !== frame.contentWindow || event.origin !== new URL(frame.src).origin ||
         m?.role !== 'stage_primary' || !m.externalAudio || m.protocol !== 2 || m.characterId !== 'onigiri_mc') return;
     if (m.type === 'AVATAR_STAGE_READY') probe.ready.push(m.visibleParts);
-    if (m.type === 'AVATAR_STAGE_STATUS' && m.status === 'render') probe.renders++;
+    if (m.type === 'AVATAR_STAGE_STATUS' && m.status === 'render') {
+      probe.renders++;
+      const {width,height,fps,p95Ms,drawP95Ms,stalls}=m;
+      measurements.renderTimes.push({ms:Date.now(),width,height,fps,p95Ms,drawP95Ms,stalls});
+    }
   });
 })();
 """

@@ -306,9 +306,18 @@ class Show(StageCases):
         if self.args.suite == "resync":
             from resync import INTERRUPT_FEED
             self.ctx.add_init_script(INTERRUPT_FEED)
-        self.ctx.route("**/*", lambda route:
-            route.continue_() if urlsplit(route.request.url).hostname in ("localhost", "127.0.0.1")
-            else route.abort())
+        def local_only(route):
+            url = urlsplit(route.request.url)
+            if url.hostname not in ("localhost", "127.0.0.1"):
+                route.abort()
+                return
+            if self.args.suite == "rig" and url.path == "/api/stage/mc":
+                body = route.request.post_data_json
+                self.measurements.setdefault("routedReports", []).append({
+                    "ms": time.time_ns() // 1_000_000, "event": body.get("event"),
+                    "cueId": body.get("cueId"), "seq": body.get("seq")})
+            route.continue_()
+        self.ctx.route("**/*", local_only)
         delayed = []
         if self.args.suite == "stage":
             # Hold the very first lease response. The gesture is outside the

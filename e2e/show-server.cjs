@@ -94,6 +94,18 @@ async function boot() {
     rehearsal:demoVoices ? {demoVoices, enableDevices:suite === "dress"} : null,
     live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });
   const server = app.listen(Number(port), "127.0.0.1", () => console.log("READY " + server.address().port));
+  if (suite === "rig") {
+    // Correlate the browser clock, intercepted request and actual arrival.
+    // The fixture logs only timings and the acknowledgement fields.
+    server.prependListener("request", (req, res) => {
+      if (req.url !== "/api/stage/mc") return;
+      const arrived = Date.now();
+      res.once("finish", () => {
+        const { event, cueId, seq } = req.body || {};
+        console.log("REPORT", JSON.stringify({ arrived, sent: Date.now(), event, cueId, seq, status: res.statusCode }));
+      });
+    });
+  }
   process.stdin.once("data", async () => {
     await app.closeWatcher();
     server.closeAllConnections();
