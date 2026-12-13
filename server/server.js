@@ -7,6 +7,8 @@ const chokidar = require("chokidar");
 const opn = require("opn");
 const { createStageChannel } = require("./stageChannel");
 const { createDirector } = require("./mcDirector");
+const { preferences } = require("./mcPreferences");
+const { isDeepStrictEqual } = require("node:util");
 
 const csvData = require("./csvData");
 const help = require("./help");
@@ -184,8 +186,15 @@ function createApp({
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
   const activeTtsService =
     ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir });
-  const activeAvatarBridge =
-    avatarBridge || avatarBridgeModule.createAvatarBridge({ studioUrl: live2dStudioUrl, autoSelect: false });
+  const studioDisabled = process.env.MC_NO_STUDIO === "1";
+  const voiceDisabled = process.env.MC_NO_VOICE === "1";
+  const disabledHealth = () => ({
+    online: false, studioUrl: null, characterId: null, expressions: [], props: [],
+    checkedAt: Date.now(), lastError: "本場未啟用 Studio"
+  });
+  const activeAvatarBridge = studioDisabled
+    ? { studioUrl: null, getCachedStatus: disabledHealth, checkStatus: disabledHealth }
+    : avatarBridge || avatarBridgeModule.createAvatarBridge({ studioUrl: live2dStudioUrl, autoSelect: false });
   const hasExplicitStaticDir = Boolean(staticDir);
   const resolvedStaticDir = hasExplicitStaticDir ? path.resolve(staticDir) : process.cwd();
   const fallbackDistDir = path.resolve(__dirname, "..", "product", "dist");
@@ -199,6 +208,8 @@ function createApp({
   const serverEpoch = Date.now();
   let state = lotteryStore.state;
   let showState = showController.createDefaultShowState();
+  const settings = preferences(resolvedCacheDir);
+  Object.assign(showState.avatar, settings.initial?.avatar);
 
   const sseClients = new Set();
   const sseHeartbeat = setInterval(() => {
@@ -238,11 +249,21 @@ function createApp({
   const channel = createStageChannel({
     emit: broadcastSse, changed: broadcastStateChange, onLost: reason => director.lost(reason)
   });
+  let presenterSteps = 0;
   const director = createDirector({
     channel, service: activeTtsService, getShow: () => showState,
-    setShow: next => { showState = next; }, getAwards: () => awardsDataset.sections,
-    changed: broadcastStateChange, pauseMs: awardInterWinnerPauseMs
+    setShow: next => {
+      presenterSteps += next.showSeq - showState.showSeq;
+      showState = next;
+    },
+    getAwards: () => awardsDataset.sections,
+    initial: settings.initial, pauseMs: awardInterWinnerPauseMs,
+    changed(reason) {
+      settings.remember(showState.avatar, director.view());
+      broadcastStateChange(reason);
+    }
   });
+  settings.remember(showState.avatar, director.view());
   activeTtsService.setPackRefreshGuard?.(() => {
     const d = director.view();
     return !d.active && d.live === "off" && !d.segment;
@@ -275,7 +296,7 @@ function createApp({
   }
 
   function refreshLive2dHealthInBackground() {
-    if (live2dHealthProbeInFlight) return;
+    if (studioDisabled || live2dHealthProbeInFlight) return;
     const cached = activeAvatarBridge.getCachedStatus();
     if (cached && cached.checkedAt > 0 && Date.now() - cached.checkedAt < 3500) return;
     const prevOnline = resolveLive2dOnlineFlag();
@@ -379,7 +400,8 @@ function createApp({
     const { mode, noRig, personality, emotion, revision, progress } = director.view();
 
     return {
-      director: { mode, noRig, personality, emotion, revision, vcPort: Number(process.env.MC_VOICE_PORT) || 19982 },
+      director: { mode, noRig: studioDisabled || noRig, personality, emotion, revision,
+        vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
       version: state.version,
       showSeq: showState.showSeq,
       stageMode: effectiveStageMode,
@@ -455,9 +477,13 @@ function createApp({
       stageMode: effectiveStageMode,
       selectedPrizeId: effectiveSelectedId,
       hasHistory: state.records.length > 0,
+      // A highlight or microphone change must not rebuild every table in both
+      // consoles. Keep showSeq intact for command ordering and optimistic edits.
+      contentSeq: showState.showSeq - presenterSteps,
       ...roundView(health),
       director: {
-        ...director.view(), stage: channel.view(), personalities: ttsModule.PERSONALITIES,
+        ...director.view(), settingsWarning: settings.warning(), studioDisabled, voiceDisabled,
+        stage: channel.view(), personalities: ttsModule.PERSONALITIES,
         emotions: ttsModule.EMOTIONS, pack: activeTtsService.getPackStatus?.()
       },
       auditPending: lotteryStore.auditPending,
@@ -989,6 +1015,10 @@ function createApp({
       res.status(409).json({ ok: false, error: "只接受正式主投影翻頁" });
       return false;
     }
+    if (awardsDataset.errors.length && req.path.endsWith("/navigate")) {
+      res.status(409).json({ok:false,error:"頒獎名單待核對"});
+      return false;
+    }
     if (!stale) return true;
     res.status(409).json({ ok: false, error: "舞台已改變，請核對最新一頁", state: fromStage ? buildStageState() : buildAdminState() });
     return false;
@@ -997,6 +1027,7 @@ function createApp({
   // 12. Award Presentation Endpoints
   apiRouter.post("/admin/awards/present", (req, res) => {
     if (!currentAwardRequest(req, res)) return;
+    if (awardsDataset.errors.length) return res.status(409).json({ok:false,error:"頒獎名單待核對，請先修正或重新匯入"});
     const body = req.body || {};
     const playlist = getCurrentPlaylist();
     if (lotteryStore.active()) return res.status(409).json({ ok: false, error: "請先確認本輪揭曉完成" });
@@ -1236,6 +1267,9 @@ function createApp({
   });
 
   apiRouter.post("/stage/video-telemetry", (req, res) => {
+    if ((req.body?.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+      return res.status(409).json({ok:false, error:"只接受正式主投影回報"});
+    }
     const result = showController.applyVideoTelemetry(showState, req.body || {});
     showState = result.showState;
     broadcastSse("telemetry", showState.telemetry);
@@ -1257,6 +1291,19 @@ function createApp({
 
   apiRouter.post("/admin/avatar/control", async (req, res) => {
     const body = req.body || {};
+    const command = String(body.action || "").trim().toLowerCase();
+    if (voiceDisabled && (["takeover", "sound-check"].includes(command) ||
+        (command === "set-mode" && body.mode === "live"))) {
+      return res.status(409).json({ ok: false, error: "本場未啟用即時變聲" });
+    }
+    if (studioDisabled && (["calibrate", "reconnect-camera", "retry-rig"].includes(command) ||
+        (command === "set-mode" && ["face", "upper", "full"].includes(body.mode)))) {
+      return res.status(409).json({ ok: false, error: "本場未啟用 Studio" });
+    }
+    if (awardsDataset.errors.length && director.view().segment === "award" &&
+        ["read-from","resume","retry","skip"].includes(command)) {
+      return res.status(409).json({ok:false, error:"頒獎名單已變更，請先修正或重新匯入"});
+    }
     if (body.action === "refresh-pack") {
       const d = director.view();
       if (d.segment || d.active || d.live !== "off") return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
@@ -1450,10 +1497,20 @@ function createApp({
         const baseName = path.basename(filePath).toLowerCase();
         if (baseName === "awards.csv") {
           const reloadedAwards = csvData.loadAwardsFile(resolvedDataDir);
-          if (reloadedAwards.errors.length > 0) {
-            console.warn(`忽略無效外部 awards.csv 變更：${reloadedAwards.errors.join("；")}`);
+          if (reloadedAwards.errors.length > 0 || !reloadedAwards.exists) {
+            // A bad external edit must not let an obsolete queue read names.
+            // Keep the last valid picture until the operator exits or repairs it.
+            awardsDataset = { ...awardsDataset, errors: reloadedAwards.errors.length
+              ? reloadedAwards.errors : ["頒獎名單檔案已移除，請重新匯入"] };
+            showState.showSeq += 1;
+            refreshAwardSpeech();
+            broadcastStateChange("awards-review");
             return;
           }
+          // The atomic write from /apply also triggers the watcher. Replaying
+          // the same revision would cancel a freshly confirmed read-from cue.
+          if (awardsDataset.exists && !awardsDataset.errors.length &&
+              isDeepStrictEqual(awardsDataset.rows, reloadedAwards.rows)) return;
           awardsDataset = reloadedAwards;
           showState = showController.reconcileAwardStateWithSections(showState, awardsDataset.sections);
           showState.showSeq += 1;
@@ -1514,6 +1571,7 @@ function createApp({
     watcher.on("add", handleExternalChange);
     watcher.on("unlink", filePath => {
       const resolvedPath = path.resolve(filePath);
+      if (resolvedPath === path.join(resolvedDataDir, "awards.csv")) return handleExternalChange(filePath);
       if (resolvedPath.startsWith(resolvedVideosDir + path.sep)) {
         if (mediaStore.isAllowedVideoFilename(path.basename(resolvedPath))) {
           getCurrentPlaylist();

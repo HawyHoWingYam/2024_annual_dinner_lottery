@@ -68,7 +68,14 @@ function isOlderStageState(current, incoming) {
     const progress = r => ({ pending: 0, started: r.revealedAt ? 2 : 1, completed: 3, interrupted: 4 })[r.status];
     if (progress(nextRound) < progress(oldRound)) return true;
   }
-  return incoming.director?.revision < current.director?.revision;
+  if (incoming.director?.revision !== current.director?.revision) {
+    return incoming.director?.revision < current.director?.revision;
+  }
+  const previous = current.director?.stage;
+  const next = incoming.director?.stage;
+  if (!previous || !next) return false;
+  if (next.revision !== previous.revision) return next.revision < previous.revision;
+  return (next.lastSeen || 0) < (previous.lastSeen || 0);
 }
 
 function cancelStageReveal(machine) {

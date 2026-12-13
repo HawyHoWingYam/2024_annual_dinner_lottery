@@ -48,6 +48,7 @@ const ui = {
   state: null,
   lastRenderedVersion: null,
   lastRenderedShowSeq: null,
+  lastRenderedContentSeq: null,
   lastSyncAt: null,
   connectionError: null,
   isMutating: false,
@@ -2216,7 +2217,7 @@ function renderAwardsSection() {
           ? `<div class="award-preview-chips">${activeAward.winners
               .map(
                 (w, idx) =>
-                  `<span class="award-winner-chip ${idx === activeHl ? "is-speaking-chip" : ""}">${idx === activeHl ? "🔊 " : ""}${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
+                  `<span class="award-winner-chip ${idx === activeHl ? "is-speaking-chip" : ""}"><span data-voice-icon ${idx === activeHl ? "" : "hidden"}>🔊 </span>${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
               )
               .join("")}</div>`
           : `<div class="panel-subtitle" style="margin:6px 0 0;">目前大螢幕正顯示「獎項標題封面頁」（共 ${activeAward.totalWinners} 位得獎人，分 ${activeAward.totalPages} 頁）。準備好時請點擊「揭曉名單」。</div>`;
@@ -2643,10 +2644,10 @@ function renderAimcSection() {
             <span class="badge ${cov.allReady ? "badge-ok" : "badge-warn"}">
               全場語音快取：${cov.readyTotal ?? 0} / ${cov.totalExpected ?? 0} 句
             </span>
-            ${av.speakingText ? `<span class="badge badge-teal">🔊 正在播報：${escapeHtml(av.speakingText)}</span>` : ""}
+            <span id="aimc-current-cue" class="badge badge-teal" ${av.speakingText ? "" : "hidden"}>${av.speakingText ? "🔊 正在播報　" + escapeHtml(av.speakingText) : ""}</span>
           </div>
           <div class="cell-sub">
-            相鄰引擎位址：<code class="mono">${escapeHtml(health.studioUrl || "http://127.0.0.1:5173")}</code>（執行根目錄 <code class="mono">.\\start-with-aimc.ps1</code> 即可一鍵雙開）
+            ${ui.state.director?.studioDisabled ? "本場未啟用 Studio" : "Studio　" + escapeHtml(health.studioUrl || "http://127.0.0.1:5173")}　·　啟動演出用 <code class="mono">.\\start-show.ps1</code>
           </div>
         </div>
         <div class="video-transport-btns">
@@ -2813,6 +2814,57 @@ function renderAll() {
 
   ui.lastRenderedVersion = ui.state.version ?? null;
   ui.lastRenderedShowSeq = ui.state.showSeq ?? null;
+  ui.lastRenderedContentSeq = ui.state.contentSeq ?? null;
+}
+
+function applyAdminState(data, forceRender = false) {
+  const prev = ui.state;
+  if (!data || isOlderStageState(prev, data)) return false;
+  const reconnect = !!ui.connectionError;
+  ui.connectionError = null;
+  ui.lastSyncAt = new Date();
+  ui.state = data;
+  const editing = document.activeElement?.matches?.("[data-playlist-field='title']");
+  const structural = ui.lastRenderedContentSeq == null
+    ? data.showSeq !== ui.lastRenderedShowSeq : data.contentSeq !== ui.lastRenderedContentSeq;
+  const a = data.avatar || {};
+  const old = prev?.avatar || {};
+  if (forceRender || !prev || data.version !== ui.lastRenderedVersion ||
+      prev.serverEpoch !== data.serverEpoch || (structural && !editing)) {
+    renderAll();
+    return true;
+  }
+  // Name highlights, live readiness and frame samples arrive on both consoles.
+  // Patch only their own controls so a held key or focused field stays put.
+  updateSyncPill();
+  if (reconnect) renderAlertBanners();
+  patchVideoTelemetryUi();
+  const coverage = a.cacheCoverage;
+  const packChanged = coverage?.readyTotal !== old.cacheCoverage?.readyTotal ||
+    coverage?.totalExpected !== old.cacheCoverage?.totalExpected ||
+    coverage?.verified !== old.cacheCoverage?.verified || a.voiceId !== old.voiceId;
+  if (packChanged || a.awardPresenterMode !== old.awardPresenterMode) renderAwardsSection();
+  else if (a.activeAwardHighlightIndex !== old.activeAwardHighlightIndex) {
+    document.querySelectorAll("#award-active-spotlight .award-winner-chip").forEach((chip, index) => {
+      const active = index === a.activeAwardHighlightIndex;
+      chip.classList.toggle("is-speaking-chip", active);
+      const icon = chip.querySelector("[data-voice-icon]");
+      if (icon) icon.hidden = !active;
+    });
+  }
+  if (packChanged || a.live2dHealth?.online !== old.live2dHealth?.online ||
+      ["enabled", "slotOverride", "mode", "lotteryVoiceMuted", "suppressedByVideo"].some(k => a[k] !== old[k])) {
+    renderNavCounts();
+    renderAimcSection();
+  } else if (a.speakingText !== old.speakingText) {
+    const cue = document.getElementById("aimc-current-cue");
+    if (cue) {
+      cue.hidden = !a.speakingText;
+      cue.textContent = a.speakingText ? "🔊 正在播報　" + a.speakingText : "";
+    }
+  }
+  director.render();
+  return true;
 }
 
 async function fetchAdminState({ forceRender = false, showToastOnSuccess = false } = {}) {
@@ -2828,31 +2880,30 @@ async function fetchAdminState({ forceRender = false, showToastOnSuccess = false
     return false;
   }
 
-  if (isOlderStageState(ui.state, data)) return false;
-  ui.connectionError = null;
-  ui.lastSyncAt = new Date();
-  const prevVersion = ui.lastRenderedVersion;
-  const prevShowSeq = ui.lastRenderedShowSeq;
-  ui.state = data;
-
-  const isEditingInline = document.activeElement?.matches?.("[data-playlist-field='title']");
-  if (
-    forceRender ||
-    prevVersion === null ||
-    data.version !== prevVersion ||
-    (data.showSeq !== prevShowSeq && !isEditingInline)
-  ) {
-    renderAll();
-  } else {
-    updateSyncPill();
-    patchVideoTelemetryUi();
-    director.render();
-  }
+  if (!applyAdminState(data, forceRender)) return false;
 
   if (showToastOnSuccess) {
     showToast(`已同步最新狀態（v${data.version ?? 0}）`, "info", 2200);
   }
   return true;
+}
+
+let refreshing = false;
+let refreshPending = false;
+async function refreshAdminEvents() {
+  if (refreshing) {
+    refreshPending = true;
+    return;
+  }
+  refreshing = true;
+  try {
+    do {
+      refreshPending = false;
+      if (!ui.isMutating) await fetchAdminState();
+    } while (refreshPending);
+  } finally {
+    refreshing = false;
+  }
 }
 
 function connectAdminEvents() {
@@ -2861,11 +2912,8 @@ function connectAdminEvents() {
     ui.eventSource.close();
   }
   const source = new EventSource("/api/events");
-  source.addEventListener("update", () => {
-    if (!ui.isMutating) {
-      fetchAdminState();
-    }
-  });
+  source.addEventListener("update", refreshAdminEvents);
+  source.addEventListener("connected", refreshAdminEvents);
   source.addEventListener("telemetry", event => {
     try {
       const tel = JSON.parse(event.data);
@@ -2883,9 +2931,7 @@ function connectAdminEvents() {
 function scheduleNextPoll() {
   if (ui.pollTimer) window.clearTimeout(ui.pollTimer);
   ui.pollTimer = window.setTimeout(async () => {
-    if (!ui.isMutating) {
-      await fetchAdminState();
-    }
+    await refreshAdminEvents();
     scheduleNextPoll();
   }, POLL_INTERVAL_MS);
 }
@@ -2907,9 +2953,7 @@ async function handleSelectPrize(prizeId, triggerButton) {
     }
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -3017,9 +3061,7 @@ async function handleConfirmVoid() {
     }
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -3072,9 +3114,7 @@ async function handleResetAll() {
     }
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -3198,9 +3238,7 @@ async function handleApplyCsv() {
     ui.csvPreview = null;
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -3231,9 +3269,7 @@ async function handlePresentAward({ sectionId, skipCover = false, playLinkedVide
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   const title = data.state?.awards?.active?.title || sectionId;
   showToast(
@@ -3255,9 +3291,7 @@ async function handleNavigateAward(action) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
 }
 
@@ -3271,9 +3305,7 @@ async function handleExitAward({ stopVideo = false } = {}) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   showToast("已無縫返回抽獎待機舞台（原輪次進度已保留）", "info", 2400);
 }
@@ -3288,9 +3320,7 @@ async function handleClearPresentedAwards() {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   showToast("已清除所有「已頒發」標記", "info", 2200);
 }
@@ -3305,9 +3335,7 @@ async function handleVideoControl(payload, { silent = false } = {}) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   if (!silent && payload.action === "stop") {
     showToast("已停止並隱藏影片疊加層", "info", 2000);
@@ -3324,9 +3352,7 @@ async function handleAvatarControl(payload) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state);
   }
   if (payload.action === "panic-hide") {
     showToast("已發出急停，請核對投影確認", "info", 2000);
@@ -3344,9 +3370,7 @@ async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null
   }
   if (clearInputEl) clearInputEl.value = "";
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state);
   }
   showToast(data.waiting ? "已排入下一句" : "已送至主投影，等候起播", "info", 1800);
 }
@@ -3362,9 +3386,7 @@ async function handleAvatarPrebake({ allVoices = false } = {}) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   const s = data.summary || {};
   showToast(
@@ -3404,9 +3426,7 @@ async function savePlaylistItems(nextItems) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
 }
 
@@ -3440,9 +3460,7 @@ async function handleDeleteVideo(filename) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   showToast(`已刪除影片「${filename}」`, "info", 2400);
 }
@@ -3498,7 +3516,7 @@ async function handleUploadVideos(files) {
         }
       });
       uploadedCount += 1;
-      if (res.state) {
+      if (res.state && !isOlderStageState(ui.state, res.state)) {
         ui.state = res.state;
         ui.lastSyncAt = new Date();
       }

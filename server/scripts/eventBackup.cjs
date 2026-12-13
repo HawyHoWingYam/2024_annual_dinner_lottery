@@ -8,6 +8,7 @@ const { parseArgs, isDeepStrictEqual } = require("node:util");
 const { validateDataset } = require("../../product/src/lottery/lotteryEngine.cjs");
 const { loadDataFiles, loadAwardsFile } = require("../csvData");
 const { MEDIA_CONFIG_FILENAME } = require("../mediaStore");
+const settings = require("../mcPreferences");
 const help = require("../help");
 const { digest } = require("../lotteryState");
 const recovery = require("./recover-lottery");
@@ -16,7 +17,7 @@ const FORMAT = "lottery-event-v1";
 const MANIFEST = "manifest.json";
 const CHECKSUM = "manifest.sha256";
 const DATA = ["participants.csv", "pool_quotas.csv", "prizes.csv", "awards.csv"];
-const CACHE = [help.STATE_FILENAME, help.BACKUP_FILENAME, help.AUDIT_CSV_FILENAME, MEDIA_CONFIG_FILENAME];
+const CACHE = [help.STATE_FILENAME, help.BACKUP_FILENAME, help.AUDIT_CSV_FILENAME, MEDIA_CONFIG_FILENAME, settings.FILE];
 const HEX = /^[0-9a-f]{64}$/;
 const USAGE = [
   "node server/scripts/eventBackup.cjs create --stopped --data DIR --cache DIR --out NEW [--audio] [--videos] [--initial]",
@@ -174,6 +175,8 @@ function describe(roots) {
   const data = loadDataFiles(roots.data);
   const awards = loadAwardsFile(roots.data);
   requireSafe(data.ok && validateDataset(data).ok && !awards.errors.length, "INVALID_DATA");
+  const mc = help.readOptional(path.join(roots.cache, settings.FILE));
+  if (mc) settings.decode(mc);
   const media = help.readOptional(path.join(roots.cache, MEDIA_CONFIG_FILENAME));
   if (media) {
     let config;

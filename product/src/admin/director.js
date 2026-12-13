@@ -1,4 +1,5 @@
 import "./director.css";
+const { cameraNotice, roleNotice } = require("./directorStatus.cjs");
 const { MODES, mcShortcut } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
 
@@ -179,10 +180,10 @@ export function setupDirector({ root, state, request, refresh, error, control, b
       mood(d.emotions, d.emotion)].join("　/　"));
     const flags = [
       ["mc-owner", "主投影", st.connected, "未連接"],
-      ["mc-engine", "Studio", a.live2dHealth?.online, "離線"],
-      ["mc-rig", "飯糰", st.rigReady, d.noRig ? "已停用" : "未有首幀"],
+      ["mc-engine", "Studio", a.live2dHealth?.online, d.studioDisabled ? "已停用" : "離線"],
+      ["mc-rig", "飯糰", st.rigReady, d.noRig || d.studioDisabled ? "已停用" : "未有首幀"],
       ["mc-unlock", "音訊", st.audioReady, "待解鎖"],
-      ["mc-vc", "變聲", st.liveReady, "未測試"]
+      ["mc-vc", "變聲", st.liveReady, d.voiceDisabled ? "已停用" : "未測試"]
     ];
     for (const [id, label, good, reason] of flags) {
       $(id).classList.toggle("mc-good", !!good);
@@ -190,13 +191,14 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     }
     const slow = st.connected && st.stageP95 > 24;
     const warn = [
-      d.message, !st.connected && "請先開啟正式主投影",
+      d.message, d.settingsWarning, s.awards?.errors?.length && "頒獎名單待核對，請先修正或匯入", !st.connected && "請先開啟正式主投影",
       st.connected && !st.audioReady && !noSound && "請在主投影空白位置按一下啟用聲音",
-      st.warning, camera && (st.cameraWarning || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
+      st.warning, camera && (cameraNotice(st.cameraWarning) || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
       d.pendingMode && "當句結束後切到" + modeName(d.pendingMode),
       st.rigReady && !st.cameraActive && d.mode === "live" && d.live === "off" && "請設定變聲後按接手",
       pack.error, pack.pendingRefresh && "待環節完成後核對新音庫",
-      d.mode === "audio" && !a.cacheCoverage?.verified && "核音備援未齊，缺檔時會停聲",
+      roleNotice(d, a), d.mode === "audio" && !a.cacheCoverage?.verified && "核音備援未齊，缺檔時會停聲",
+      st.glitches > 0 && d.live === "on" && "即時變聲緩衝曾經中斷，請核對收音及電腦負荷",
       slow && "主投影幀時間偏高，請核對現場流暢度"
     ].filter(Boolean);
     text("mc-notice", [...new Set(warn)].join("　·　"));
@@ -244,10 +246,16 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     text("mc-stage-fps", fps(st.stageFps, st.stageP95, st.stageMax));
     text("mc-actor-fps", fps(st.fps, st.p95, st.maxFrame));
     text("mc-perf", st.connected ? `主投影 ${format(st.stageFps)} fps　·　角色 ${format(st.fps)} fps` : "未連接投影");
-    text("mc-tracking", camera ? `${format(st.cameraFps)} fps　·　距上次有效樣本　臉 ${format(st.faceAgeMs)}　左手 ${format(st.leftHandAgeMs)}　右手 ${format(st.rightHandAgeMs)}　身體 ${format(st.poseAgeMs)} ms` : "鏡頭停用");
-    text("mc-voice-ms", `${st.engine || "LLVC"} · ${format(st.vcMs)} ms · 緩衝中斷 ${format(st.glitches)} 次`);
+    const regionAge = d.mode === "full" ? "　左腳 " + format(st.leftFootAgeMs) + "　右腳 " + format(st.rightFootAgeMs) : "";
+    const bodyAge = d.mode === "face" ? "" : "　左手 " + format(st.leftHandAgeMs) + "　右手 " + format(st.rightHandAgeMs) + "　身體 " + format(st.poseAgeMs) + regionAge;
+    text("mc-tracking", camera ? "鏡頭 " + format(st.cameraFps) + " fps　·　已略過 " + format(st.dropped) +
+      " 幀　·　分析 fps　臉 " + format(st.faceFps) + "　身體 " + format(st.poseFps) + "　手 " + format(st.handFps) +
+      "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge : "鏡頭停用");
+    text("mc-voice-ms", (st.engine || "LLVC") + " · 回傳 " + format(st.vcMs) + " ms · 預計輸出 " + format(st.audioLatencyMs) + " ms · 緩衝中斷 " + format(st.glitches) + " 次");
     text("mc-device-report", `輸入　${st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇")}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
-    text("mc-pack-info", `角色音庫　${pack.activeVersion || "原有快取"}　　已核音 Edge　${pack.edgeVersion || "未匯入"}　　上一版　${pack.previousVersion || "—"}`);
+    text("mc-pack-info", "角色音庫　" + (pack.activeVersion || "原有快取") + "　·　已核音組合 " +
+      (pack.roles?.length || 0) + "　·　Edge 備援 " + (pack.edgeVersion || "未匯入") +
+      "　·　上一版 " + (pack.previousVersion || "—"));
     const cov = a.cacheCoverage || {};
     text("mc-missing", `本機音檔 ${cov.readyTotal || 0} / ${cov.totalExpected || 0}　${cov.verified ? "版本已核對" : "未有完整核音標記"}` +
       (cov.missingKeys?.length ? "　缺少 " + cov.missingKeys.slice(0, 5).join("、") : ""));
@@ -273,10 +281,10 @@ export function setupDirector({ root, state, request, refresh, error, control, b
       dismiss: r?.status === "started" && !!r.revealedAt && st.phase === "holding",
       redisplay: !!opened && !rounds.busy && !!st.connected, repair: !!s.auditPending,
       "set-mode": !disabled, "stop-camera": !!st.connected && camera,
-      calibrate: !!st.cameraActive && camera, "reconnect-camera": camera && active,
-      "refresh-pack": !busy && !d.segment, "retry-rig": active && !d.noRig,
-      "refresh-devices": active && !busy, "set-devices": active && !busy, "sound-check": active && !busy && !!selected.input,
-      takeover: active && !d.noRig && d.live === "off" && !pendingMic,
+      calibrate: !!st.cameraActive && camera, "reconnect-camera": camera && active && !d.studioDisabled,
+      "refresh-pack": !busy && !d.segment, "retry-rig": active && !d.noRig && !d.studioDisabled,
+      "refresh-devices": active && !busy, "set-devices": active && !busy, "sound-check": active && !busy && !!selected.input && !d.voiceDisabled,
+      takeover: active && !d.noRig && d.live === "off" && !pendingMic && !d.voiceDisabled,
       return: active && (pendingMic || ["on", "starting"].includes(d.live)),
       pause: active && !noSound, resume: active && !busy && !noSound && !held && (progress || d.paused),
       "read-from": active && !busy && !noSound && !!p,
@@ -286,7 +294,9 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     root.querySelectorAll("[data-direct]").forEach(btn => {
       const id = btn.dataset.direct;
       if (id === "set-mode") btn.setAttribute("aria-pressed", String(d.mode === btn.dataset.mode));
-      btn.disabled = !allowed[id];
+      btn.disabled = !allowed[id] || (id === "set-mode" &&
+        ((d.voiceDisabled && btn.dataset.mode === "live") ||
+         (d.studioDisabled && ["face", "upper", "full"].includes(btn.dataset.mode))));
     });
   }
 

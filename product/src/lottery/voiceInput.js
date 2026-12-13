@@ -5,6 +5,7 @@ const deviceError = () => new Error("變聲器未連接，請先啟動本機 LLV
 export async function openConvertedInput({
   ctx, cue, input, port, signal, checkOnly, onError, onMetrics
 }) {
+  if (port === null) throw new Error("本場未啟用即時變聲");
   if (ctx.sampleRate !== 48000 || !navigator.mediaDevices?.getUserMedia) {
     throw new Error("需要本機瀏覽器同 48 kHz 音訊");
   }

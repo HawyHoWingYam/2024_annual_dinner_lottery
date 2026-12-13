@@ -384,3 +384,94 @@ test("bad people, tickets and pool permissions report row/column without replaci
   assert.equal(failed.code, "DATA_INVALID");
   assert.doesNotMatch(JSON.stringify(failed), /allowed_tiers|FT|Guest|winner_quota/);
 });
+
+test("server restart retains the panic and role but no pending requests, devices or sources", async t => {
+  const f = fixture(t);
+  await f.start();
+  await f.primary();
+  const control = (action, props={}) => f.request("/admin/avatar/control",{action,...props});
+  await control("set-emotion",{emotion:"touched"});
+  await control("set-role",{voiceId:"male_host",personality:"calm"});
+  await control("set-slot",{slotOverride:"corner-left"});
+  await control("set-mode",{mode:"upper"});
+  await control("takeover");
+  await control("set-role",{voiceId:"female_warm",personality:"lively"});
+  assert.equal((await f.admin()).director.live,"starting");
+  await f.start();
+  let state = await f.admin();
+  assert.equal(state.director.live, "off");
+  assert.equal(state.director.mode, "upper");
+  assert.equal(state.director.stage.connected, false);
+  assert.equal(state.director.pendingRole, null);
+  assert.equal(state.avatar.voiceId, "male_host");
+  assert.equal(state.director.personality, "calm");
+  assert.equal(state.director.emotion, "touched");
+  assert.equal(state.avatar.slotOverride, "corner-left");
+  await control("set-mode",{mode:"human"});
+  await control("panic-hide");
+  await f.start();
+  state = await f.admin();
+  assert.equal(state.director.mode,"human");
+  assert.equal(state.director.mute,"unknown");
+  assert.equal(state.avatar.enabled,false);
+  await control("restore");
+  assert.equal((await f.admin()).director.paused,true);
+  const bytes = fs.readFileSync(path.join(f.cacheDir,"mc_settings.json"),"utf8");
+  assert.doesNotMatch(bytes, /stageId|device|cueId|name|pending|camera|Guest|PERSON-/);
+  assert.equal(fs.existsSync(f.stateFile),false);
+});
+
+test("invalid presenter preferences stay silent until explicit restore, independent of the draw", async t => {
+  const f = fixture(t);
+  const file = path.join(f.cacheDir,"mc_settings.json");
+  fs.writeFileSync(file,'{"schema":1,"enabled":true}');
+  await f.start();
+  const invalid = await f.admin();
+  assert.equal(invalid.avatar.enabled,false);
+  assert.ok(invalid.director.settingsWarning);
+  assert.equal(fs.readFileSync(file,"utf8"),'{"schema":1,"enabled":true}');
+  const first = await f.request("/draw",await f.drawRequest());
+  await f.complete(first.round);
+  await f.request("/admin/avatar/control",{action:"restore"});
+  await f.start();
+  const recovered = await f.admin();
+  assert.equal(recovered.director.settingsWarning,"");
+  assert.equal(recovered.avatar.enabled,true);
+  assert.equal(recovered.records.length,10);
+});
+
+test("disabled show services cannot receive mic, tracking or reconnect commands", async t => {
+  const f = fixture(t);
+  const before = { MC_NO_VOICE:process.env.MC_NO_VOICE, MC_NO_STUDIO:process.env.MC_NO_STUDIO };
+  try {
+    process.env.MC_NO_STUDIO = process.env.MC_NO_VOICE = "1";
+    await f.start();
+  } finally {
+    for (const [key,val] of Object.entries(before)) {
+      if (val === undefined) delete process.env[key];
+      else process.env[key] = val;
+    }
+  }
+  const stage = await f.stage();
+  assert.equal(stage.director.vcPort, null);
+  assert.equal(stage.director.noRig, true);
+  assert.equal(stage.avatar.online, false);
+  const start = await f.admin();
+  assert.ok(start.director.voiceDisabled && start.director.studioDisabled);
+  assert.equal((await f.request("/admin/avatar/status?force=1")).live2dHealth.online, false);
+  for (const cmd of [
+    {action:"set-mode", mode:"live"}, {action:"set-mode", mode:"full"},
+    {action:"reconnect-camera"}, {action:"retry-rig"}, {action:"sound-check"}, {action:" TakeOver "}
+  ]) {
+    await f.request("/admin/avatar/control",cmd,409);
+  }
+  const result = await f.request("/admin/avatar/control",{action:"set-mode", mode:"human"});
+  assert.equal(result.state.director.mode, "human");
+  assert.equal(result.state.director.live, "off");
+  assert.equal(result.state.contentSeq, start.contentSeq);
+  const hidden = (await f.request("/admin/avatar/control",{action:"panic-hide"})).state;
+  assert.equal(hidden.contentSeq, start.contentSeq);
+  assert.ok(hidden.showSeq > start.showSeq);
+  const section = await f.request("/admin/awards/present",{sectionId:"A1",displayOnly:true});
+  assert.ok(section.state.contentSeq > start.contentSeq);
+});

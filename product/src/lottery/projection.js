@@ -45,6 +45,16 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let posting = false;
   let queued = false;
   let mayClaim = !preview;
+  // pagehide's beacon can arrive *after* the next document's first heartbeat.
+  // Only a reload of the outgoing owner may wait out its previous lease.
+  // A duplicate tab or a monitor never silently promotes itself.
+  const primaryTab = "onigiri.stage.primary";
+  let reclaimUntil = 0;
+  try {
+    if (!preview && performance.getEntriesByType("navigation")[0]?.type === "reload" &&
+        sessionStorage.getItem(primaryTab) === "1") reclaimUntil = performance.now() + 7600;
+    sessionStorage.removeItem(primaryTab);
+  } catch { /* Storage can be unavailable in a private window. */ }
   let latest;
   let selected = { input: "", output: "", camera: "" };
   let mounted = "";
@@ -197,10 +207,11 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     } else if (["camera-error", "camera-started", "camera-stopped", "tracking"].includes(m.status)) {
       if (m.status !== "tracking") stats.cameraActive = m.status === "camera-started";
       const tr = m.tracking || {};
-      const changed = stats.cameraWarning !== (tr.warning || m.detail || "");
+      const problem = m.detail || tr.warning || "";
+      const changed = stats.cameraWarning !== problem;
       Object.assign(stats, {
-        cameraWarning: tr.warning || m.detail || "", cameraFps: tr.fps,
-        cameraState: m.status, frameAgeMs: tr.frameAgeMs, dropped: tr.dropped,
+        cameraWarning: problem, cameraFps: tr.fps, leftFootAgeMs: tr.leftFootAgeMs, rightFootAgeMs: tr.rightFootAgeMs,
+        cameraState: m.status, cameraMode: m.mode, frameAgeMs: tr.frameAgeMs, dropped: tr.dropped,
         faceAgeMs: tr.faceAgeMs, poseAgeMs: tr.poseAgeMs, leftHandAgeMs: tr.leftHandAgeMs,
         rightHandAgeMs: tr.rightHandAgeMs, faceFps: tr.faceFps, poseFps: tr.poseFps, handFps: tr.handFps
       });
@@ -253,6 +264,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       } });
       if (!online) return;
       if (!r.primary) {
+        if (!primary && performance.now() < reclaimUntil) return;
         // A second stage remains a silent monitor, even when the first one goes away.
         mayClaim = false;
         if (primary) lose();
@@ -263,6 +275,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       lastLease = performance.now();
       leaseDeadline = lastLease + r.leaseMs - 350;
       if (!primary) {
+        reclaimUntil = 0;
+        try { sessionStorage.setItem(primaryTab, "1"); } catch { /* Optional reload aid. */ }
         primary = true;
         epoch = r.instanceId;
         lastSeq = r.seq;

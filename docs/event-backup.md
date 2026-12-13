@@ -9,7 +9,7 @@
 | 資料 | 備份方式 |
 | --- | --- |
 | `server/data` | 必須有 `participants.csv`、`prizes.csv` 和 `pool_quotas.csv`。若有 `awards.csv` 也原樣保存，包括內部讀音和識別碼。 |
-| `server/cache` | 保存存在的 `state.json`、`state.json.bak`、`lottery_results.csv` 及 `media_config.json`。沒有主檔時，只有確認是全新場次且沒有舊副本或稽核才可加 `--initial`。 |
+| `server/cache` | 保存存在的 `state.json`、`state.json.bak`、`lottery_results.csv`、`mc_settings.json` 及 `media_config.json`。主持設定只含已套用的模式、聲線、表演、站位和急停狀態。重啟後不會自行開咪、啟動鏡頭或接續播報。沒有主檔時，只有確認是全新場次且沒有舊副本或稽核才可加 `--initial`。 |
 | `data/audio_cache` | 加 `--audio` 才複製整個目錄，包含已安裝音庫、版本指標、舊快取及子目錄。 |
 | `data/videos` | 加 `--videos` 才複製整個目錄。影片會按塊讀取。請預留完整備份和還原副本的空間。 |
 

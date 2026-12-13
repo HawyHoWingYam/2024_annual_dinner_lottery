@@ -18,12 +18,12 @@ const emotionFaces = {
 // All clocks below are failure deadlines or deliberate pauses. Only an output
 // acknowledgement can mark a name read, release the mic, or advance a queue.
 function createDirector({
-  channel, service, getShow, setShow, getAwards, changed,
+  channel, service, getShow, setShow, getAwards, changed, initial,
   pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000
 }) {
-  let mode = "auto";
-  let personality = "lively";
-  let emotion = "neutral";
+  let mode = initial?.mode ?? "auto";
+  let personality = initial?.personality ?? "lively";
+  let emotion = initial?.emotion ?? "neutral";
   let pendingRole = null;
   let segment = null;
   let sequence = null;
@@ -37,7 +37,7 @@ function createDirector({
   let generation = 0;
   let guard = null;
   let gap = null;
-  let mute = { status: "idle", seq: 0 };
+  let mute = { status: initial?.avatar?.enabled === false ? "unknown" : "idle", seq: 0 };
   let message = "";
   let lastEnded = "";
   let live = "off";

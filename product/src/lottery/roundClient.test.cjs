@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
 const {
-  STAGE_PHASES, createStageMachine, transitionPhase, receiveStageState,
+  STAGE_PHASES, createStageMachine, transitionPhase, receiveStageState, isOlderStageState,
   canStartDraw, canSelectPrize, formatNextDrawViewModel,
   resolveAvatarStageViewModel, getEffectiveAvatarStageState
 } = require("./stageStateMachine.cjs");
@@ -21,6 +21,16 @@ const started = { ...pending, showSeq: 2, round: { ...pending.round, status: "st
 const cards = { ...started, showSeq: 3, round: { ...started.round, revealedAt: "now" } };
 const completed = { ...cards, showSeq: 4, drawBlocked: false, round: { ...cards.round, status: "completed" } };
 const muted = { ...base, director: { revision: 2, noRig: true } };
+test("stale control replies cannot undo a newer lease, device change or release", () => {
+  const snapshot = (revision, lastSeen) => ({
+    ...base, director: { ...base.director, stage: { revision, lastSeen } }
+  });
+  assert.equal(isOlderStageState(snapshot(2, 300), snapshot(2, 200)), true);
+  assert.equal(isOlderStageState(snapshot(2, 300), snapshot(1, 301)), true);
+  assert.equal(isOlderStageState(snapshot(2, 300), snapshot(3, null)), false);
+  assert.equal(isOlderStageState(snapshot(3, null), snapshot(2, 300)), true);
+  assert.equal(isOlderStageState(snapshot(3, null), { ...snapshot(1, 0), serverEpoch:11 }), false);
+});
 const details = round => ({
   ok: true, prize: { itemName: "禮物" }, winners: [{ name: "示例" }], round
 });
