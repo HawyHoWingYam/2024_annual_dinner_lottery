@@ -51,6 +51,7 @@ function setup(t, options = {}) {
   };
   const director = createDirector({
     service, channel, initial: options.initial, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
+    interruptedRoundId: options.interruptedRoundId,
     getShow: () => state, setShow: next => { state = next; }, getAwards: () => sections, changed() {}
   });
   t.after(() => { director.close(); channel.close(); });
@@ -93,6 +94,23 @@ function setup(t, options = {}) {
   };
 }
 
+scenario("tracker preload is a device-free operator request only on the idle primary", t => {
+  const h = setup(t);
+  assert.equal(h.cmd("preload-tracking").ok, false);
+  h.channel.presence({stageId: "main", stats: {rigReady:true}});
+  const before = h.view();
+  const index = h.sent.length;
+  h.control("preload-tracking");
+  assert.equal(h.view().mode, before.mode);
+  assert.equal(h.view().live, "off");
+  assert.deepEqual(h.sent.slice(index).map(e => [e.type, e.action]), [["operator","preload-tracking"]]);
+  h.channel.presence({stageId:"main", stats:{rigReady:true, trackerPreload:"loading"}});
+  assert.equal(h.cmd("preload-tracking").ok, false);
+  h.channel.presence({stageId:"main", stats:{rigReady:true, trackerPreload:"ready"}});
+  h.page();
+  assert.equal(h.cmd("preload-tracking").ok, false);
+});
+
 scenario("A03 edited names during takeover stay on hold after handback until the operator confirms", t => {
   const h = setup(t);
   h.page();
@@ -125,6 +143,124 @@ scenario("A03 an old event sequence cannot authorize a live start, or release th
   assert.equal(h.view().live, "returning");
   h.ack("live-ended", h.last("live-end"));
   assert.equal(h.view().live, "off");
+});
+
+function micSnapshot(h) {
+  const { live, liveRevision } = h.view();
+  return { expectedLive: live, expectedLiveRevision: liveRevision };
+}
+
+scenario("A03 a new takeover request during handback is rejected and awaits a deliberate silent retry", t => {
+  for (const action of ["takeover", "set-mode"]) {
+    for (const recovery of ["takeover", "resume", "auto"]) {
+      const h = setup(t);
+      h.page();
+      h.ack("started");
+      if (action === "set-mode") h.mode("live");
+      else h.control("takeover");
+      h.ack("ended");
+      h.ack("live-started", h.last("live-start"));
+      h.control("return");
+      const ending = h.last("live-end");
+      const mode = h.view().mode;
+      const before = h.sent.length;
+      const again = h.cmd(action, { ...micSnapshot(h), mode: "live" });
+      assert.equal(again.ok, false);
+      assert.match(again.error, /停聲後重試/);
+      assert.equal(h.sent.length, before);
+      assert.equal(h.view().live, "returning");
+      h.ack("live-ended", ending);
+      h.tick(500);
+      assert.equal(h.view().mode, mode);
+      assert.equal(h.view().live, "off");
+      assert.equal(h.view().paused, true);
+      assert.equal(h.view().progress.next, 1);
+      assert.equal(h.events("play").length, 1);
+      assert.equal(h.events("live-start").length, 1);
+      if (recovery === "takeover") {
+        h.control("takeover", micSnapshot(h));
+        assert.equal(h.view().live, "starting");
+        assert.equal(h.events("live-start").length, 2);
+        assert.equal(h.events("play").length, 1);
+      } else {
+        if (recovery === "auto") h.mode("auto");
+        else h.control("resume");
+        assert.equal(h.events("play").length, 2);
+        assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
+      }
+    }
+  }
+});
+
+scenario("A03 duplicates cannot cut an active mic or block an ordinary handback, even in another session", t => {
+  const h = setup(t);
+  const stale = micSnapshot(h);
+  let priorReturn;
+  h.page();
+  for (let i = 0; i < 2; i++) {
+    h.ack("started");
+    h.control("takeover", micSnapshot(h));
+    h.ack("ended");
+    const mic = h.last("live-start");
+    h.control("takeover", micSnapshot(h));
+    h.ack("live-started", mic);
+    h.control("takeover", micSnapshot(h));
+    assert.equal(h.events("live-start").length, i + 1);
+    assert.equal(h.events("live-end").length, i);
+    assert.equal(h.view().live, "on");
+    const fromOn = micSnapshot(h);
+    h.control("return");
+    const ending = h.last("live-end");
+    for (const old of [stale, fromOn, priorReturn].filter(Boolean)) {
+      assert.equal(h.cmd("takeover", old).ok, false);
+      assert.equal(h.cmd("set-mode", { mode: "live", ...old }).ok, false);
+    }
+    priorReturn = micSnapshot(h);
+    h.ack("live-ended", ending);
+    assert.equal(h.view().live, "off");
+    assert.equal(h.view().paused, false);
+    assert.equal(h.events("play").length, i + 2);
+    assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + (i + 1));
+  }
+});
+
+scenario("A03 a refused takeover cannot survive panic or make a late handback acknowledgement valid", t => {
+  const h = setup(t);
+  h.control("takeover");
+  h.ack("live-started", h.last("live-start"));
+  h.control("return");
+  const ending = h.last("live-end");
+  assert.equal(h.cmd("takeover", micSnapshot(h)).ok, false);
+  h.control("panic-hide");
+  assert.equal(h.report("live-ended", ending), false);
+  assert.equal(h.view().live, "off");
+  h.control("restore", { panicRevision: h.view().panicRevision });
+  h.control("takeover", micSnapshot(h));
+  h.ack("live-started", h.last("live-start"));
+  h.control("return");
+  h.ack("live-ended", h.last("live-end"));
+  assert.equal(h.view().paused, false);
+});
+
+scenario("A03 a delayed resume from standby or a different position cannot release a display-only list", t => {
+  const h = setup(t);
+  h.control("pause");
+  const standby = { revision: null, expectedPosition: null, expectedFailure: null };
+  h.page({ displayOnly: true });
+  const current = { revision: h.view().progress.revision, expectedPosition: 0, expectedFailure: null };
+  for (const old of [standby, { ...current, revision: null }, { ...current, expectedPosition: null },
+    { ...current, expectedPosition: 1 }]) {
+    assert.equal(h.cmd("resume", old).ok, false);
+    assert.equal(h.view().progress.displayOnly, true);
+    assert.equal(h.events("play").length, 0);
+  }
+  h.control("resume", current);
+  h.finish();
+  h.control("pause");
+  assert.equal(h.cmd("resume", current).ok, false);
+  assert.equal(h.events("play").length, 1);
+  h.control("resume", { ...current, expectedPosition: 1 });
+  assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
 });
 
 scenario("A03 lost live reports cannot leave a closed microphone marked on", t => {
@@ -355,6 +491,27 @@ scenario("A03 rapid page changes, hiding and edited lists discard old highlights
   h.control("read-from", { revision, index: 1 });
   assert.equal(h.lookups.at(-1).winner.department, "新部門");
   assert.equal(h.lookups.at(-1).winner.winnerId, "id-7");
+});
+
+scenario("A04 an interrupted draw restores only the role lock, including during a silent redisplay", t => {
+  const h = setup(t, { interruptedRoundId: draw.roundId });
+  assert.equal(h.view().segment, "draw");
+  assert.equal(h.view().active, null);
+  assert.equal(h.view().pendingRole, null);
+  h.control("set-role", { voiceId: "male_host", personality: "formal" });
+  assert.equal(h.avatar().voiceId, "female_lively");
+  assert.equal(h.view().pendingRole.voiceId, "male_host");
+  h.director.round("completed", { roundId: "another" });
+  const replay = { ...draw, round: { attempt: 2 } };
+  h.director.round("started", replay);
+  h.director.round("revealed", replay);
+  assert.equal(h.avatar().voiceId, "female_lively");
+  h.director.round("completed", replay);
+  assert.equal(h.avatar().voiceId, "male_host");
+  assert.equal(h.view().personality, "formal");
+  assert.equal(h.view().pendingRole, null);
+  assert.equal(h.events("play").length, 0);
+  assert.equal(h.events("live-start").length, 0);
 });
 
 scenario("A04 role choices merge until both draw exit and its last audible line, emotion changes independently", t => {
@@ -615,6 +772,26 @@ scenario("A13 handback can cancel an outstanding request and never starts a micr
     assert.equal(h.view().mode, "auto");
     assert.equal(h.events("play").length, 2);
     assert.equal(h.view().progress.next, 1);
+  }
+});
+
+scenario("A13 an old takeover cannot re-arm after cancellation, supersession or a restored panic", t => {
+  for (const cancel of ["return", "auto", "manual", "panic-hide"]) {
+    for (const action of ["takeover", "set-mode"]) {
+      const h = setup(t);
+      h.page();
+      h.ack("started");
+      const key = { ...micSnapshot(h), mode: "live" };
+      h.control(action, key);
+      if (cancel === "auto" || cancel === "manual") h.mode(cancel);
+      else h.control(cancel);
+      if (cancel === "panic-hide") h.control("restore", { panicRevision: h.view().panicRevision });
+      assert.equal(h.view().live, "off");
+      assert.equal(h.cmd(action, key).ok, false);
+      if (h.view().active) h.ack("ended");
+      h.tick(500);
+      assert.equal(h.events("live-start").length, 0);
+    }
   }
 });
 

@@ -18,14 +18,16 @@ const emotionFaces = {
 // All clocks below are failure deadlines or deliberate pauses. Only an output
 // acknowledgement can mark a name read, release the mic, or advance a queue.
 function createDirector({
-  channel, service, getShow, setShow, getAwards, changed, initial,
+  channel, service, getShow, setShow, getAwards, changed, initial, interruptedRoundId,
   pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000
 }) {
   let mode = initial?.mode ?? "auto";
   let personality = initial?.personality ?? "lively";
   let emotion = initial?.emotion ?? "neutral";
   let pendingRole = null;
-  let segment = null;
+  // An interrupted draw still owns its role. Never reconstruct a cue, a
+  // microphone request or a previous pending change from disk.
+  let segment = interruptedRoundId ? { kind: "draw", id: interruptedRoundId, cancelled: true } : null;
   let sequence = null;
   let active = null;
   let lastFailed = null;
@@ -42,6 +44,8 @@ function createDirector({
   let message = "";
   let lastEnded = "";
   let live = "off";
+  let liveRevision = randomUUID();
+  let retryAfterReturn = false;
   let liveToken = "";
   let liveSeq = 0;
   let returnHold = false;
@@ -53,10 +57,11 @@ function createDirector({
   const blocked = () => !av().enabled || av().slotOverride === "hidden" || getShow().video.active;
   const automatic = () => !NO_SPEECH.has(mode) && mode !== "manual" && mode !== "live";
   const enabled = () => !blocked() && !NO_SPEECH.has(mode);
+  const awaitingMic = () => pendingLive || pendingMode === "live";
   const failureAtPosition = () => Boolean(lastFailed && sequence?.items[sequence.next] === lastFailed.item);
   const view = () => ({
     mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole,
-    live, pendingLive, pendingMode, paused, revision, message,
+    live, liveRevision, pendingLive, pendingMode, paused, revision, message,
     segment: segment?.kind || null, mute: mute.status, panicRevision, lastEnded,
     active: active ? { id: active.id, kind: active.item.kind, status: active.status, text: active.item.text } : null,
     failed: lastFailed ? { id: lastFailed.id, text: lastFailed.item.text,
@@ -135,12 +140,14 @@ function createDirector({
     else if (!remember) lastFailed = null;
     active = null;
     pendingInsert = null;
+    if (panic || awaitingMic()) liveRevision = randomUUID();
     pendingLive = false;
     pendingMode = null;
     if (!keepLive) {
       liveToken = "";
       liveSeq = 0;
       returnHold = false;
+      retryAfterReturn = false;
       live = "off";
       clearTimeout(stopLease);
     }
@@ -431,6 +438,7 @@ function createDirector({
     paused = true;
     if (segment?.kind === "draw") segment.cancelled = true;
     live = "starting";
+    liveRevision = randomUUID();
     liveToken = randomUUID();
     liveSeq = channel.send("live-start", { cueId: liveToken, ...role() });
     clearTimeout(stopLease);
@@ -444,7 +452,10 @@ function createDirector({
     stop(cleanError(reason));
   }
   function returnLive() {
-    if ((pendingLive || pendingMode === "live") && live === "off") {
+    if (awaitingMic() && live === "off") {
+      // Cancelling before the current line ends leaves the live phase "off".
+      // Invalidate delayed duplicates even though the phase did not change.
+      liveRevision = randomUUID();
       pendingLive = false;
       if (pendingMode === "live") pendingMode = null;
       notify();
@@ -468,6 +479,8 @@ function createDirector({
       pendingMode = next;
       return returnLive();
     }
+    if ((pendingMode === "live" && next !== "live") ||
+        (pendingLive && (next === "auto" || next === "manual"))) liveRevision = randomUUID();
     if (active && !NO_RIG.has(next) && (next === "live" || next === "manual" || NO_RIG.has(mode))) {
       pendingInsert = null;
       pendingMode = next;
@@ -527,10 +540,14 @@ function createDirector({
         live = "off";
         liveToken = "";
         liveSeq = 0;
-        paused = Boolean(lastFailed || returnHold || sequence?.hold || sequence?.needsReview);
+        paused = Boolean(retryAfterReturn || lastFailed || returnHold || sequence?.hold || sequence?.needsReview);
         returnHold = false;
         applyRole();
-        if (pendingMode || mode === "live") switchMode(pendingMode || "auto");
+        if (retryAfterReturn) {
+          retryAfterReturn = false;
+          pendingMode = null;
+          message = "已交還並停聲。請重試接手，或核對進度後手動繼續";
+        } else if (pendingMode || mode === "live") switchMode(pendingMode || "auto");
         else continueFlow();
         notify();
         return true;
@@ -603,6 +620,20 @@ function createDirector({
       return ok();
     }
     if (!av().enabled && action !== "dismiss") return fail("緊急停止中，請先按獨立恢復鍵");
+    if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
+      // A delayed key press from an earlier session must not interrupt a
+      // handback or open a new mic. Legacy commands omit both conditions.
+      if ((Object.hasOwn(cmd, "expectedLive") && cmd.expectedLive !== live) ||
+          (Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision)) {
+        return fail("接手狀態已改變，請核對後重試");
+      }
+      if (live === "returning") {
+        retryAfterReturn = true;
+        message = "正在交還，未能接手。請待確認停聲後重試";
+        notify();
+        return fail(message);
+      }
+    }
     switch (action) {
       case "set-mode": return switchMode(cmd.mode);
       case "takeover": return startLive();
@@ -629,8 +660,8 @@ function createDirector({
         if (Object.hasOwn(cmd, "expectedFailure") && cmd.expectedFailure !== (lastFailed?.id ?? null)) {
           return fail("待處理的播報已改變，請重新核對");
         }
-        if (cmd.revision && (cmd.revision !== sequence?.revision ||
-            (cmd.expectedPosition != null && cmd.expectedPosition !== sequence?.next))) {
+        if ((Object.hasOwn(cmd, "revision") && cmd.revision !== (sequence?.revision ?? null)) ||
+            (Object.hasOwn(cmd, "expectedPosition") && cmd.expectedPosition !== (sequence?.next ?? null))) {
           return fail("播報進度已改變，請核對最新位置");
         }
         if (sequence?.needsReview && action !== "read-from") return fail("名單已改變，請指定繼續位置");
@@ -659,6 +690,16 @@ function createDirector({
         else if (!paused && sequence && sequence.next < sequence.items.length) void dispatch(sequence.items[sequence.next]);
         else continueFlow();
         break;
+      }
+      case "preload-tracking": {
+        const stage = channel.view();
+        if (!stage.connected || !stage.rigReady || !enabled() || NO_RIG.has(mode))
+          return fail("請先連接主投影及角色");
+        if (CAMERA.has(mode) || stage.cameraActive || active || live !== "off" || getShow().video.active ||
+            stage.trackerPreload === "loading")
+          return fail("請在停聲及未開啟鏡頭時預載追蹤模型");
+        channel.send("operator", { action });
+        return ok();
       }
       case "retry-rig":
       case "calibrate":

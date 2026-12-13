@@ -260,6 +260,7 @@ function createApp({
       showState = next;
     },
     getAwards: () => awardsDataset.sections,
+    interruptedRoundId: lotteryStore.active() ? lotteryStore.latest().roundId : null,
     initial: settings.initial, pauseMs: awardInterWinnerPauseMs,
     changed(reason) {
       settings.remember(showState.avatar, director.view());
@@ -406,10 +407,11 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
-    const { mode, noRig, personality, emotion, revision, progress, active } = director.view();
+    const { mode, noRig, personality, emotion, revision, progress, active, failed, live, liveRevision } = director.view();
 
     return {
       director: { mode, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
+        live, liveRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
         vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
       version: state.version,
       showSeq: showState.showSeq,
@@ -1082,7 +1084,8 @@ function createApp({
   // button press must not skip another page or exit the following section.
   function currentAwardRequest(req, res, fromStage = false) {
     const body = req.body || {};
-    const revision = director.view().progress?.revision;
+    const { progress, pendingLive, pendingMode } = director.view();
+    const revision = progress?.revision;
     const stale = body.expectedAwardRevision != null
       ? !revision || revision !== body.expectedAwardRevision
       : body.expectedShowSeq != null && body.expectedShowSeq !== showState.showSeq;
@@ -1092,6 +1095,12 @@ function createApp({
     }
     if (awardsDataset.errors.length && req.path.endsWith("/navigate")) {
       res.status(409).json({ok:false,error:"頒獎名單待核對"});
+      return false;
+    }
+    // A page change interrupts the speaking cue and drops its continuation.
+    // Let the handoff finish or be explicitly cancelled before changing pages.
+    if (pendingLive || pendingMode === "live") {
+      res.status(409).json({ ok: false, error: "正在等候接手，請先完成或取消接手再切換頒獎頁面" });
       return false;
     }
     if (!stale) return true;
@@ -1374,7 +1383,7 @@ function createApp({
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
     if (rehearsal && !rehearsal.enableDevices && (
-      ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera"].includes(command) ||
+      ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
       (command === "set-mode" && ["live", "face", "upper", "full"].includes(body.mode)))) {
       return res.status(409).json({ok:false, error:"隔離綵排未開放裝置，請用 -Rehearsal -EnableDevices 重新啟動"});
     }
@@ -1385,7 +1394,7 @@ function createApp({
         (command === "set-mode" && body.mode === "live"))) {
       return res.status(409).json({ ok: false, error: "本場未啟用即時變聲" });
     }
-    if (studioDisabled && (["calibrate", "reconnect-camera", "retry-rig"].includes(command) ||
+    if (studioDisabled && (["calibrate", "reconnect-camera", "retry-rig", "preload-tracking"].includes(command) ||
         (command === "set-mode" && ["face", "upper", "full"].includes(body.mode)))) {
       return res.status(409).json({ ok: false, error: "本場未啟用 Studio" });
     }

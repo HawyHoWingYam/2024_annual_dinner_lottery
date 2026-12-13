@@ -11,7 +11,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
   let revision = 0;
   let connected = false;
   const LEASE_FIELDS = ["audioReady", "rigReady", "cameraActive", "liveReady", "silent"];
-  const TEXT_FIELDS = ["warning", "cameraWarning", "output", "voiceDevice", "engine", "cameraState", "cameraMode", "phase"];
+  const TEXT_FIELDS = ["warning", "cameraWarning", "output", "voiceDevice", "engine", "cameraState", "cameraMode", "phase", "trackerPreload"];
   const NUMBER_FIELDS = ["fps", "cameraFps", "frameAgeMs", "dropped", "audioLatencyMs", "p95", "maxFrame", "stalls", "p99",
     "glitches", "vcMs", "vcPeakMs", "maxGapMs", "queueDrops", "reserveMs", "faceAgeMs", "leftHandAgeMs", "rightHandAgeMs",
     "leftFootAgeMs", "rightFootAgeMs", "poseAgeMs", "stageFps", "stageP95", "stageP99", "stageMax", "stageStalls", "poseFps", "handFps", "faceFps"];

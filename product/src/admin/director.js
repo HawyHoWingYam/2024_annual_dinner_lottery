@@ -105,6 +105,7 @@ function mount(root) {
           ${action("refresh-devices", "授權咪高峰並列出裝置")}
           ${action("set-devices", "套用裝置", "", "primary")}
           ${action("sound-check", "變聲自檢")}
+          ${action("preload-tracking", "預載追蹤模型")}
           ${action("calibrate", "校正姿勢")}
           ${action("reconnect-camera", "重連鏡頭")}
           ${action("stop-camera", "關閉鏡頭")}
@@ -114,6 +115,7 @@ function mount(root) {
         <div class="mc-telemetry">
           <div><b>投影畫面</b><span id="mc-stage-fps"></span></div>
           <div><b>角色畫面</b><span id="mc-actor-fps"></span></div>
+          <div><b>追蹤模型</b><span id="mc-preload"></span></div>
           <div><b>鏡頭追蹤</b><span id="mc-tracking"></span></div>
           <div><b>變聲回傳</b><span id="mc-voice-ms"></span></div>
         </div>
@@ -286,6 +288,10 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     text("mc-perf", st.connected ? `主投影 ${pace(st.stageFps)}　·　角色 ${actorPace}` : "未連接投影");
     const regionAge = d.mode === "full" ? "　左腳 " + format(st.leftFootAgeMs) + "　右腳 " + format(st.rightFootAgeMs) : "";
     const bodyAge = d.mode === "face" ? "" : "　左手 " + format(st.leftHandAgeMs) + "　右手 " + format(st.rightHandAgeMs) + "　身體 " + format(st.poseAgeMs) + regionAge;
+    const preload = { loading: "預載中，未開鏡頭", ready: "已預載，未開鏡頭", cancelled: "預載中止，請稍後重試",
+      unavailable: "未能預載，仍可手動啟動追蹤" };
+    text("mc-preload", st.cameraActive ? "鏡頭使用中" :
+      Object.hasOwn(preload, st.trackerPreload) ? preload[st.trackerPreload] : "開場前可預載，毋須開鏡頭");
     text("mc-tracking", camera ? "鏡頭 " + format(st.cameraFps) + " fps　·　已略過 " + format(st.dropped) +
       " 幀　·　分析 fps　臉 " + format(st.faceFps) + "　身體 " + format(st.poseFps) + "　手 " + format(st.handFps) +
       "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge : "鏡頭停用");
@@ -324,6 +330,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       dismiss: r?.status === "started" && !!r.revealedAt && st.phase === "holding",
       redisplay: !!opened && !rounds.busy && !!st.connected, repair: !!s.auditPending,
       "set-mode": !disabled, "stop-camera": !!st.connected && camera,
+      "preload-tracking": active && !busy && !camera && !d.noRig && st.rigReady && !st.cameraActive &&
+        !s.videos?.active?.active && !d.studioDisabled && st.trackerPreload !== "loading",
       calibrate: !!st.cameraActive && camera, "reconnect-camera": camera && active && !d.studioDisabled,
       "refresh-pack": !busy && !d.segment, "retry-rig": active && !d.noRig && !d.studioDisabled,
       "refresh-devices": active && !busy, "set-devices": active && !busy, "sound-check": active && !busy && !!selected.input && !d.voiceDisabled,
@@ -337,7 +345,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     root.querySelectorAll("[data-direct]").forEach(btn => {
       const id = btn.dataset.direct;
       if (id === "set-mode") btn.setAttribute("aria-pressed", String(d.mode === btn.dataset.mode));
-      const needsDevice = ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera"].includes(id) ||
+      const needsDevice = ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera", "preload-tracking"].includes(id) ||
         (id === "set-mode" && ["live", "face", "upper", "full"].includes(btn.dataset.mode));
       btn.disabled = !allowed[id] || (devicesBlocked && needsDevice) || (id === "set-mode" &&
         ((d.voiceDisabled && btn.dataset.mode === "live") ||
@@ -381,12 +389,14 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       cmd.index = Number($("mc-position").value);
     }
     if (action === "restore") cmd.panicRevision = s.director.panicRevision;
+    if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
+      cmd.expectedLive = s.director.live;
+      cmd.expectedLiveRevision = s.director.liveRevision;
+    }
     if (["skip", "resume", "retry", "read-from"].includes(action)) {
       cmd.expectedFailure = s.director.failed?.id || null;
-      if (p) {
-        cmd.expectedPosition = p.next;
-        cmd.revision = cmd.revision || p.revision;
-      }
+      cmd.expectedPosition = p?.next ?? null;
+      if (action !== "read-from") cmd.revision = p?.revision ?? null;
     }
     if (action === "set-devices") {
       for (const id of ["input", "output", "camera"]) cmd[id] = $("mc-" + id).value;

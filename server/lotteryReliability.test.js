@@ -49,11 +49,11 @@ function fixture(t) {
     await close();
     fs.rmSync(root, { recursive: true, force: true });
   });
-  async function start() {
+  async function start({ ttsService } = {}) {
     await close();
     const offline = () => ({ online: false, checkedAt: Date.now(), studioUrl: "http://127.0.0.1:5173" });
     app = createApp({
-      dataDir, cacheDir, staticDir,
+      dataDir, cacheDir, staticDir, ttsService,
       random: () => { samples++; return 0; },
       avatarBridge: {
         studioUrl: offline().studioUrl, getCachedStatus: offline, checkStatus: async () => offline(),
@@ -152,6 +152,95 @@ test("lost HTTP response, concurrent draws, presenter ACK ordering, restart and 
   assert.equal((await f.stage()).round.status, "completed");
   assert.equal((await f.request("/draw", body)).replayed, true);
   assert.equal(f.samples(), 10);
+});
+
+test("interrupted draw remains the owner of the voice across a restart and manual redisplay", async t => {
+  const f = fixture(t);
+  await f.start();
+  const draw = await f.request("/draw", await f.drawRequest());
+  await f.start();
+  const before = await f.admin();
+  assert.equal(before.round.status, "interrupted");
+  assert.equal(before.director.segment, "draw");
+  const change = await f.request("/admin/avatar/control", { action: "set-role", voiceId: "male_host" });
+  assert.equal(change.state.avatar.voiceId, before.avatar.voiceId);
+  assert.equal(change.state.director.pendingRole.voiceId, "male_host");
+  const repeat = await f.request("/admin/rounds/" + draw.roundId + "/redisplay", {
+    expectedVersion: before.version, attempt: before.round.attempt
+  });
+  await f.primary();
+  for (const status of ["started", "revealed"]) {
+    await f.ack(repeat.round, status);
+    const current = await f.admin();
+    assert.equal(current.avatar.voiceId, before.avatar.voiceId);
+    assert.equal(current.director.active, null);
+    assert.equal(current.director.failed, null);
+  }
+  await f.ack(repeat.round, "completed");
+  const done = await f.admin();
+  assert.equal(done.avatar.voiceId, "male_host");
+  assert.equal(done.director.pendingRole, null);
+  assert.equal(done.director.segment, null);
+  assert.deepEqual(done.records, before.records);
+});
+
+test("award changes on either console cannot drop a pending microphone request", async t => {
+  const f = fixture(t);
+  await f.start({ ttsService: {
+    cacheDir: f.cacheDir, inspectCacheCoverage: () => ({}),
+    resolveCachedClip: () => ({ filePath: path.join(f.cacheDir, "synthetic.wav"), durationMs: 6000 })
+  } });
+  await f.primary();
+  const control = (action, props) => f.request("/admin/avatar/control", { action, ...props });
+  const standby = await f.stage();
+  assert.equal(standby.director.position, null);
+  const start = await f.request("/admin/awards/present", { sectionId: "A1" });
+  const award = start.state.director;
+  assert.equal(award.active.kind, "cover");
+  const view = await f.stage();
+  assert.equal(view.director.position, 0);
+  assert.equal(view.director.liveRevision, award.liveRevision);
+  assert.equal(view.director.live, "off");
+  assert.equal(view.director.failureId, null);
+  const page = { expectedAwardRevision: view.awardRevision };
+  for (const cmd of [{ action: "takeover" }, { action: "set-mode", mode: "live" }]) {
+    const current = (await f.stage()).director;
+    const guard = { expectedLive: current.live, expectedLiveRevision: current.liveRevision };
+    await f.request("/admin/avatar/control", { ...cmd, ...guard });
+    for (const [endpoint, props] of [
+      ["/admin/awards/navigate", { action: "next" }],
+      ["/stage/awards/navigate", { action: "next", stageId: "main" }],
+      ["/admin/awards/present", { sectionId: "A1", skipCover: true }],
+      ["/admin/awards/exit", {}]
+    ]) {
+      const reply = await f.request(endpoint, { ...page, ...props }, 409);
+      assert.match(reply.error, /接手/);
+    }
+    const waiting = (await f.admin()).director;
+    assert.ok(waiting.pendingLive || waiting.pendingMode === "live");
+    assert.equal(waiting.active.id, award.active.id);
+    assert.deepEqual(waiting.progress, award.progress);
+    await control("return");
+    await f.request("/admin/avatar/control", { ...cmd, ...guard }, 400);
+  }
+  await f.request("/admin/awards/navigate", { ...page, action: "next", displayOnly: true });
+  for (const old of [standby, view]) {
+    await f.request("/admin/avatar/control", { action: "resume", revision: old.awardRevision,
+      expectedPosition: old.director.position, expectedFailure: old.director.failureId }, 400);
+  }
+  const only = (await f.admin()).director;
+  assert.equal(only.progress.displayOnly, true);
+  assert.equal(only.active, null);
+  const fresh = await f.stage();
+  const name = await control("resume", { revision: fresh.awardRevision,
+    expectedPosition: fresh.director.position, expectedFailure: fresh.director.failureId });
+  assert.equal(name.state.director.active.kind, "name");
+  await control("takeover", { expectedLive: fresh.director.live, expectedLiveRevision: fresh.director.liveRevision });
+  await control("panic-hide");
+  const stopped = (await f.admin()).director;
+  assert.equal(stopped.pendingLive, false);
+  assert.equal(stopped.active, null);
+  assert.equal(stopped.live, "off");
 });
 
 test("two different requests racing one round commit only one winner list", async t => {

@@ -4,6 +4,7 @@ const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
 const { mcShortcut, cueAllowed } = require("./mcKeys.cjs");
 import { gsap } from "gsap";
 const { revealLayoutForCount, awardLayoutForCount, projectionLayout } = require("./revealLayout.cjs");
+const { stageGaze } = require("./stageGaze.cjs");
 const { SLOT_COUNT } = require("./logisticsModel.cjs");
 const { roofBurstDuration, fullScreenRainDuration } = require("./animationConfig.cjs");
 const {
@@ -1204,44 +1205,17 @@ function syncAvatarLayer() {
 
 function computeAndSendProceduralGaze() {
   if (!state.avatarFrameReady || state.avatarLastPauseSent || dom.avatarStageSlot.classList.contains("is-hidden")) return;
-  const slot = dom.avatarStageSlot.dataset.slot;
-  let gx = -0.15;
-  let gy = 0.0;
-
-  if (slot === "roof-hype") {
-    gx = -0.22;
-    gy = 0.82;
-  } else if (state.awardVisible) {
-    const liveStage = getEffectiveAvatarStageState(state.machine);
-    const activeIdx = liveStage?.avatar?.activeAwardHighlightIndex ?? -1;
-    const card = activeIdx >= 0 ? dom.awardGrid?.children?.[activeIdx] : null;
-    if (card) {
-      const rect = card.getBoundingClientRect();
-      const slotRect = dom.avatarStageSlot.getBoundingClientRect();
-      const dx = (rect.left + rect.width * 0.5 - (slotRect.left + slotRect.width * 0.5)) / Math.max(1, window.innerWidth * 0.65);
-      const dy = ((slotRect.top + slotRect.height * 0.45) - (rect.top + rect.height * 0.5)) / Math.max(1, window.innerHeight * 0.65);
-      gx = Math.max(-0.95, Math.min(0.95, dx));
-      gy = Math.max(-0.85, Math.min(0.85, dy));
-    } else {
-      gx = -0.35;
-      gy = 0.25;
-    }
-  } else if (state.rackExchanging) {
-    gx = -0.38;
-    gy = -0.48;
-  } else if (state.servingWorker) {
-    const wRect = state.servingWorker.getBoundingClientRect();
-    const sRect = dom.avatarStageSlot.getBoundingClientRect();
-    const dx = (wRect.left + wRect.width * 0.5 - (sRect.left + sRect.width * 0.5)) / Math.max(1, window.innerWidth * 0.6);
-    gx = Math.max(-0.9, Math.min(0.5, dx));
-    gy = -0.12;
-  } else {
-    const t = performance.now() / 1000;
-    gx = -0.22 + Math.sin(t * 0.85) * 0.16;
-    gy = Math.sin(t * 0.6) * 0.08;
-  }
-
-  postMessageToAvatar({ type: "AVATAR_GAZE", x: gx, y: gy });
+  const activeIdx = state.awardVisible && !dom.awardReveal.hidden
+    ? getEffectiveAvatarStageState(state.machine)?.avatar?.activeAwardHighlightIndex : -1;
+  const gaze = stageGaze({
+    slot: dom.avatarStageSlot.dataset.slot, timeMs: performance.now(),
+    actor: dom.avatarStageSlot, viewport: window,
+    card: Number.isInteger(activeIdx) && activeIdx >= 0 ? dom.awardGrid.children[activeIdx] : null,
+    showingResults: state.awardVisible || state.revealSubStage === "cards",
+    roof: state.revealSubStage === "roof",
+    exchanging: state.rackExchanging, worker: state.servingWorker
+  });
+  postMessageToAvatar({ type: "AVATAR_GAZE", ...gaze });
 }
 
 // A user can tap the projector while its first ownership response is in
@@ -1577,6 +1551,16 @@ function bindEvents() {
       if (shortcut.action === "draw") return void runDraw();
       if (shortcut.action === "dismiss") return dismissReveal();
       if (shortcut.action === "panic-hide") projection.panic();
+      const view = state.machine.stageState;
+      if (shortcut.action === "resume") {
+        shortcut.revision = view?.awardRevision ?? null;
+        shortcut.expectedPosition = view?.director?.position ?? null;
+        shortcut.expectedFailure = view?.director?.failureId ?? null;
+      }
+      if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
+        shortcut.expectedLive = view?.director?.live;
+        shortcut.expectedLiveRevision = view?.director?.liveRevision;
+      }
       void postJson("/api/admin/avatar/control", shortcut).catch(() => {});
       return;
     }

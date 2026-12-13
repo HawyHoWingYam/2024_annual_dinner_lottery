@@ -34,12 +34,19 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let mounted = "";
   let frameLoaded = false;
   let rigReady = false;
+  let stageInstance;
+  let renderPaused = false;
+  let lastRender = 0;
+  let renderStalled = false;
+  const retired = new Set();
   let attempts = 0;
   let probeTimer;
   let recheckTimer;
   let cameraConfig = null;
   let lastVisual;
   let rigWarning = "";
+  let preloadRequest = 0;
+  let preloadTimer;
   let deviceWarning = "";
   let activeVisual;
   let rejoinCue;
@@ -78,7 +85,15 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
 
   function post(payload) {
     if (!mounted || !frameLoaded || !iframe.contentWindow) return;
-    iframe.contentWindow.postMessage(payload, new URL(mounted).origin);
+    if (payload.type === "AVATAR_RENDER_PAUSE") {
+      renderPaused = !!payload.paused;
+      lastRender = performance.now();
+    }
+    // Discovery probes address the current document. Camera, acting and
+    // speech commands can only reach the instance we actually configured.
+    const probe = payload.type === "AVATAR_STAGE_PING" || payload.type === "AVATAR_STAGE_RETRY";
+    iframe.contentWindow.postMessage(stageInstance && !probe ? { ...payload, stageInstance } : payload,
+      new URL(mounted).origin);
   }
   function directedFrames(visual) {
     return presentationKeyframes(visual, iframe, CAMERA_MODES.has(visual.mode || latest?.director?.mode));
@@ -89,7 +104,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     // A lost WebGL context or stalled visual feed clears Studio's cue.
     // Rejoin on the next *actual* sample of this same audio route. Never
     // replay sound, restore a gesture, request a device or send an audio ACK.
-    if (status === "playing" && cue === rejoinCue && audio.active()?.cue === cue) {
+    const rejoin = status === "playing" && cue === rejoinCue && audio.active()?.cue === cue;
+    if (rejoin) {
       rejoinCue = null;
       status = "started";
     }
@@ -97,8 +113,11 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!activeVisual || activeVisual.cueId !== cue.cueId) return;
     const start = status === "started" ? {
       text: cue.text || "", live: !!cue.live, silent: !!cue.silent, nameReading: !!cue.nameReading,
-      segments: cue.segments, personality: cue.personality, emotion: cue.emotion,
-      expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props, keyframes: directedFrames(cue)
+      segments: cue.segments,
+      ...(rejoin ? { rejoin: true } : {
+        personality: cue.personality, emotion: cue.emotion,
+        expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props, keyframes: directedFrames(cue)
+      })
     } : {};
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });
     if (status !== "started" && status !== "playing") activeVisual = null;
@@ -120,18 +139,45 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     post({ ...visual, keyframes: directedFrames(visual), type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
       calibrate, deviceId: selected.camera || undefined });
   }
+  function finishPreload(state = "") {
+    clearTimeout(preloadTimer);
+    preloadRequest = 0;
+    stats.trackerPreload = state;
+  }
   function markRig(value, message = "") {
+    if (!value) finishPreload();
     const change = value !== rigReady;
     rigWarning = message;
     rigReady = value;
     if (change) onRig(value);
     announce();
   }
+  function forgetInstance() {
+    if (!stageInstance) return;
+    retired.add(stageInstance);
+    if (retired.size > 12) retired.delete(retired.values().next().value);
+    stageInstance = undefined;
+  }
+  function loseRenderer(warning) {
+    activeVisual = null;
+    rejoinCue = null;
+    cameraConfig = null;
+    lastVisual = null;
+    // Do not carry old tracking success, timings or a request to open
+    // the camera into the next renderer.
+    Object.assign(stats, { cameraActive: false, cameraState: "", cameraMode: "",
+      cameraWarning: "", cameraFps: null, faceFps: null, handFps: null, poseFps: null, frameAgeMs: null,
+      faceAgeMs: null, poseAgeMs: null, leftHandAgeMs: null, rightHandAgeMs: null,
+      leftFootAgeMs: null, rightFootAgeMs: null, dropped: null,
+      fps: null, p95: null, p99: null, maxFrame: null, stalls: null });
+    markRig(false, warning);
+  }
   function ready() {
-    if (rigReady) return;
+    if (rigReady || renderStalled) return;
     clearTimeout(probeTimer);
     const d = latest?.director || {};
     if (!owns() || d.noRig || !latest?.avatar?.enabled) return;
+    lastRender = performance.now();
     markRig(true);
     const startCamera = !!cameraConfig && cameraConfig.mode === d.mode && cameraConfig.until > performance.now();
     cameraConfig = null;
@@ -159,6 +205,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     const prev = mounted;
     mounted = url;
     frameLoaded = false;
+    forgetInstance();
+    finishPreload();
+    renderStalled = renderPaused = false;
     clearTimeout(probeTimer);
     rigReady = false;
     activeVisual = null;
@@ -183,18 +232,27 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!mounted || event.source !== iframe.contentWindow || event.origin !== new URL(mounted).origin) return;
     const m = event.data;
     if (!m || m.protocol !== 2 || m.role !== "stage_primary" || m.characterId !== "onigiri_mc" || !m.externalAudio) return;
+    if (m.stageInstance !== stageInstance) {
+      if (typeof m.stageInstance !== "string" || !m.stageInstance || retired.has(m.stageInstance) ||
+          !["AVATAR_STAGE_MOUNT", "AVATAR_STAGE_READY"].includes(m.type)) return;
+      if (stageInstance || rigReady) {
+        forgetInstance();
+        loseRenderer("角色重新載入，等候首幀");
+      }
+      stageInstance = m.stageInstance;
+      renderStalled = renderPaused = false;
+    }
     frameLoaded = true;
     if (m.type === "AVATAR_STAGE_READY") ready();
     if (m.type === "AVATAR_STAGE_NOT_READY") {
-      stats.cameraActive = false;
-      activeVisual = null;
-      rejoinCue = null;
-      cameraConfig = null;
-      lastVisual = null;
-      markRig(false, m.status === "context-lost" ? "角色畫面中斷，等候首幀" : "角色載入失敗");
+      loseRenderer(m.status === "context-lost" ? "角色畫面中斷，等候首幀" :
+        m.status === "unloading" ? "角色重新載入，等候首幀" : "角色載入失敗");
     }
     if (m.type !== "AVATAR_STAGE_STATUS") return;
-    if (m.status === "error" && m.detail === "audio-frame-timeout" && activeVisual &&
+    if (m.status === "tracker-preload" && preloadRequest && m.request === preloadRequest) {
+      finishPreload(["ready", "cancelled"].includes(m.result) ? m.result : "unavailable");
+      announce();
+    } else if (m.status === "error" && m.detail === "audio-frame-timeout" && activeVisual &&
         m.seq === activeVisual.seq && m.cueId === activeVisual.cueId) {
       const item = audio.active();
       if (item?.cue.cueId === m.cueId && !item.done && !item.cue.silent) {
@@ -207,9 +265,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         .concat(m.devices.filter(d => d.kind === "videoinput"));
       announce();
     } else if (m.status === "render") {
+      if (!rigReady) return;
+      lastRender = performance.now();
       Object.assign(stats, { fps: m.fps, p95: m.p95Ms, maxFrame: m.maxMs, p99: m.p99Ms, stalls: m.stalls });
     } else if (["camera-error", "camera-started", "camera-stopped", "tracking"].includes(m.status)) {
-      if (m.status !== "tracking") stats.cameraActive = m.status === "camera-started";
+      if (m.status !== "tracking") {
+        finishPreload();
+        stats.cameraActive = m.status === "camera-started";
+      }
       const tr = m.tracking || {};
       const problem = m.detail || tr.warning || "";
       const changed = stats.cameraWarning !== problem;
@@ -300,8 +363,17 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       }
     }
   }
+  document.addEventListener("visibilitychange", () => { lastRender = performance.now(); });
   setInterval(() => {
     if (primary && !owns()) lose();
+    // Studio sends a render interval every second. Missing four while
+    // visibly running is a lost renderer, even if its HTTP service is up.
+    if (rigReady && mounted && owns() && !renderPaused && !document.hidden &&
+        performance.now() - lastRender > 4500) {
+      renderStalled = true;
+      activeVisual = rejoinCue = cameraConfig = lastVisual = null;
+      markRig(false, "未收到角色畫面更新，請手動重試飯糰");
+    }
     if (performance.now() - lastLease > 1050) void beat();
   }, 250);
 
@@ -324,6 +396,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       case "retry-rig":
         if (!rigReady && mounted) {
           attempts = 0;
+          forgetInstance();
+          renderStalled = renderPaused = frameLoaded = false;
+          loseRenderer("角色重新載入，等候首幀");
           iframe.src = mounted;
           retry();
         } else onRefresh();
@@ -336,6 +411,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         break;
       case "calibrate":
         if (CAMERA_MODES.has(cue.mode)) config({ mode: cue.mode, calibrate: true });
+        break;
+      case "preload-tracking":
+        if (!rigReady || audio.active() || stats.cameraActive || preloadRequest) break;
+        preloadRequest = ++localSeq;
+        stats.trackerPreload = "loading";
+        post({ type: "AVATAR_STAGE_PRELOAD", request: preloadRequest });
+        preloadTimer = setTimeout(() => { finishPreload("unavailable"); announce(); }, 20000);
+        announce();
         break;
       case "refresh-devices":
         await devices(latest?.director?.vcPort !== null);
