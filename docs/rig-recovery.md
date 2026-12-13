@@ -39,3 +39,20 @@ python e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifacts/rig-che
 可對照 rig-fan、rig-sticks、rig-headband、rig-microphone、rig-restored、rig-film 和 rig-remounted 的 PNG 截圖。若失敗，先查最後一步、失敗截圖及 browser.log。首次刻意阻擋素材時，瀏覽器日誌會有預期的 503。
 
 部件清單是角色渲染器回報的可見設定，不能單靠清單判定遮擋、手持位置或流暢度。音路計數涵蓋瀏覽器內的主持輸出，影片聲音由獨立影片元素處理。仍須在演出機用實際投影及音響核對畫面、喇叭輸出及聲畫同步。
+
+## 正在變聲時重接嘴形
+
+要驗證比倒數更長的持續音路，另用一條有實際發音與停頓的公開合成 WAV，經虛擬咪送到本機 LLVC。準備電腦須另裝[本機變聲服務](live-voice-blocks.md)。範例用本地先前產生的匿名試聽片段。
+
+~~~powershell
+$sample = Get-ChildItem artifacts/voice-pilot-v1/matched -File -Filter '*.wav' | Sort-Object Name | Select-Object -First 1
+python -B e2e/rehearsal.py --suite resync --normal --mic-wav $sample.FullName --out artifacts/rig-resync
+python -B e2e/rehearsal.py --suite continuity --normal --mic-wav $sample.FullName --out artifacts/console-continuity
+python -B e2e/rehearsal.py --suite introduce --normal --out artifacts/rig-direction
+~~~
+
+`resync` 先在變聲中中斷 WebGL，再單獨攔截送往角色的聲畫同步資料，直至 Studio 回報遺失資料超時。兩次都以新視覺序號重接同一音路，傳入當前時間和振幅。測試核對實際送往 WebGL 的開口透明度有升有降、語音只啟動一次、沒有取用新裝置。最後一次中斷期間交回控制，恢復畫面後須保持靜音。
+
+`continuity` 暫緩第二個後台的 HTTP 要求，檢查舊「略過插播」不能跳過下一人，舊「恢復」不能清除新急停。另驗只顯示名單後接手、交回、播聲卡、從第八人開始及重讀的完成數。請保留預期的測試音檔 503 記錄。
+
+`introduce` 比較名牌中心、角色的實際位置和眼睛在渲染後的方向。包括左右站位、單人、十人、4:3、封面、待機與抽獎。動作開始時取樣，期間不會鏡像人物或左右互換咪高峰。正式讀名期間鎖住手動道具及姿勢。

@@ -1,0 +1,99 @@
+# 本機 CPU 粵語整句試音
+
+這個工具只會產生供試聽的原始候選音檔。每句獨立生成，不接駁演出服務、讀取活動名單、修改聲庫或啟用咪高峰。開始前請預留空閒時段，避免和直播、投影或綵排同時佔用 CPU。
+
+## 先預覽
+
+在專案根目錄用 PowerShell 執行。預覽需要 Python 3.11 或以上及 Node.js 22 或以上，毋須 Python 額外套件、模型或網絡。預覽只列出計劃，指定參考檔時也會核對其來源。
+
+```powershell
+python -B server/scripts/expressive_pilot.py --dry-run
+```
+
+工具從 `server/speechPlan.js` 的 `SOUNDBOARD_PRESETS` 讀取三句固定對白。預設每句各試 `female_lively` 和 `male_host`，合共六條。角色代號用於試音分組，聲線由提示及模型生成。同一代號的不同候選也可能聽起來像不同的人。
+
+| `--scene` | 對白 |
+| --- | --- |
+| `countdown` | 大家準備好未？三、二、一，開獎！ |
+| `congrats` | 恭喜晒！掌聲鼓勵一下各位得獎同事！ |
+| `bonus_hype` | 嘩！多謝特別加碼！全場掌聲同歡呼聲喺邊度呀？ |
+
+## 準備本機資產
+
+請自行備妥以下三個檔案及同版本執行庫。工具不會下載檔案。每次開始生成前會核對兩個 GGUF 的大小及 SHA-256，同一批次只核對一次。若不符，先核對來源與版本。
+
+| `artifacts/expressive-cpu/` 下的檔案 | 大小（bytes） | SHA-256 |
+| --- | ---: | --- |
+| `VoxCPM2-Q8_0.gguf` | 1565764064 | `b09cd3afab454f23922632fd474aa0d5d667e128e8bf36e81e77ec7e71fac64b` |
+| `mmproj-VoxCPM2-BF16.gguf` | 2007741504 | `2d0be367461d11e12a8544487491936a8f1d61d70d5313bb25dd50a4693be2ee` |
+
+- 模型版本見 [ggml-org/VoxCPM2-GGUF 固定修訂](https://huggingface.co/ggml-org/VoxCPM2-GGUF/tree/7ea3060b0878d56dc14325b24daadd18de7a943c)。
+- 執行檔放在 `bin/llama-tts.exe`，同層放所需 DLL。採用 [llama.cpp b13171](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) Windows CPU x64。原始壓縮檔 `llama-b13171-bin-win-cpu-x64.zip` 的 SHA-256 為 `5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef`。解壓前可用 `Get-FileHash -Algorithm SHA256` 核對。工具另行記錄實際執行檔的雜湊值，壓縮檔需自行核對。
+- [b13171 的 VoxCPM2 說明](https://github.com/ggml-org/llama.cpp/blob/b13171/docs/multimodal/tts.md#voxcpm2) 列出括號提示、參考聲及短句重複等限制。原始輸出保留原有取樣率及音量。
+
+## 先試一條，再擴大批次
+
+先聽無參考版本。下列命令依次示範單一女聲倒數、兩條男聲恭賀，以及全組兩個種子。每條會順序啟動獨立程序。
+
+```powershell
+python -B server/scripts/expressive_pilot.py --voice female_lively --scene countdown --seed 42
+python -B server/scripts/expressive_pilot.py --voice male_host --scene congrats --seed 42 --seed 43 --threads 4
+python -B server/scripts/expressive_pilot.py --seed 42 --seed 43
+```
+
+- `--threads` 可選 3 或 4，預設 3。兩個執行緒參數 `-t`、`-tb` 會用相同數字。程式固定傳入 `--offline -ngl 0 --no-mmproj-offload`。
+- `--seed` 預設 42，範圍 0 至 2147483647，可重複指定，相同值只處理一次。遇上漏字、重複或讀出提示語時，可另選種子試聽。
+- `--max-tokens` 控制 `-n`，預設 96，可選 4 至 256。過小可能截斷結尾。`--timeout` 是每次生成的秒數上限，預設 1800，範圍 1 至 86400。
+- `--out` 預設 `artifacts/expressive-pilot`。可另選 `artifacts/` 下的獨立目錄，請避開 `expressive-cpu/` 及其他工具的資料夾。
+
+### 手動調整導演語
+
+使用 `--instruction` 時必須指定角色。它會整段取代預設導演語，請寫明語言、聲線及情緒。只接受一行、最多 100 個字元，可加一對外括號。工具會把 `(導演語)固定對白` 以無 BOM 的 UTF-8 寫入 `prompt.txt`，再用 `-f` 傳入。請勿填入姓名、私人資料或額外台詞。
+
+```powershell
+python -B server/scripts/expressive_pilot.py --voice female_lively --scene bonus_hype --seed 43 --instruction '香港粵語，明亮女聲，笑住多謝，尾句邀請全場回應'
+```
+
+### 可選用同角色合成參考聲
+
+先試聽並選好一條由本工具成功生成、沒有使用參考聲的原始錄音。把下方的 `TAKE_ID` 換成該次輸出的 `take` 值。只在明確指定 `--anchor` 時傳入 `--tts-speaker-file`。
+
+```powershell
+$anchor = 'artifacts/expressive-pilot/TAKE_ID/raw.wav'
+python -B server/scripts/expressive_pilot.py --voice female_lively --scene congrats --seed 43 --anchor $anchor
+```
+
+工具先核對 `run.json`、角色、對白、提示及生成狀態，再核對 WAV 雜湊值和格式。只接受同角色的完整原檔，不接受再次引用已用參考聲生成的候選。請勿放入真人錄音、活動素材或外來紀錄。來源核對依靠本機檔案，請只使用自己建立和保管的目錄。
+
+## 續跑及檢查
+
+每條嘗試都有獨立目錄 `artifacts/expressive-pilot/<take>/`。工具保留 `prompt.txt`、`cli.log`、`run.json` 和已產生的 `raw.wav`。終端每行輸出一筆 JSON。以下命令只列出成功紀錄，試聽前請自行調低播放音量。
+
+```powershell
+Get-ChildItem -Path 'artifacts/expressive-pilot/*/run.json' | ForEach-Object {
+    $run = Get-Content -LiteralPath $_.FullName -Encoding UTF8 -Raw | ConvertFrom-Json
+    if ($run.status -eq 'ok') {
+        [pscustomobject]@{
+            take = $_.Directory.Name
+            role = $run.voiceId
+            scene = $run.scene
+            seed = $run.seed
+            seconds = $run.durationSec
+            elapsed = $run.elapsedSec
+        }
+    }
+}
+```
+
+- `run.json` 記錄對白、導演語、參數、模型及執行檔雜湊值、參考聲雜湊值、開始時間、`elapsedSec`、`returnCode` 和狀態。成功時另有 `durationSec`、`sampleRate`、`codec` 和原始 WAV 的 `sha256`。異常結束可能缺少 WAV、秒數或程序退出碼。
+- 重跑相同命令，完整且參數相符的成功紀錄會顯示 `reused`。如需獨立重做一批，可改用新的 `--out`。如要比較不同演繹，請改變 `--seed` 或 `--instruction`。
+- `failed`、`timeout`、`interrupted`、未完成的 `running`、缺檔或校驗失敗都會保留原目錄。待上一次程序已停止後重跑，工具會另開新目錄。某條失敗時仍會繼續餘下批次。整批完成回傳 0，執行或校驗失敗回傳 1，參數錯誤回傳 2，手動中止回傳 130。
+- `ok` 只表示程序成功及 WAV 結構可讀。等音量比較、粵語咬字、數拍、說話自然度、角色一致性和完整收尾仍需另行試聽。請保留原檔，在另一目錄製作比較版本。
+
+## 隔離測試
+
+```powershell
+python -B -m unittest discover -s e2e -p 'expressive_pilot_test.py' -v
+```
+
+測試使用臨時目錄、微型假模型檔及 Python 模擬的 CLI，會檢查固定文本、離線參數、UTF-8、兩種 WAV 編碼、失敗續跑及參考聲限制。不能據此推斷真實推理速度、音質或演出表現。
