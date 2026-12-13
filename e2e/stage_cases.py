@@ -265,3 +265,125 @@ class StageCases:
                     self.note("quiet", path=path, measured=i+1, gain=times[path]["gain"], seen=times[path]["observed"])
         assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media", self.preview)
         self.note("A05 double panic and stale mute acknowledgments rejected")
+
+    def stage_online(self, online):
+        info = self.api("/admin/avatar/status?force=1")["live2dHealth"]
+        assert info["online"] is online, (online, info.get("lastError"))
+        if online:
+            self.wait_mc(lambda d:d["stage"]["rigReady"], 24, "rendered after reconnect")
+        else:
+            self.wait_mc(lambda d:not d["stage"]["rigReady"], 12, "offline acknowledged")
+
+    def wrong_endpoint(self):
+        import http.server
+        import threading
+
+        class Landing(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type","text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><title>unrelated page</title></html>")
+
+            def log_message(self, *args):
+                pass
+
+        with http.server.ThreadingHTTPServer(("127.0.0.1", self.studio_port), Landing) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                self.stage_online(False)
+                self.stage.wait_for_timeout(350)
+                assert not self.api()["avatar"]["online"]
+            finally:
+                server.shutdown()
+                worker.join(3)
+        self.note("A22 unrelated HTML 200 correctly rejected")
+
+    def no_rig(self, cold=True):
+        origin = "cold" if cold else "mid-phrase"
+        self.note("A17 Plan 3", origin=origin)
+        if cold:
+            self.prepare_video()
+            self.stage_online(False)
+            self.wrong_endpoint()
+        else:
+            self.control("set-mode",mode="auto")
+            self.stage_online(True)
+            self.present()
+            self.wait_playing("name",next_index=0)
+            self.service("studio", False)
+            self.stage_online(False)
+            assert self.api()["director"]["mode"] == "auto"
+            self.control("pause")
+        self.control("set-mode",mode="audio")
+        if cold:
+            self.present("B1")
+            self.wait_playing("name",next_index=0)
+            assert self.wait_idle()["progress"]["next"]==1
+            self.clean_exit()
+            self.control("set-voice",voiceId="male_host")
+            self.present()
+            self.wait_playing("name",next_index=0)
+        else:
+            current = self.api()["director"]
+            start = current["progress"]["next"]
+            assert current["paused"] and start < 10
+            self.control("resume")
+            self.wait_playing("name",next_index=start)
+        self.stage.wait_for_function("document.querySelector('#avatarStageSlot').classList.contains('is-hidden')")
+        self.stage.wait_for_function("document.querySelectorAll('#awardGrid .is-speaking-highlight').length===1")
+        self.stage.wait_for_timeout(310)
+        self.shot("audio-only-"+origin)
+        self.control("pause")
+        self.control("set-mode",mode="video")
+        self.api("/admin/videos/control", {"action":"load-play","filename":"absent.mp4"},400)
+        assert not self.api()["videos"]["active"]["active"]
+        self.video("load-play", filename="demo.webm", mode="corner", loop=True)
+        self.wait_video()
+        assert self.api()["director"]["active"] is None
+        self.video("stop")
+        self.wait_mc(lambda d:d["paused"] and not d["active"])
+        self.control("set-mode",mode="human")
+        self.api("/admin/avatar/control", {"action":"takeover"},400)
+        self.spin("ArrowRight")
+        self.until(lambda s:s["awards"]["active"]["page"]==1)
+        self.stage.wait_for_timeout(550)
+        assert self.api()["director"]["active"] is None
+        assert not self.get_log("media")
+        assert not self.get_log("levels")[-1]["audible"]
+        self.clean_exit()
+        self.control("set-voice",voiceId="female_lively")
+        self.note("A17 audio-only, video-only, independent presenter verified",origin=origin)
+
+    def outage(self):
+        self.no_rig()
+        self.service("studio", True)
+        self.api("/admin/avatar/status?force=1")
+        self.stage.wait_for_timeout(850)
+        assert self.api()["director"]["mode"] == "human" and not self.api()["director"]["stage"]["rigReady"]
+        self.no_rig(False)
+        self.service("studio", True)
+        self.stage.wait_for_timeout(800)
+        assert self.api()["director"]["mode"]=="human"
+        self.control("set-mode",mode="auto")
+        self.stage_online(True)
+        assert self.api()["director"]["active"] is None
+        self.fake_mic()
+        self.control("takeover")
+        self.wait_mc(lambda d:d["live"]=="on")
+        self.service("vc", False)
+        failed=self.wait_mc(lambda d:d["live"]=="off" and d["paused"] and d["message"])
+        assert failed["mode"]=="auto" and not failed["active"]
+        self.stage.wait_for_function("window.testTracks.every(t=>t.readyState==='ended')")
+        self.service("vc", True)
+        self.stage.wait_for_timeout(1100)
+        assert self.api()["director"]["live"]=="off"
+        self.fake_mic()
+        self.control("takeover")
+        self.wait_mc(lambda d:d["live"]=="on")
+        self.stage.evaluate("testTracks[0].dispatchEvent(new Event('ended'))")
+        self.wait_mc(lambda d:d["paused"] and d["live"]=="off")
+        self.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
+        assert "DRY BYPASS" not in self.get_log("media")
+        self.note("A07 VC process loss, restart and simulated unplug, no automatic reactivation")

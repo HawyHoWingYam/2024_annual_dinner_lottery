@@ -186,8 +186,12 @@ const projection = createProjection({
   iframe: dom.avatarIframe,
   phase: () => state.machine.phase,
   onOwner(owns) {
-    if (owns) void rounds.sync();
-    else {
+    document.documentElement.dataset.stagePrimary = String(owns);
+    if (owns) {
+      if (performance.now() < pendingUnlockUntil) handleAudioUnlockGesture();
+      void rounds.sync();
+    } else {
+      pendingUnlockUntil = 0;
       rounds.cancel();
       dom.stageVideo.muted = true;
       state.stageAudioUnlocked = false;
@@ -1216,8 +1220,15 @@ function computeAndSendProceduralGaze() {
   postMessageToAvatar({ type: "AVATAR_GAZE", x: gx, y: gy });
 }
 
-function handleAudioUnlockGesture() {
-  if (!projection.owns()) return;
+// A user can tap the projector while its first ownership response is in
+// flight. Remember that gesture very briefly, never the command to play.
+let pendingUnlockUntil = 0;
+function handleAudioUnlockGesture(event) {
+  if (!projection.owns()) {
+    if (event?.isTrusted) pendingUnlockUntil = performance.now() + 1800;
+    return;
+  }
+  pendingUnlockUntil = 0;
   projection.unlock();
   if (state.stageAudioUnlocked && !state.autoplayMuted) return;
   state.stageAudioUnlocked = true;

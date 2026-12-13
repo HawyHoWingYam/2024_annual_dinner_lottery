@@ -265,9 +265,23 @@ class Show(StageCases):
         self.ctx.route("**/*", lambda route:
             route.continue_() if urlsplit(route.request.url).hostname in ("localhost", "127.0.0.1")
             else route.abort())
+        delayed = []
+        if self.args.suite == "stage":
+            # Hold the very first lease response. The gesture is outside the
+            # draw area and must not be lost or turned into a draw command.
+            def delay(route):
+                delayed.append((route, route.fetch()))
+            self.ctx.route("**/api/stage/presence", delay, times=1)
         self.stage = self.page("stage", "/", 1440, 810)
         self.wait_mc(lambda d: d["stage"]["connected"])
-        self.stage.mouse.click(18, 18)
+        if self.args.suite == "stage":
+            assert len(delayed) == 1
+            self.stage.mouse.click(18,18)
+            assert not self.api()["director"]["stage"]["audioReady"]
+            delayed[0][0].fulfill(response=delayed[0][1])
+        self.stage.wait_for_function("document.documentElement.dataset.stagePrimary==='true'")
+        if self.args.suite != "stage":
+            self.stage.mouse.click(18, 18)
         self.wait_mc(lambda d: d["stage"]["audioReady"], what="projection unlock")
         self.admin = self.page("admin", "/admin.html#aimc")
         self.admin.locator("#mc-controls").wait_for(state="visible")
@@ -511,16 +525,18 @@ def main():
     parser.add_argument("--normal", action="store_true")
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--mic-wav", type=Path, help="Optional synthetic WAV for Chromium fake input")
-    parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video", "safety"], default="smoke")
+    parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video", "safety", "outage"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         success = False
         try:
-            show.launch(pw, with_rig=args.suite not in ("stage", "voice", "video"), voice=args.suite not in ("stage", "video"))
-            if args.suite in ("show", "stage", "draw", "awards", "video", "safety"):
+            show.launch(pw, with_rig=args.suite not in ("stage", "voice", "video", "outage"), voice=args.suite not in ("stage", "video"))
+            if args.suite in ("show", "stage", "draw", "awards", "video", "safety", "outage"):
                 show.extra_pages()
+            if args.suite == "outage":
+                show.outage()
             if args.suite == "safety":
                 show.panic_case()
             if args.suite == "video":
