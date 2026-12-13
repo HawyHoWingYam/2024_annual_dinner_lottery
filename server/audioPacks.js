@@ -98,6 +98,21 @@ function reviewToken(entry) {
   ]));
 }
 
+// A recording can stay identical while its uses change. Bind every original
+// display script and stable cue key to the take, independent of CSV ordering.
+// Only production and explicit import / verify / rollback need this index.
+function reviewScopes(entries) {
+  const grouped = new Map();
+  for (const {takeId,key,scriptHash} of entries) {
+    if (!grouped.has(takeId)) grouped.set(takeId,[]);
+    grouped.get(takeId).push(JSON.stringify([key,scriptHash]));
+  }
+  for (const [takeId,uses] of grouped) {
+    grouped.set(takeId,digest(JSON.stringify(["uses-v1",takeId,uses.sort()])));
+  }
+  return grouped;
+}
+
 function verifyEntry(entry) {
   audioFileName(entry);
   requireThat(Number.isInteger(entry.durationMs) && entry.durationMs > 0 && entry.durationMs <= 120000);
@@ -128,6 +143,20 @@ function validateManifest(manifest, data) {
     const existing = unique.get(row.takeId);
     requireThat(!existing || existing.approval === row.approval, "同一句不同音檔，請明確指定音色版本。");
     unique.set(row.takeId, row);
+  }
+  // Existing installed schema 1 and synthetic packs have no use receipts.
+  // Do not change the runtime lookup path or legacy clip identity.
+  if (Object.hasOwn(manifest,"reviewScopes")) {
+    const scopes = manifest.reviewScopes;
+    requireThat(scopes && Object.keys(scopes).length===unique.size, "核音用途紀錄不完整。");
+    const voices = new Map();
+    for (const [takeId,scope] of reviewScopes(expected.entries)) {
+      const row = unique.get(takeId);
+      requireThat(scopes[takeId]===scope, "錄音用途或原稿已變動，請重新核音。");
+      requireThat(!voices.has(row.sha256) || voices.get(row.sha256)===row.voiceId,
+        "同一錄音不可跨聲線使用。");
+      voices.set(row.sha256,row.voiceId);
+    }
   }
   return unique;
 }
@@ -353,5 +382,5 @@ function createPackStore(cacheDir) {
 }
 
 module.exports = {
-  createPackStore, prepareJobs, validateManifest, reviewToken, audioFileName, stageFolder, readBytes, EDGE_MODEL
+  createPackStore, prepareJobs, validateManifest, reviewToken, reviewScopes, audioFileName, stageFolder, readBytes, EDGE_MODEL
 };

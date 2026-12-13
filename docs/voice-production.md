@@ -4,7 +4,7 @@
 
 ## 打開現成檔案
 
-已取得本機工作目錄的話，可直接在 Edge 開啟以下檔案，毋須啟動伺服器、咪高峰或變聲。位置均相對於 `artifacts/hk-show-review-01/`。這個目錄只保留在本機，從 Git 下載原始碼不會附帶這批素材。
+已取得本機工作目錄的話，可直接在 Edge 開啟以下檔案，毋須啟動伺服器、咪高峰或變聲。位置均相對於 `artifacts/hk-show-review-01/`。這個目錄只保留在本機，從 Git 下載原始碼不會附帶這批素材。**要正式核准，請先按表格下方的命令建立新版核音頁。**
 
 | 想做的事 | 開啟檔案 | 範圍 |
 | --- | --- | --- |
@@ -14,23 +14,37 @@
 | 核對舊版備援 | `backup/review-indexed.html` | 明亮女聲、溫暖女聲、男聲，共 441 段，備援只按聲線選擇 |
 | 對照即場變聲 | `../vc-audition-02/review.html` | 六組固定測試句，另見下方即場變聲一節 |
 
-**私隱提醒**　所有 `review-indexed.html` 均含私有資料，8 組版和備援更內嵌了錄音。工作表、進度檔、備註、封裝及匯出的備份亦可能識別個人。只在受控本機使用，勿上傳、公開分享、存入同步資料夾或提交 Git。核音頁不會上載資料、代為核准或啟用任何音庫。初次交付全數待核。
+**私隱提醒**　上表的三份核音頁及下文另建的 `review-scoped.html` 均含私有資料，8 組版和備援更內嵌了錄音。工作表、進度檔、備註、封裝及匯出的備份亦可能識別個人。只在受控本機使用，勿上傳、公開分享、存入同步資料夾或提交 Git。核音頁不會上載資料、代為核准或啟用任何音庫。初次交付全數待核。
+
+**首次用新版核音**　上表的舊核音頁可繼續試聽。正式核音請用下列命令另建含用途紀錄的頁面。從專案根目錄開啟 PowerShell，使用 Node.js 22 或以上。只需執行所選版本的一行，無須重製任何錄音。輸出檔已存在時，請直接用現有新版頁面。如有更改錄音，請另選新檔名。
+
+```powershell
+$root = "artifacts/hk-show-review-01"
+node server/scripts/voice_pack.js review --work "$root/roles-70" --data server/data --cache server/data/audio_cache --out "$root/roles-70/review-scoped.html"
+node server/scripts/voice_pack.js review --work "$root/roles" --data server/data --cache server/data/audio_cache --inline-local --out "$root/roles/review-scoped.html"
+node server/scripts/voice_pack.js review --work "$root/backup" --data server/data --cache server/data/audio_cache --inline-local --out "$root/backup/review-scoped.html"
+```
+
+這三行的 `--cache` 只在舊工作欠缺來源記錄時，比對指定聲線及完整讀法的本機 MP3。沒有本機快取時可省略此參數，核音頁會提示缺少對照的錄音。工具不會上網、掃描整個快取、下載或改寫錄音。
+
+如先前在舊頁暫存過，請先回該頁匯出 JSON，再在新版「匯入進度檔」。舊進度沒有用途指紋，相符的拒絕、待更正及游標會保留，舊核准會退回待核。舊版已封裝音庫仍可按原方式驗證、播放和回滾。
 
 ### 先聽三句，再決定用哪些組合
 
 1. 在 `public-70b/review.html` 選倒數，按「複製 A 設定到 B」，只改 B 的情緒。先聽「三、二、一」有沒有保持清楚，再聽開獎一拍有沒有帶動全場。
 2. 換祝賀、加碼句，固定聲線和情緒，改性格。聽前半句如何提問、留了多少回應時間，以及尾句是收慢還是加強。換另一把聲再比一次。
-3. 想使用全部組合，可直接核對 `roles-70`。若只需要 8 組，可先核較短的 `roles`。兩版共用的 116 段內容、時間軸及核音識別碼完全相同，之後可把 8 組進度匯入完整候選，繼續核對餘下 682 段。**匯入會替換目前的進度**，請在開始審其他組合前匯入。公開試聽沒有讀名，也不能核准或安裝。
+3. 想使用全部組合，可直接核對 `roles-70`。若只需要 8 組，可先核較短的 `roles`。兩版共用的 116 段內容、時間軸及核音識別碼完全相同，兩邊均用新版頁面且稿件及用途一致時，可把 8 組進度匯入完整候選，繼續核對餘下 682 段。**匯入會替換目前的進度**，請在開始審其他組合前匯入。公開試聽沒有讀名，也不能核准或安裝。
 
 兩批公開試聽都來自 48 個原有分句音檔。原版 `public-70/review.html` 有 110 對只靠停頓長短區分。`public-70b` 在本機加入分句的語速和重音變化，保留原有音高設定及頭 8 組的 88 段錄音。兩批都留在本機方便比較。新版 770 段的音訊內容各異，扣除停頓後的分句設定亦各異，但會聽到相同的原始咬字，部分組合聽感仍會很接近。綜合響度約 −23 LUFS，總長約 65 分 41 秒。詳細數字見該目錄的 `summary.json`。能否聽出情緒、是否自然，仍需真人聽辨。
 
 ### 逐句核音和續審
 
-1. 打開 `review-indexed.html`。完整候選會要求選取同目錄的 `takes`，應顯示「已找到 798 / 798 個錄音檔」。目錄選擇器只供本機讀取，播放前再核對每個音檔的 SHA-256。選聲線、性格和情緒，按「只看這個角色」，會列出同聲線的 11 段角色對白和 14 段共用讀名。按「取消角色限定」恢復全部。早期的 8 組版和備援頁可查詢組合數量，若要用新篩選，可按下文 `review` 命令另建新頁。備援只可選聲線。
-2. 用「待核」、聲線和「讀名」先檢查名字。核對畫面原名、實際讀法、部門、粵語聲調和尾音。再檢查倒數、補抽、祝賀和混語。若顯示「這段錄音用於…」，展開查看**所有原稿**。同一檔只需聽一次，此決定適用於列出的每個使用位置。
-3. 按「試聽」播畢並確認無誤才按「核准此句」。中途停止不會解鎖首次核准。要改讀法或改詞，填寫備註再按「要求更正」。不合用的按「拒絕此句」。這兩種狀態都會阻止封裝。要撤銷決定，先按「退回待核」再重聽。更正備註只寫入進度檔，不會改原稿或錄音。
-4. 按「下一句待核」會跳過分類及文字篩選。已限定角色時，只在該組合找未完成項目。每審完一段，按「暫存本機」及「匯出進度」。用相同瀏覽器及頁面「載入暫存」，也可從 `版本-progress.json`「匯入進度檔」。同一角色及錄音仍在時，會回到上次選擇。重開完整候選頁後需再選一次 `takes`。瀏覽器對本機檔案的儲存支援不一，應保留最近一份 JSON。
-5. 檢查「待更正」及「拒絕」。修正後重新建立核音頁，再匯入進度。只有相符的台詞錄音、角色及時間軸能沿用決定。相同通用短句可以用於新位置，請重新展開核對其用途。**全部經人手核准後才會匯出 `approved.json`**。主版與備援各有一份，請分別存回各自工作目錄。確認備份後才「清除暫存」。
+1. 打開所選版本的 `review-scoped.html`。70 組頁會要求選取同目錄的 `takes`，應顯示「已找到 798 / 798 個錄音檔」。選取資料夾只供本機讀取。試聽前會逐檔核對 SHA-256。選聲線、性格和情緒，按「只看這個角色」，會列出同聲線的 11 段角色對白和 14 段共用讀名。按「取消角色限定」恢復全部。備援只可選聲線。
+2. 用「待核」、聲線和「讀名」先檢查名字。核對畫面原名、實際讀法、部門、粵語聲調和尾音。再檢查倒數、補抽、祝賀和混語。若有多個使用位置，請捲動看完**所有原稿**，確認每次使用均合適，才勾選用途確認。每個共用檔只需核准一次。換檔或沿用舊進度時，留意額外的確認提示。
+3. 按「試聽」，完整播畢並核對無誤後按「核准此句」，或按「核准此句並試聽下一句」。後者只核准當前一段，然後播放篩選範圍內下一段待核錄音。下一段仍須人手決定。「下一句待核」只跳轉。兩個按鈕均保留角色、聲線、分類、狀態及搜尋範圍，找不到時可放寬篩選。
+4. 需要修改時，填寫備註再按「要求更正」。不合用的按「拒絕此句」。兩種決定都會阻止封裝。要撤銷決定，先按「退回待核」再重聽。更正備註只寫入進度檔，不會改原稿或錄音。
+5. 每完成一批，按「暫存本機」和「匯出進度」。下次回同一瀏覽器及頁面「載入暫存」，或從 `版本-progress.json`「匯入進度檔」。相符的角色、篩選及游標可以恢復，搜尋文字不會儲存。70 組頁重開後需再選一次 `takes`。瀏覽器對本機檔案的儲存支援不一，應保留最新 JSON。
+6. 檢查「待更正」及「拒絕」。修正後另建核音頁並匯入進度。新進度會逐段比對角色、台詞、錄音、時間軸及用途指紋。共用短句增減使用位置或原稿改動，只有受影響的錄音需要重核。單純調序且穩定編號不變可保留決定。**全部經人手核准後才會匯出 `approved.json`**。主版和備援分開存回各自工作目錄。確認備份後才「清除暫存」。
 
 ### 在命令列查缺項或改稿
 
@@ -40,13 +54,40 @@
 $root = "artifacts/hk-show-review-01"
 $roles = "$root/roles-70"
 $backup = "$root/backup"
-node server/scripts/voice_pack.js coverage --work $roles --data server/data --voices female_lively,female_warm --personalities warm --emotions happy
-node server/scripts/voice_pack.js coverage --work $backup --data server/data
+node server/scripts/voice_pack.js coverage --work $roles --data server/data --cache server/data/audio_cache --voices female_lively,female_warm --personalities warm --emotions happy
+node server/scripts/voice_pack.js coverage --work $backup --data server/data --cache server/data/audio_cache
 ```
 
 - `prepared` 表示有安排該組合，`readyForReview` 表示檔案齊全、可核音。`unavailableTakeIds` 列出缺檔、重複格式、時間軸或音訊檢查不通過的錄音編號。`sharedTakes` 為共用錄音數。不要把各組合的數字相加，因為同一把聲會共用讀名。
 - 加上 `--review "實際進度檔路徑"` 才會計算進度。`pending` 為待核，`approved` 為核准，`flagged` 為拒絕或要求更正。不指定進度檔時全部按未核算。
 - 正式用 `--data server/data` 核對當前的 `prizes.csv` 和適用的 `awards.csv`。不會讀取抽獎參加者清單。若省略 `--data`，正式作業只檢查工作快照。已改稿、改讀音或更換名單時，請重新準備新版本，勿直接編輯 `jobs.json`。最終封裝及匯入都會再核對演出資料。
+
+### 留存離線核音報告
+
+把從核音頁匯出的 JSON 放回該工作目錄。下例把副本命名為 `progress-01.json`。以下命令只讀取工作檔，另存一份本機報告。每次存檔請更換輸出檔名。
+
+```powershell
+$w = "artifacts/hk-show-review-01/roles-70"
+$report = node server/scripts/voice_pack.js coverage --work $w --data server/data --cache server/data/audio_cache --review "$w/progress-01.json"
+if ($LASTEXITCODE -ne 0) { throw "檢查失敗，請先核對工作版本及名單。" }
+$report | Out-File -FilePath "$w/coverage-01.json" -Encoding utf8 -NoClobber
+```
+
+| 欄位 | 如何解讀 |
+| --- | --- |
+| `version`、`model`、`roles` | 工作版本、模型標記、可選配搭及各自使用量。配搭間的讀名可重疊，整批統計看 `totals` |
+| `layers` | 按每把聲的主持句 `host` 與讀名 `names` 分層。備援另跑一份報告 |
+| `issues` | 每個問題列出 `takeId`、聲線、分類、原因及 `positions`。位置從 `jobs.json` 的 `entries` 第 1 項開始計算。報告不抄錄原稿、姓名或更正備註 |
+| `sourceMatched`、`missingSourceTakeIds` | 前者是與來源紀錄或快取一致的錄音數。後者列出預期由快取複製、但找不到來源紀錄或對照檔的編號。`cacheRequested` 表示是否有指定對照快取 |
+| `audioBytes`、`storedBytes`、`durationMs` | 通過檔案檢查的逐檔容量、按內容去重的封裝音訊容量及逐檔總長度。容量不含工作表、時間軸檔及頁面 |
+| `plays`、`listenMs`、`decisionMs` | 完整播放次數、含中途停止的累計播放時間、播畢至同一頁決定的累計時間。時間以毫秒計，決定時間可包含等候 |
+| `reviewed`、`rework`、`reworkRate` | 履歷中曾作決定的獨立錄音數、曾被拒絕、要求更正或退回待核的錄音數，及後者除以前者。修正後核准仍保留歷史。未有決定時比率為 `null` |
+
+播放及決定紀錄來自新版匯出的進度。`historyAvailable` 為 `false` 代表沒有履歷可分析。報告只統計目前工作內能配對的錄音編號。這些紀錄用來安排覆核，不能證明有人實際聽見聲音。
+
+先看 `issues` 再決定要重製哪些錄音。`scope-changed` 只需重核用途。`missing`、`duplicate-format`、`invalid-audio`、`edge-format`、`timing` 分別提示缺檔、重複格式、內容損壞、備援格式錯誤或時間軸錯配。`wrong-voice`、`wrong-take` 代表已知錄音錯置，先按原編號找回檔案。`replacement` 代表換上了新錄音，請查明來源並重聽。`rejected` 和 `correction` 的細節見私有進度。
+
+製作端會比對 `metrics.json` 及新版從本機快取複製時在 `jobs.json` 記錄的來源。已知音檔連同時間軸一併調換也會被攔截。`review`、`coverage` 和 `build` 均接受同一個可選的 `--cache`。舊工作缺少來源紀錄及快取，或新錄音沒有已知雜湊時，無法據此自動辨識男女聲，請親自確認聲線、角色及使用權。毋須把履歷和私人備註帶上現場機。這些檢查不會加入日常控台輪詢。
 
 ## 封裝與離線部署
 
@@ -59,10 +100,10 @@ $roles = "artifacts/hk-show-review-01/roles-70"
 $backup = "artifacts/hk-show-review-01/backup"
 $primaryPack = "artifacts/delivery-roles-70-01"
 $edgePack = "artifacts/delivery-edge-01"
-node server/scripts/voice_pack.js coverage --work $roles --data server/data --review "$roles/approved.json"
-node server/scripts/voice_pack.js coverage --work $backup --data server/data --review "$backup/approved.json"
-node server/scripts/voice_pack.js build --work $roles --review "$roles/approved.json" --data server/data --out $primaryPack
-node server/scripts/voice_pack.js build --work $backup --review "$backup/approved.json" --data server/data --out $edgePack
+node server/scripts/voice_pack.js coverage --work $roles --data server/data --cache server/data/audio_cache --review "$roles/approved.json"
+node server/scripts/voice_pack.js coverage --work $backup --data server/data --cache server/data/audio_cache --review "$backup/approved.json"
+node server/scripts/voice_pack.js build --work $roles --review "$roles/approved.json" --data server/data --cache server/data/audio_cache --out $primaryPack
+node server/scripts/voice_pack.js build --work $backup --review "$backup/approved.json" --data server/data --cache server/data/audio_cache --out $edgePack
 ```
 
 `build` 按工作表識別主版與備援。缺句、讀音或稿件過時、未核准、拒絕或待更正均會中止封裝。核准摘要防止意外錯配，不具身分簽署功能。只接收可信任製作者交付的音庫。
@@ -163,7 +204,7 @@ node server/scripts/edge_beats.js --work $roles --reuse $source --delivery --dry
 node server/scripts/edge_beats.js --work $roles --reuse $source --delivery
 & $py -B server/scripts/pilot_mix.py --work $roles --pack
 node server/scripts/voice_pack.js coverage --work $roles --data server/data
-node server/scripts/voice_pack.js review --work $roles --data server/data --inline-local --out "$roles/review-indexed.html"
+node server/scripts/voice_pack.js review --work $roles --data server/data --inline-local --out "$roles/review-scoped.html"
 ```
 
 - `--edge-beats` 使用 `server/edgeScripts.js` 的通用短句。開場分為粵、日、粵三段。抽獎、補抽、祝賀及頒獎開場以畫面呈現完整項目。需要朗讀完整獎品名可用下方本機長稿流程。
@@ -193,7 +234,7 @@ node server/scripts/edge_beats.js --work $roles --reuse $source --delivery --dry
 node server/scripts/edge_beats.js --work $roles --reuse $source --delivery
 & $py -B server/scripts/pilot_mix.py --work $roles --pack
 node server/scripts/voice_pack.js coverage --work $roles --data server/data
-node server/scripts/voice_pack.js review --work $roles --data server/data --out "$roles/review-indexed.html"
+node server/scripts/voice_pack.js review --work $roles --data server/data --out "$roles/review-scoped.html"
 ```
 
 ### 三聲線舊版 Edge 備援
@@ -204,7 +245,7 @@ node server/scripts/voice_pack.js review --work $roles --data server/data --out 
 $backup = "artifacts/hk-edge-02"
 node server/scripts/voice_pack.js prepare --edge --cache $cache --data server/data --version edge-02 --out $backup --voices female_lively,female_warm,male_host
 node server/scripts/voice_pack.js coverage --work $backup --data server/data
-node server/scripts/voice_pack.js review --work $backup --data server/data --inline-local --out "$backup/review-indexed.html"
+node server/scripts/voice_pack.js review --work $backup --data server/data --inline-local --out "$backup/review-scoped.html"
 ```
 
 ### 補檔、換錄音或更新時間軸

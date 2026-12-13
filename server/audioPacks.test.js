@@ -11,8 +11,8 @@ const {
   sanitizeNonTieredText, computeClipHash, digest, SOUNDBOARD_PRESETS
 } = require("./ttsService");
 const {audioInfo, timedSegments, validateSegments} = require("./audioFormat");
-const {prepareJobs, validateManifest} = require("./audioPacks");
-const {loadShow, uniqueTakes, readTake} = require("./voiceProduction");
+const {prepareJobs, validateManifest, reviewScopes} = require("./audioPacks");
+const {loadShow, roleChoices, uniqueTakes, readTake} = require("./voiceProduction");
 const cli = require("./scripts/voice_pack");
 
 function temporary(t) {
@@ -60,14 +60,16 @@ async function prepared(file, version = "v1", edge = false) {
     ...(edge ? ["--edge","--cache",cache] : ["--model","trial-1","--personalities","lively,warm"])]);
   const jobs = load(path.join(work, "jobs.json"));
   const takes = uniqueTakes(jobs.entries);
-  const approved = [];
+  const approved = [], scopes = {}, expected = reviewScopes(jobs.entries);
   let i = 0;
   for (const entry of takes) {
     const target = path.join(work, "takes", entry.takeId + (edge ? ".mp3" : ".wav"));
     if (!fs.existsSync(target)) fs.writeFileSync(target, edge ? mp3() : wav(++i));
-    approved.push(readTake(work, entry).token);
+    const token=readTake(work, entry).token;
+    approved.push(token);
+    scopes[token]=expected.get(entry.takeId);
   }
-  save(receipt, {approved});
+  save(receipt, {schema:2,approved,scopes});
   const build = () => cli(["build", "--work", work, "--review", receipt, "--out", pack, "--fixture"]);
   return {pack, jobs, work, takes, receipt, build, cache};
 }
@@ -178,6 +180,42 @@ test("rehearsal validates spoken text and approvals, changed timing or audio nee
   const result = await build();
   assert.equal(result.version,"v1");
   await assert.rejects(build(), /已存在/);
+});
+
+test("scope hashes survive reordering, reject changed use receipts and allow deployed legacy schema 1",async t=>{
+  const file=temporary(t);
+  const job=await prepared(file);
+  const scopes=reviewScopes(job.jobs.entries);
+  assert.deepEqual(scopes,reviewScopes([...job.jobs.entries].reverse()));
+  const current=load(job.receipt);
+  save(job.receipt,{schema:1,approved:current.approved});
+  await assert.rejects(job.build(),/使用位置未核准/);
+  save(job.receipt,current);
+  await job.build();
+  const manifest=load(path.join(job.pack,"manifest.json"));
+  assert.equal(Object.keys(manifest.reviewScopes).length,job.takes.length);
+  manifest.reviewScopes[manifest.entries[0].takeId]="missing";
+  assert.throws(()=>validateManifest(manifest,fixture()),/用途/);
+  delete manifest.reviewScopes;
+  assert.equal(validateManifest(manifest,fixture()).size,job.takes.length);
+});
+
+test("expanding 8 to 70 roles preserves the 116 existing use scopes, including shared synthetic names",()=>{
+  const data=fixture();
+  data.awardsSections[0].winners=Array.from({length:14},(_,i)=>({
+    winnerId:"demo-"+i,name:"測試"+i,department:"合成資料"
+  }));
+  data.prizes.push({prizeId:"demo-2",itemName:"測試獎品二"});
+  function scopeFor(version,personalities,emotions) {
+    const roles=roleChoices({personalities,emotions});
+    const jobs=prepareJobs(data,{version,roles,style:"edge-beats"});
+    return reviewScopes(jobs.entries);
+  }
+  const subset=scopeFor("eight","lively,warm","neutral,happy");
+  const full=scopeFor("seventy","lively,playful,warm,calm,formal","neutral,happy,excited,surprised,tense,touched,playful");
+  assert.equal(subset.size,116);
+  assert.equal(full.size,798);
+  for (const [takeId,scope] of subset) assert.equal(full.get(takeId),scope);
 });
 
 test("validated local import/export, explicit rollback, reordering and changed readings", async t => {

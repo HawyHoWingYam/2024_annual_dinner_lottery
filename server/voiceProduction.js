@@ -5,7 +5,7 @@ const path = require("node:path");
 const {parseAwardsCsv, parsePrizesCsv} = require("./csvData");
 const {digest, computeClipHash, selectRole, scriptHash, DEFAULT_PERSONALITY, DEFAULT_EMOTION, splitMultilingualSegments} = require("./speechPlan");
 const {audioInfo, timedSegments, validateSegments, languageChunks} = require("./audioFormat");
-const {stageFolder, audioFileName, prepareJobs, validateManifest, readBytes, reviewToken} = require("./audioPacks");
+const {stageFolder, audioFileName, prepareJobs, validateManifest, readBytes, reviewToken, reviewScopes} = require("./audioPacks");
 
 const ID = /^[0-9a-f]{64}$/;
 const PILOT = new Set(["soundboard_countdown", "soundboard_congrats", "soundboard_bonus_hype"]);
@@ -107,6 +107,7 @@ async function prepare(options) {
         if (!audio && pilot) throw new Error("缺少試聽對照所需的本機預設句。");
         if (audio) {
           fs.writeFileSync(path.join(dir, pilot ? "baseline" : "takes", row.takeId + ".mp3"), audio, {flag:"wx"});
+          if (!pilot) (jobs.origins ||= []).push({takeId:row.takeId, voiceId:row.voiceId, sha256:digest(audio)});
           copied++;
         }
       }
@@ -125,6 +126,10 @@ async function prepare(options) {
   });
 }
 
+function issue(code, message) {
+  return Object.assign(new Error(message), {issue:code});
+}
+
 function readTake(work, row, baseline = false, pilot = false) {
   const trial = pilot && fs.existsSync(path.join(work,"matched-trial")) ? "matched-trial" : "takes";
   const kind = baseline ? (fs.existsSync(path.join(work, "matched")) ? "matched" : "baseline") : trial;
@@ -135,7 +140,8 @@ function readTake(work, row, baseline = false, pilot = false) {
   }
   const prefix = path.join(dir, row.takeId);
   const types = ["wav", "mp3"].filter(ext => fs.existsSync(prefix + "." + ext));
-  if (types.length !== 1) throw new Error("每個編號須有且只有一個 WAV 或 MP3。欠缺或重複的編號 " + row.takeId);
+  if (types.length !== 1) throw issue(types.length ? "duplicate-format" : "missing",
+    "每個編號須有且只有一個 WAV 或 MP3。欠缺或重複的編號 " + row.takeId);
   const [ext] = types;
   const bytes = readBytes(prefix + "." + ext);
   const {durationMs} = audioInfo(bytes, ext);
@@ -143,14 +149,18 @@ function readTake(work, row, baseline = false, pilot = false) {
   const sidecar = prefix + ".segments.json";
   let segments = timedSegments(row.spokenText, durationMs);
   let timingSource = "estimated";
-  if (fs.existsSync(sidecar)) {
-    const timing = readJson(sidecar);
-    if (timing.sha256 !== sha256 || !["measured", "aligned"].includes(timing.timingSource)) {
-      throw new Error("時間軸與錄音不符，請重新對齊。");
+  try {
+    if (fs.existsSync(sidecar)) {
+      const timing = readJson(sidecar);
+      if (timing.sha256 !== sha256 || !["measured", "aligned"].includes(timing.timingSource)) {
+        throw new Error("時間軸與錄音不符");
+      }
+      ({segments, timingSource} = timing);
     }
-    ({segments, timingSource} = timing);
+    segments = validateSegments(row.spokenText, segments, durationMs);
+  } catch {
+    throw issue("timing","時間軸與錄音或原稿不符，請重新對齊。");
   }
-  segments = validateSegments(row.spokenText, segments, durationMs);
   const metadata = {sha256, ext, durationMs, timingSource, segments};
   const token = reviewToken({...row, ...metadata});
   return {bytes, metadata, token, relative: kind + "/" + row.takeId + "." + ext};
@@ -193,39 +203,163 @@ function usages(entries) {
   return uses;
 }
 
-function coverage(options) {
-  const jobs = readJson(path.join(options.work,"jobs.json"));
-  const checked = checkSource(jobs,options);
-  const shared = usages(jobs.entries);
-  const states = new Map();
-  const missing = [];
-  const receipt = options.review ? readJson(options.review) : {};
-  const approved = new Set(receipt.approved || []);
-  const flags = new Set((receipt.flags || []).map(f=>f.token));
-  for (const row of uniqueTakes(jobs.entries)) {
-    try {
-      const {token} = readTake(options.work,row);
-      states.set(row.takeId, flags.has(token) ? "flagged" : approved.has(token) ? "approved" : "pending");
-    } catch {
-      states.set(row.takeId,"unavailable");
-      missing.push(row.takeId);
+// Metadata from the renderer and local cache copies is production-only. A
+// replacement with a new digest needs a new review. A known different take
+// (including an intact swapped audio+timing pair) must not be approved.
+function takeReader(work,jobs,cache) {
+  const file = path.join(work,"metrics.json");
+  const metrics = fs.existsSync(file) ? readJson(file) : [];
+  const byTake = new Map(), byHash = new Map(), seen = new Map();
+  const missingSources=[];
+  function remember(m) {
+    if (!ID.test(m.takeId) || !ID.test(m.sha256)) return;
+    byTake.set(m.takeId,m);
+    if (!byHash.has(m.sha256)) byHash.set(m.sha256,new Set());
+    byHash.get(m.sha256).add(m.voiceId);
+  }
+  for (const m of [...(jobs.origins || []),...metrics]) remember(m);
+  // Older work predates the copy ledger. Only when explicitly requested, look
+  // up the exact expected local MP3s. Never scan a cache or check overrides.
+  if (!jobs.pilot && !jobs.publicOnly) {
+    for (const row of uniqueTakes(jobs.entries)) {
+      const copied=jobs.channel==="edge" || (jobs.style==="edge-beats" && row.category==="award-winner");
+      if (!copied || byTake.has(row.takeId)) continue;
+      let bytes;
+      try { if (cache) bytes=edgeFile(cache,row); }
+      catch { throw new Error("本機快取對照檔未能通過檢查，請核對錄音編號 "+row.takeId); }
+      if (bytes) remember({takeId:row.takeId,voiceId:row.voiceId,sha256:digest(bytes)});
+      else missingSources.push(row.takeId);
     }
   }
-  const targets = options.voices || options.personalities || options.emotions ? roleChoices(options) : jobs.roles;
-  const edge = jobs.channel === "edge";
-  const roles = targets.map(role=>{
-    const matches = row => row.voiceId === role.voiceId &&
-      (edge || (row.personality === role.personality && row.emotion === role.emotion));
-    const prepared = jobs.roles.some(matches);
-    const entries = prepared ? jobs.entries.filter(row=>matches(row) ||
-      (row.category === "award-winner" && row.voiceId === role.voiceId)) : [];
-    const counts = {unavailable:0,pending:0,approved:0,flagged:0};
-    for (const id of new Set(entries.map(row=>row.takeId))) counts[states.get(id)]++;
-    return {...role, prepared, cues:entries.length, readyForReview:prepared && entries.length>0 && counts.unavailable===0, ...counts};
+  function read(row,baseline=false) {
+    const result=readTake(work,row,baseline,jobs.pilot);
+    if (jobs.pilot || (jobs.publicOnly && !metrics.length)) return result;
+    const {sha256,ext}=result.metadata;
+    if (jobs.channel==="edge" && ext!=="mp3") throw issue("edge-format","Edge 備援只接受 MP3。");
+    const original=byTake.get(row.takeId), voices=byHash.get(sha256);
+    const previous=seen.get(sha256);
+    if ((original && original.voiceId!==row.voiceId) || (voices && !voices.has(row.voiceId)) ||
+        (previous && previous.voiceId!==row.voiceId)) {
+      const err=issue("wrong-voice","錄音與已知聲線不符，請核對原檔。編號 "+row.takeId);
+      // When the source ledger identifies the owner, flag only the misplaced
+      // copy. Without a trusted owner, both voices need to be checked.
+      if (previous && (!voices || voices.size!==1)) err.other=previous.takeId;
+      throw err;
+    }
+    if (voices && original?.sha256!==sha256) {
+      throw issue("wrong-take","這段錄音屬於另一個編號，請核對原檔。編號 "+row.takeId);
+    }
+    seen.set(sha256,row);
+    result.replacement=!!original && original.sha256!==sha256;
+    result.measured=original?.sha256===sha256 ? original : null;
+    return result;
+  }
+  return {read,metrics,missingSources};
+}
+
+function decisions(record,jobs) {
+  if (record.channel && record.channel!==jobs.channel) throw new Error("核音紀錄屬於另一個音庫。");
+  const approved=new Set(record.approved || []);
+  const renew=new Set(record.renew || []);
+  const flags=new Map((record.flags || []).map(f=>[f.token,f.decision]));
+  const scopes=reviewScopes(jobs.entries);
+  function state(row,token) {
+    if (flags.has(token)) return flags.get(token)==="rejected" ? "rejected" : "correction";
+    if (renew.has(token)) return "scope-changed";
+    if (!approved.has(token)) return "pending";
+    return record.schema===2 && record.scopes?.[token]===scopes.get(row.takeId) ? "approved" : "scope-changed";
+  }
+  return {scopes,state};
+}
+
+// History contains no private copy, filenames or reviewer comments. Preserve
+// efforts on a revised take, while counting decisions only on the current token.
+function auditStats(items,history) {
+  const ids=new Set(items.map(i=>i.row.takeId));
+  const reviewed=new Set(), rework=new Set(), hashes=new Set();
+  const totals={takes:items.length, durationMs:0, audioBytes:0, storedBytes:0, plays:0,
+    listenMs:0, decisionMs:0, approved:0, pending:0, flagged:0, unavailable:0, sourceMatched:0};
+  for (const item of items) {
+    const {asset,state}=item;
+    if (asset) {
+      totals.durationMs+=asset.durationMs;
+      if (asset.sourceMatched) totals.sourceMatched++;
+      totals.audioBytes+=asset.bytes;
+      if (!hashes.has(asset.sha256)) totals.storedBytes+=asset.bytes;
+      hashes.add(asset.sha256);
+    }
+    const key=state==="scope-changed" ? "pending" : ["correction","rejected"].includes(state) ? "flagged" : state;
+    totals[key]++;
+  }
+  for (const event of history) {
+    if (!ids.has(event.takeId)) continue;
+    if (event.action==="heard") totals.plays++;
+    for (const key of ["listenMs","decisionMs"]) {
+      if (Number.isSafeInteger(event[key]) && event[key]>0) totals[key]+=event[key];
+    }
+    if (["approved","rejected","correction","pending"].includes(event.action)) reviewed.add(event.takeId);
+    if (["rejected","correction","pending"].includes(event.action)) rework.add(event.takeId);
+  }
+  return {...totals,reviewed:reviewed.size,rework:rework.size,
+    reworkRate:reviewed.size ? Math.round(rework.size/reviewed.size*10000)/10000 : null};
+}
+
+function coverage(options) {
+  const jobs=readJson(path.join(options.work,"jobs.json"));
+  const checked=checkSource(jobs,options);
+  const shared=usages(jobs.entries);
+  const receipt=options.review ? readJson(options.review) : {};
+  const {state}=decisions(receipt,jobs);
+  const history=Array.isArray(receipt.history) ? receipt.history : [];
+  const reader=takeReader(options.work,jobs,options.cache);
+  const items=new Map();
+  for (const row of uniqueTakes(jobs.entries)) {
+    const item={row};
+    items.set(row.takeId,item);
+    try {
+      const {metadata,bytes,token,replacement,measured}=reader.read(row);
+      item.state=state(row,token);
+      item.replacement=replacement;
+      item.asset={sha256:metadata.sha256,durationMs:metadata.durationMs,bytes:bytes.length,sourceMatched:!!measured};
+    } catch (err) {
+      item.state="unavailable";
+      item.reason=err.issue || "invalid-audio";
+      if (err.other) Object.assign(items.get(err.other),{state:item.state,reason:item.reason,asset:null});
+    }
+  }
+  const targets=options.voices || options.personalities || options.emotions ? roleChoices(options) : jobs.roles;
+  const edge=jobs.channel==="edge";
+  const roles=targets.map(role=>{
+    const matches=row=>row.voiceId===role.voiceId &&
+      (edge || (row.personality===role.personality && row.emotion===role.emotion));
+    const prepared=jobs.roles.some(matches);
+    const entries=prepared ? jobs.entries.filter(row=>matches(row) ||
+      (row.category==="award-winner" && row.voiceId===role.voiceId)) : [];
+    const counts=auditStats([...new Set(entries.map(row=>items.get(row.takeId)))],history);
+    return {...role,prepared,cues:entries.length,readyForReview:prepared && entries.length>0 && !counts.unavailable,...counts};
   });
-  return {version:jobs.version,sourceChecked:checked,channel:jobs.channel,roles,
-    totalCues:jobs.entries.length,uniqueTakes:states.size,sharedTakes:[...shared.values()].filter(g=>g.length>1).length,
-    unavailableTakeIds:missing};
+  const all=[...items.values()];
+  const issues=[];
+  for (const {row,state,reason,replacement} of all) {
+    if (state==="approved" || (state==="pending" && !replacement)) continue;
+    const {takeId,category,voiceId,personality,emotion}=row;
+    issues.push({takeId,voiceId,personality,emotion,category,
+      reason:reason || (state==="pending" ? "replacement" : state),
+      positions:shared.get(takeId).map(u=>u.number)});
+  }
+  const totals=auditStats(all,history);
+  const layers=[];
+  for (const voiceId of new Set(jobs.roles.map(r=>r.voiceId))) {
+    for (const layer of ["host","names"]) {
+      const selected=all.filter(({row})=>row.voiceId===voiceId && (row.category==="award-winner")===(layer==="names"));
+      if (selected.length) layers.push({voiceId,layer,...auditStats(selected,history)});
+    }
+  }
+  return {version:jobs.version,model:jobs.model,sourceChecked:checked,channel:jobs.channel,roles,
+    totalCues:jobs.entries.length,uniqueTakes:items.size,sharedTakes:[...shared.values()].filter(g=>g.length>1).length,
+    unavailableTakeIds:all.filter(i=>i.state==="unavailable").map(i=>i.row.takeId),
+    cacheRequested:Boolean(options.cache),missingSourceTakeIds:reader.missingSources,
+    historyAvailable:history.length>0,totals,layers,issues};
 }
 
 function requirePrivateOutput(work, destination) {
@@ -246,6 +380,7 @@ function review(options) {
   if (preview && (!jobs.fixture || jobs.style !== "edge-beats")) throw new Error("公開試聽只適用於示範節拍版。");
   const checked = checkSource(jobs,options);
   const references = usages(jobs.entries);
+  const scopes = reviewScopes(jobs.entries);
   const relativePreview = preview && (jobs.publicOnly || jobs.roles.length>4);
   const destination = out || path.join(work,"review.html");
   if (relativePreview && path.resolve(path.dirname(destination)) !== path.resolve(work)) {
@@ -256,26 +391,23 @@ function review(options) {
     requirePrivateOutput(work,destination);
   }
   const cards = [];
-  const metricsFile = path.join(work, "metrics.json");
-  const metrics = fs.existsSync(metricsFile) ? readJson(metricsFile) : [];
-  const byTake = new Map(metrics.map(m => [m.takeId, m]));
+  const {read,metrics} = takeReader(work,jobs,options.cache);
   for (const row of uniqueTakes(jobs.entries)) {
     if (preview && row.category === "award-winner") continue;
     const trials = (jobs.pilot ? [true, false] : [false]).map(baseline => {
-      const {bytes, metadata, token, relative} = readTake(work, row, baseline, jobs.pilot);
-      const matched = metrics?.find(m => m.voiceId === row.voiceId && m.cue === row.key)?.[baseline ? "baseline" : "trial"];
+      const {bytes, metadata, token, relative, measured, replacement} = read(row,baseline);
+      const matched = jobs.pilot && metrics.find(m => m.voiceId === row.voiceId && m.cue === row.key)?.[baseline ? "baseline" : "trial"];
       if (jobs.pilot && metrics.length && (!matched || matched.sha256 !== metadata.sha256)) throw new Error("試聽音檔與響度報告不符。");
-      const measured = byTake.get(row.takeId);
-      const verified = measured && measured.sha256 === metadata.sha256;
       return {
-        file: relative, baseline, ...metadata, token,
+        file: relative, baseline, ...metadata, token, replacement,
+        unverified:!measured && !replacement && !preview && !jobs.pilot,
         audio: jobs.pilot || (preview && !relativePreview) || inline ? bytes.toString("base64") : undefined,
-        lufs: matched?.lufs ?? (verified ? measured.lufs : undefined),
-        adjustment: verified ? measured.localAdaptation : undefined
+        lufs: matched?.lufs ?? measured?.lufs,
+        adjustment: measured?.localAdaptation
       };
     });
     cards.push({
-      key: row.key, category: row.category, takeId: row.takeId,
+      key: row.key, category: row.category, takeId: row.takeId, scopeHash: scopes.get(row.takeId),
       uses: preview || jobs.pilot ? [] : references.get(row.takeId).map(({row,number})=>({number,text:row.text})),
       voice: row.voiceId, personality: row.personality, emotion: row.emotion,
       text: preview ? row.spokenText : row.text, spoken: row.spokenText, trials
@@ -298,25 +430,26 @@ async function build(options) {
     throw new Error("試音工作不能製作正式音庫。");
   }
   const data = loadShow(options);
+  checkSource(jobs,options);
   const record = readJson(receipt);
-  const approvals = new Set(record.approved);
-  if (Array.isArray(record.flags)) {
-    for (const issue of record.flags) approvals.delete(issue.token);
-  }
+  const {state,scopes} = decisions(record,jobs);
+  const reader = takeReader(work,jobs,options.cache);
   return stageFolder(out, async dir => {
     const audio = path.join(dir, "audio");
     fs.mkdirSync(audio);
     const files = new Set();
     const reviewed = new Map();
     for (const row of uniqueTakes(jobs.entries)) {
-      const {bytes, metadata, token} = readTake(work, row);
-      if (!approvals.has(token)) throw new Error("錄音或時間軸未核准，請重新試聽。");
+      const {bytes, metadata, token} = reader.read(row);
+      if (state(row,token)!=="approved") throw new Error("錄音、時間軸或使用位置未核准，請用新版核音頁重新核對。");
       reviewed.set(row.takeId, {...metadata, approval: token});
       const file = audioFileName(metadata);
       if (!files.has(file)) fs.writeFileSync(path.join(audio, file), bytes, {flag:"wx"});
       files.add(file);
     }
-    const manifest = {...jobs, entries: jobs.entries.map(e => ({...e, ...reviewed.get(e.takeId)}))};
+    const manifest = {...jobs, reviewScopes:Object.fromEntries(scopes),
+      entries: jobs.entries.map(e => ({...e, ...reviewed.get(e.takeId)}))};
+    delete manifest.origins;
     validateManifest(manifest, data);
     fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest), {flag:"wx"});
     return {version: jobs.version, assets: files.size, entries: manifest.entries.length};

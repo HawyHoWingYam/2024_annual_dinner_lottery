@@ -13,12 +13,13 @@ function localReview(cards, meta) {
   };
   const states = {pending:"待核", approved:"已核准", rejected:"拒絕", correction:"待更正"};
   const approved = new Set(), issues = new Map(), seen = new Set(), files = new Map();
+  const history = [], renew = new Set();
   const storageKey = "mc-review-v1-" + meta.session;
   const clip = index => cards[index].trials[0];
   const token = index => clip(index).token;
   const status = i => issues.get(token(i))?.decision || (approved.has(token(i)) ? "approved" : "pending");
   const clean = text => text.replace(/\[\/?(?:JA|EN|YUE)\]/gi," ");
-  let current = 0, playing, ctx, generation = 0, dirty = false;
+  let current = 0, playing, ctx, generation = 0, dirty = false, startedAt = 0, heardAt = 0;
   const report = text => { $("msg").textContent = text; };
   const edge = meta.channel === "edge";
   const roleKey = r => edge ? r.voiceId : [r.voiceId,r.personality,r.emotion].join("/");
@@ -28,6 +29,26 @@ function localReview(cards, meta) {
     voiceId:$("inspectVoice").value, personality:$("inspectTrait").value, emotion:$("inspectMood").value
   }));
   let scope;
+  function log(action,listenMs=0) {
+    const at=Date.now(), card=cards[current];
+    const decisionMs=heardAt && ["approved","correction","rejected"].includes(action) ? Math.max(0,at-heardAt) : 0;
+    history.push({action,at,listenMs,decisionMs,version:meta.version,takeId:card.takeId,
+      token:token(current),scope:card.scopeHash});
+    dirty=true;
+    updateHistory();
+  }
+  function updateHistory() {
+    $("history").textContent="累計試聽 "+Math.round(history.reduce((ms,h)=>ms+h.listenMs,0)/1000)+
+      " 秒　完整播放 "+history.filter(e=>e.action==="heard").length+" 次";
+  }
+
+  function permissions() {
+    const needsCheck=!$("confirmWrap").hidden && !$("confirmUse").checked;
+    const disabled=status(current)!=="pending" || !seen.has(token(current)) || needsCheck ||
+      Boolean(playing || $("comment").value.trim());
+    $("approve").disabled=disabled;
+    $("approveNext").disabled=disabled;
+  }
   function setScope(role) {
     scope = role;
     for (const id of ["voice","category","decision","search"]) $(id).value = "";
@@ -63,10 +84,10 @@ function localReview(cards, meta) {
       const state = status(i);
       counts[state]++;
       if (!applies(card,scope)) return;
-      if (state === "pending") pending++;
       if ((s && s !== state) || (v && v !== card.voice) || (c && c !== card.category)) return;
       if (search && ![card.spoken,card.text,traits[card.personality],moods[card.emotion],String(i+1)]
         .some(x => x.toLowerCase().includes(search)) && !card.uses.some(u=>u.text.toLowerCase().includes(search))) return;
+      if (state === "pending") pending++;
       const text = clean(card.spoken).slice(0,25);
       $("choices").append(new Option((i+1)+" · "+states[state]+"　"+text, i));
       matches.push(i);
@@ -77,7 +98,7 @@ function localReview(cards, meta) {
     $("count").textContent = "已核准 "+counts.approved+" / "+cards.length;
     $("summary").textContent = "待核 "+counts.pending+"　待更正 "+counts.correction+"　拒絕 "+counts.rejected;
     $("nextPending").disabled = !pending;
-    $("nextPending").textContent = scope ? "本角色下一句待核（"+pending+"）" : "下一句待核";
+    $("nextPending").textContent = (scope ? "本角色" : "")+"下一句待核（"+pending+"）";
     $("prev").disabled = !matches.some(i=>i<current);
     $("next").disabled = !matches.some(i=>i>current);
     availability();
@@ -87,11 +108,14 @@ function localReview(cards, meta) {
   function stop() {
     generation++;
     if (playing) {
+      const ms=Math.max(0,Math.round((ctx.currentTime-startedAt)*1000));
+      log("stopped",Math.min(ms,clip(current).durationMs));
       playing.onended = null;
       playing.stop();
       playing = null;
     }
     $("stop").disabled = true;
+    permissions();
   }
 
   function show(i) {
@@ -99,6 +123,7 @@ function localReview(cards, meta) {
     $("detail").hidden = false;
     $("empty").hidden = true;
     current = i;
+    heardAt = 0;
     const card = cards[i], t = clip(i), state = status(i);
     const name = card.category === "award-winner";
     const delivery = name ? "穩定讀名" : meta.channel === "edge" ? "Edge 備援" :
@@ -109,6 +134,7 @@ function localReview(cards, meta) {
     $("role").textContent = voices[card.voice]+" · "+delivery;
     $("line").textContent = clean(card.spoken);
     $("uses").hidden = card.uses.length < 2;
+    $("uses").open = !$("uses").hidden;
     $("usageLabel").textContent = "這段錄音用於 "+card.uses.length+" 個位置，查看所有原稿";
     $("usages").textContent = card.uses.map(u=>"工作表第 "+u.number+" 項　"+clean(u.text)).join("\n");
     $("original").textContent = card.uses.length===1 && card.text !== card.spoken ? (name ? "畫面原文　" : "原稿　") + clean(card.text) : "";
@@ -129,9 +155,16 @@ function localReview(cards, meta) {
         (!a.voicedReferenceHz && a.targetPitch !== a.sourcePitch ? "（未能辨別基頻，保留原音高）" : "")
       ).join("\n\n");
     }
-    $("approve").disabled = !seen.has(t.token) || state !== "pending";
+    const recheck=renew.has(t.token);
+    $("confirmWrap").hidden=state!=="pending" || (card.uses.length===1 && !t.replacement && !t.unverified && !recheck);
+    $("confirmUse").checked=false;
+    $("confirmText").textContent=(recheck ? "上次未核對目前用途。":"")+
+      (t.replacement ? "錄音已更換，請確認聲線來源。":"")+
+      (t.unverified ? "缺少來源對照，請親自確認聲線及錄音來源。":"")+
+      "我已核對這段聲線及全部 "+card.uses.length+" 個使用位置。";
     $("undo").disabled = state === "pending";
     $("comment").value = issues.get(t.token)?.comment || "";
+    permissions();
     list();
     report(state === "pending" ? "請聽完整句，再確認發音、聲線、語氣同時間軸。" : "如需改動，請先退回待核。");
   }
@@ -159,10 +192,15 @@ function localReview(cards, meta) {
         playing = null;
         $("stop").disabled = true;
         seen.add(t.token);
-        $("approve").disabled = status(current) !== "pending";
-        report("已播畢。核對無誤後先按「核准此句」。");
+        log("heard",t.durationMs);
+        heardAt=Date.now();
+        permissions();
+        report("已播畢。核對無誤後先核准，下一句仍需自行確認。");
       };
       playing = node;
+      startedAt=ctx.currentTime;
+      heardAt=0;
+      permissions();
       node.start();
       $("stop").disabled = false;
       report("播放中…");
@@ -174,24 +212,32 @@ function localReview(cards, meta) {
     if (decision !== "pending" && status(current) !== "pending") return report("請先退回待核。");
     const comment = $("comment").value.trim();
     if (decision === "correction" && !comment) return report("請先填寫建議讀音或要修正嘅地方。");
-    if (decision === "approved" && (!seen.has(t) || comment)) return report("核准前須完整試聽及清除更正備註。");
+    permissions();
+    if (decision === "approved" && $("approve").disabled) return report("請完整試聽、確認使用位置及清除更正備註。");
+    stop();
     approved.delete(t);
     issues.delete(t);
-    if (decision === "approved") approved.add(t);
+    if (decision === "approved") { approved.add(t); renew.delete(t); }
     else if (decision !== "pending") issues.set(t, {token:t, takeId:cards[current].takeId, decision, comment});
     if (decision === "pending") seen.delete(t);
-    dirty = true;
+    log(decision);
     show(current);
     report("已標示為「"+states[decision]+"」。記得暫存或匯出進度。");
+    return true;
   }
 
   function record() {
-    return {schema:1, version:meta.version, channel:meta.channel, cursor:token(current),
+    const scopes = {};
+    cards.forEach((c,i)=>{ if (approved.has(token(i))) scopes[token(i)]=c.scopeHash; });
+    return {schema:2, version:meta.version, channel:meta.channel, cursor:token(current),
       role:scope ? roleKey(scope) : undefined,
+      filters:{voice:$("voice").value,category:$("category").value,decision:$("decision").value},
+      scopes,history,renew:[...renew],
       approved:[...approved], flags:[...issues.values()]};
   }
   function restore(receipt) {
-    if (!Array.isArray(receipt?.approved) || (receipt.channel && receipt.channel !== meta.channel)) {
+    if (!Array.isArray(receipt?.approved) || !Array.isArray(receipt.renew || []) ||
+        !Array.isArray(receipt.flags || []) || (receipt.channel && receipt.channel !== meta.channel)) {
       throw new Error("檔案不屬於這個音庫。");
     }
     const incoming = new Set(receipt.approved);
@@ -199,25 +245,44 @@ function localReview(cards, meta) {
       .map(x=>[x.token,x]));
     const allowed = new Set(cards.map((_,i)=>token(i)));
     const valid = [...incoming,...flags.keys()].filter(t=>allowed.has(t));
-    if (!valid.length && !allowed.has(receipt.cursor)) throw new Error("找不到相符的錄音或時間軸。");
+    const takes = new Set(cards.map(c=>c.takeId));
+    const prior=(Array.isArray(receipt.history) ? receipt.history : []).filter(e=>e && takes.has(e.takeId)
+      && Number.isSafeInteger(e.listenMs) && e.listenMs>=0 && Number.isSafeInteger(e.decisionMs) && e.decisionMs>=0
+      && ["heard","stopped","approved","rejected","correction","pending"].includes(e.action));
+    if (!valid.length && !allowed.has(receipt.cursor) && !prior.length) throw new Error("找不到相符的錄音或時間軸。");
     if (dirty && !confirm("載入會取代本頁未儲存的決定。確定繼續？")) return;
     stop();
     seen.clear();
     approved.clear();
     issues.clear();
+    renew.clear();
+    history.length=0;
+    for (const event of prior) history.push(event);
+    updateHistory();
+    for (const t of receipt.renew || []) if (allowed.has(t)) renew.add(t);
     cards.forEach((card,i)=>{
       const t = token(i);
       const flag = flags.get(t);
       if (flag) issues.set(t, {token:t, takeId:card.takeId, decision:flag.decision, comment:String(flag.comment||"").slice(0,240)});
-      else if (incoming.has(t)) approved.add(t);
+      else if (incoming.has(t)) {
+        if (receipt.schema===2 && !renew.has(t) && card.scopeHash && receipt.scopes?.[t]===card.scopeHash) approved.add(t);
+        else renew.add(t);
+      }
     });
     const cursor = cards.findIndex((_,i)=>token(i)===receipt.cursor);
     const pending = cards.findIndex((_,i)=>status(i)==="pending");
     dirty = false;
     const index = cursor>=0 ? cursor : Math.max(0,pending);
     setScope(meta.roles.find(r=>roleKey(r)===receipt.role && applies(cards[index],r)));
-    show(index);
-    report("已載入 "+(approved.size+issues.size)+" 項相符決定。改動過嘅錄音須重新核音。");
+    const filters=receipt.filters || {};
+    if (!scope && filters.voice===cards[index].voice) $("voice").value=filters.voice;
+    if (filters.category===cards[index].category) $("category").value=filters.category;
+    if (Object.hasOwn(states,filters.decision)) $("decision").value=filters.decision;
+    const order=list();
+    if (!order.length) $("decision").value="";
+    show(order.includes(index) || !order.length ? index : order.find(i=>i>index) ?? order[0]);
+    report("已載入 "+(approved.size+issues.size)+" 項相符決定。"+
+      (renew.size ? renew.size+" 段缺少目前用途確認，已退回待核。":"")+"改動過嘅錄音須重新核音。");
   }
   function filter() {
     const order = list();
@@ -231,6 +296,13 @@ function localReview(cards, meta) {
     const target = direction===1 ? order.find(i=>i>current) : order.reverse().find(i=>i<current);
     if (target == null) return report("呢個篩選範圍再無其他句子。");
     show(target);
+  }
+  function nextPending(playNext) {
+    const pending=list().filter(i=>status(i)==="pending");
+    const next=pending.find(i=>i>current) ?? pending[0];
+    if (next===undefined) return report("目前篩選範圍已無待核錄音。請暫存或匯出進度。");
+    show(next);
+    if (playNext) return play();
   }
   $("title").textContent = (meta.channel==="edge" ? "Edge 備援" : "角色聲線")+" · 逐句核音";
   $("version").textContent = "版本 "+meta.version+(meta.checked ? " · 已核對本次來源" : " · 工作快照，封裝前請核對最新名單");
@@ -246,7 +318,7 @@ function localReview(cards, meta) {
     stop();
     files.clear();
     seen.clear();
-    $("approve").disabled = true;
+    permissions();
     for (const file of e.target.files) {
       if (file.webkitRelativePath && file.webkitRelativePath!=="takes/"+file.name) continue;
       files.set(file.name,file);
@@ -270,15 +342,13 @@ function localReview(cards, meta) {
   $("choices").onchange = e=>show(Number(e.target.value));
   $("prev").onclick = ()=>navigate(-1);
   $("next").onclick = ()=>navigate(1);
-  $("nextPending").onclick = ()=>{
-    for (let step=1;step<=cards.length;step++) {
-      const i = (current+step)%cards.length;
-      if (status(i)==="pending" && applies(cards[i],scope)) { setScope(scope); show(i); return; }
-    }
-  };
+  $("nextPending").onclick = ()=>nextPending(false);
   $("play").onclick = play;
   $("stop").onclick = ()=>{stop(); report("已停止。");};
   $("approve").onclick = ()=>decide("approved");
+  $("confirmUse").onchange = permissions;
+  $("comment").oninput = permissions;
+  $("approveNext").onclick = ()=>{ if (decide("approved")) return nextPending(true); };
   $("undo").onclick = ()=>decide("pending");
   $("reject").onclick = ()=>decide("rejected");
   $("correct").onclick = ()=>decide("correction");
@@ -313,6 +383,7 @@ function localReview(cards, meta) {
     e.target.value = "";
   };
   window.addEventListener("beforeunload", e=>{ if (dirty) { e.preventDefault(); e.returnValue=""; } });
+  updateHistory();
   show(0);
 }
 
@@ -330,6 +401,8 @@ progress{width:100%;accent-color:#147066}button,select,input,textarea,.btn{font:
 border-radius:9px;padding:8px 11px;color:#164b44;background:white;max-width:100%}
 button,.btn,select{cursor:pointer}button:hover:enabled,.btn:hover{border-color:#347467}button:disabled{opacity:.35;cursor:default}
 .primary,#play,#save{background:#145f55;color:white;border-color:#145f55}#reject,.rejected,.correction{color:#a34026}
+#usages{max-height:145px;overflow:auto;padding:8px;background:#f5f8f6}#confirmWrap{margin:9px 0}
+#confirmUse{width:18px;height:18px;vertical-align:middle;accent-color:#145f55}
 #approve{padding:10px 22px}.approved{color:#11715f}.warning{background:#fbe6cf;border-radius:10px;padding:10px;color:#7c361c}
 .grid{display:grid;grid-template-columns:minmax(250px,32%) minmax(0,1fr);gap:16px;margin-top:14px}
 aside,article{background:white;padding:19px;border-radius:16px}aside select,aside input,textarea{width:100%;margin:4px 0}
@@ -341,6 +414,7 @@ summary{cursor:pointer;color:#24625c}details{margin-top:10px}hr{border:none;bord
 </style><main>
 <header><div><h1 id="title"></h1><small id="version"></small></div><div><strong id="count"></strong><br><small id="summary"></small></div></header>
 <progress id="progress" max="1"></progress>
+<small id="history"></small>
 <p class="warning"><b>只限本機核音。</b> 本頁、音檔及更正備註可能包含個人資料。切勿上傳、公開分享或交給網上工具。離開前請暫存或匯出進度。</p>
 <div class="bar"><button id="stash">暫存本機</button><button id="restore">載入暫存</button><button id="save">匯出進度</button>
 <label class="btn">匯入進度檔<input id="resume" type="file" accept=".json" hidden></label>
@@ -369,7 +443,8 @@ summary{cursor:pointer;color:#24625c}details{margin-top:10px}hr{border:none;bord
 <hr><div class="bar"><button id="play">▶　試聽</button><button id="stop">停止</button></div>
 <p id="msg" role="status"></p>
 <label>更正或拒絕原因<textarea id="comment" rows="2" maxlength="240" autocomplete="off" placeholder="例如某個字嘅讀音、尾音或停頓。填妥後按「要求更正」。"></textarea></label>
-<div class="bar"><button id="approve" class="primary">核准此句</button><button id="correct">要求更正</button>
+<p id="confirmWrap" class="warning" hidden><label><input id="confirmUse" type="checkbox"> <span id="confirmText"></span></label></p>
+<div class="bar"><button id="approve" disabled>核准此句</button><button id="approveNext" class="primary" disabled>核准此句並試聽下一句</button><button id="correct">要求更正</button>
 <button id="reject">拒絕此句</button><button id="undo">退回待核</button></div>
 <hr><nav><button id="prev">上一句</button><button id="nextPending">下一句待核</button><button id="next">下一句</button></nav>
 </article></div><footer><small>更正只會寫入核音紀錄，不會改動原名或音檔。核准會綁定稿件、角色、時間軸同錄音內容。核對全套後再匯出 approved.json。</small></footer>

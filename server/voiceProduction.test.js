@@ -64,7 +64,11 @@ test("private inline HTML stays inside ignored local work, and rejected items bl
   const file=temporary(t), work=file("work");
   await cli(["prepare","--fixture","--version","local","--edge-beats","--out",work]);
   const entries=uniqueTakes(read(path.join(work,"jobs.json")).entries);
-  for (const row of entries) fs.writeFileSync(path.join(work,"takes",row.takeId+".mp3"),mp3());
+  for (const row of entries) {
+    const audio=mp3();
+    if (row.voiceId==="male_host") audio[8]=2;
+    fs.writeFileSync(path.join(work,"takes",row.takeId+".mp3"),audio);
+  }
   await assert.rejects(cli(["review","--work",work,"--inline-local"]));
   await cli(["review","--work",work]);
   const html=fs.readFileSync(path.join(work,"review.html"),"utf8");
@@ -152,8 +156,23 @@ test("local clause shaping differentiates coincident pauses without changing req
   assert.ok(second.parts.at(-1).emphasisDb>0);
 });
 
-test("local review filters the full role, shares only that voice's names and resumes in scope",()=>{
+function testReview(cards,roles,env={}) {
   const render = require("./localVoiceReview");
+  const html = render(cards,{roles,channel:"roles",version:"test",session:"test",inline:!!env.AudioContext});
+  const nodes = {};
+  for(const [,id] of html.matchAll(/id="([^"]+)"/g)){
+    nodes[id] = {value:"",options:[],append(o){this.options.push(o);},replaceChildren(){this.options=[];}};
+  }
+  let saved;
+  vm.runInNewContext(html.match(/<script>([^]*)<\/script>/)[1],{
+    ...env, document:{getElementById:id=>nodes[id]}, window:{addEventListener(){}},
+    Option:class {constructor(label,value){this.value=value;}},
+    localStorage:{setItem(_,v){saved=v;},getItem(){return saved;}}
+  });
+  return {nodes, saved:()=>JSON.parse(saved)};
+}
+
+test("local review filters the full role, shares only that voice's names and resumes in scope",()=>{
   const roles = [
     {voiceId:"female_lively",personality:"lively",emotion:"happy"},
     {voiceId:"male_host",personality:"warm",emotion:"neutral"},
@@ -164,17 +183,7 @@ test("local review filters the full role, shares only that voice's names and res
     text:"測試",spoken:"測試",uses:[{number:i,text:"測試"},{number:i+1,text:"共用位置"}],
     trials:[{token:String(i),file:"takes/"+i+".wav",ext:"wav",segments:[],durationMs:1000}]
   }));
-  const html = render(cards,{roles,channel:"roles",version:"test",session:"test",inline:false});
-  const nodes = {};
-  for(const [,id] of html.matchAll(/id="([^"]+)"/g)){
-    nodes[id] = {value:"",options:[],append(o){this.options.push(o);},replaceChildren(){this.options=[];}};
-  }
-  let saved;
-  vm.runInNewContext(html.match(/<script>([^]*)<\/script>/)[1],{
-    document:{getElementById:id=>nodes[id]}, window:{addEventListener(){}},
-    Option:class {constructor(label,value){this.value=value;}},
-    localStorage:{setItem(_,v){saved=v;},getItem(){return saved;}}
-  });
+  const {nodes,saved}=testReview(cards,roles);
   nodes.inspectVoice.value="male_host";
   nodes.inspectTrait.value="formal";
   nodes.inspectMood.onchange();
@@ -189,7 +198,7 @@ test("local review filters the full role, shares only that voice's names and res
   nodes.comment.value="請核對讀音";
   nodes.correct.onclick();
   nodes.stash.onclick();
-  assert.deepEqual(JSON.parse(saved).approved,[]);
+  assert.deepEqual(saved().approved,[]);
   nodes.clearRole.onclick();
   assert.equal(nodes.choices.options.length,5);
   nodes.restore.onclick();
@@ -210,4 +219,229 @@ test("local review filters the full role, shares only that voice's names and res
   ]}});
   assert.match(nodes.loaded.textContent,/1 \/ 5/);
   assert.equal(nodes.approve.disabled,true);
+});
+
+test("changing a shared script renews only affected uses, preserves stable reordering and reports no private text",async t=>{
+  const {reviewScopes}=require("./audioPacks");
+  const file=temporary(t), data=file("data"), receipt=file("synthetic-test.json");
+  fs.mkdirSync(data);
+  const lines=["A,示例,測試甲,Small,1,1","B,示例,測試乙,Small,1,1"];
+  function source(rows) {
+    fs.writeFileSync(path.join(data,"prizes.csv"),"prize_id,label,item_name,tier,count,draw_count\n"+rows.join("\n")+"\n");
+  }
+  async function fresh(version) {
+    const work=file(version);
+    await cli(["prepare","--version",version,"--out",work,"--data",data,"--edge-beats","--voices","male_host"]);
+    const jobs=read(path.join(work,"jobs.json")),takes=uniqueTakes(jobs.entries);
+    for(const row of takes) fs.writeFileSync(path.join(work,"takes",row.takeId+".mp3"),mp3());
+    return {work,jobs,takes};
+  }
+  source(lines);
+  const original=await fresh("original");
+  const scopes=reviewScopes(original.jobs.entries);
+  const checks=original.takes.map(r=>readTake(original.work,r).token);
+  const scopesByToken=Object.fromEntries(original.takes.map((r,i)=>[checks[i],scopes.get(r.takeId)]));
+  const first=original.takes[0].takeId;
+  const history=[{action:"heard",takeId:first,listenMs:600},{action:"correction",takeId:first,decisionMs:453},
+    {action:"heard",takeId:first,listenMs:600},{action:"approved",takeId:first,decisionMs:308}];
+  write(receipt,{schema:2,approved:checks,scopes:scopesByToken,history});
+  const args=["coverage","--work",original.work,"--data",data,"--review",receipt];
+  source([...lines].reverse());
+  const report=await cli(args);
+  assert.equal(report.totals.approved,checks.length);
+  assert.equal(report.totals.plays,2);
+  assert.equal(report.totals.listenMs,1200);
+  assert.equal(report.totals.decisionMs,761);
+  assert.equal(report.totals.reworkRate,1);
+  assert.equal(report.totals.storedBytes,mp3().length);
+  assert.equal(report.totals.audioBytes,mp3().length*checks.length);
+  assert.equal(report.layers[0].voiceId,"male_host");
+  source([lines[0],"B,示例,更新後的測試乙,Small,1,1"]);
+  await assert.rejects(cli(args),/已變更/);
+  for (const [version,rows] of [["edited",[lines[0],"B,示例,更新後的測試乙,Small,1,1"]],
+      ["added",[...lines,"C,示例,測試丙,Small,1,1"]]]) {
+    source(rows);
+    const {work}=await fresh(version);
+    const coverage=await cli(["coverage","--work",work,"--data",data,"--review",receipt]);
+    assert.equal(coverage.issues.length,4);
+    assert(coverage.issues.every(i=>i.reason==="scope-changed"&&i.positions.length===rows.length));
+    assert.equal(coverage.totals.approved,checks.length-4);
+    assert.equal(coverage.totals.pending,4);
+    assert.doesNotMatch(JSON.stringify(coverage),/示例|測試甲|測試乙|測試丙/);
+    await assert.rejects(cli(["build","--work",work,"--data",data,"--review",receipt,"--out",file("bad")]),/使用位置未核准/);
+    assert(!fs.existsSync(file("bad")));
+  }
+});
+
+test("a known wrong speaker with the entire sidecar moved cannot enter a review or build",async t=>{
+  const file=temporary(t), work=file("voices");
+  await cli(["prepare","--version","voices","--fixture","--edge-beats","--out",work]);
+  const jobs=read(path.join(work,"jobs.json")), takes=uniqueTakes(jobs.entries);
+  const clips=new Map();
+  const metrics=takes.map((row,i)=>{
+    const bytes=mp3();
+    bytes[10]=i+10;
+    const pathBase=path.join(work,"takes",row.takeId);
+    fs.writeFileSync(pathBase+".mp3",bytes);
+    const {metadata}=readTake(work,row);
+    const timing={segments:metadata.segments,sha256:metadata.sha256,timingSource:"measured"};
+    write(pathBase+".segments.json",timing);
+    clips.set(row.takeId,{bytes,timing,pathBase});
+    return {takeId:row.takeId,voiceId:row.voiceId,sha256:metadata.sha256};
+  });
+  write(path.join(work,"metrics.json"),metrics);
+  const coverage=()=>cli(["coverage","--work",work]);
+  assert.equal((await coverage()).issues.length,0);
+  const scopes=require("./audioPacks").reviewScopes(jobs.entries);
+  const tokens=takes.map(row=>readTake(work,row).token);
+  const receipt=file("synthetic-test.json");
+  write(receipt,{schema:2,approved:tokens,
+    scopes:Object.fromEntries(tokens.map((token,i)=>[token,scopes.get(takes[i].takeId)]))});
+  const [a,b]=takes.filter(r=>r.key==="soundboard_countdown").map(r=>clips.get(r.takeId));
+  function swap(dst,src) {
+    fs.writeFileSync(dst.pathBase+".mp3",src.bytes);
+    write(dst.pathBase+".segments.json",src.timing);
+  }
+  swap(b,a);
+  assert.equal((await coverage()).totals.unavailable,1);
+  swap(a,b);
+  const swapped=await coverage();
+  assert.equal(swapped.totals.unavailable,2);
+  assert(swapped.issues.every(i=>i.reason==="wrong-voice"));
+  await assert.rejects(cli(["review","--work",work]),/已知聲線/);
+  assert(!fs.existsSync(path.join(work,"review.html")));
+  await assert.rejects(cli(["build","--fixture","--work",work,"--review",receipt,"--out",file("bad")]),/已知聲線/);
+  assert(!fs.existsSync(file("bad")));
+  swap(a,a);
+  swap(b,b);
+  const sameVoice=clips.get(takes.find(r=>r.key==="soundboard_congrats").takeId);
+  swap(a,{bytes:sameVoice.bytes,timing:{...a.timing,sha256:digest(sameVoice.bytes)}});
+  assert.equal((await coverage()).issues[0].reason,"wrong-take");
+  // A new, unknown recording is visible as a replacement, never auto-approved.
+  const fresh=mp3();
+  fresh[10]=250;
+  swap(a,{bytes:fresh,timing:{...a.timing,sha256:digest(fresh)}});
+  assert.equal((await coverage()).issues[0].reason,"replacement");
+  write(a.pathBase+".segments.json",a.timing);
+  assert.equal((await coverage()).issues[0].reason,"timing");
+  fs.writeFileSync(a.pathBase+".mp3",Buffer.from("damaged"));
+  assert.equal((await coverage()).issues[0].reason,"invalid-audio");
+  fs.writeFileSync(a.pathBase+".wav",Buffer.from("extra"));
+  assert.equal((await coverage()).issues[0].reason,"duplicate-format");
+});
+
+test("legacy Edge work can check exact local cache references, flag missing files and block swapped speakers",async t=>{
+  const {computeClipHash}=require("./speechPlan");
+  const {prepareJobs}=require("./audioPacks");
+  const {loadShow,roleChoices}=require("./voiceProduction");
+  const file=temporary(t), work=file("legacy"), cache=file("cache");
+  const jobs=prepareJobs(loadShow({fixture:true}),{version:"legacy",channel:"edge",roles:roleChoices({})});
+  const takes=uniqueTakes(jobs.entries), references=[];
+  for (const [i,row] of takes.entries()) {
+    const dir=path.join(cache,row.voiceId);
+    fs.mkdirSync(dir,{recursive:true});
+    const name=path.join(dir,computeClipHash(row.voiceId,row.spokenText)+".mp3");
+    const bytes=mp3();
+    bytes[10]=i+1;
+    fs.writeFileSync(name,bytes);
+    references.push(name);
+  }
+  await cli(["prepare","--fixture","--edge","--cache",cache,"--version","legacy","--out",work]);
+  const jobFile=path.join(work,"jobs.json"), legacy=read(jobFile);
+  assert.equal(legacy.origins.length,takes.length);
+  const check=(...args)=>cli(["coverage","--work",work,...args]);
+  assert.equal((await check()).totals.sourceMatched,takes.length);
+  delete legacy.origins; // Simulate a work directory created before the source ledger.
+  write(jobFile,legacy);
+  assert.equal((await check()).missingSourceTakeIds.length,takes.length);
+  assert.equal((await check("--cache",cache)).totals.sourceMatched,takes.length);
+  const firstSource=fs.readFileSync(references[0]);
+  fs.unlinkSync(references[0]);
+  const missing=await check("--cache",cache);
+  assert.deepEqual(missing.missingSourceTakeIds,[takes[0].takeId]);
+  assert.equal(missing.totals.unavailable,0);
+  const html=file("missing-source.html");
+  await cli(["review","--work",work,"--cache",cache,"--out",html]);
+  assert.match(fs.readFileSync(html,"utf8"),/"unverified":true/);
+  fs.writeFileSync(references[0],firstSource);
+  const winner=takes.find(row=>row.category==="award-winner");
+  const [a,b]=takes.filter(row=>row.key===winner.key);
+  const name=row=>path.join(work,"takes",row.takeId+".mp3");
+  const first=fs.readFileSync(name(a));
+  fs.copyFileSync(name(b),name(a));
+  fs.writeFileSync(name(b),first);
+  const report=await check("--cache",cache);
+  assert.equal(report.totals.unavailable,2);
+  assert(report.issues.every(i=>i.reason==="wrong-voice"));
+  await assert.rejects(cli(["review","--work",work,"--cache",cache]),/已知聲線/);
+  assert.equal(fs.existsSync(path.join(work,"review.html")),false);
+});
+
+test("a complete listen and scope check approve one test clip only, keeping filters, history and renewals",async()=>{
+  const role={voiceId:"male_host",personality:"warm",emotion:"neutral"};
+  const bytes=Buffer.from("SYNTHETIC TEST ONLY");
+  const cards=["soundboard","award-winner","soundboard"].map((category,i)=>({
+    ...role,category,voice:role.voiceId,takeId:"test-"+i,scopeHash:digest("scope-"+i),
+    text:"測試",spoken:"測試",uses:[{number:1,text:"測試"},{number:2,text:"另一用途"}],
+    trials:[{token:"t"+i,audio:bytes.toString("base64"),sha256:digest(bytes),durationMs:1000,
+      segments:[],timingSource:"estimated",ext:"wav",file:"takes/"+i+".wav"}]
+  }));
+  let active;
+  class SyntheticAudio {
+    currentTime=0;
+    async resume() {}
+    async decodeAudioData() {return {};}
+    createBufferSource() {
+      const ctx=this;
+      return {connect(){},stop(){},start(){active=this;ctx.currentTime+=0.2;}};
+    }
+  }
+  const {nodes,saved}=testReview(cards,[role],{
+    crypto:require("node:crypto").webcrypto,atob,AudioContext:SyntheticAudio,confirm:()=>true
+  });
+  nodes.category.value="soundboard";
+  nodes.decision.value="pending";
+  nodes.search.value="測試";
+  nodes.category.onchange();
+  await nodes.play.onclick();
+  assert.equal(nodes.approveNext.disabled,true);
+  assert(active,nodes.msg.textContent);
+  active.onended();
+  assert.equal(nodes.approveNext.disabled,true);
+  nodes.confirmUse.checked=true;
+  nodes.confirmUse.onchange();
+  assert.equal(nodes.approveNext.disabled,false);
+  nodes.stash.onclick();
+  assert.deepEqual(saved().approved,[]);
+  await nodes.approveNext.onclick();
+  assert.equal(nodes.choices.value,"2");
+  assert.equal(nodes.search.value,"測試");
+  assert.equal(nodes.approveNext.disabled,true);
+  assert.equal(nodes.stop.disabled,false);
+  nodes.stop.onclick();
+  nodes.stash.onclick();
+  const record=saved();
+  assert.equal(record.schema,2);
+  assert.deepEqual(record.approved,["t0"]);
+  assert.deepEqual(record.scopes,{t0:cards[0].scopeHash});
+  assert.equal(record.filters.category,"soundboard");
+  assert.equal(record.filters.decision,"pending");
+  assert.equal(record.filters.search,undefined);
+  assert.deepEqual(record.history.map(h=>h.action),["heard","approved","stopped"]);
+  assert.deepEqual(record.history.map(h=>h.listenMs),[1000,0,200]);
+  nodes.restore.onclick();
+  assert.equal(nodes.choices.value,"2");
+  assert.equal(nodes.category.value,"soundboard");
+  assert.equal(nodes.search.value,"");
+  // Unscoped legacy receipts (or later script changes) never renew approval.
+  for(const older of [{schema:1},{schema:2,scopes:{t0:digest("changed")}}]) {
+    const prior={...older,approved:["t0"],cursor:"t0",flags:[{token:"t1",decision:"rejected"}]};
+    await nodes.resume.onchange({target:{files:[{text:async()=>JSON.stringify(prior)}]}});
+    nodes.stash.onclick();
+    assert.deepEqual(saved().approved,[]);
+    assert.deepEqual(saved().renew,["t0"]);
+    assert.equal(saved().flags[0].decision,"rejected");
+    assert.equal(nodes.confirmWrap.hidden,false);
+    assert.equal(nodes.approveNext.disabled,true);
+  }
 });
