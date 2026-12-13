@@ -62,7 +62,8 @@ export async function openConvertedInput({
           clearTimeout(timer);
           resolve(data);
         } else if (data.type === "error") fault(new Error(data.detail));
-        else if (data.type === "metrics") onMetrics({ vcMs: data.vcMs, vcPeakMs: data.peakMs, glitches: data.glitches });
+        else if (data.type === "metrics") onMetrics({ vcMs: data.vcMs, vcPeakMs: data.peakMs,
+          glitches: data.glitches, maxGapMs: data.maxGapMs, queueDrops: data.queueDrops, reserveMs: data.reserveMs });
       };
       worker.postMessage({ type: "open", voiceId: cue.voiceId, port: number, checkOnly: !!checkOnly });
     });

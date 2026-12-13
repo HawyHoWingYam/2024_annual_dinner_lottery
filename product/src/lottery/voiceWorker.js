@@ -10,6 +10,7 @@ let seq = 0;
 let received = 0;
 let size;
 let glitches = 0;
+let playout;
 let lastStats = 0;
 let peakMs = 0;
 let lastGlitches = 0;
@@ -43,6 +44,7 @@ function send({ data }) {
   bytes.set(new Uint8Array(data.buffer), 4);
   pending.set(seq, { at: lastInput, dry: new Float32Array(data.buffer) });
   glitches = data.underruns;
+  playout = {maxGapMs: data.maxGapMs, queueDrops: data.queueDrops, reserveMs: data.reserveMs};
   socket.send(bytes);
 }
 
@@ -67,7 +69,7 @@ function receive({ data }) {
   if (!lastStats || now - lastStats > 1000 || lastGlitches !== glitches) {
     lastStats = now;
     lastGlitches = glitches;
-    postMessage({ type: "metrics", vcMs: latency, peakMs, glitches });
+    postMessage({ type: "metrics", vcMs: latency, peakMs, glitches, ...playout });
     peakMs = 0;
   }
 }

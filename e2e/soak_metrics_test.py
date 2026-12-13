@@ -4,7 +4,20 @@ from types import SimpleNamespace
 
 from soak import check
 from soak_gpu import usage
-from soak_metrics import dist, frames, playback, summarize
+from soak_metrics import dist, frames, playback, summarize, process_group
+
+
+class ProcessGrouping(unittest.TestCase):
+    def test_venv_child_process_and_studio_subprocesses_belong_to_their_service(self):
+        parents = {91:81, 81:71, 71:1, 31:21, 21:1, 1:0, 44:45, 45:44}
+        services = {71:"vc", 21:"studio"}
+        group = lambda pid:process_group(pid,parents,services,1)
+        self.assertEqual(group(91), "vc")
+        self.assertEqual(group(71), "vc")
+        self.assertEqual(group(31), "studio")
+        self.assertEqual(group(1), "runner")
+        self.assertEqual(group(44), "browserAndTools")
+        self.assertEqual(group(404), "browserAndTools")
 
 
 def chunk():

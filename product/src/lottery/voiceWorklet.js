@@ -17,14 +17,17 @@ class OnigiriVoice extends AudioWorkletProcessor {
     this.running = true;
     // Time playout from the last sample of the FIRST microphone block. Starting
     // a fresh delay timer on every packet arrival permanently adds latency on
-    // an isolated late reply. The 26 ms graph can absorb one late packet
-    // without extending the overall delay of the original 52 ms graph.
-    this.reserve = Math.round(sampleRate * (this.blockSize >= 800 ? 0.040 : 0.056));
+    // an isolated late reply. Full-body tracking produced a 62 ms tail
+    // locally. Include two 128-sample quanta for worklet/worker hand-off.
+    this.reserve = Math.round(sampleRate * (this.blockSize >= 800 ? 0.040 : 0.068));
     this.prebuffer = -1;
     this.excess = 0;
     this.quietSamples = 0;
     this.notified = false;
     this.underruns = 0;
+    this.gap = 0;
+    this.maxGap = 0;
+    this.queueDrops = 0;
     this.playing = false;
     this.link = null;
     this.starved = 0;
@@ -43,6 +46,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
           this.queue.shift();
           this.outPos = 0;
           this.underruns++;
+          this.queueDrops++;
         }
         this.queue.push(new Float32Array(event.data));
         this.starved = 0;
@@ -74,7 +78,8 @@ class OnigiriVoice extends AudioWorkletProcessor {
           if (this.pos === this.blockSize) {
             if (this.prebuffer < 0) this.prebuffer = this.reserve + 1;
             const buffer = this.block.buffer;
-            this.link.postMessage({ buffer, underruns: this.underruns }, [buffer]);
+            this.link.postMessage({ buffer, underruns: this.underruns, queueDrops: this.queueDrops,
+              maxGapMs: this.maxGap * 1000 / sampleRate, reserveMs: this.reserve * 1000 / sampleRate }, [buffer]);
             this.block = new Float32Array(this.blockSize);
             this.pos = 0;
           }
@@ -87,6 +92,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
       }
       if (!this.queue.length) {
         if (this.playing) this.underruns++;
+        if (this.playing || this.gap) this.maxGap = Math.max(this.maxGap, ++this.gap);
         this.excess++;
         this.quietSamples = 0;
         this.playing = false;
@@ -95,6 +101,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
         continue;
       }
       this.playing = true;
+      this.gap = 0;
       const next = this.queue[0][this.outPos];
       dest[i] = this.last + (next - this.last) * ((this.outPhase + 1) / this.factor);
       if (++this.outPhase === this.factor) {

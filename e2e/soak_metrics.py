@@ -30,6 +30,20 @@ def measures(samples, fields):
     return {field: dist(s.get(field) for s in samples) for field in fields}
 
 
+def process_group(pid, parents, services, root):
+    # A Windows venv may run a tiny launcher and then a separate interpreter.
+    # Attribute the entire subtree to its owner, independent of walk order.
+    if pid == root:
+        return "runner"
+    visited = set()
+    while pid in parents and pid not in visited and pid != root:
+        if pid in services:
+            return services[pid]
+        visited.add(pid)
+        pid = parents[pid]
+    return "browserAndTools"
+
+
 class Load:
     """Our process tree only. The test runner, Playwright, browser and services."""
     def __init__(self, show):
@@ -53,10 +67,17 @@ class Load:
             return {}
         current, cpu, rss = {}, {}, {}
         try:
-            for p in [self.root, *self.root.children(recursive=True)]:
+            processes = [self.root, *self.root.children(recursive=True)]
+            parents = {}
+            for p in processes:
+                try:
+                    parents[p.pid] = p.ppid()
+                except (self.ps.Error, OSError):
+                    continue
+            for p in processes:
                 try:
                     with p.oneshot():
-                        group = self.services.get(p.pid, "runner" if p.pid == self.root.pid else "browserAndTools")
+                        group = process_group(p.pid, parents, self.services, self.root.pid)
                         key = (p.pid, p.create_time())
                         times = p.cpu_times()
                         used = times.user + times.system
@@ -205,6 +226,8 @@ def summarize(rows, mode, errors, review):
     result["vcMs"] = dist(s["vcMs"] for s in workers)
     result["vcPeaksMs"] = dist(s.get("peakMs") for s in workers)
     result["glitches"] = max((s["glitches"] for s in workers), default=None)
+    for key in ("maxGapMs", "reserveMs", "queueDrops"):
+        result[key] = max((s[key] for s in workers if s.get(key) is not None), default=None)
     if result["glitches"]:
         review.add("converted audio buffer interruption")
     if mode not in ("manual", "auto") and not workers:

@@ -173,7 +173,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     const item = begin({ ...cue, live: true }, true);
     item.checking = checkOnly;
     item.route = routeId(cue.voiceId);
-    update({ glitches:0, vcMs:undefined, vcPeakMs:undefined });
+    update({ glitches:0, vcMs:undefined, vcPeakMs:undefined, maxGapMs:0, queueDrops:0, reserveMs:undefined });
     try {
       await route();
       if (!isCurrent(item)) return;

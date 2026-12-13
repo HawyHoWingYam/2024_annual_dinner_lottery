@@ -94,6 +94,8 @@ test("converted output is bounded if the service returns a burst after a stall",
   for(let i=0;i<9;i++) s.wet(-.1);
   assert.equal(s.worklet.queue.length,4);
   assert.equal(s.worklet.underruns,5);
+  assert.equal(s.worklet.queueDrops,5);
+  assert.equal(s.worklet.maxGap,0);
   s.stop();
   assert.equal(s.worklet.queue.length,0);
 });
@@ -104,7 +106,7 @@ test("26 ms converter tolerates a delayed first response and a pair arriving at 
   assert.equal(s.blocks.length,2);
   s.wet(-.6);
   s.wet(-.3);
-  const until = s.run(6);
+  const until = s.run(18);
   assert.ok(until.dst.every(v=>v===0));
   const decoded = s.run(52).dst;
   assert.ok(decoded[0]<0 && decoded[0]>-.6);
@@ -115,4 +117,25 @@ test("26 ms converter tolerates a delayed first response and a pair arriving at 
   assert.equal(s.blocks.length,5);
   s.stop();
   assert.equal(s.run(1).active,false);
+});
+
+test("26 ms playout absorbs a 62 ms reply, counts real missing samples and never delays a second time", () => {
+  const s = harness(416);
+  s.run(26);
+  s.wet(-.25);
+  assert.equal(s.blocks[0].reserveMs,68);
+  assert.ok(s.run(68).dst.every(v => v === 0));
+  // End of block 2 was at 52 ms. Its response arrives at 114 ms.
+  assert.ok(s.run(20).dst.every(v => v < 0));
+  s.wet(-.4);
+  assert.ok(s.run(32).dst.every(v => v < 0));
+  assert.equal(s.worklet.underruns,0);
+  s.run(9);
+  s.wet(-.7);
+  assert.ok(s.run(12).dst.at(-1) < -.6);
+  const telemetry = s.blocks.at(-1);
+  assert.equal(telemetry.maxGapMs,9);
+  assert.equal(telemetry.underruns,1);
+  assert.equal(telemetry.queueDrops,0);
+  assert.equal(s.worklet.excess,432);
 });
