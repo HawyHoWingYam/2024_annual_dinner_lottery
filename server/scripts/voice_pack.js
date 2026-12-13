@@ -13,6 +13,7 @@ const usage = [
   "            [--voices LIST] [--personalities LIST] [--emotions LIST] [--original]",
   "  review    --work WORK [--data DIR] [--cache DIR] [--out HTML] [--public-preview | --inline-local]",
   "  coverage  --work WORK [--data DIR] [--cache DIR] [--review JSON] [--voices LIST] [--personalities LIST] [--emotions LIST]",
+  "  candidate --work WORK --comparison DIR --selection JSON --version ID --out NEW_WORK [--python EXE]",
   "  build     --work WORK --review JSON --out PACK (--data DIR | --fixture) [--cache DIR]",
   "  install   --pack PACK --cache DIR (--data DIR | --fixture) [--edge]",
   "  verify    --cache DIR (--data DIR | --fixture) [--edge]",
@@ -23,7 +24,8 @@ const usage = [
 ].join("\n");
 
 async function main(argv) {
-  const strings = ["model", "version", "cache", "data", "work", "out", "review", "pack", "voices", "personalities", "emotions"];
+  const extra = ["comparison", "selection", "python"];
+  const strings = ["model", "version", "cache", "data", "work", "out", "review", "pack", "voices", "personalities", "emotions", ...extra];
   const flags = ["fixture", "edge", "edge-beats", "public-only", "public-preview", "inline-local", "pilot", "original", "help"];
   const {values: args, positionals} = parseArgs({
     args: argv, allowPositionals: true,
@@ -35,11 +37,19 @@ async function main(argv) {
   const [command] = positionals;
   if (args.help || !command) return usage;
   const required = {
+    candidate: ["work", "comparison", "selection", "version", "out"],
     prepare: ["version", "out"], coverage: ["work"], review: ["work"], build: ["work", "review", "out"],
     install: ["pack", "cache"], export: ["out", "cache"], verify: ["cache"], rollback: ["cache"], status: ["cache"]
   };
   if (positionals.length !== 1 || !Object.hasOwn(required, command)) throw new Error(usage);
   for (const key of required[command]) if (!args[key]) throw new Error("欠缺 --" + key);
+  if (command==="candidate") {
+    if (Object.keys(args).some(key=>![...required.candidate,"python"].includes(key))) {
+      throw new Error("候選工作只接受來源工作、比較目錄、選擇清單、新版本、輸出及 Python。");
+    }
+    return require("../voiceCandidate").candidate(args);
+  }
+  if (extra.some(key=>Object.hasOwn(args,key))) throw new Error("只有 candidate 可使用比較資料及 Python 選項。");
   if (args["public-only"] && command !== "prepare") throw new Error("--public-only 只適用於 prepare。");
   if (args.pilot && command !== "prepare") throw new Error("--pilot 只適用於 prepare。");
   if (["prepare", "review", "coverage", "build"].includes(command)) return production[command](args);

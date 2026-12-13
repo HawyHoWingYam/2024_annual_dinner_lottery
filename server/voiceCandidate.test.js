@@ -1,0 +1,205 @@
+"use strict";
+
+// All data lives below a disposable fake artifacts root. No Python binary,
+// real voices, listening decisions, server, performance or installed cache.
+const {test} = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const cli = require("./scripts/voice_pack");
+const {candidate} = require("./voiceCandidate");
+const {readTake,uniqueTakes} = require("./voiceProduction");
+const {digest} = require("./speechPlan");
+
+const json=file=>JSON.parse(fs.readFileSync(file,"utf8"));
+const save=(file,value)=>fs.writeFileSync(file,JSON.stringify(value));
+const wav=(id,ms=500)=>{
+  const body=Buffer.alloc(44+ms*48);
+  body.write("RIFF");
+  body.writeUInt32LE(body.length-8,4);
+  body.write("WAVEfmt ",8);
+  body.writeUInt32LE(16,16);
+  body.writeUInt16LE(1,20);
+  body.writeUInt16LE(1,22);
+  body.writeUInt32LE(24000,24);
+  body.writeUInt32LE(48000,28);
+  body.writeUInt16LE(2,32);
+  body.writeUInt16LE(16,34);
+  body.write("data",36);
+  body.writeUInt32LE(body.length-44,40);
+  const tone=Buffer.alloc(160);
+  for (let i=0;i<80;i++) tone.writeInt16LE(Math.round((1200+id*3)*Math.sin(Math.PI*i/40)),i*2);
+  return body.fill(tone,44);
+};
+function snapshot(dir) {
+  return Object.fromEntries(fs.readdirSync(dir,{recursive:true}).map(x=>path.join(dir,x))
+    .filter(file=>fs.statSync(file).isFile()).map(file=>[file,digest(fs.readFileSync(file))]));
+}
+async function setup(t) {
+  const parent=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"candidate-TEST-")));
+  t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));
+  const root=path.join(parent,"artifacts");
+  const work=path.join(root,"source"), comparison=path.join(root,"comparison");
+  const out=path.join(root,"next"), selection=path.join(root,"picks.json");
+  fs.mkdirSync(comparison,{recursive:true});
+  await cli(["prepare","--fixture","--edge-beats","--version","test-base",
+    "--out",work,"--personalities","lively,warm","--emotions","happy"]);
+  const jobs=json(path.join(work,"jobs.json"));
+  const rows=uniqueTakes(jobs.entries);
+  const metrics=rows.map((row,i)=>{
+    const prefix=path.join(work,"takes",row.takeId);
+    fs.writeFileSync(prefix+".wav",wav(i));
+    const {metadata}=readTake(work,row);
+    save(prefix+".segments.json",{segments:metadata.segments,sha256:metadata.sha256,timingSource:"measured"});
+    return {takeId:row.takeId,voiceId:row.voiceId,sha256:metadata.sha256,lufs:-23};
+  });
+  save(path.join(work,"metrics.json"),metrics);
+  // Unrelated old outputs must never be copied into the next workspace.
+  for (const old of ["review.html","progress.json","approved.json","notes.txt"]) {
+    fs.writeFileSync(path.join(work,old),"TEST ONLY - do not copy");
+  }
+  const clips=[], picks=[], chosen=[];
+  for (const [voiceId,personality,scene] of [["female_lively","warm","countdown"],["male_host","lively","congrats"]]) {
+    const row=rows.find(r=>r.voiceId===voiceId && r.personality===personality && r.key==="soundboard_"+scene);
+    const bytes=wav(501+chosen.length,625);
+    const sha256=digest(bytes);
+    chosen.push(row);
+    picks.push({voiceId,personality,emotion:"happy",scene,sha256});
+    clips.push({voiceId,scene,text:row.text,sha256,sourceSha256:digest("raw "+scene),
+      jobSha256:digest("job "+scene),seed:55,anchorSha256:null,durationMs:625,lufs:-23,
+      estimatedTruePeakDb:-3,audio:bytes.toString("base64")});
+  }
+  const comparisonId=digest("synthetic-public-comparison");
+  const choices={schema:1,comparisonId,baseVersion:jobs.version,planHash:jobs.planHash,picks};
+  save(selection,choices);
+  const response={comparisonId,clips};
+  const options={work,comparison,out,selection,version:"test-next"};
+  const run=(change={},load=()=>response)=>candidate({...options,...change},{root,load});
+  return {run,root,work,out,jobs,chosen,comparison,selection,choices,response,options};
+}
+
+test("a new isolated candidate changes exactly the selected slots and requires fresh manual review",async t=>{
+  const {run,work,out,jobs,chosen,comparison,choices,response}=await setup(t);
+  const before=snapshot(work);
+  let calls=0;
+  const result=await run({python:"synthetic-only"},(folder,request,python)=>{
+    calls++;
+    assert.equal(folder,comparison);
+    assert.equal(python,"synthetic-only");
+    assert.deepEqual(request,{comparisonId:choices.comparisonId,
+      picks:choices.picks.map(({voiceId,scene,sha256})=>({voiceId,scene,sha256}))});
+    return response;
+  });
+  assert.equal(calls,1);
+  assert.deepEqual(snapshot(work),before);
+  assert.equal(result.changed,2);
+  assert.equal(result.pending,uniqueTakes(jobs.entries).length);
+  const next=json(path.join(out,"jobs.json"));
+  assert.deepEqual(next.entries,jobs.entries);
+  assert.deepEqual(next.roles,jobs.roles);
+  assert.equal(next.planHash,jobs.planHash);
+  assert.equal(next.version,"test-next");
+  assert.equal(next.candidate.baseVersion,"test-base");
+  assert.equal(next.fixture,true);
+  assert.equal(next.candidate.replacements.length,2);
+  assert(!JSON.stringify(next.candidate).includes(work));
+  const report=json(path.join(out,"coverage.json"));
+  assert.equal(report.totals.approved,0);
+  assert.equal(report.totals.unavailable,0);
+  assert.deepEqual(report.issues.map(i=>i.reason),["replacement","replacement"]);
+  assert.equal(report.roles.length,4);
+  for (const row of uniqueTakes(jobs.entries)) {
+    const old=readTake(work,row), fresh=readTake(out,row);
+    if (chosen.some(c=>c.takeId===row.takeId)) {
+      assert.notEqual(old.token,fresh.token);
+      assert.equal(fresh.metadata.durationMs,625);
+      assert.equal(fresh.metadata.timingSource,"estimated");
+      assert(!fs.existsSync(path.join(out,"takes",row.takeId+".segments.json")));
+    } else {
+      assert.equal(old.token,fresh.token);
+      assert.deepEqual(old.bytes,fresh.bytes);
+    }
+  }
+  assert.match(fs.readFileSync(path.join(out,"review-scoped.html"),"utf8"),/"replacement":true/);
+  for (const forbidden of ["approved.json","progress.json","notes.txt","manifest.json","review.html","audio"]) {
+    assert(!fs.existsSync(path.join(out,forbidden)));
+  }
+  const empty=path.join(comparison,"TEST-ONLY-empty.json");
+  save(empty,{schema:2,approved:[]});
+  await assert.rejects(cli(["build","--work",out,"--fixture","--out",path.join(comparison,"blocked"),
+    "--review",empty]),/未核准/);
+});
+
+test("selection identity, role, uniqueness and version are checked before the Python bridge",async t=>{
+  const {run,choices,selection,out}=await setup(t);
+  let calls=0;
+  const noBridge=()=>{calls++;return {};};
+  const [first,second]=choices.picks;
+  for (const bad of [{baseVersion:"stale"},{planHash:digest("other")},{picks:[]},
+    {picks:[first,first]},{picks:[first,{...second,sha256:first.sha256}]},
+    ...[{scene:"welcome"},{scene:"award-winner"},{voiceId:"female_warm"},{emotion:"tense"},
+        {personality:undefined},{sha256:"letter-A"}].map(p=>({picks:[{...first,...p}]}))]) {
+    save(selection,{...choices,...bad});
+    await assert.rejects(run({},noBridge));
+  }
+  save(selection,choices);
+  await assert.rejects(run({version:"TEST-base"},noBridge));
+  assert.equal(calls,0);
+  assert(!fs.existsSync(out));
+});
+
+test("mismatched comparison, unknown source, wrong speaker, text, level or WAV never creates a work folder",async t=>{
+  const {run,response,out}=await setup(t);
+  for (const bad of [{comparisonId:digest("different")},{clips:[]},
+    ...[{voiceId:"male_host"},{scene:"bonus_hype"},{text:"不同原稿"},{durationMs:501},
+        {jobSha256:null},{estimatedTruePeakDb:-.2},{audio:response.clips[1].audio}]
+      .map(c=>({clips:[{...response.clips[0],...c},response.clips[1]]}))]) {
+    await assert.rejects(run({},()=>({...response,...bad})));
+    assert(!fs.existsSync(out));
+  }
+});
+
+test("an invalid original or failed staging leaves no candidate, no edits, and no temporary output",async t=>{
+  const {run,work,out,root,jobs}=await setup(t);
+  const row=jobs.entries.find(r=>r.category==="award-winner");
+  fs.writeFileSync(path.join(work,"takes",row.takeId+".wav"),"damaged");
+  const before=snapshot(work);
+  await assert.rejects(run());
+  assert.deepEqual(snapshot(work),before);
+  assert(!fs.existsSync(out));
+  assert(!fs.readdirSync(root).some(f=>f.startsWith(".audio-staging-")));
+});
+
+test("tampering with a selected waveform or selection ledger blocks future coverage",async t=>{
+  const {run,out,chosen}=await setup(t);
+  await run();
+  const clip=path.join(out,"takes",chosen[0].takeId+".wav");
+  fs.writeFileSync(clip,wav(800,625));
+  const changed=await cli(["coverage","--work",out]);
+  assert.equal(changed.totals.unavailable,1);
+  assert(changed.issues.some(i=>i.takeId===chosen[0].takeId&&i.reason==="wrong-take"));
+  await assert.rejects(cli(["review","--work",out]),/候選來源/);
+  const index=path.join(out,"jobs.json"), jobs=json(index);
+  jobs.candidate.replacements[0].scene="bonus_hype";
+  save(index,jobs);
+  await assert.rejects(cli(["coverage","--work",out]),/來源紀錄/);
+});
+
+test("forbid existing or nested outputs, active data options and incorrect sources",async t=>{
+  const {run,root,work,comparison,options}=await setup(t);
+  const before=snapshot(root);
+  for (const out of [root,work,comparison,path.join(work,"new"),path.join(comparison,"new"),
+    path.join(root,"..","outside")]) await assert.rejects(run({out}));
+  const argv=["candidate",...Object.entries(options).flatMap(([k,v])=>["--"+k,v])];
+  await assert.rejects(cli([...argv,"--data",work]),/候選工作/);
+  await assert.rejects(cli([...argv,"--cache",work]),/候選工作/);
+  await assert.rejects(cli([...argv,"--review",work]),/候選工作/);
+  assert.deepEqual(snapshot(root),before);
+  const index=path.join(work,"jobs.json"), jobs=json(index);
+  for (const bad of [{channel:"edge"},{publicOnly:true},{pilot:true},{synthetic:true},{candidate:{}},
+    {entries:jobs.entries.slice(1)},{entries:[{...jobs.entries[0],motionPreset:"test"},...jobs.entries.slice(1)]}]) {
+    save(index,{...jobs,...bad});
+    await assert.rejects(run());
+  }
+});

@@ -218,6 +218,7 @@ function takeReader(work,jobs,cache) {
     byHash.get(m.sha256).add(m.voiceId);
   }
   for (const m of [...(jobs.origins || []),...metrics]) remember(m);
+  if (jobs.candidate) require("./voiceCandidate").register(jobs,byTake,byHash,remember);
   // Older work predates the copy ledger. Only when explicitly requested, look
   // up the exact expected local MP3s. Never scan a cache or check overrides.
   if (!jobs.pilot && !jobs.publicOnly) {
@@ -246,11 +247,15 @@ function takeReader(work,jobs,cache) {
       if (previous && (!voices || voices.size!==1)) err.other=previous.takeId;
       throw err;
     }
+    if (original?.previousSha256 && (original.sha256!==sha256 || ext!=="wav" ||
+        result.metadata.durationMs!==original.durationMs)) {
+      throw issue("wrong-take","已選全句錄音與候選來源不符。編號 "+row.takeId);
+    }
     if (voices && original?.sha256!==sha256) {
       throw issue("wrong-take","這段錄音屬於另一個編號，請核對原檔。編號 "+row.takeId);
     }
     seen.set(sha256,row);
-    result.replacement=!!original && original.sha256!==sha256;
+    result.replacement=!!original && (original.sha256!==sha256 || !!original.previousSha256);
     result.measured=original?.sha256===sha256 ? original : null;
     return result;
   }
@@ -456,4 +461,4 @@ async function build(options) {
   });
 }
 
-module.exports = { loadShow, roleChoices, prepare, review, coverage, build, readTake, uniqueTakes };
+module.exports = { loadShow, roleChoices, prepare, review, coverage, build, readTake, uniqueTakes, takeReader };

@@ -1,0 +1,86 @@
+# 把選中的 AI 全句放入獨立待核版本
+
+`candidate` 只建立新的核音工作。先在[全句比較頁](expressive-comparison.md)聽過一輪，親自揀選明確的演繹，再指定要替換的聲線、性格、情緒和聲卡。原工作、試音頁、舊核音進度、已啟用音庫及 Edge 備援均維持原狀。工具不會按照分數揀選，也不會核准、封裝、安裝或啟動場次。
+
+**本機私隱**　完整候選會包含原工作已有的讀名、顯示原稿和工作表。只在受控本機的 `artifacts/` 使用。不要把工作、核音頁、筆記或錄音上傳、存入同步資料夾或分享。真正要換的公開句子和試音摘要在本機 Python 核對。Python 收到的選取資料只有比較批次編號、聲線、場景和配平後音檔的 SHA-256。
+
+## 適用範圍
+
+| 項目 | 要求 |
+| --- | --- |
+| 原工作 `--work` | 一個已有的完整節奏版角色工作，例如 `artifacts/hk-show-review-01/roles` 或 `roles-70`。需有 `jobs.json`、`takes/` 以及能核對所選原錄音的 `metrics.json`。純試音、公開預覽、舊版 Edge 備援、已封裝的音庫及另一份候選均不可作底稿 |
+| 全句來源 `--comparison` | 由 `expressive_compare.py --take` 產生的本機 `review.html` 和 `metrics.json`。只接受有製作紀錄的 `kind=whole`。自備 `--manifest`、原版與節奏版只可作比較 |
+| 聲線 | 明亮女聲 `female_lively` 或男聲 `male_host`。不會推斷聲線或跨聲線移植 |
+| 聲卡 | 倒數 `countdown`、祝賀 `congrats`、加碼 `bonus_hype`。只替換同名公開聲卡。動態開獎、補抽、獎品祝賀、頒獎和讀名均不變 |
+| 配搭 | 必須明確選擇原工作已有的 `personality` 和 `emotion`。同一個配搭的同一聲卡只可指定一次，同一個錄音只可選用一次。每批 1 至 24 項，來自同一比較頁 |
+| 輸出 | `--version` 用全新版本名，最多 64 個英數、連字號或底線字元，以英數開頭。`--out` 指向 `artifacts/` 直下或原工作同層的全新目錄，保留足夠空間存放完整副本。請用實體目錄和檔案，勿用連結 |
+
+使用已裝好伺服器依賴的 Node.js 和[比較頁所需的本機混音 Python 環境](expressive-comparison.md)。預設使用 `python`，可用 `--python` 指向另一個本機 Python。無須載入合成模型、連線或開啟 Studio。
+
+## 例子　替換明亮女聲的元氣開心倒數
+
+在專案根目錄以 PowerShell 執行。先調整原工作、比較頁及版本標籤。若只想找出試聽時的版本 A、B、C，請用匯出筆記中該段的 `sha256` 對照比較頁的 `metrics.json`。每次開頁的字母次序可以不同。
+
+```powershell
+$work = "artifacts/hk-show-review-01/roles"
+$compare = "artifacts/expressive-compare-01"
+$selection = "artifacts/voice-picks-01.json"
+$out = "artifacts/roles-whole-01"
+$version = "roles-whole-01"
+$python = "python"
+$voice = "female_lively"
+$scene = "countdown"
+$label = "全句 42"
+
+# 只把版本和排程摘要送到終端管道
+$baseJson = node -e "const j=JSON.parse(require('node:fs').readFileSync(process.argv[1],'utf8')); console.log(JSON.stringify({version:j.version,planHash:j.planHash}))" "$work/jobs.json"
+if ($LASTEXITCODE -ne 0) { throw "請檢查原工作位置" }
+$base = $baseJson | ConvertFrom-Json
+$round = Get-Content -LiteralPath "$compare/metrics.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+$group = @($round.groups | Where-Object { $_.voiceId -eq $voice -and $_.scene -eq $scene })
+if ($group.Count -ne 1) { throw "比較頁缺少指定聲線或場景" }
+$choice = @($group[0].versions | Where-Object { $_.kind -eq "whole" -and $_.label -ceq $label -and $_.jobSha256 })
+if ($choice.Count -ne 1) { throw "請核對全句版本標籤與製作來源" }
+$pick = @{
+    voiceId = $voice
+    personality = "lively"
+    emotion = "happy"
+    scene = $scene
+    sha256 = $choice[0].sha256
+}
+@{
+    schema = 1
+    baseVersion = $base.version
+    planHash = $base.planHash
+    comparisonId = $round.id
+    picks = @($pick)
+} | ConvertTo-Json -Depth 6 | Out-File -FilePath $selection -Encoding utf8 -NoClobber -ErrorAction Stop
+```
+
+要為男、女聲選多條全句，可在輸出清單前建立多份同格式的 `$pick`，把 `picks` 改為 `@($pick1, $pick2)`。每項均填該段**配平後**的 `sha256`。請勿填 `sourceSha256`、`jobSha256`、種子或字母。每次調整請從原工作開始，用新檔名、新版本及完整的選擇清單。
+
+```powershell
+node server/scripts/voice_pack.js candidate --work $work --comparison $compare --selection $selection --version $version --out $out --python $python
+if ($LASTEXITCODE -ne 0) { throw "未能完成候選工作，請先核對上方提示" }
+```
+
+成功會列出 `changed`、`pending` 和每項的 `selected`。例如原工作有 116 段，只換一段時會有 1 段變更，整批 116 段初始仍為待核。工具只核對指定工作快照，不會讀活動 CSV、快取或任何舊核准檔。命令不接受 `--data`、`--cache` 或 `--review`。
+
+## 覆核和退回
+
+1. 開啟新工作內的 `review-scoped.html`，選取新目錄的 `takes`。核對版本、聲線、性格和情緒，按「只看這個角色」，分類選「預設句」。換檔項目必須重新完整試聽及確認使用位置。
+2. 注意全句聲線與其他聲卡、穩定讀名及即場角色能否銜接。比較命令輸出的 `previousLufs` 與 `lufs`。比較頁為保留真峰值餘量可能整組調低音量，放回音庫時會原樣保留所聽版本。前一音量若為 `null` 代表沒有原量度紀錄。
+3. 新 WAV 會保留原本的角色、`takeId` 和動作預設，按新時長產生**估算**時間軸。舊節拍版的實測時間軸不適用。請另外覆核嘴形、重音、動作和尾音。未替換項目的音訊及已有時間軸均原樣保留。
+4. `coverage.json` 記錄工作快照的覆蓋和問題位置，換檔會列為 `replacement`。`jobs.json` 的 `candidate.replacements` 保存來源版本、全句引擎、種子、工作摘要、前後音檔摘要和量度結果。底稿 `model=edge-beats-1` 用於保持原有聲卡身份，個別替換的實際引擎見上述清單。原版 `metrics.json` 保留作比對。
+5. 若要沿用以前由人手記錄的未改動項目，可在新頁主動匯入有用途指紋的進度。只有錄音、時間軸、身份和用途均吻合才可沿用。待核版本未影響現場，不合適可以直接回到原工作。要正式使用時，仍需按[核音、按當晚資料重新檢查、封裝、部署與回滾](voice-production.md)另行處理。
+
+SHA-256 和本機製作紀錄可以發現意外換檔。它們無法證明身份、聲音授權、情緒是否到位或實際發音正確。只接收可信來源，正式使用前另核對權利與真人聽感。
+
+## 隔離測試
+
+```powershell
+node --test --test-concurrency=1 server/voiceCandidate.test.js
+python -B -X utf8 e2e/expressive_compare_test.py -k candidate -v
+```
+
+Node 測試使用暫存假工作和模擬的驗證結果，無須 Python 音訊依賴。Python 測試用臨時短音及隔離程式碼副本跑完整轉交，缺少相關套件時會標示略過。測試全程不會安裝音庫或代人核准。

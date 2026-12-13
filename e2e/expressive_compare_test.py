@@ -36,9 +36,9 @@ def write_json(file, data):
     file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
-def tone(path, key, rate=24000, amp=.15, spike=False, stereo=False):
+def tone(path, key, rate=24000, amp=.15, spike=False, stereo=False, extra=0):
     """Generate a brief sine, optionally with a large isolated peak."""
-    channel = [amp * math.sin(2*math.pi*(360+key*39)*i/rate) for i in range(rate*3//5)]
+    channel = [amp * math.sin(2*math.pi*(360+key*39)*i/rate) for i in range(rate*3//5+extra)]
     if spike:
         channel[len(channel)//2] = .94
     if stereo:
@@ -177,7 +177,7 @@ class ComparisonTests(unittest.TestCase):
         write_json(self.source / "jobs.json", dict(pilot=True, entries=jobs))
         write_json(self.source / "metrics.json", metrics)
 
-    def whole(self, voice=VOICE, scene=SCENE, seed=42, anchor=None):
+    def whole(self, voice=VOICE, scene=SCENE, seed=42, anchor=None, extra=0):
         p = compare.pilot
         job = dict(voiceId=voice, scene=scene, text=LINES[scene], instruction="測試",
                    prompt="(測試)"+LINES[scene], seed=seed, threads=3, maxTokens=96, anchorSha256=anchor,
@@ -186,7 +186,7 @@ class ComparisonTests(unittest.TestCase):
         work.mkdir()
         (work / "prompt.txt").write_bytes(job["prompt"].encode())
         file = work / "raw.wav"
-        tone(file, seed, 48000, stereo=True)
+        tone(file, seed, 48000, stereo=True, extra=extra)
         write_json(work / "run.json", dict(**job, format=p.FORMAT, status="ok", returnCode=0,
                    jobSha256=p.fingerprint(job), modelSha256={k:h for k, (_,h) in p.PINS.items()},
                    **p.audio_info(file)))
@@ -206,6 +206,80 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual((b["scene"], b["voiceId"]), ("congrats", "male_host"))
         first.write_bytes(second.read_bytes())
         self.assertIn("WAV", self.invoke(*options[:-1], self.root/"bad", expected=1))
+
+    def test_candidate_rejects_self_declared_public_samples(self):
+        self.render(self.example())
+        record = self.contents()[0]
+        choice = record["groups"][0]["versions"][2]
+        request = dict(comparisonId=record["id"], picks=[dict(voiceId=VOICE, scene=SCENE, sha256=choice["sha256"])])
+        with self.assertRaisesRegex(ValueError, "自備清單"):
+            compare.candidate_audio(self.out, request)
+
+    def test_candidate_exports_only_exact_verified_whole_takes(self):
+        self.pilot()
+        self.invoke("--pilot", self.source, "--take", "版本="+str(self.whole()), "--out", self.out)
+        record, _, payload = self.contents()
+        baseline, rhythm, whole = record["groups"][0]["versions"]
+        pick = dict(voiceId=VOICE, scene=SCENE, sha256=whole["sha256"])
+        request = dict(comparisonId=record["id"], picks=[pick])
+        result = compare.candidate_audio(self.out, request)
+        self.assertEqual(len(result["clips"]), 1)
+        self.assertEqual(result["clips"][0]["audio"], payload["media"][whole["sha256"]])
+        self.assertNotIn("label", result["clips"][0])
+        for change in [dict(comparisonId="a"*64), dict(picks=[pick, pick]),
+                       dict(picks=[dict(pick, sha256=baseline["sha256"])]),
+                       dict(picks=[dict(pick, sha256=rhythm["sha256"])]),
+                       dict(picks=[dict(pick, scene="congrats")]), dict(picks=[dict(pick, voiceId="male_host")])]:
+            with self.assertRaises(ValueError):
+                compare.candidate_audio(self.out, {**request, **change})
+
+    @unittest.skipUnless(shutil.which("node") and (SCRIPTS.parent / "voiceCandidate.js").is_file()
+                         and (SCRIPTS.parent / "node_modules/csv-parse").is_dir(),
+                         "Local Node production scripts and dependencies required")
+    def test_candidate_cli_python_bridge_in_disposable_checkout(self):
+        # Exercise real Node -> Python -> public preset lookup with no paths
+        # pointing to a user workspace or voice. Only copy the code needed.
+        self.pilot()
+        self.invoke("--pilot", self.source, "--take", "整句="+str(self.whole(extra=24)), "--out", self.out)
+        record = self.contents()[0]
+        checkout = self.root.parent
+        scripts = checkout / "server/scripts"
+        scripts.mkdir(parents=True)
+        for name in ("expressive_compare.py", "expressive_pilot.py", "pilot_mix.py", "voice_pack.js"):
+            shutil.copyfile(SCRIPTS / name, scripts / name)
+        for name in ("voiceProduction.js", "voiceCandidate.js", "audioFormat.js", "audioPacks.js", "csvData.js",
+                     "localVoiceReview.js", "speechPlan.js", "edgeScripts.js"):
+            shutil.copyfile(SCRIPTS.parent / name, scripts.parent / name)
+        env = dict(os.environ, NODE_PATH=str(SCRIPTS.parent / "node_modules"),
+                   PYTHONPATH=str(SCRIPTS.parents[1] / "artifacts/voice-tools"), PYTHONDONTWRITEBYTECODE="1")
+
+        def run(*args):
+            return json.loads(subprocess.check_output(
+                ["node", "server/scripts/voice_pack.js", *args], env=env, cwd=checkout, timeout=40))
+
+        work, next_work = self.root / "base", self.root / "candidate"
+        run("prepare", "--fixture", "--edge-beats", "--version", "TEST", "--voices", VOICE, "--out", work)
+        jobs = json.loads((work / "jobs.json").read_bytes())
+        rows = {row["takeId"]:row for row in jobs["entries"]}
+        metrics = [dict(takeId=key, voiceId=VOICE, sha256=tone(work/"takes"/(key+".wav"), i+60))
+                   for i, key in enumerate(rows)]
+        write_json(work / "metrics.json", metrics)
+        pick = dict(voiceId=VOICE, scene=SCENE, personality="lively", emotion="neutral",
+                    sha256=record["groups"][0]["versions"][2]["sha256"])
+        choice = self.root / "selection.json"
+        write_json(choice, dict(schema=1, comparisonId=record["id"], baseVersion="TEST",
+                                planHash=jobs["planHash"], picks=[pick]))
+        result = run("candidate", "--work", work, "--comparison", self.out, "--selection", choice,
+                     "--out", next_work, "--version", "TEST-NEXT", "--python", sys.executable)
+        self.assertEqual(result["changed"], 1)
+        self.assertEqual(result["pending"], len(rows))
+        self.assertEqual(record["groups"][0]["versions"][2]["durationMs"], 600)
+        ledger = json.loads((next_work / "jobs.json").read_bytes())["candidate"]
+        self.assertEqual(ledger["replacements"][0]["durationMs"], 601)
+        output = next_work / "takes" / (result["selected"][0]["takeId"] + ".wav")
+        self.assertEqual(compare.sha(output.read_bytes()), pick["sha256"])
+        self.assertTrue((next_work / "review-scoped.html").is_file())
+        self.assertFalse((next_work / "approved.json").exists())
 
     @unittest.skipUnless(shutil.which("node"), "Node.js required for the mock page")
     def test_blind_scoring_and_local_note_export_with_no_browser_or_audio(self):

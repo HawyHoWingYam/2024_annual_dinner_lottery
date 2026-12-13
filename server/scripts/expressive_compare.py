@@ -210,7 +210,7 @@ def build(groups, lines, out):
     return report
 
 
-def verify(folder):
+def verified_payload(folder):
     folder = local(folder)
     report = read_json(folder / "metrics.json")
     page = bounded(folder / "review.html", MAX_MEDIA * 2)
@@ -220,14 +220,48 @@ def verify(folder):
     payload = json.loads(block[1].split(b"</script>", 1)[0])
     require(payload["report"] == report and report["format"] == FORMAT and report["synthetic"] is True and
             report["id"] == sha(encoded({k:v for k,v in report.items() if k != "id"})), "量度紀錄與頁面不符")
-    media = payload["media"]
+    media = payload["media"].copy()
     for group in report["groups"]:
         for version in group["versions"]:
             body = base64.b64decode(media.pop(version["sha256"]), validate=True)
             fresh = measure(body, group["matchedLufs"])
             require(all(version[k] == value for k,value in fresh.items()), "內嵌音檔或量度結果已變更")
     require(not media, "有未列入清單的錄音")
-    return report
+    return report, payload["media"]
+
+
+def verify(folder):
+    return verified_payload(folder)[0]
+
+
+def candidate_audio(folder, request):
+    """Read and verify the page once. Return selected public whole takes only."""
+    report, media = verified_payload(folder)
+    picks = request["picks"]
+    require(report["sampleRate"] == mix.SR and request["comparisonId"] == report["id"] and isinstance(picks, list)
+            and 1 <= len(picks) <= 24, "試音批次或選取數量不符")
+    lines = pilot.public_lines()
+    found = {}
+    for group in report["groups"]:
+        voice, scene = group["voiceId"], group["scene"]
+        require(voice in pilot.VOICES and lines[scene] == group["text"], "試音原稿或聲線不符")
+        for row in group["versions"]:
+            if row["kind"] == "whole" and HEX.fullmatch(row.get("jobSha256", "")):
+                found[voice, scene, row["sha256"]] = row
+    clips = []
+    for item in picks:
+        voice, scene, digest = item["voiceId"], item["scene"], item["sha256"]
+        row = found.pop((voice, scene, digest), None)
+        require(row is not None and HEX.fullmatch(row["sourceSha256"]),
+                "只接受同一聲線及場景的已核對全句錄音，不可重複或使用自備清單")
+        fields = {k: row[k] for k in ("sha256", "sourceSha256", "jobSha256", "seed",
+                                      "durationMs", "lufs", "estimatedTruePeakDb", "anchorSha256")}
+        # JS audioInfo uses Math.round, whereas the comparison's Python round
+        # is ties-to-even. Use exact frames at the scheduling boundary.
+        frames = sf.info(io.BytesIO(base64.b64decode(media[digest], validate=True))).frames
+        fields["durationMs"] = (frames*1000 + mix.SR//2) // mix.SR
+        clips.append(dict(**fields, voiceId=voice, scene=scene, text=lines[scene], audio=media[digest]))
+    return dict(comparisonId=report["id"], clips=clips)
 
 
 def main(argv=None):
@@ -238,11 +272,17 @@ def main(argv=None):
     inputs.add_argument("--verify", type=Path, help="Recheck an existing comparison without its sources")
     parser.add_argument("--pilot", type=Path, help="Public Edge pilot workspace, for --take only")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--candidate-audio", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if bool(args.verify) == bool(args.out) or (args.pilot and not args.take):
+    if (bool(args.verify) == bool(args.out) or (args.pilot and not args.take)
+            or (args.candidate_audio and not args.verify)):
         parser.error("製作時請指定 --out，核對時只需 --verify。--pilot 只配合 --take。")
     try:
         audio_tools()
+        if args.candidate_audio:
+            request = json.loads(sys.stdin.buffer.read(32768))
+            print(json.dumps(candidate_audio(args.verify, request), allow_nan=False, ensure_ascii=False))
+            return 0
         if args.verify:
             report = verify(args.verify)
         else:
