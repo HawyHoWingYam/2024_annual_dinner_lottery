@@ -5,7 +5,7 @@
   const topPage = window.parent === window;
   const routes = new Set();
   let running = false, request, firstMs, last, lastWall, started, data;
-  const empty = () => ({frames:[], tracking:[], renders:[], changes:[], worker:[], routes:[]});
+  const empty = () => ({frames:[], tracking:[], renders:[], changes:[], worker:[], routes:[], worklet:[]});
   data = empty();
   function tick(t) {
     if (!running) return;
@@ -33,6 +33,8 @@
     if (m.type === "AVATAR_STAGE_STATUS" && m.status === "render")
       data.renders.push({ms:Date.now(), mode:m.mode, fps:m.fps, p95:m.p95Ms, p99:m.p99Ms,
         max:m.maxMs, stalls:m.stalls, drawP95Ms:m.drawP95Ms, width:m.width, height:m.height});
+    if (["camera-started","camera-stopped"].includes(m.status))
+      data.changes.push({ms:Date.now(), camera:m.status, mode:m.mode});
     if (m.type === "AVATAR_STAGE_NOT_READY" || m.status === "camera-error")
       data.changes.push({ms:Date.now(), fault:m.status || m.type});
   });
@@ -40,8 +42,17 @@
     // The production MC graph connects both converted input and file playback
     // to one limiter. Observe actual connections in addition to the SSE acks.
     const {connect, disconnect} = AudioNode.prototype;
+    const contexts = new WeakMap();
+    let nextContext = 0;
+    function playout(ctx) {
+      if (!ctx || !ctx.playoutStats) return null;
+      if (!contexts.has(ctx)) contexts.set(ctx, ++nextContext);
+      const p = ctx.playoutStats;
+      return {context:contexts.get(ctx), fallbackMs:p.fallbackFramesDuration,
+        fallbackEvents:p.fallbackFramesEvents, totalMs:p.totalFramesDuration};
+    }
     function route(action, source) {
-      data.routes.push({ms:Date.now(), action, count:routes.size,
+      data.routes.push({ms:Date.now(), action, count:routes.size, playout:playout(source.context),
                         kind:source instanceof AudioWorkletNode ? "live" : "clip"});
     }
     AudioNode.prototype.connect = function(dest, ...args) {
@@ -49,6 +60,31 @@
       if (dest instanceof DynamicsCompressorNode) {
         routes.add(this);
         route("connect", this);
+        if (this instanceof AudioWorkletNode) {
+          const ctx = this.context;
+          this.port.addEventListener("message", ({data:m}) => {
+            if (m?.type !== "playout") return;
+            const now = Date.now();
+            // Align worklet frames with operator and camera event stamps.
+            // Only counters reach the probe, never an audio buffer.
+            const out = {ms:now, reason:m.reason, final:m.final === true};
+            for (const key of ["sessionId","clockFrame","sampleRate","glitches","maxGapMs","queueDrops",
+                  "reserveMs","startupLateMs","totalGapMs","gapCount","sentSeq","sentFrame","receivedSeq",
+                  "receivedFrame","maxTripMs","lastGapStartFrame","lastGapEndFrame","firstPlayoutFrame",
+                  "slowestSeq","slowestSentFrame","slowestReceivedFrame"]) {
+              if (Number.isFinite(m[key])) out[key] = m[key];
+            }
+            if (m.sampleRate > 0) {
+              const origin = now - ctx.currentTime * 1000;
+              for (const key of ["clock","lastGapStart","lastGapEnd"]) {
+                const frame = out[key+"Frame"];
+                if (frame != null && frame >= 0) out[key+"Ms"] = Math.round(origin + frame*1000/m.sampleRate);
+              }
+            }
+            data.worklet.push(out);
+          });
+          this.port.start();
+        }
       }
       return result;
     };
@@ -64,13 +100,14 @@
       if (msg?.type === "open" && !msg.checkOnly && msg.voiceId) {
         this.addEventListener("message", ({data:m}) => {
           if (m?.type === "metrics")
-            data.worker.push({ms:Date.now(), vcMs:m.vcMs, peakMs:m.peakMs, glitches:m.glitches,
+            data.worker.push({ms:Date.now(), sessionId:m.sessionId, vcMs:m.vcMs, peakMs:m.peakMs, glitches:m.glitches,
               maxGapMs:m.maxGapMs, reserveMs:m.reserveMs, queueDrops:m.queueDrops});
         });
       }
       return post.call(this, msg, ...args);
     };
   }
+  window.closedAudioSessions = () => data.worklet.filter(x => x.final).length;
   window.soak = action => {
     if (action === "arm") {
       data = empty();

@@ -74,6 +74,34 @@ def check_output(events, levels, expected, voice):
     assert not active and seen == expected, (active, seen, expected)
 
 
+def read_audio(stage, expected):
+    """Only the test waits for trailing counters. The output is already muted."""
+    return stage.evaluate("""async n => {
+      const until = performance.now() + 300;
+      while (window.closedAudioSessions() < n && performance.now() < until) {
+        await new Promise(resolve => setTimeout(resolve, 12));
+      }
+      return window.soak('read');
+    }""", expected.count("live"))
+
+
+def route_fallback(start, end):
+    # Hardware playout stats are optional. Never compare counters from
+    # different contexts or invent a zero fallback count.
+    a, b = start.get("playout"), end.get("playout")
+    if not a or not b:
+        return {"status":"unsupported"}
+    fields = ("totalMs", "fallbackEvents", "fallbackMs")
+    if a.get("context") != b.get("context") or a.get("context") is None:
+        return {"status":"changed context"}
+    if not all(isinstance(x.get(k), (float, int)) for x in (a,b) for k in fields):
+        return {"status":"unsupported"}
+    delta = {k: round(b[k] - a[k], 4) for k in fields}
+    if min(delta.values()) < 0:
+        return {"status":"counter reset"}
+    return {"status":"ok", **delta}
+
+
 def check_routes(sample, expected):
     """Cross-check the actual limiter inputs, including edges between acknowledgements."""
     output = sample["output"]
@@ -86,10 +114,44 @@ def check_routes(sample, expected):
         assert start["kind"] == end["kind"] == ("live" if kind == "live" else "clip")
         assert start["action"] == "connect" and start["count"] == 1, start
         assert end["action"] == "disconnect" and end["count"] == 0, end
-    return dict(inputs=len(expected), peak=max((r["count"] for r in routes), default=0),
-                workerSamples=len(sample["worker"]),
-                maxReportedGlitches=max((w["glitches"] for w in sample["worker"]
-                                         if w.get("glitches") is not None), default=None))
+    worker, worklet = sample["worker"], sample.get("worklet", [])
+    def maximum(field, sources=None):
+        return max((w[field] for w in (worker + worklet if sources is None else sources)
+                    if w.get(field) is not None), default=None)
+    result = dict(inputs=len(expected), peak=max((r["count"] for r in routes), default=0),
+                  workerSamples=len(worker), maxReportedGlitches=maximum("glitches"),
+                  maxGapMs=maximum("maxGapMs"), queueDrops=maximum("queueDrops"),
+                  peakMs=maximum("peakMs"), playout=[route_fallback(a,b)
+                      for a,b in zip(routes[0::2],routes[1::2])])
+    issues = []
+    if any(r["status"] not in ("unsupported", "ok") or r.get("fallbackEvents") or r.get("fallbackMs")
+           for r in result["playout"]):
+        issues.append("瀏覽器輸出補幀或計數中斷")
+    if "live" in expected:
+        result.update(telemetry=worker, worklet=worklet, maxTripMs=maximum("maxTripMs",worklet),
+                      startupLateMs=maximum("startupLateMs",worklet), totalGapMs=maximum("totalGapMs",worklet),
+                      cameraEvents=[e for e in sample.get("changes", []) if "camera" in e],
+                      firstTrackingMs=next((x["ms"] for x in sample.get("tracking", [])
+                                            if x.get("frameAgeMs") is not None), None))
+        fields = ("glitches", "queueDrops", "maxGapMs")
+        if not worker or any(any(w.get(f) is None for f in fields) for w in worker):
+            issues.append("缺少變聲緩衝回報")
+        # Compare one complete pair of worklet messages per actual stream.
+        ids = [w.get("sessionId") for w in worklet if w.get("reason") == "started"]
+        ends = [w for w in worklet if w.get("final")]
+        required = (*fields,"startupLateMs","totalGapMs","gapCount","maxTripMs","clockFrame","sampleRate")
+        if (None in ids or len(ids) != expected.count("live") or len(set(ids)) != len(ids)
+                or set(w.get("sessionId") for w in worker) != set(ids)
+                or ids != [w.get("sessionId") for w in ends]
+                or any(any(w.get(f) is None for f in required) for w in ends)):
+            issues.append("變聲首尾回報不完整")
+        if result["maxReportedGlitches"] or result["queueDrops"] or result["maxGapMs"] or result["totalGapMs"]:
+            issues.append("變聲緩衝中斷或丟失輸出")
+        if result["startupLateMs"]:
+            issues.append("首段變聲超出緩衝時限")
+    if issues:
+        result["review"] = "、".join(issues)
+    return result
 
 
 class Dress:
@@ -100,7 +162,7 @@ class Dress:
         self.summary = show.measurements["dress"] = dict(
             status="running", requestedSeconds=show.args.seconds, full30Minutes=False,
             normalMotion=show.args.normal, input="synthetic WAV" if show.args.mic_wav else "browser tone",
-            milestones=[], modes=[], rounds=[], errors=[], loops=0,
+            milestones=[], modes=[], rounds=[], errors=[], review=[], loops=0,
             pending=["physical microphone and speakers", "venue projection", "human tracking", "operator sign-off"])
         self.origins = {}
         self.audio = []
@@ -151,7 +213,7 @@ class Dress:
         levels = show.stage.evaluate("ms=>measurements.levels.filter(e=>e.ms>=ms)",
                                      (events[0]["ms"] - 120) if events else time.time() * 1000)
         check_output(events, levels, expected, self.role[0])
-        graph = check_routes(show.stage.evaluate("window.soak('read')"), expected)
+        graph = check_routes(read_audio(show.stage, expected), expected)
         files = [path for path, code in self.audio if code == 200]
         assert len(files) == len(self.audio) == len(expected) - expected.count("live"), self.audio
         for kind, path in zip((k for k in expected if k != "live"), files):
@@ -165,6 +227,10 @@ class Dress:
         entry = dict(scene=self.current, elapsed=round(self.elapsed(), 2), mode=d["mode"],
                      role=list(self.role), consoles=1 + int("second" in show.pages), records=len(state["records"]),
                      output=expected, graph=graph, rig=d["stage"]["rigReady"], **details)
+        if "review" in graph:
+            self.summary["review"].append(f"{self.current} ({entry['elapsed']}s) · {graph['review']}")
+            show.note("A18 audio review", scene=self.current, elapsed=entry["elapsed"],
+                      gaps=graph["maxReportedGlitches"], gapMs=graph["maxGapMs"], drops=graph["queueDrops"])
         self.summary["milestones"].append(entry)
         self.save()
         return events
@@ -383,6 +449,7 @@ class Dress:
         self.mark([])
         self.select("male_host", "formal", "happy")
         self.draw("P2", 1)
+        self.summary["preloadMs"] = show.preload_tracking()
         show.fake_mic()
         self.award("A1", handoff=True)
         self.insert("claim_remind")
@@ -395,7 +462,9 @@ class Dress:
         self.summary["coreSeconds"] = round(self.elapsed(), 2)
         while self.elapsed() < show.args.seconds:
             i = self.summary["loops"]
-            self.select(("male_host", "female_lively")[i % 2],
+            # The camera segment runs every fourth loop. Reverse the order
+            # every four loops to exercise both voices with the same camera.
+            self.select(("male_host", "female_lively")[(i + 1 + i // 4) % 2],
                         ("warm", "calm", "lively", "playful", "formal")[i % 5],
                         ("touched", "happy", "excited", "surprised", "playful", "neutral", "tense")[i % 7])
             show.fake_mic()
@@ -413,7 +482,7 @@ class Dress:
         d = show.api()["director"]
         assert d["mode"] == "auto" and d["stage"]["rigReady"] and not d["stage"]["cameraActive"]
         self.mark([])
-        self.summary.update(status="passed", full30Minutes=self.elapsed() >= 1800)
+        self.summary.update(status="review" if self.summary["review"] else "passed", full30Minutes=self.elapsed() >= 1800)
         self.save()
         show.note("A18 complete", elapsed=self.summary["elapsedSeconds"], loops=self.summary["loops"],
                   full30Minutes=self.summary["full30Minutes"])

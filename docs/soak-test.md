@@ -53,4 +53,6 @@ python -B e2e/rehearsal.py --suite soak --normal --seconds 300 --out "artifacts/
 | `load`、`first`、`last`、`delta` | 僅取本次綵排程序樹。對比首尾各約 30 秒，短測各取半段。正數代表尾段增加。rssMiB 為常駐記憶體之和，可能重複計算共用頁。cpuPercent 已除以邏輯處理器數，vcCpu 等分組數值以單個邏輯處理器滿載為 100%。 |
 | `load.gpuPeakEnginePercent` | Windows PDH 的 GPU Engine 計數器。先把本次不同程序對同一實體引擎的負荷相加，每次輪詢取最忙引擎，另列 3D、Copy 等類別。不同引擎可並行工作。若缺少 psutil、Windows 計數器或可歸屬此測試的樣本，請看 gpuErrors、gpuMissingSamples 及 loadError。缺測不當作零負荷。 |
 
+每條開咪路徑另有 `stream`，核對同一 `sessionId` 的首尾、音訊處理執行緒最慢往返、首段逾時、缺樣和佇列丟失。純檔案不建變聲工作。詳見[交接測試](dress.md)。瀏覽器不支援播放補幀統計時標示 `unsupported`，不能用內部數字代替實體聲道量度。
+
 這套測試能找出停格、音訊緩衝中斷、資源趨勢及意外接管。無法從合成影像評估真人面捕準確度，也無法從靜音瀏覽器判斷粵語自然度、現場喇叭延遲或投影機的實際顯示時間。

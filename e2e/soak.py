@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 
 from soak_metrics import Load, playback, summarize
+from dress import check_routes, read_audio
 
 MODES = ("face","upper","full","live","manual","auto")
 PROBE = Path(__file__).with_name("soak_metrics.js").read_text(encoding="utf-8")
@@ -168,11 +169,20 @@ def run_mode(show, mode, seconds, load):
                 if delay > 0:
                     show.stage.wait_for_timeout(delay*1000)
             finish(show)
-            closed = show.stage.evaluate(READ, "close")
+            closed = read_audio(show.stage, ["live"]) if live else show.stage.evaluate(READ, "close")
             log = show.stage.evaluate(LOG, since)
             save({"close":closed, "audio":log})
             routes = [route for chunk in [*(r["stage"] for r in rows), closed] for route in chunk["routes"]]
             result["audio"] = playback(log, routes, mode, errors)
+            if live:
+                samples = [r["stage"] for r in rows] + [closed]
+                snapshot = {key: [item for chunk in samples for item in chunk[key]]
+                            for key in ("routes", "worker", "worklet", "changes", "tracking")}
+                graph = check_routes(dict(output=closed["output"], **snapshot), ["live"])
+                graph.pop("telemetry", None)  # Full reports stay in the original JSONL.
+                result["stream"] = graph
+                if "review" in graph:
+                    review.add(graph["review"])
             if closed["output"]["mic"] or closed["output"]["routes"]:
                 errors.add("audio not released")
             if show.get_log("media",show.preview) or show.get_log("levels",show.preview) or any(
@@ -196,6 +206,10 @@ def run_mode(show, mode, seconds, load):
             except Exception as cleanup:
                 errors.add("cleanup: "+str(cleanup)[:300])
         result.update(summarize(rows, mode, errors, review))
+        if "stream" in result:
+            for key, field in (("glitches","maxReportedGlitches"), ("queueDrops","queueDrops"),
+                               ("maxGapMs","maxGapMs")):
+                result[key] = result["stream"][field]
         result["pageTurns"] = sum("page" in a for a in actions)
         result["operations"] = len(actions)
         result["loadError"] = load.error

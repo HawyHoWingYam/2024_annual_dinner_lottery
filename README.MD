@@ -44,7 +44,7 @@ With all three components ready, check and launch the demo. For a character and 
 .\start-show.ps1 -Rehearsal -DemoVoices
 ```
 
-The demo has two voices, five personalities and seven emotions. The 3A backup in rehearsal uses tones. Omit `-DemoVoices` for a tone-only run with the other selected services. All rehearsals disable online synthesis and block camera and microphone access by default. Use only fictional data in rehearsal. Keep demo assets and temporary results separate from event folders.
+The demo has two voices, five personalities and seven emotions. The 3A backup uses tones by default. Add `-DemoBackup` to both commands to also hear the [separate rehearsal MP3 library](docs/demo-speech.md#示範備播). The [offline speech preview](docs/voice-preview.md) pairs the 70 combinations with the animated host. Omit `-DemoVoices` for a tone-only run with the other selected services. All rehearsals disable online synthesis and block camera and microphone access by default. Use only fictional data in rehearsal. Keep demo assets and temporary results separate from event folders.
 
 ### Optional live conversion on the same computer
 

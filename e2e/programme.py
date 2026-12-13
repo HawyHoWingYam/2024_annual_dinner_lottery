@@ -19,12 +19,16 @@ ROOT = Path(__file__).resolve().parents[1]
 STANDALONE = ("listening_test", "review_browser")
 BASIC = ("stage", "video", "recovery", "concurrency")
 QUICK = BASIC + STANDALONE
-FULL = QUICK + ("continuity", "resync", "introduce", "shortcuts", "rig", "show", "demo",
+FULL = QUICK + ("continuity", "resync", "races", "introduce", "shortcuts", "rig", "show", "demo",
                 "modes", "consistency", "outage", "latency", "safety", "handoffs", "lipsync",
                 "voice", "smoke", "draw", "awards", "soak", "dress")
+EXTRA = ("landmarks", "crew", "offline_preview", "pose_browser")
+EXTENDED = FULL[:-2] + EXTRA + FULL[-2:]
 STUDIO = set(FULL) - set(QUICK) - {"voice", "outage", "consistency"}
 VOICE = set(FULL) - set(QUICK) - {"demo", "rig", "shortcuts", "introduce"}
-MIC = {"continuity", "resync", "latency", "dress"}
+STUDIO.update(("crew", "landmarks"))
+VOICE.add("crew")
+MIC = {"continuity", "resync", "races", "latency", "dress"}
 SECONDS = {"soak": 300, "dress": 1800}
 # Same six public synthetic samples as test_llvc_blocks.py. Never pick an
 # arbitrary WAV by filename or look inside event data for microphone input.
@@ -41,8 +45,11 @@ PILOT_SHA = {
 def arguments(argv, root):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--case", action="extend", nargs="+", choices=FULL, help="One or more checks in order")
+    group.add_argument("--case", action="extend", nargs="+", choices=EXTENDED, help="One or more checks in order")
     group.add_argument("--full", action="store_true", help="All checks including six 300 s modes and 1800 s dress")
+    group.add_argument("--extended", action="store_true", help="Full programme plus four optional media checks")
+    parser.add_argument("--voice-preview", type=Path, default=root / "artifacts/onigiri-voice.html")
+    parser.add_argument("--pose-clips", type=Path, default=root / "artifacts/pose-capture-01/clips")
     parser.add_argument("--dry-run", action="store_true", help="Print commands only. No file or model checks.")
     parser.add_argument("--out", type=Path, help="New run directory under artifacts/")
     parser.add_argument("--dist", type=Path, default=root / "artifacts/e2e-static")
@@ -52,19 +59,30 @@ def arguments(argv, root):
     parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
     parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
     args = parser.parse_args(argv)
-    for path in (args.out, args.dist, args.studio, args.voice_python, args.mic_wav):
+    for path in (args.out, args.dist, args.studio, args.voice_python, args.mic_wav,
+                 args.voice_preview, args.pose_clips):
         if path and path.drive.startswith("\\\\"):
             parser.error("請使用本機路徑")
-    args.cases = list(dict.fromkeys(args.case or (FULL if args.full else QUICK)))
+    args.cases = list(dict.fromkeys(args.case or (EXTENDED if args.extended else FULL if args.full else QUICK)))
     fresh = datetime.now(timezone.utc).strftime("e2e-%Y%m%d-%H%M%SZ-") + secrets.token_hex(4)
     args.out = (args.out or root / "artifacts" / fresh).absolute()
     return args
 
 
 def command(root, args, case, mic):
-    script = case if case in STANDALONE else "rehearsal"
+    script = case if case in STANDALONE + EXTRA else "rehearsal"
     cmd = [sys.executable, "-B", "-X", "utf8", "-u", str(root / "e2e" / (script + ".py"))]
     if case in STANDALONE:
+        return cmd
+    if case in EXTRA:
+        cmd.extend(["--out", str(args.out / case / "results")])
+        if case == "offline_preview":
+            return cmd + ["--page", str(args.voice_preview.absolute())]
+        if case == "pose_browser":
+            return cmd + ["--clips", str(args.pose_clips.absolute())]
+        cmd.extend(["--dist", str(args.dist.absolute()), "--studio", str(args.studio.absolute())])
+        if case == "crew":
+            cmd.extend(["--voice-python", str(args.voice_python.absolute())])
         return cmd
     cmd += ["--suite", case, "--dist", str(args.dist.absolute()), "--out", str(args.out / case),
             "--gpu", args.gpu, "--inference", args.inference]
@@ -116,19 +134,36 @@ def runtime_issues():
 
 
 def prerequisites(root, args, case, mic):
-    if case in STANDALONE:
+    if case in STANDALONE + ("offline_preview", "pose_browser"):
         files = [root / "e2e" / (case + ".py")]
     else:
         files = [root / "e2e/rehearsal.py", root / "e2e/show-server.cjs",
                  root / "server/node_modules/express/package.json"]
         files.extend(args.dist / f for f in ("index.html", "admin.html", "mc-voice-worklet.js"))
+    if case == "races":
+        files.append(root / "e2e/director_races.py")
+    if case in ("pose_browser", "offline_preview"):
+        files.append(root / "e2e/local_page.py")
+    if case in ("crew", "landmarks"):
+        files.append(root / "e2e" / (case + ".py"))
+    if case == "offline_preview":
+        files += [args.voice_preview, args.voice_preview.parent / "demo-speech-v1/manifest.json"]
+    if case == "pose_browser":
+        files += [root / "scripts/pose_panel.py", root / "scripts/pose_panel.html"]
+        files += [args.pose_clips / f"{layout}-{motion}.mp4" for layout in ("single","ten","next")
+                  for motion in ("listening","look","congrats")]
+    if case == "landmarks":
+        files += [root / "artifacts/detector-fixtures" / name
+                  for name in ("male_full_height_hands.jpg", "portrait.jpg", "pose.jpg")]
+    if case == "crew":
+        files += [root / "artifacts/demo-backup-v1/manifest.json"]
     if case in STUDIO:
         files.extend(args.studio / f for f in ("config/vite.config.ts", "node_modules/vite/package.json"))
     if case in VOICE:
         files += [args.voice_python, root / "server/scripts/live_voice.py",
                   root / "artifacts/llvc/KoeAI-LLVC.llvc.onnx", root / "artifacts/llvc/KoeAI-LLVC-416.llvc.onnx"]
     issues = [f"欠缺檔案 {file}" for file in files if not file.is_file()]
-    if case in ("demo", "dress"):
+    if case in ("demo", "dress", "crew"):
         source = root / "artifacts/demo-speech-v1"
         if not (source / "manifest.json").is_file() or not (source / "audio").is_dir():
             issues.append("欠缺示範音庫 artifacts/demo-speech-v1/manifest.json 或 audio/")
@@ -137,7 +172,41 @@ def prerequisites(root, args, case, mic):
     return issues
 
 
+def assess_extra(case, folder):
+    if case in ("pose_browser", "offline_preview"):
+        data = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+        if case == "pose_browser":
+            ok = data["testOnly"] is True and data["decoded"] == 9 and data["reload"] and data["sameExport"]
+        else:
+            ok = (data["matrix"] == {"count":420,"unique":420,"requests":0}
+                  and data["playback"]["started"] == 8 and not data["playback"]["overlap"]
+                  and data["playback"]["draws"] > 10 and data["external"] == data["pageErrors"] == 0)
+        return ("passed", []) if ok else ("failed", ["離線頁面回歸未完成"])
+    if case == "landmarks":
+        required = {"face": ("face",), "upper": ("pose","leftHand","rightHand"),
+                    "full": ("pose","leftFoot","rightFoot")}
+        for mode, fields in required.items():
+            data = json.loads((folder / mode / "summary.json").read_text(encoding="utf-8"))
+            d = data["metrics"]["detector"]
+            if (data["success"] is not True or data.get("errors") or d["mode"] != mode or
+                    not d["rearmed"] or d["together"] < 3 or d["workerCompletions"] < 1 or
+                    any(d["regions"][field] < 3 for field in fields)):
+                return "failed", [mode + " 未確認完整偵測及手動重連"]
+        return "passed", []
+    data = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+    sessions = data["metrics"]["crew"]
+    modes = {"face","upper","full","live","manual","auto","audio","video","human"}
+    if (data["success"] is not True or data.get("errors") or len(sessions) != 2 or
+            {(s["consoles"],s["voice"]) for s in sessions} != {(1,"female_lively"),(2,"male_host")} or
+            any({r["mode"] for r in s["switches"]} != modes or (s["reads"],s["backup"],s["panic"]) != (2,2,1)
+                for s in sessions)):
+        return "failed", ["單人或雙人操作有缺項"]
+    return "passed", []
+
+
 def assess(case, folder):
+    if case in EXTRA:
+        return assess_extra(case, folder / "results")
     if case in STANDALONE:
         return "passed", []
     with (folder / "summary.json").open(encoding="utf-8") as src:
@@ -152,8 +221,19 @@ def assess(case, folder):
     elif case == "lipsync":
         groups = {case: metrics[case]}
     elif case == "dress":
-        if metrics[case]["status"] != "passed" or metrics[case]["full30Minutes"] is not True:
+        dress = metrics[case]
+        if dress["status"] not in ("passed", "review") or dress["full30Minutes"] is not True or dress.get("errors"):
             return "failed", ["未完成 30 分鐘綵排"]
+        notes = list(dress.get("review", []))
+        if not notes:
+            for entry in dress.get("milestones", []):
+                graph = entry["graph"]
+                if graph.get("review") or ("live" in entry["output"] and (
+                        graph.get("maxReportedGlitches") != 0 or graph.get("queueDrops") != 0 or
+                        graph.get("maxGapMs") != 0 or graph.get("startupLateMs") or graph.get("totalGapMs"))):
+                    notes.append(f"{entry['scene']} ({entry['elapsed']}s) · 變聲緩衝回報需覆核")
+        if dress["status"] == "review" or notes:
+            return "review", notes or ["綵排需覆核"]
         return "passed", []
     else:
         return "passed", []

@@ -71,9 +71,12 @@ class DressChecks(unittest.TestCase):
                 show.pages = dict(admin=show.admin, stage=show.stage)
                 show.extra_pages.side_effect = lambda: show.pages.update(second=show.assistant, preview=show.preview)
                 show.api.return_value = dict(director=dict(mode="auto", stage=dict(rigReady=True, cameraActive=False)))
+                show.preload_tracking.return_value = 650
                 timeline = Timeline(show)
                 with patch("dress.check_fixture", return_value=({}, {})):
                     timeline.run()
+                show.preload_tracking.assert_called_once_with()
+                self.assertEqual(timeline.summary['preloadMs'], 650)
                 show.extra_pages.assert_called_once()
                 self.assertEqual(timeline.summary["rounds"], [("P3", 10, False), ("P3", 1, True), ("P2", 1, False)])
                 self.assertEqual(timeline.actions[:4], ["P3", "void", "P3", "B1"])
@@ -120,6 +123,45 @@ class DressChecks(unittest.TestCase):
             check_output(events[:-1], levels, expected, VOICE)
         with self.assertRaises(AssertionError):
             check_output(events, levels, ["name"] * 10, VOICE)
+
+    def test_live_route_preserves_missing_reports_and_transient_starvation_for_review(self):
+        _, _, sample = audio(["live"])
+        self.assertIn("review", check_routes(sample, ["live"]))
+        sample["worker"] = [dict(sessionId=1, glitches=0, maxGapMs=0, queueDrops=0)]
+        self.assertIn("review", check_routes(sample, ["live"]))
+        sample["worklet"] = [dict(sessionId=1, reason="started"),
+                             dict(**sample["worker"][0], final=True, reason="final", startupLateMs=0,
+                                  maxTripMs=17, totalGapMs=0, gapCount=0, clockFrame=48000, sampleRate=48000)]
+        for field in ("queueDrops", "maxGapMs"):
+            last = sample["worker"][0].pop(field)
+            self.assertIn("review", check_routes(sample, ["live"]))
+            sample["worker"][0][field] = last
+        final = sample["worklet"][-1]
+        for field in ("startupLateMs", "queueDrops", "totalGapMs", "maxGapMs", "sessionId"):
+            final[field] += 1
+            self.assertIn("review", check_routes(sample, ["live"]))
+            final[field] -= 1
+        self.assertNotIn("review", check_routes(sample, ["live"]))
+        sample["worker"].insert(0, dict(sessionId=1, glitches=1, maxGapMs=2.5, queueDrops=0, peakMs=77))
+        result = check_routes(sample, ["live"])
+        self.assertIn("review", result)
+        self.assertEqual((result["maxReportedGlitches"], result["maxGapMs"], result["peakMs"]), (1,2.5,77))
+        self.assertEqual(result["telemetry"], sample["worker"])
+
+    def test_playout_stats_detect_real_deltas_without_misreporting_unsupported_browsers(self):
+        _,_,sample = audio(["name"])
+        out = check_routes(sample, ["name"])
+        self.assertEqual(out["playout"], [{"status":"unsupported"}])
+        for i, route in enumerate(sample["routes"]):
+            route["playout"] = dict(context=4, totalMs=1000*i, fallbackMs=7, fallbackEvents=2)
+        self.assertNotIn("review", check_routes(sample, ["name"]))
+        end = sample["routes"][1]["playout"]
+        for field in ("context", "fallbackMs", "fallbackEvents"):
+            end[field] += 1
+            self.assertIn("review", check_routes(sample, ["name"]))
+            end[field] -= 1
+        end["fallbackEvents"] = 1
+        self.assertIn("review", check_routes(sample, ["name"]))
 
     def test_live_cannot_start_while_a_name_is_active(self):
         events, levels, sample = audio(["name", "live"])

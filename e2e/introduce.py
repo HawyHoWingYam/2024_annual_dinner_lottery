@@ -20,7 +20,10 @@ WATCH = """async () => {
   function receive(e) {
     const m = e.data;
     if (e.source !== parent || m?.type !== 'AVATAR_STAGE_CONFIG' || m.motionPreset !== 'introduce') return;
-    current = {seq:m.seq, input:m.keyframes, start:performance.now(), samples:[]};
+    // The gesture fades over 300 ms, then Studio eases the head and eyes
+    // back to procedural gaze. Observe three seconds after that handover.
+    const restAt = Math.max(...m.keyframes.map(f=>f.t))*1000 + 750;
+    current = {seq:m.seq, input:m.keyframes, start:performance.now(), restAt, samples:[], rest:[]};
     log.push(current);
   }
   addEventListener('message', receive, true);
@@ -28,10 +31,12 @@ WATCH = """async () => {
     const result = render.call(this, p, options);
     if (!current || this.contextLost || !this.parts.length) return result;
     const ms = performance.now() - current.start;
-    if (ms > 1350) {
+    if (ms > current.restAt + 3000) {
       current.done = true;
       current = null;
-    } else if (ms >= 580) {
+    } else if (ms >= current.restAt) {
+      current.rest.push({ms, x:p.ParamAngleX, gx:p.ParamEyeBallX});
+    } else if (ms >= 580 && ms <= 1350) {
       // Centroids from the WebGL vertex buffers in model coordinates.
       const centre = id => {
         const a = this.partMap.get(id).deformedPositions;
@@ -102,7 +107,9 @@ def run_introduce(show):
         show.spin("Shift+I", operator)
         rig.wait_for_function("i=>introLog[i]?.samples.length || introLog[i]?.done", arg=before)
         show.shot("introduce-" + label)
-        rig.wait_for_function("i=>introLog[i].done", arg=before)
+        rig.wait_for_function("i=>introLog[i].done", arg=before, timeout=12000)
+        if label in ("single-left", "draw", "draw-left"):
+            show.shot("introduce-" + label + "-rest")
         motion = rig.evaluate("i=>introLog[i]", before)
         stage.wait_for_function("id=>measurements.visuals.some(v=>v.seq===id && v.status==='configured')",
                                 arg=motion["seq"])
@@ -134,6 +141,16 @@ def run_introduce(show):
         assert mid["left"] > .45 and mid["right"] < .3 and mid["micX"] < mid["freeX"], stats[-1]
         for s in samples:
             assert_parts(s["parts"], [])
+        if count:
+            # Standby can intentionally follow the moving shop worker. A
+            # visible award, cover or draw must retain attention on stage.
+            rest = motion["rest"]
+            assert len(rest) >= 3 and rest[-1]["ms"] - rest[0]["ms"] >= 2000, (label, len(rest))
+            inward = sum(dx * s["x"] > 0 and dx * s["gx"] > 0 for s in rest) / len(rest)
+            stats[-1]["rest"] = dict(frames=len(rest), inward=round(inward, 3),
+                                     head=round(median(s["x"] for s in rest), 4),
+                                     gaze=round(median(s["gx"] for s in rest), 4))
+            assert inward >= .95, stats[-1]
 
     try:
         names = "#awardGrid .winner-name"
@@ -167,6 +184,9 @@ def run_introduce(show):
         show.until(lambda s: s["director"]["stage"]["phase"] == "holding" and len(s["records"]) == 10,
                    30, "synthetic ten-card draw")
         observe("draw", "corner-right", "#winnerGrid .winner-name", 10, show.admin)
+        show.control("set-slot", slotOverride="corner-left")
+        observe("draw-left", "corner-left", "#winnerGrid .winner-name", 10, show.assistant)
+        show.control("set-slot", slotOverride="auto")
         show.assistant.locator("#mc-dismiss").click()
         show.until(lambda s: s["round"]["status"] == "completed", 10)
         assert rig.evaluate("introLog.length") == len(stats) and not rig.evaluate("captureLog.length")

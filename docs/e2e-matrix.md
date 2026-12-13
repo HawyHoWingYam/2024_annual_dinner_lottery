@@ -19,12 +19,12 @@ python -B -X utf8 e2e/programme.py --case listening_test review_browser
 # 按指定次序測試，重複名稱只跑一次
 python -B -X utf8 e2e/programme.py --case stage video --case concurrency
 
-# 先預覽全部 26 項，確認可預留超過一小時才實跑
+# 先預覽全部 27 項，確認可預留超過一小時才實跑
 python -B -X utf8 e2e/programme.py --full --dry-run
 python -B -X utf8 e2e/programme.py --full
 ```
 
-`--case` 和 `--full` 只選一項。上述每次真正執行都會建立 `artifacts/e2e-<UTC時間>-<隨機編號>/`，開始及結束時會列出位置。可用 `--out artifacts/新目錄名稱` 指定另一個尚未存在的目錄。
+`--case`、`--full` 和 `--extended` 只選一項。上述每次真正執行都會建立 `artifacts/e2e-<UTC時間>-<隨機編號>/`，開始及結束時會列出位置。可用 `--out artifacts/新目錄名稱` 指定另一個尚未存在的目錄。
 
 ## 開跑前準備
 
@@ -33,7 +33,7 @@ python -B -X utf8 e2e/programme.py --full
 - 需要 Studio 的項目預設使用相鄰的 `../langcore-live2d-studio`，須備妥 Vite、設定及飯糰角色素材。可用 `--studio` 指定本機專案。瀏覽器預設 `--gpu default`，投影偵測預設 `--inference cpu`。可明確選 `--gpu software`、`--gpu d3d11` 或 `--inference auto`，比較效能時應沿用相同設定。
 - 需要變聲的項目預設使用 `artifacts/mc-onnx/Scripts/python.exe`，可用 `--voice-python` 指定其他已備妥依賴的本機 Python。請預先準備 [LLVC 原檔及 416 點副本](live-voice-blocks.md)。缺少其中一份便會列為 `blocked`，避免綵排時建立衍生模型。
 - `demo` 及 `dress` 須備妥 [示範粵語音庫](demo-speech.md) 的 `artifacts/demo-speech-v1/manifest.json` 及 `audio/`。子測試會再核對虛構名單、70 組角色和 802 個 WAV。毋須使用正式音庫。
-- `continuity`、`resync`、`latency`、`dress` 使用合成粵語作虛擬咪輸入。入口只在 `artifacts/voice-pilot-v1/matched/` 依檔名排序，選取第一份內容雜湊吻合六段已知公開試音之一的 WAV。亦可明確以 `--mic-wav` 指定本機合成樣本，須為非空白單聲道 16-bit PCM WAV，大小不超過 16 MiB。指定檔只核對格式，請勿使用私人錄音。其他測試沿用瀏覽器測試音。
+- `continuity`、`resync`、`races`、`latency`、`dress` 使用合成粵語作虛擬咪輸入。入口只在 `artifacts/voice-pilot-v1/matched/` 依檔名排序，選取第一份內容雜湊吻合六段已知公開試音之一的 WAV。亦可明確以 `--mic-wav` 指定本機合成樣本，須為非空白單聲道 16-bit PCM WAV，大小不超過 16 MiB。指定檔只核對格式，請勿使用私人錄音。其他測試沿用瀏覽器測試音。
 
 ```powershell
 # 需要另建前端時才手動執行，先確認 product 依賴已在本機
@@ -60,6 +60,7 @@ python -B -X utf8 e2e/programme.py --case latency resync --mic-wav $mic
 | `concurrency` | 兩個後台操作同一虛構場次 | 無 | 無 |
 | `listening_test` | 24 段測試音、五份假票和重複匯入 | 無 | 無 |
 | `review_browser` | 逐句核音、篩選、續審及舊用途失效 | 無 | 無 |
+| `races` | 雙人同時翻頁、待接手、交還、過期繼續及重新請求 | 有 | 有 |
 | `continuity`、`resync` | 延遲操作、補讀、變聲中斷後口型重接 | 有 | 有 |
 | `introduce`、`shortcuts`、`rig` | 介紹方向、熱鍵、姿勢和渲染復原 | 有 | 無 |
 | `show` | 抽獎、補抽、變聲接手和連續頒獎 | 有 | 有 |
@@ -73,6 +74,25 @@ python -B -X utf8 e2e/programme.py --case latency resync --mic-wav $mic
 | `soak` | [六模式負荷測試](soak-test.md)，每模式 300 秒 | 有 | 有 |
 | `dress` | [整場綵排](dress.md)，最少 1800 秒 | 有 | 有 |
 
+## 包含本機示範素材的 31 項綵排
+
+`--extended` 保留上面全部 27 項，另加四項需要私人綵排素材的瀏覽器測試。四項在長測前分開執行，各自寫入所在案例的 `results/`。缺少素材時只會列為 `blocked`，不下載相片、模型或語音，不會自行開啟實體裝置。`--full` 仍供上述 27 項使用。
+
+| 額外案例 | 預先準備 | 核對甚麼 |
+| --- | --- | --- |
+| `landmarks` | [三份人像及 FFmpeg](detector-fixtures.md) | 面部、雙手、身體及雙腳的有效訊號，消失、重現與手動重連 |
+| `crew` | [主版示範及 3A 備播](demo-speech.md#示範備播) | 單人女聲及雙人男聲，分別操作全部九模式、兩人讀名、備播、急停及恢復 |
+| `offline_preview` | [配對 Studio 產生的試音頁](voice-preview.md) | 420 個對白選項、8 次播放、主動停止、同句比較及重疊檢查 |
+| `pose_browser` | [九段無聲主投影](pose-panel.md) | 臨時批次逐段解碼、全屏、鎖票、重開及再次匯出。這一項不收真人評分 |
+
+在主庫根目錄執行，可用 `--voice-preview` 及 `--pose-clips` 改用其他本機成品。新四項使用測試程式自身指定的預設顯示卡、CPU 偵測及正常動態設定。
+
+```powershell
+python -B -X utf8 e2e/programme.py --extended --dry-run
+python -B -X utf8 e2e/programme.py --case landmarks crew offline_preview pose_browser --dist artifacts/e2e-static --out artifacts/extra-01
+python -B -X utf8 e2e/programme.py --extended --dist artifacts/e2e-static --out artifacts/extended-01
+```
+
 ## 如何讀取結果
 
 先看 `programme.json` 的 `cases` 和 `notRun`。每完成一項，該項目錄即有 `status.json` 和 `run.log`。投影測試另保留原有 `summary.json`、截圖和量度紀錄。兩個獨立頁面只保留執行記錄，不保留測試票或核准檔。根目錄的 `plan.json` 有完整參數及本機路徑，請留在受控環境。缺檔或某項失敗不會阻止其他獨立測試，可修正後用 `--case` 選跑。
@@ -82,7 +102,7 @@ python -B -X utf8 e2e/programme.py --case latency resync --mic-wav $mic
 | 0 | 所選軟件測試均為 `passed`，或預覽成功 |
 | 1 | 有 `failed` 或 `blocked`。先查看該項的 `run.log` |
 | 2 | 參數不合用，或無法建立全新輸出目錄 |
-| 3 | 無失敗，但延遲、嘴形或負荷測試列為 `review`。請逐項查看 `notes` 和原始報告 |
+| 3 | 無失敗，但延遲、嘴形、負荷或連續綵排的變聲緩衝列為 `review`。請逐項查看 `notes` 和原始報告 |
 | 130 | 執行途中收到中斷，當前項標示 `interrupted`，後續項目列入 `notRun` |
 
 快速測試及長測都只反映合成場次的軟件行為。真人粵語聽感、聲線辨認、真實咪高峰與音響延遲、相機追蹤、投影和操作員簽收仍須另行驗收。

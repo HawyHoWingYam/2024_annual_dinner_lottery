@@ -89,6 +89,58 @@ class ProgrammeTests(unittest.TestCase):
     def report(self, name="programme.json"):
         return json.loads((self.out / name).read_bytes())
 
+    def test_extended_plan_is_offline_and_separate_from_full(self):
+        self.assertEqual(self.invoke("--dry-run","--extended",runtime=self.fail), 0)
+        cmds = json.loads(self.text)["commands"]
+        self.assertEqual(len(cmds), len(matrix.FULL)+4)
+        self.assertEqual(list(cmds)[-2:], ["soak", "dress"])
+        self.assertFalse(self.root.exists())
+        for name in matrix.EXTRA:
+            args = cmds[name]
+            self.assertNotIn("--fetch", args)
+            self.assertNotIn("--mic-wav", args)
+            self.assertEqual(args[args.index("--out")+1], str(self.out/name/"results"))
+        self.assertIn("--studio", cmds["landmarks"])
+        self.assertIn("--voice-python", cmds["crew"])
+        self.assertIn("--clips", cmds["pose_browser"])
+        self.assertIn("--page", cmds["offline_preview"])
+        self.assertEqual(self.invoke("--case", *matrix.EXTRA), 1)
+        self.assertFalse(self.calls)
+        self.assertTrue(all(row["status"]=="blocked" for row in self.report()["cases"]))
+
+    def test_extra_reports_require_both_crews_all_regions_and_complete_browser_runs(self):
+        folder = self.out/"results"
+        folder.mkdir(parents=True)
+
+        def verify(case, expected, name, data):
+            (folder/name).write_text(json.dumps(data),encoding="utf-8")
+            self.assertEqual(matrix.assess(case,self.out)[0], expected)
+
+        modes = ["face","upper","full","live","manual","auto","audio","video","human"]
+        sessions = [dict(consoles=n,voice=v,reads=2,backup=2,panic=1,switches=[dict(mode=m) for m in modes])
+                    for n,v in enumerate(("female_lively","male_host"),1)]
+        summary = dict(success=True,metrics={"crew":sessions})
+        verify("crew","passed","summary.json",summary)
+        sessions[1]["switches"].pop()
+        verify("crew","failed","summary.json",summary)
+        for mode in ("face","upper","full"):
+            (folder/mode).mkdir()
+            record = dict(mode=mode,rearmed=True,together=4,workerCompletions=12,
+                          regions=dict(face=4,pose=4,leftHand=4,rightHand=4,leftFoot=4,rightFoot=4))
+            data = dict(success=True,metrics={"detector":record})
+            (folder/mode/"summary.json").write_text(json.dumps(data),encoding="utf-8")
+        verify("landmarks","passed","full/summary.json",data)
+        record["regions"]["leftFoot"] = 1
+        verify("landmarks","failed","full/summary.json",data)
+        panel = dict(testOnly=True,decoded=9,reload=True,sameExport=True)
+        verify("pose_browser","passed","result.json",panel)
+        verify("pose_browser","failed","result.json",{**panel,"decoded":8})
+        demo = dict(matrix=dict(count=420,unique=420,requests=0),playback=dict(started=8,overlap=False,draws=34),
+                    external=0,pageErrors=0)
+        verify("offline_preview","passed","result.json",demo)
+        demo["playback"]["overlap"] = True
+        verify("offline_preview","failed","result.json",demo)
+
     def test_dry_run_has_no_dependencies_or_side_effects_and_tracks_actual_suites(self):
         with patch.object(matrix, "mic_sample", side_effect=AssertionError):
             self.assertEqual(self.invoke("--dry-run", "--full", runtime=self.fail), 0)
@@ -169,6 +221,13 @@ class ProgrammeTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertIn(str(bad), self.report("plan.json")["latency"])
         self.assertEqual(self.report()["cases"][0]["status"], "blocked")
+
+    def test_complete_dress_with_one_audio_stall_requires_review_including_legacy_report(self):
+        self.full()
+        self.actions["dress"] = dict(status="passed",full30Minutes=True,milestones=[
+            dict(scene="camera",elapsed=130,output=["live"],graph=dict(maxReportedGlitches=1))])
+        self.assertEqual(self.invoke("--case","dress","--mic-wav",self.synthetic()),3)
+        self.assertEqual(self.report()["cases"][0]["status"],"review")
 
     def test_incomplete_dress_is_not_a_pass_even_with_zero_process_exit_code(self):
         self.full()

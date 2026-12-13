@@ -24,6 +24,8 @@ python e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifacts/rig-che
 | 操作 | 必須看到的結果 |
 | --- | --- |
 | 正常配對後重載主投影，攔截新頁首次載入飯糰的 rig.json | Studio 回報 rig-load-failed，主投影撤銷就緒並隱藏角色。解除模擬 503，再經 retry-rig 操作，收到第一個可見影格的 READY 後才顯示。 |
+| 只刷新角色頁，再單獨停掉角色繪製迴圈 | 重新識別角色頁、收到首幀及正確手動模式。投影可見但連續 4.5 秒收不到繪製統計，控制台撤銷就緒，須由操作員重試。全屏影片主動暫停、主投影分頁被隱藏時不計入。 |
+| 追蹤中只刷新角色頁 | 在 `modes` 測試中保持原選擇，鏡頭不會重開。由操作員按「重連鏡頭」後才開一次。 |
 | 十次插播期間按暫停，隨即開應援扇 | 每次按次序收到 interrupted、stopped、configured。上一句的取消不能清走新扇，左手舉扇，右手持咪。 |
 | 換雙螢光棒、頭帶，再回持咪 | 兩隻手只有指定姿勢。頭帶出現時高帽消失，除下頭帶後恢復高帽，舊道具全部移除。 |
 | 倒數播放中在內嵌畫布觸發 WEBGL_lose_context，再恢復 | 控制台收到未就緒警告，角色隱藏。原本的演出模式和主音路保持不變。恢復後角色帶原有應援扇重新出現，投影音訊只完成一次。 |
@@ -48,10 +50,13 @@ python e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifacts/rig-che
 $sample = Get-ChildItem artifacts/voice-pilot-v1/matched -File -Filter '*.wav' | Sort-Object Name | Select-Object -First 1
 python -B e2e/rehearsal.py --suite resync --normal --mic-wav $sample.FullName --out artifacts/rig-resync
 python -B e2e/rehearsal.py --suite continuity --normal --mic-wav $sample.FullName --out artifacts/console-continuity
+python -B e2e/rehearsal.py --suite races --normal --mic-wav $sample.FullName --out artifacts/console-races
 python -B e2e/rehearsal.py --suite introduce --normal --out artifacts/rig-direction
 ~~~
 
-`resync` 先在變聲中中斷 WebGL，再單獨攔截送往角色的聲畫同步資料，直至 Studio 回報遺失資料超時。兩次都以新視覺序號重接同一音路，傳入當前時間和振幅。測試核對實際送往 WebGL 的開口透明度有升有降、語音只啟動一次、沒有取用新裝置。最後一次中斷期間交回控制，恢復畫面後須保持靜音。
+`resync` 先在變聲中中斷 WebGL，再單獨攔截送往角色的聲畫同步資料，直至 Studio 回報遺失資料超時。兩次都以新視覺序號重接同一音路，傳入當前時間和振幅。測試核對實際送往 WebGL 的開口透明度有升有降、語音只啟動一次、沒有取用新裝置。訊息中斷期間手動換扇，口型重接時要保留扇和新表情，不能重演舊動作。最後一次中斷期間交回控制，恢復畫面後須保持靜音。
+
+`races` 用兩個後台及主投影送出真正的操作，延遲傳送「繼續」，直至下一頁只顯示或已交還咪，檢查舊要求被拒。首個名字排隊接手，第二個名字選即時變聲。每次均由兩端試翻頁，須先完成或取消待接手。交還時重送舊要求不可改變交還流程。交還期間按新接手，會提示待停聲後重試。
 
 `continuity` 暫緩第二個後台的 HTTP 要求，檢查舊「略過插播」不能跳過下一人，舊「恢復」不能清除新急停。另驗只顯示名單後接手、交回、播聲卡、從第八人開始及重讀的完成數。請保留預期的測試音檔 503 記錄。
 

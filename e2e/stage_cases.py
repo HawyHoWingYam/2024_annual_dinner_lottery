@@ -233,6 +233,32 @@ class StageCases:
         assert not self.get_log("media")
         self.note("A23 playback and 18 layouts verified")
 
+    def preload_tracking(self):
+        """Exercise the visible, manual warm-up button without requesting media."""
+        d = self.wait_mc(lambda x: x["stage"]["rigReady"] and not x["active"] and x["live"] == "off", 24)
+        assert not d["stage"]["cameraActive"] and d["mode"] not in ("face", "upper", "full")
+        assert not d["stage"].get("trackerPreload")
+        rig = self.rig()
+        before = rig.evaluate("captureLog.length"), self.get_log("media")
+        setup = self.admin.locator("#mc-setup")
+        was_open = setup.evaluate("d=>d.open")
+        if not was_open:
+            setup.locator("summary").click()
+        start = self.stage.evaluate("Date.now()")
+        self.click("preload-tracking")
+        done = self.wait_mc(lambda x: x["stage"].get("trackerPreload") in ("ready", "unavailable", "cancelled"),
+                            23, "tracking model preload without opening devices")
+        duration = self.stage.evaluate("Date.now()") - start
+        assert done["stage"]["trackerPreload"] == "ready", done["stage"].get("trackerPreload")
+        assert d["mode"] == done["mode"] and done["live"] == "off" and not done["stage"]["cameraActive"]
+        assert before == (rig.evaluate("captureLog.length"), self.get_log("media"))
+        self.admin.wait_for_function("document.querySelector('#mc-preload').textContent.includes('已預載')")
+        if not was_open:
+            setup.locator("summary").click()
+        self.measurements["preloadMs"] = duration
+        self.note("preloaded tracker without capture", ms=duration)
+        return duration
+
     def fake_mic(self):
         self.control("set-devices", input="default")
         self.wait_mc(lambda d: d["stage"]["selected"]["input"] == "default")
@@ -472,6 +498,7 @@ class StageCases:
         if pressed:
             timing["inputToReadyMs"] = max(0, int(time.time()*1000)-pressed)
         if sent:
+            timing["dispatchedAt"] = sent
             timing["dispatchToReadyMs"] = max(0, int(time.time()*1000)-sent)
         return {"mode":mode,"control":source or "api","ms":round(switch,2),
                 "ready":round((time.perf_counter()-start)*1000,2),"live":goal["live"],**timing}
@@ -543,6 +570,22 @@ class StageCases:
         assert self.rig().evaluate("captureLog.length")==length
         assert self.api()["director"]["mode"]=="manual"
         assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media",self.preview)
+        self.note("reload the active camera iframe only, no automatic reopening")
+        self.change_mode("face","second")
+        old = self.stage.evaluate("measurements.visuals.length")
+        self.rig().evaluate("setTimeout(()=>location.reload(), 0)")
+        self.stage.wait_for_function("""n=>measurements.visuals.slice(n).some(
+            m=>m.type==='AVATAR_STAGE_STATUS' && m.status==='configured' && m.mode==='face')""", arg=old, timeout=18000)
+        self.wait_mc(lambda d:d["mode"]=="face" and d["stage"]["rigReady"] and not d["stage"]["cameraActive"])
+        self.stage.wait_for_timeout(2500)
+        assert not self.rig().evaluate("captureLog.length")
+        assert self.api()["director"]["mode"]=="face"
+        self.control("reconnect-camera")
+        self.wait_mc(lambda d:d["stage"]["cameraActive"] and d["stage"]["cameraMode"]=="face", 15)
+        assert self.rig().evaluate("captureLog.length")==1
+        self.change_mode("manual","stage")
+        self.rig().wait_for_function("cameraTracks.every(t=>t.readyState==='ended')")
+        self.measurements["manualCameraAfterReload"] = True
         assert all("inputToReadyMs" in r for r in transitions), "Missing operator input timestamp"
         self.note("all directions passed, no automatic mode or camera changes",
                   cameraReadyAfterInput=dist([r["inputToReadyMs"] for r in transitions if r["mode"] in cam]),

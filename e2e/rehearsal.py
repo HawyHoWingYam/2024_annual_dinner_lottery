@@ -216,7 +216,8 @@ class Show(StageCases):
                                str(self.port), str(self.studio_port), str(self.vc_port), self.args.inference,
                                self.args.suite], ROOT, log)
         elif which == "vc":
-            self.vc = start([str(self.args.voice_python), "-X", "utf8", "server/scripts/live_voice.py",
+            script = "e2e/voice_timing.py" if getattr(self.args, "trace_converter", False) else "server/scripts/live_voice.py"
+            self.vc = start([str(self.args.voice_python), "-B", "-X", "utf8", script,
                              "--port", str(self.vc_port), "--stage-port", str(self.port)], ROOT, log,
                             ready='"ready": true')
 
@@ -291,7 +292,12 @@ class Show(StageCases):
         angular = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if self.args.gpu == "software" else (
             ["--enable-gpu", "--use-angle=d3d11"] if self.args.gpu == "d3d11" else ["--enable-gpu"])
         camera = []
-        if self.args.suite in ("modes", "soak", "dress") and not self.args.default_camera:
+        if self.args.suite == "landmarks":
+            sample = self.args.camera_fixture.resolve(strict=True)
+            assert sample.name == "detector.y4m" and sample.parent.name.startswith("mc-fixture-")
+            assert sample.parent.parent == Path(tempfile.gettempdir()).resolve()
+            camera = ["--use-file-for-fake-video-capture=" + str(sample)]
+        elif self.args.suite in ("modes", "soak", "dress", "crew") and not self.args.default_camera:
             camera = ["--use-file-for-fake-video-capture=" + str(camera_pattern(self.temp))]
         self.browser = pw.chromium.launch(headless=True,
             executable_path=str(EDGE) if EDGE.exists() else None,
@@ -601,7 +607,7 @@ def main():
     parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video",
                         "safety", "outage", "modes", "recovery", "soak", "handoffs", "lipsync",
                         "consistency", "latency", "concurrency", "demo", "dress", "rig", "shortcuts",
-                        "continuity", "resync", "introduce"], default="smoke")
+                        "continuity", "resync", "introduce", "races"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
     parser.add_argument("--inference", choices=["cpu", "auto"], default="cpu",
                         help="CPU projection detectors or Studio's standard WebGL preference")
@@ -622,7 +628,10 @@ def main():
             if args.suite == "shortcuts":
                 from shortcuts import run_shortcuts
                 run_shortcuts(show)
-            if args.suite not in ("smoke", "voice", "demo", "dress", "shortcuts"):
+            if args.suite == "races":
+                from director_races import exercise
+                exercise(show)
+            if args.suite not in ("smoke", "voice", "demo", "dress", "shortcuts", "races"):
                 show.extra_pages()
             if args.suite == "rig":
                 from rig_recovery import run_rig_recovery

@@ -186,6 +186,29 @@ def run_rig_recovery(show):
     stage.wait_for_function("measurements.visuals.some(v=>v.status==='configured' && v.mode==='manual')")
     show.note("A25 real operator retry recovered the first visible frame", blocked=len(blocked))
 
+    show.note("A25 refresh Studio only, then interrupt its animation loop while HTTP remains online")
+    time_origin = stage.evaluate("performance.timeOrigin")
+    before = stage.evaluate("rigCheck.ready.length")
+    mark = stage.evaluate("measurements.visuals.length")
+    previous = show.rig().evaluate("performance.timeOrigin")
+    show.rig().evaluate("setTimeout(()=>location.reload(), 0)")
+    assert_parts(first_frame(before), MIC)
+    stage.wait_for_function("""n => measurements.visuals.slice(n).some(
+      v=>v.status==='configured' && v.mode==='manual')""", arg=mark)
+    assert show.rig().evaluate("performance.timeOrigin") != previous
+    before = stage.evaluate("rigCheck.ready.length")
+    show.rig().evaluate("window.requestAnimationFrame=()=>1")
+    show.wait_mc(lambda d: not d["stage"]["rigReady"] and "畫面更新" in d["stage"].get("warning",""),
+                 10, "operator sees stalled renderer")
+    visibility(False)
+    manual(False)
+    assert stage.evaluate("rigCheck.ready.length") == before
+    show.control("retry-rig")
+    assert_parts(first_frame(before), MIC)
+    assert stage.evaluate("performance.timeOrigin") == time_origin
+    assert not show.get_log("media") and not show.get_log("levels")
+    metrics.update(iframeReload=True, stalledRendererRetry=True)
+
     show.note("A25 interrupt previous insert then switch to fan ten times")
     for _ in range(10):
         pose(FAN, speak("void_redraw"))
@@ -234,6 +257,8 @@ def run_rig_recovery(show):
     show.wait_mc(lambda d: d["paused"] and not d["active"] and d["stage"]["silent"])
     manual()
     show.shot("rig-film")
+    stage.wait_for_timeout(5050)
+    manual()  # Deliberately paused renders are exempt from the watchdog.
     show.video("stop")
     visibility(True)
     rig.wait_for_function("rigCheck.pauses.at(-1)===false")

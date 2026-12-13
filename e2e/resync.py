@@ -31,7 +31,8 @@ def run_resync(show):
       addEventListener("message", e => {
         const m=e.data;
         if(e.source!==parent || m?.type!=="AVATAR_AUDIO_FRAME") return;
-        if(m.status==="started") rejoins.push({seq:m.seq, time:m.timeMs, id:m.cueId, live:m.live});
+        if(m.status==="started") rejoins.push({seq:m.seq, time:m.timeMs, id:m.cueId, live:m.live,
+          rejoin:!!m.rejoin, acted:["motionPreset","keyframes","expression","emotion","props"].some(k=>k in m)});
       }, true);
     }""")
 
@@ -69,8 +70,24 @@ def run_resync(show):
     rig.evaluate("window.blockVisual=true")
     rig.wait_for_function("window.filteredFrames>3")
     stage.wait_for_function("measurements.visuals.some(e=>e.detail==='audio-frame-timeout')", timeout=4500)
+    # A new manual costume during the interruption wins over the old cue.
+    before = stage.evaluate("measurements.visuals.length")
+    show.control("set-expression", expression="happy", props=["prop_matsuri_fan"], motionPreset="greet_wave")
+    stage.wait_for_function("n=>measurements.visuals.slice(n).some(e=>e.status==='configured')", arg=before)
     rig.evaluate("window.blockVisual=false")
     rig.wait_for_function("rejoins.length===3", timeout=5000)
+    stage.evaluate("""() => {
+        const frame = document.querySelector("#avatarIframe");
+        window.afterJoin = null;
+        const listener = event => {
+          if(event.source !== frame.contentWindow || event.data?.type !== 'AVATAR_STAGE_READY') return;
+          window.afterJoin = event.data.visibleParts;
+          removeEventListener('message', listener);
+        };
+        addEventListener('message', listener);
+        frame.contentWindow.postMessage({type:'AVATAR_STAGE_PING'}, new URL(frame.src).origin);
+    }""")
+    stage.wait_for_function("window.afterJoin?.includes('prop_matsuri_fan')", timeout=4500)
     stage.wait_for_timeout(2200)
     assert show.api()["director"]["live"] == "on"
 
@@ -85,6 +102,8 @@ def run_resync(show):
     result = rig.evaluate("endLipProbe()")
     assert len(joins) == 3 and len(set(d["id"] for d in joins)) == 1, joins
     assert all(d["live"] for d in joins)
+    assert [d["rejoin"] for d in joins] == [False, True, True]
+    assert not any(d["acted"] for d in joins[1:])
     assert joins[0]["time"] == 0 < joins[1]["time"] < joins[2]["time"]
     assert joins[0]["seq"] < joins[1]["seq"] < joins[2]["seq"]
     image = result["cues"]
@@ -106,6 +125,6 @@ def run_resync(show):
     assert not state["stage"]["cameraActive"] and state["stage"]["silent"] and state["live"]=="off"
     data = dict(contextLosses=2, visualTimeouts=1, filteredFrames=rig.evaluate("filteredFrames"),
                 joinedAtMs=[round(e["time"]) for e in joins],
-                renderedMouthSamplesMinMax=peaks, voiceStarts=1, reopenedTracks=0)
+                renderedMouthSamplesMinMax=peaks, manualPosePreserved=True, voiceStarts=1, reopenedTracks=0)
     show.measurements["resync"] = data
     show.note("A11 A25 actual mouth opacity changed on both recoveries, no duplicate audio", **data)
