@@ -170,7 +170,7 @@ test("getTemplateCsv produces valid UTF-8 BOM templates for all 3 kinds", () => 
   assert.throws(() => getTemplateCsv("unknown_kind"), /不支援/);
 });
 
-test("parsers handle UTF-8 BOM, trim cells, fallback department, and optional prize label", () => {
+test("parsers handle UTF-8 BOM, trim cells, keep blank departments private, and accept optional prize labels", () => {
   const participantsCsv =
     UTF8_BOM +
     "ticket_no,participant_id,name,department,group,role,eligible\r\n" +
@@ -184,7 +184,7 @@ test("parsers handle UTF-8 BOM, trim cells, fallback department, and optional pr
     ticketNo: "TKT-001",
     participantId: "ID-001",
     name: "陳大文",
-    department: "OFFICE",
+    department: "",
     group: "OFFICE",
     role: "FT",
     eligible: true,

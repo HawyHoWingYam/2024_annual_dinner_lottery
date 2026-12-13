@@ -2,10 +2,12 @@ const fs = require("fs");
 const path = require("path");
 const xlsxModule = require("node-xlsx");
 const { UTF8_BOM, formatCsv } = require("./csvData");
+const lottery = require("./lotteryState");
 
 const xlsx = xlsxModule && typeof xlsxModule.build === "function" ? xlsxModule : xlsxModule.default;
 
 const STATE_FILENAME = "state.json";
+const BACKUP_FILENAME = "state.json.bak";
 const AUDIT_CSV_FILENAME = "lottery_results.csv";
 
 const AUDIT_HEADERS = [
@@ -25,11 +27,7 @@ const AUDIT_HEADERS = [
 ];
 
 function createDefaultState() {
-  return {
-    version: 1,
-    selectedPrizeId: null,
-    records: []
-  };
+  return lottery.newState();
 }
 
 function ensureDir(dirPath) {
@@ -49,6 +47,11 @@ function renameWithWindowsRetry(srcPath, destPath) {
       if (!retryable || attempt === maxAttempts) {
         throw err;
       }
+      // Give transient Windows sharing locks time to clear. Keep the single
+      // synchronous commit short (at most 30 ms of retry delays per rename).
+      if (process.platform === "win32") {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * attempt);
+      }
     }
   }
 }
@@ -67,19 +70,19 @@ function writeFileAtomic(filePath, content, { bom = false } = {}) {
 
   try {
     if (Buffer.isBuffer(content)) {
-      fs.writeFileSync(tmpPath, content);
+      fs.writeFileSync(tmpPath, content, { flag: "wx", flush: true });
     } else {
       let text = String(content ?? "");
       if (bom && !text.startsWith(UTF8_BOM)) {
         text = `${UTF8_BOM}${text}`;
       }
-      fs.writeFileSync(tmpPath, text, "utf8");
+      fs.writeFileSync(tmpPath, text, { encoding: "utf8", flag: "wx", flush: true });
     }
     renameWithWindowsRetry(tmpPath, targetPath);
     return targetPath;
   } catch (err) {
     try {
-      if (fs.existsSync(tmpPath)) {
+      if (err.code !== "EEXIST" && fs.existsSync(tmpPath)) {
         fs.unlinkSync(tmpPath);
       }
     } catch (_) {
@@ -89,48 +92,55 @@ function writeFileAtomic(filePath, content, { bom = false } = {}) {
   }
 }
 
-/**
- * Load authoritative lottery state from cacheDir/state.json.
- */
-function loadState(cacheDir) {
-  const statePath = path.join(cacheDir, STATE_FILENAME);
-  if (!fs.existsSync(statePath)) {
-    return createDefaultState();
-  }
-
+function readOptional(filePath) {
   try {
-    const raw = fs.readFileSync(statePath, "utf8").replace(/^\uFEFF/, "");
-    const parsed = JSON.parse(raw);
-    const version =
-      Number.isInteger(parsed?.version) && parsed.version >= 1 ? parsed.version : 1;
-    const selectedPrizeId =
-      typeof parsed?.selectedPrizeId === "string" && parsed.selectedPrizeId.trim()
-        ? parsed.selectedPrizeId.trim()
-        : null;
-    const records = Array.isArray(parsed?.records) ? parsed.records : [];
-    return { version, selectedPrizeId, records };
+    return fs.readFileSync(filePath);
   } catch (err) {
-    console.warn(`讀取 ${statePath} 失敗，改用預設狀態：${err.message}`);
-    return createDefaultState();
+    if (err.code === "ENOENT") return null;
+    throw err;
   }
 }
 
-/**
- * Atomically persist lottery state to cacheDir/state.json.
- */
-function saveStateAtomic(cacheDir, state) {
-  ensureDir(cacheDir);
-  const payload = {
-    version: Number.isInteger(state?.version) && state.version >= 1 ? state.version : 1,
-    selectedPrizeId:
-      typeof state?.selectedPrizeId === "string" && state.selectedPrizeId.trim()
-        ? state.selectedPrizeId.trim()
-        : null,
-    records: Array.isArray(state?.records) ? state.records : []
-  };
+function readSnapshot(cacheDir) {
+  const raw = readOptional(path.join(cacheDir, STATE_FILENAME));
+  if (raw !== null) return { state: lottery.decode(raw), hash: lottery.digest(raw) };
+  if ([BACKUP_FILENAME, AUDIT_CSV_FILENAME].some(file => fs.existsSync(path.join(cacheDir, file)))) {
+    throw new Error("抽獎主檔遺失，請先核對備份");
+  }
+  return { state: createDefaultState(), hash: null };
+}
+
+function loadState(cacheDir) {
+  return readSnapshot(cacheDir).state;
+}
+
+// Check the file that was actually loaded before replacing it. Preserve an
+// existing valid legacy state before migrating, even on its first write.
+function saveStateAtomic(cacheDir, state, expectedHash) {
   const statePath = path.join(cacheDir, STATE_FILENAME);
-  writeFileAtomic(statePath, `${JSON.stringify(payload, null, 2)}\n`);
-  return statePath;
+  const old = readOptional(statePath);
+  const oldHash = old === null ? null : lottery.digest(old);
+  if (expectedHash !== undefined && oldHash !== expectedHash) {
+    const err = new Error("抽獎主檔已變更，請停抽核對");
+    err.code = "STALE_FILE";
+    throw err;
+  }
+  const backupPath = path.join(cacheDir, BACKUP_FILENAME);
+  if (old) {
+    lottery.decode(old);
+    if (!fs.existsSync(backupPath)) writeFileAtomic(backupPath, old);
+  }
+  const payload = lottery.encode(state);
+  const hash = lottery.digest(payload);
+  writeFileAtomic(statePath, payload);
+  // From this point on the draw is committed, even if the mirror is locked.
+  let backupAvailable = true;
+  try {
+    writeFileAtomic(backupPath, payload);
+  } catch {
+    backupAvailable = false;
+  }
+  return { hash, backupAvailable };
 }
 
 function recordToAuditRow(rec) {
@@ -188,10 +198,13 @@ function buildAuditXlsxBuffer(records = []) {
 module.exports = {
   AUDIT_HEADERS,
   STATE_FILENAME,
+  BACKUP_FILENAME,
   AUDIT_CSV_FILENAME,
   createDefaultState,
   writeFileAtomic,
   loadState,
+  readSnapshot,
+  readOptional,
   saveStateAtomic,
   recordToAuditRow,
   buildAuditCsv,

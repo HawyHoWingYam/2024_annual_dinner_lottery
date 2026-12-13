@@ -1,0 +1,386 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createApp } = require("./server");
+const help = require("./help");
+const csvData = require("./csvData");
+const recovery = require("./scripts/recover-lottery");
+const { LotteryStore } = require("./lotteryStore");
+const { createRoundClient } = require("../product/src/lottery/roundClient.cjs");
+
+const participants = [
+  "ticket_no,participant_id,name,department,group,role,eligible",
+  ...Array.from({ length: 18 }, (_, i) =>
+    ["T-" + i, "PERSON-" + i, i ? "示例" + i : "Small", i ? "PT" : "", "DEMO", "FT", "Y"].join(","))
+].join("\n");
+const prizes = [
+  "prize_id,label,item_name,sub_items,tier,count,draw_count",
+  "P01,首輪,Medium Roast,,Grand,1,1",
+  "P02,特等獎,Grand Hyatt,Small World,Small,10,10"
+].join("\n");
+const quotas = "pool,group,role,winner_quota,allowed_tiers\nTEAM,DEMO,FT,11,Grand|Small";
+const awards = "section_id,section_title,name,department,note,winner_id,pronunciation\n" +
+  "A1,Large Bag,Guest,FT,票號 777,PRIVATE-ID,PRIVATE-NAME";
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-commit-"));
+  const dataDir = path.join(root, "data");
+  const cacheDir = path.join(root, "cache");
+  const staticDir = path.join(root, "static");
+  for (const dir of [dataDir, cacheDir, staticDir]) fs.mkdirSync(dir);
+  fs.mkdirSync(path.join(dataDir, "videos"));
+  fs.writeFileSync(path.join(dataDir, "videos", "test.mp4"), "stub");
+  for (const [kind, content] of Object.entries({ participants, prizes, pool_quotas: quotas, awards })) {
+    fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
+  }
+  let app;
+  let server;
+  let samples = 0;
+  async function close() {
+    if (!server) return;
+    await app.closeWatcher();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    server = null;
+  }
+  t.after(async () => {
+    await close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  async function start() {
+    await close();
+    const offline = () => ({ online: false, checkedAt: Date.now(), studioUrl: "http://127.0.0.1:5173" });
+    app = createApp({
+      dataDir, cacheDir, staticDir,
+      random: () => { samples++; return 0; },
+      avatarBridge: {
+        studioUrl: offline().studioUrl, getCachedStatus: offline, checkStatus: async () => offline(),
+        setState: async () => ({ ok: false }), perform: async () => ({ ok: false }),
+        interrupt: async () => ({ ok: true })
+      }
+    });
+    server = await new Promise(resolve => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+  }
+  async function request(endpoint, body, code = 200) {
+    const url = "http://127.0.0.1:" + server.address().port + "/api" + endpoint;
+    const response = await fetch(url, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    });
+    const result = await response.json();
+    assert.ok([code].flat().includes(response.status), endpoint + " " + response.status + " " + (result.error || ""));
+    return result;
+  }
+  const stage = () => request("/state");
+  const admin = () => request("/state?view=admin");
+  async function drawRequest(requestId = "first") {
+    const view = await stage();
+    return {
+      expectedVersion: view.version, expectedShowSeq: view.showSeq,
+      prizeId: view.selectedPrizeId, roundId: view.nextRoundId, requestId
+    };
+  }
+  const primary = async () => assert.equal((await request("/stage/presence", { stageId: "main" })).primary, true);
+  const ack = (round, status, code = 200, stageId = "main") =>
+    request("/rounds/" + round.roundId + "/ack", { stageId, status, attempt: round.attempt }, code);
+  async function complete(round) {
+    await primary();
+    for (const status of ["started", "revealed", "completed"]) {
+      const result = await ack(round, status);
+      assert.equal(result.replayed, false);
+      assert.equal((await ack(round, status)).replayed, true);
+    }
+  }
+  const fetchImpl = (url, options) => fetch("http://127.0.0.1:" + server.address().port + url, options);
+  return { dataDir, cacheDir, start, close, stage, admin, request, drawRequest, primary, complete, ack, fetchImpl,
+    stateFile: path.join(cacheDir, help.STATE_FILENAME), samples: () => samples };
+}
+
+test("lost HTTP response, concurrent draws, presenter ACK ordering, restart and explicit redisplay", async t => {
+  const f = fixture(t);
+  await f.start();
+  const body = await f.drawRequest();
+  const [a, b] = await Promise.all([f.request("/draw", body), f.request("/draw", body)]);
+  assert.notEqual(a.replayed, b.replayed);
+  assert.deepEqual(a.winners, b.winners);
+  assert.equal(a.winners.length, 10);
+  assert.equal(a.prize.itemName, "Grand Hyatt");
+  assert.equal(a.winners[0].name, "Small");
+  assert.equal(a.winners[0].subItem, "Small World");
+  assert.ok(a.winners.every(w => !w.department));
+  assert.doesNotMatch(JSON.stringify(a), /特等獎|PERSON-|ticketNo|participantId|requestHash|presenterHash|"tier"|"pool"/);
+  assert.equal(f.samples(), 10);
+  assert.equal((await f.request("/draw", { ...body, prizeId: "P01" }, 409)).code, "REQUEST_CONFLICT");
+  assert.equal((await f.request("/draw", await f.drawRequest("second"), 409)).code, "ROUND_ACTIVE");
+  await f.request("/admin/reset", {}, 409);
+  await f.primary();
+  await f.ack(a.round, "started", 403, "preview");
+  await f.ack(a.round, "completed", 409);
+  await f.ack(a.round, "started");
+  await f.ack(a.round, "revealed");
+  await f.start();
+  const restart = await f.request("/draw", body);
+  assert.equal(restart.replayed, true);
+  assert.equal(restart.round.status, "interrupted");
+  assert.equal(f.samples(), 10);
+  const details = await f.request("/rounds/" + body.roundId);
+  assert.deepEqual(details.winners, a.winners);
+  const redisplay = "/admin/rounds/" + body.roundId + "/redisplay";
+  const confirmed = await f.request(redisplay, { expectedVersion: restart.version, attempt: 1 });
+  assert.equal(confirmed.round.attempt, 2);
+  await f.primary();
+  await f.ack(a.round, "completed", 409);
+  await f.complete(confirmed.round);
+  await f.start();
+  assert.equal((await f.stage()).round.status, "completed");
+  assert.equal((await f.request("/draw", body)).replayed, true);
+  assert.equal(f.samples(), 10);
+});
+
+test("two different requests racing one round commit only one winner list", async t => {
+  const f = fixture(t);
+  await f.start();
+  const body = await f.drawRequest();
+  const results = await Promise.all(["first", "second"].map(requestId =>
+    f.request("/draw", { ...body, requestId }, [200, 409])));
+  assert.equal(results.filter(r => r.ok).length, 1);
+  assert.equal(results.filter(r => r.code === "STALE_REQUEST").length, 1);
+  assert.equal(f.samples(), 10);
+  assert.equal((await f.admin()).records.length, 10);
+});
+
+test("a stale roster or unexpected result file blocks a new draw before sampling", async t => {
+  const f = fixture(t);
+  await f.start();
+  const body = await f.drawRequest();
+  const roster = path.join(f.dataDir, "participants.csv");
+  fs.writeFileSync(roster, participants.replace("PERSON-0", "PERSON-100"));
+  assert.equal((await f.request("/draw", body, 409)).code, "DATA_CHANGED");
+  fs.writeFileSync(roster, participants);
+  fs.writeFileSync(f.stateFile, "{");
+  assert.equal((await f.request("/draw", body, 503)).code, "STORAGE_LOCKED");
+  assert.equal((await f.stage()).drawBlocked, true);
+  assert.equal(fs.readFileSync(f.stateFile, "utf8"), "{");
+  assert.equal(f.samples(), 0);
+});
+
+test("sharing locks on the backup never turn a committed draw into a retry or lose the next mirror", async t => {
+  const f = fixture(t);
+  await f.start();
+  const body = await f.drawRequest();
+  const rename = fs.renameSync;
+  const mirror = path.join(f.cacheDir, help.BACKUP_FILENAME);
+  const failures = t.mock.method(fs, "renameSync", (src, dest) => {
+    // Windows can canonicalize an 8.3 temporary directory to its longer path.
+    if (path.basename(dest) === help.BACKUP_FILENAME) throw Object.assign(new Error("locked"), { code: "EPERM" });
+    rename(src, dest);
+  });
+  const saved = await f.request("/draw", body);
+  assert.equal((await f.admin()).backupAvailable, false);
+  assert.equal((await f.request("/draw", body)).replayed, true);
+  assert.equal(f.samples(), 10);
+  assert.equal(fs.readdirSync(f.cacheDir).some(file => file.endsWith(".tmp")), false);
+  failures.mock.restore();
+  await f.complete(saved.round);
+  assert.equal((await f.admin()).backupAvailable, true);
+  assert.deepEqual(fs.readFileSync(f.stateFile), fs.readFileSync(mirror));
+});
+
+test("connected operator → SSE → primary client → stage ACKs, with missed/repeated notifications and manual redisplay", async t => {
+  const f = fixture(t);
+  await f.start();
+  await f.primary();
+  const events = await f.fetchImpl("/api/events", { signal: AbortSignal.timeout(5000) });
+  const reader = events.body.getReader();
+  const opened = [];
+  const operator = createRoundClient({ fetchImpl: f.fetchImpl });
+  const stage = createRoundClient({
+    stageId: "main", isPrimary: () => true, fetchImpl: f.fetchImpl,
+    onOpen: (prize, winners, ticket) => opened.push({ prize, winners, ticket })
+  });
+  const committed = await operator.draw(await f.admin());
+  assert.equal(committed.ok, true);
+  assert.equal(opened.length, 0);
+  let buffer = "";
+  while (!buffer.includes('"roundId":"' + committed.roundId + '"')) {
+    const chunk = await reader.read();
+    assert.equal(chunk.done, false);
+    buffer += Buffer.from(chunk.value).toString();
+  }
+  await reader.cancel();
+  const first = await f.stage();
+  await Promise.all([stage.sync(first), stage.sync(first)]);
+  assert.equal(opened.length, 1);
+  assert.deepEqual(opened[0].winners, committed.winners);
+  assert.equal((await f.admin()).round.status, "started");
+  await opened[0].ticket.visible();
+  assert.ok((await f.admin()).round.revealedAt);
+  await opened[0].ticket.completed();
+  assert.equal((await f.admin()).round.status, "completed");
+  assert.equal((await operator.redisplay(await f.admin())).ok, true);
+  // Poll-only: the event stream has already closed.
+  await stage.sync(await f.stage());
+  assert.equal(opened.length, 2);
+  assert.equal(opened[1].ticket.attempt, 2);
+  assert.equal(await opened[0].ticket.visible(), false);
+  assert.equal(f.samples(), 10);
+});
+
+test("failed primary, locked audit, repair and failed edits never publish uncommitted changes", async t => {
+  const f = fixture(t);
+  await f.start();
+  const body = await f.drawRequest();
+  const fail = () => { throw Object.assign(new Error("private test error"), { code: "EBUSY" }); };
+  const mainFailure = t.mock.method(help, "saveStateAtomic", fail);
+  const failed = await f.request("/draw", body, 503);
+  assert.equal(failed.state.version, 1);
+  assert.equal(failed.state.round, null);
+  assert.doesNotMatch(JSON.stringify(failed), /private test error|EBUSY/);
+  assert.equal(fs.existsSync(f.stateFile), false);
+  assert.equal((await f.admin()).records.length, 0);
+  mainFailure.mock.restore();
+
+  const auditFailure = t.mock.method(help, "writeAuditCsv", fail);
+  const saved = await f.request("/draw", body);
+  assert.equal(saved.auditPending, true);
+  assert.equal((await f.request("/draw", body)).replayed, true);
+  await f.complete(saved.round);
+  const stateBytes = fs.readFileSync(f.stateFile);
+  assert.equal(help.loadState(f.cacheDir).records.length, 10);
+  await f.start();
+  assert.equal((await f.admin()).auditPending, true);
+  auditFailure.mock.restore();
+  assert.equal((await f.request("/admin/audit/repair", {})).state.auditPending, false);
+  assert.equal(fs.readFileSync(path.join(f.cacheDir, help.AUDIT_CSV_FILENAME), "utf8"),
+    help.buildAuditCsv(help.loadState(f.cacheDir).records));
+
+  const failEdits = t.mock.method(help, "saveStateAtomic", fail);
+  await f.request("/admin/void", { recordId: saved.winners[0].recordId }, 503);
+  await f.request("/admin/reset", {}, 503);
+  await f.request("/stage/select-prize", { prizeId: "P01" }, 503);
+  const csvText = prizes.replace("Medium Roast", "Updated");
+  await f.request("/admin/csv/apply", { kind: "prizes", csvText }, 503);
+  assert.equal(fs.readFileSync(path.join(f.dataDir, "prizes.csv"), "utf8"), prizes);
+  assert.deepEqual(fs.readFileSync(f.stateFile), stateBytes);
+  const admin = await f.admin();
+  assert.equal(admin.version, 2);
+  assert.equal(admin.stats.totals.totalValidWinners, 10);
+  failEdits.mock.restore();
+  await f.request("/admin/reset", { expectedVersion: 2 });
+  await f.start();
+  assert.equal((await f.request("/draw", body, 409)).code, "REQUEST_RETIRED");
+  assert.equal((await f.admin()).records.length, 0);
+});
+
+test("valid legacy state loads; corrupted or missing primary never silently initializes or overwrites backup", async t => {
+  const f = fixture(t);
+  const data = csvData.loadDataFiles(f.dataDir);
+  const legacy = { version: 3, selectedPrizeId: "P02", records: [] };
+  fs.writeFileSync(f.stateFile, JSON.stringify(legacy));
+  const store = new LotteryStore(f.cacheDir, data);
+  assert.equal(store.state.version, 3);
+  store.commit({ selectedPrizeId: "P01" }, data, { audit: true });
+  const backup = path.join(f.cacheDir, help.BACKUP_FILENAME);
+  const original = fs.readFileSync(backup);
+  for (const corrupt of ["{", JSON.stringify({ ...legacy, records: {} }),
+    JSON.stringify({ ...legacy, selectedPrizeId: "UNKNOWN" }),
+    JSON.stringify({ ...legacy, records: [{ status: "VALID" }] }),
+    original.toString().replace('"version": 4', '"version": 5')]) {
+    fs.writeFileSync(f.stateFile, corrupt);
+    await f.start();
+    assert.ok((await f.admin()).storageError);
+    assert.equal((await f.stage()).drawBlocked, true);
+    await f.request("/draw", { requestId: "retry" }, 503);
+    await f.request("/admin/reset", {}, 503);
+    assert.equal(fs.readFileSync(f.stateFile, "utf8"), corrupt);
+    assert.deepEqual(fs.readFileSync(backup), original);
+    await f.close();
+  }
+  const status = recovery.inspect(f.cacheDir, f.dataDir);
+  assert.equal(status.canRestore, true);
+  assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, "wrong"));
+  assert.equal(recovery.restore(f.cacheDir, f.dataDir, status.backupHash).primary, "valid");
+  assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, status.backupHash));
+  assert.ok(fs.readdirSync(f.cacheDir).some(file => file.startsWith("state.damaged-")));
+  fs.unlinkSync(f.stateFile);
+  assert.throws(() => help.loadState(f.cacheDir));
+  fs.writeFileSync(path.join(f.cacheDir, help.AUDIT_CSV_FILENAME), "conflicting results");
+  assert.equal(recovery.inspect(f.cacheDir, f.dataDir).canRestore, false);
+});
+
+test("normalized CSV input and legacy winner records survive migration and remain excluded", async t => {
+  const f = fixture(t);
+  await f.start();
+  for (const [kind, csvText] of Object.entries({ participants, prizes, pool_quotas: quotas })) {
+    const version = (await f.admin()).version;
+    const changed = await f.request("/admin/csv/apply", { kind, csvText, expectedVersion: version });
+    assert.equal(changed.state.version, version + 1);
+  }
+  const first = await f.request("/draw", await f.drawRequest());
+  await f.complete(first.round);
+  await f.close();
+  const { version, records, selectedPrizeId } = help.loadState(f.cacheDir);
+  fs.writeFileSync(f.stateFile, JSON.stringify({ version, records, selectedPrizeId }));
+  fs.unlinkSync(path.join(f.cacheDir, help.BACKUP_FILENAME));
+  await f.start();
+  assert.equal((await f.stage()).healthOk, true);
+  const second = await f.request("/draw", await f.drawRequest("after-migration"));
+  assert.equal(second.winners.length, 1);
+  await f.complete(second.round);
+  const migrated = help.loadState(f.cacheDir);
+  assert.equal(migrated.legacyRecords, 10);
+  assert.deepEqual(migrated.records.slice(0, 10), records);
+  assert.equal(new Set(migrated.records.map(record => record.participantId)).size, 11);
+  await f.start();
+  assert.equal((await f.stage()).allCompleted, true);
+});
+
+test("award and full-screen controls block draws despite unchanged version, corner playback is legal", async t => {
+  const f = fixture(t);
+  await f.start();
+  const body = await f.drawRequest();
+  const { expectedShowSeq, ...withoutSeq } = body;
+  await f.request("/admin/awards/present", { sectionId: "A1", skipCover: true });
+  const award = (await f.stage()).award;
+  assert.equal(award.winners[0].name, "Guest");
+  assert.equal(award.winners[0].department, "");
+  assert.equal(award.title, "Large Bag");
+  assert.doesNotMatch(JSON.stringify(award), /PRIVATE|777|pronunciation|winnerId/);
+  assert.equal((await f.request("/draw", withoutSeq, 409)).code, "STAGE_BLOCKED");
+  await f.request("/admin/awards/exit", {});
+  await f.request("/admin/videos/control", { action: "load-play", filename: "test.mp4", mode: "fullscreen" });
+  assert.equal((await f.request("/draw", withoutSeq, 409)).code, "STAGE_BLOCKED");
+  assert.equal((await f.request("/draw", body, 409)).code, "STALE_REQUEST");
+  assert.equal(f.samples(), 0);
+  await f.request("/admin/videos/control", { action: "config", mode: "corner" });
+  assert.equal((await f.request("/draw", withoutSeq)).winners.length, 10);
+});
+
+test("bad people, tickets and pool permissions report row/column without replacing data; public errors are generic", async t => {
+  const f = fixture(t);
+  await f.start();
+  for (const [kind, original, bad, field] of [
+    ["participants", participants, participants.replace("PERSON-1,", "PERSON-0,"), "participant_id"],
+    ["participants", participants, participants.replace("T-1,", "T-0,"), "ticket_no"],
+    ["pool_quotas", quotas, quotas.replace(",FT,", ",Guest,"), "allowed_tiers"]
+  ]) {
+    const result = await f.request("/admin/csv/apply", { kind, csvText: bad }, 400);
+    assert.match(result.error, new RegExp("第 \\d+ 列：" + ".*" + field));
+    assert.equal(fs.readFileSync(path.join(f.dataDir, kind + ".csv"), "utf8"), original);
+  }
+  await f.request("/admin/csv/apply", { kind: "awards", csvText: awards });
+  const parsed = csvData.loadAwardsFile(f.dataDir);
+  assert.equal(parsed.sections[0].winners[0].winnerId, "PRIVATE-ID");
+  assert.equal(parsed.sections[0].winners[0].pronunciation, "PRIVATE-NAME");
+  const duplicate = awards + "\nA1,Large Bag,Guest,FT,,PRIVATE-ID,other";
+  assert.match((await f.request("/admin/csv/apply", { kind: "awards", csvText: duplicate }, 400)).error, /winner_id/);
+  await f.close();
+  fs.writeFileSync(path.join(f.dataDir, "pool_quotas.csv"), quotas.replace(",FT,", ",Guest,"));
+  await f.start();
+  const failed = await f.request("/draw", await f.drawRequest(), 400);
+  assert.equal(failed.code, "DATA_INVALID");
+  assert.doesNotMatch(JSON.stringify(failed), /allowed_tiers|FT|Guest|winner_quota/);
+});

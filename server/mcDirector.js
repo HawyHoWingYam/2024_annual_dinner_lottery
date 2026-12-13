@@ -1,0 +1,660 @@
+const { randomUUID } = require("node:crypto");
+const path = require("node:path");
+const bridge = require("./avatarBridge");
+const show = require("./showController");
+const tts = require("./ttsService");
+
+const MODES = ["auto", "manual", "live", "face", "upper", "full", "audio", "video", "human"];
+const CAMERA = new Set(["face", "upper", "full"]);
+const NO_RIG = new Set(["audio", "video", "human"]);
+const NO_SPEECH = new Set(["video", "human"]);
+const ok = extra => ({ ok: true, ...extra });
+const fail = error => ({ ok: false, error });
+const cleanError = value => String(value || "播放未確認").slice(0, 160);
+const emotionFaces = {
+  happy: "happy", excited: "starry", surprised: "shocked", tense: "focused", touched: "cry", playful: "wink"
+};
+
+// All clocks below are failure deadlines or deliberate pauses. Only an output
+// acknowledgement can mark a name read, release the mic, or advance a queue.
+function createDirector({
+  channel, service, getShow, setShow, getAwards, changed,
+  pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000
+}) {
+  let mode = "auto";
+  let personality = "lively";
+  let emotion = "neutral";
+  let pendingRole = null;
+  let segment = null;
+  let sequence = null;
+  let active = null;
+  let lastFailed = null;
+  let pendingInsert = null;
+  let pendingLive = false;
+  let pendingMode = null;
+  let paused = false;
+  let revision = 0;
+  let generation = 0;
+  let guard = null;
+  let gap = null;
+  let mute = { status: "idle", seq: 0 };
+  let message = "";
+  let lastEnded = "";
+  let live = "off";
+  let liveToken = "";
+  let liveSeq = 0;
+  let returnHold = false;
+  let muteDeadline = null;
+  let stopLease = null;
+  let closed = false;
+  const av = () => getShow().avatar;
+  const role = () => ({ voiceId: av().voiceId, personality, emotion });
+  const blocked = () => !av().enabled || av().slotOverride === "hidden" || getShow().video.active;
+  const automatic = () => !NO_SPEECH.has(mode) && mode !== "manual" && mode !== "live";
+  const enabled = () => !blocked() && !NO_SPEECH.has(mode);
+  const view = () => ({
+    mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole,
+    live, pendingLive, pendingMode, paused, revision, message,
+    segment: segment?.kind || null, mute: mute.status, lastEnded,
+    active: active ? { id: active.id, kind: active.item.kind, status: active.status, text: active.item.text } : null,
+    failed: lastFailed ? { text: lastFailed.text, kind: lastFailed.kind } : null,
+    queued: pendingInsert?.text || "",
+    progress: sequence ? {
+      sectionId: sequence.sectionId, step: sequence.step, page: sequence.page,
+      next: sequence.next, total: sequence.items.length,
+      titles: sequence.items.map(i => i.text), revision: sequence.revision, needsReview: sequence.needsReview
+    } : null
+  });
+  function notify(reason = "mc-status") {
+    if (closed) return;
+    revision++;
+    changed(reason);
+  }
+  function updateAvatar(command) {
+    const r = show.applyAvatarControl(getShow(), command);
+    if (r.ok) setShow(r.showState);
+    return r;
+  }
+  function highlight(index = -1, text = "") {
+    if (av().activeAwardHighlightIndex !== index || av().speakingText !== text) {
+      updateAvatar({ action: "set-award-highlight", index, text });
+    }
+  }
+  function configure(options = {}) {
+    const config = {
+      mode: NO_RIG.has(mode) ? "manual" : mode,
+      noRig: NO_RIG.has(mode), ...role(),
+      expression: bridge.mapLogicalExpressionToStudio(emotionFaces[emotion] || av().expression),
+      ...options
+    };
+    channel.send("config", { config });
+    return config;
+  }
+  function applyRole() {
+    if (!pendingRole || segment || active || live !== "off" || pendingLive) return;
+    const next = pendingRole;
+    pendingRole = null;
+    personality = next.personality;
+    if (next.voiceId !== av().voiceId) updateAvatar({ action: "set-voice", voiceId: next.voiceId });
+    configure();
+  }
+  function setRole(cmd) {
+    const base = pendingRole || role();
+    const next = {
+      voiceId: cmd.voiceId ?? base.voiceId,
+      personality: cmd.personality ?? base.personality
+    };
+    if (!Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
+        !tts.PERSONALITIES?.some(p => p.id === next.personality)) return fail("無效聲線或性格");
+    pendingRole = next.voiceId === av().voiceId && next.personality === personality ? null : next;
+    applyRole();
+    notify("mc-role");
+    return ok();
+  }
+  function deadline(fn, ms) {
+    const timer = setTimeout(fn, ms);
+    timer.unref?.();
+    return timer;
+  }
+  function stop(reason, { hold = true, panic = false, keepLive = false, remember = false } = {}) {
+    generation++;
+    clearTimeout(guard);
+    clearTimeout(gap);
+    guard = gap = null;
+    if (remember && active) lastFailed = active.item;
+    else if (!remember) lastFailed = null;
+    active = null;
+    pendingInsert = null;
+    pendingLive = false;
+    pendingMode = null;
+    if (!keepLive) {
+      liveToken = "";
+      liveSeq = 0;
+      returnHold = false;
+      live = "off";
+      clearTimeout(stopLease);
+    }
+    paused = hold;
+    message = reason;
+    highlight();
+    const seq = channel.send("stop", { panic, keepLive });
+    if (panic) {
+      mute = { status: "pending", seq };
+      clearTimeout(muteDeadline);
+      muteDeadline = deadline(() => {
+        if (mute.seq === seq && mute.status === "pending") {
+          mute.status = "unknown";
+          notify("mc-mute-timeout");
+        }
+      }, 1000);
+    }
+    if (!panic && mute.status === "pending") mute.status = "unknown";
+    if (segment?.kind === "draw") segment.cancelled = true;
+    notify("mc-stop");
+  }
+  function lost(reason) {
+    stop(reason, { remember: true });
+    if (!av().enabled) mute.status = "unknown";
+    notify("mc-offline");
+  }
+  function playbackFailure(id, reason) {
+    if (active?.id !== id) return;
+    stop(cleanError(reason), { remember: true });
+  }
+  function canServe() {
+    if (closed || blocked()) return "主持暫停、隱藏或正播放影片";
+    if (NO_SPEECH.has(mode)) return "目前為影片或純舞台，請先手動選擇播音模式";
+    if (live !== "off") return "真人接手中，請先交回";
+    if (!channel.view().connected) return "未連接正式主投影";
+    return "";
+  }
+  function clipUrl(clip) {
+    const rel = path.relative(service.cacheDir, clip.filePath).split(path.sep);
+    if (rel.some(part => !part || part === "..") || !/\.(wav|mp3)$/i.test(rel.at(-1))) return "";
+    return "/api/avatar/audio/" + rel.map(encodeURIComponent).join("/") + "?v=" +
+      encodeURIComponent(clip.sha256 || clip.version || generation);
+  }
+  function visual(item, clip) {
+    const preset = item.motionPreset || clip?.motionPreset;
+    const isName = item.kind === "name";
+    const expression = isName ? "focused" : emotionFaces[emotion] || item.expression || "happy";
+    return {
+      expression: bridge.mapLogicalExpressionToStudio(expression),
+      motionPreset: preset, keyframes: bridge.MOTION_PRESETS[preset] || [],
+      props: bridge.buildAvatarPartsPatch(item.props || []),
+      nameReading: isName,
+      segments: Array.isArray(clip?.segments)
+        ? clip.segments.map(({ lang, startMs, endMs, text }) => ({ lang, startMs, endMs, text: isName ? "" : text }))
+        : []
+    };
+  }
+  async function dispatch(item) {
+    const error = canServe();
+    if (error) {
+      lastFailed = item;
+      paused = true;
+      message = error;
+      notify();
+      return fail(error);
+    }
+    if (active) return fail("上一句仍未完成");
+    const id = randomUUID();
+    const token = generation;
+    active = { id, item, status: "loading" };
+    lastFailed = null;
+    message = "";
+    notify("mc-loading");
+    const current = () => !closed && active?.id === id && token === generation && !blocked();
+    guard = deadline(() => playbackFailure(id, "準備語音逾時"), synthesisTimeout);
+    try {
+      const opts = { ...role(), text: item.text, clipKey: item.clipKey, winner: item.winner,
+        edgeOnly: mode === "audio", nameReading: item.kind === "name" };
+      let clip = item.silent ? null : service.resolveCachedClip(opts);
+      if (!clip && !item.silent && item.synthesizeIfMissing && !opts.edgeOnly) {
+        clip = await service.synthesizeToCache({ ...opts, timeoutMs: 4500 });
+      }
+      if (!current()) return fail("播報已取消");
+      if (!item.silent && (!clip || (opts.edgeOnly && !clip.verified))) {
+        throw new Error(opts.edgeOnly ? "未有符合本次名單及聲線嘅已核音備援" : "本機缺少對應語音，請核對名單及音庫");
+      }
+      const cues = visual(item, clip);
+      const durationMs = clip?.durationMs || Math.round((cues.keyframes.at(-1)?.t || 0.8) * 1000);
+      const audioUrl = clip && clipUrl(clip);
+      if (!item.silent && !audioUrl) throw new Error("本地音訊不可用");
+      if (!current()) return fail("播報已取消");
+      clearTimeout(guard);
+      active.status = "sent";
+      active.durationMs = durationMs;
+      const sentSeq = channel.send("play", {
+        cueId: id, ...cues, text: clip?.spokenText || item.text, durationMs, audioUrl, silent: !!item.silent,
+        noRig: NO_RIG.has(mode), ...role()
+      });
+      if (!current()) return fail("主投影已離線，請核對播報");
+      active.seq = sentSeq;
+      guard = deadline(() => playbackFailure(id, "主投影未確認開始播放"), startTimeout);
+      notify("mc-sent");
+      return ok({ cueId: id, durationMs, status: "sent" });
+    } catch (err) {
+      if (current()) playbackFailure(id, err.message);
+      return fail(message || "播報已取消");
+    }
+  }
+
+  function nextName() {
+    if (!sequence || sequence.needsReview || sequence.next >= sequence.items.length || paused || !automatic() ||
+        live !== "off" || active || !enabled() || av().awardPresenterMode !== "aimc") return;
+    const item = sequence.items[sequence.next];
+    void dispatch(item);
+  }
+  function lotteryCongrats() {
+    if (segment?.kind !== "draw" || !segment.openEnded || !segment.revealed || segment.cancelled ||
+        segment.sent || paused || !automatic() || !enabled() || active || live !== "off") return;
+    const { prize, count } = segment;
+    segment.sent = true;
+    void dispatch({
+      kind: "congrats",
+      clipKey: "lottery_congrats_" + (count === 1 ? "single_" : "multi_") + prize.prizeId,
+      text: tts.buildLotteryCongratsScript(prize, count), expression: "happy",
+      props: count === 1 ? ["prop_golden_onigiri"] : [], motionPreset: "congrats_bow",
+      silent: !!av().lotteryVoiceMuted
+    });
+  }
+  function continueFlow() {
+    if (!enabled() || active || live !== "off" || pendingLive || closed) return;
+    if (pendingInsert) {
+      const item = pendingInsert;
+      pendingInsert = null;
+      void dispatch(item);
+      return;
+    }
+    if (paused) return;
+    if (segment?.kind === "draw") lotteryCongrats();
+    else nextName();
+  }
+
+  function advance(id) {
+    if (active?.id !== id || active.status !== "playing") return false;
+    clearTimeout(guard);
+    const item = active.item;
+    active = null;
+    lastEnded = item.text;
+    highlight();
+    if (item.kind === "opening" && segment?.kind === "draw") segment.openEnded = true;
+    if (sequence?.items[sequence.next] === item) {
+      sequence.next++;
+      if (item.kind === "name" && !NO_RIG.has(mode)) {
+        configure({ expression: "happy", keyframes: bridge.MOTION_PRESETS.name_nod, durationMs: 430 });
+      }
+    }
+    if (pendingMode) {
+      const next = pendingMode;
+      pendingMode = null;
+      switchMode(next);
+    } else if (pendingLive) startLive();
+    else {
+      applyRole();
+      clearTimeout(gap);
+      gap = deadline(() => { gap = null; continueFlow(); }, item.kind === "name" ? pauseMs : 100);
+    }
+    notify("mc-ended");
+    return true;
+  }
+  function page({ edited = false, displayOnly = false } = {}) {
+    const state = getShow();
+    const sections = getAwards();
+    const current = state.stageMode === "award" && show.buildAwardStageView(sections, state.award);
+    const wasLive = live !== "off" && !state.video.active && av().enabled;
+    stop("", { hold: false, keepLive: wasLive });
+    sequence = null;
+    if (!current || current.sectionId !== segment?.id) {
+      segment = null;
+      applyRole();
+    }
+    if (!current) return;
+    segment = { kind: "award", id: current.sectionId };
+    const section = sections.find(s => s.sectionId === current.sectionId);
+    const items = current.step === "cover"
+      ? [{ kind: "cover", text: tts.buildAwardCoverScript(current), clipKey: tts.buildAwardCoverKey(current.sectionId),
+           expression: "happy", props: ["prop_matsuri_fan"], motionPreset: "greet_wave" }]
+      : current.winners.map((person, index) => {
+          const globalIndex = current.globalStartIndex + index;
+          const winner = section.winners[globalIndex];
+          return {
+            kind: "name", index, winner, text: tts.buildAwardWinnerScript(person),
+            clipKey: tts.buildAwardWinnerKey(current.sectionId, globalIndex, winner),
+            motionPreset: "name_read", props: []
+          };
+        });
+    sequence = { items, next: 0, revision: randomUUID(), needsReview: edited, sectionId: current.sectionId, step: current.step, page: current.page };
+    if (edited || displayOnly || blocked() || av().awardPresenterMode !== "aimc" || NO_SPEECH.has(mode)) {
+      if (wasLive) returnHold = true;
+      paused = true;
+      if (edited) message = "名單已更新，請核對並指定繼續位置";
+    }
+    notify("mc-page");
+    if (!wasLive) nextName();
+  }
+  function exitAward() {
+    stop("", { hold: false, keepLive: live !== "off" });
+    sequence = null;
+    segment = null;
+    applyRole();
+    notify();
+  }
+  function round(event, data) {
+    const roundId = data.roundId || data.round?.roundId;
+    if (event === "saved") {
+      stop("", { hold: false, keepLive: live !== "off" });
+      sequence = null;
+      segment = { kind: "draw", id: roundId };
+      notify();
+      return;
+    }
+    if (event === "started") {
+      // A redisplay is visual only. It must never replay a past celebration.
+      const replay = data.round?.attempt > 1;
+      if (replay || !segment || segment.id !== roundId) {
+        stop("", { hold: false, keepLive: live !== "off" });
+        segment = { kind: "draw", id: roundId, cancelled: replay };
+      }
+      segment.prize = data.prize;
+      segment.count = data.winners?.length || 1;
+      if (segment.cancelled || !enabled() || live !== "off" || !automatic() || paused) {
+        segment.cancelled = true;
+        return;
+      }
+      void dispatch({
+        kind: "opening",
+        clipKey: (data.prize.isRedraw ? "lottery_redraw_" : "lottery_open_") + data.prize.prizeId,
+        text: tts.buildLotteryOpenScript(data.prize), expression: "starry",
+        props: ["prop_matsuri_fan"], motionPreset: "roof_open_hype", silent: !!av().lotteryVoiceMuted
+      });
+      return;
+    }
+    if (segment?.kind !== "draw" || segment.id !== roundId) return;
+    if (event === "revealed") {
+      segment.revealed = true;
+      lotteryCongrats();
+    }
+    if (event === "completed") {
+      // Let a clip already audible finish. Never enqueue late congratulations.
+      segment = null;
+      if (active && active.status !== "playing") stop("", { hold: false });
+      if (lastFailed && ["opening", "congrats"].includes(lastFailed.kind)) lastFailed = null;
+      applyRole();
+      notify();
+    }
+  }
+
+  function startLive() {
+    pendingLive = false;
+    if (blocked() || NO_RIG.has(mode) || !channel.view().connected) {
+      message = "請確認主投影、角色模式同咪高峰，然後再接手";
+      paused = true;
+      notify();
+      return fail(message);
+    }
+    if (live !== "off") return ok();
+    pendingInsert = null;
+    if (active) {
+      pendingLive = true;
+      notify();
+      return ok({ waiting: true });
+    }
+    clearTimeout(gap);
+    returnHold = Boolean(sequence?.needsReview || lastFailed ||
+      (paused && mode !== "live" && sequence && sequence.next < sequence.items.length));
+    if (!returnHold) message = "";
+    paused = true;
+    if (segment?.kind === "draw") segment.cancelled = true;
+    live = "starting";
+    liveToken = randomUUID();
+    liveSeq = channel.send("live-start", { cueId: liveToken, ...role() });
+    clearTimeout(stopLease);
+    stopLease = deadline(() => {
+      if (live === "starting") liveError("變聲器未就緒，請先設定及測試音訊");
+    }, 9000);
+    notify("mc-live");
+    return ok();
+  }
+  function liveError(reason) {
+    stop(cleanError(reason));
+  }
+  function returnLive() {
+    if (pendingLive && live === "off") {
+      pendingLive = false;
+      notify();
+      return ok();
+    }
+    if (live === "off") return fail("目前未接手");
+    if (live !== "returning") {
+      live = "returning";
+      liveSeq = channel.send("live-end", { cueId: liveToken });
+      clearTimeout(stopLease);
+      stopLease = deadline(() => liveError("未確認變聲器停聲，請核對音訊"), 3000);
+      notify("mc-return");
+    }
+    return ok();
+  }
+  function switchMode(next) {
+    if (!MODES.includes(next)) return fail("無效演出模式");
+    if (!av().enabled) return fail("請先解除緊急停止");
+    const leaveLive = !CAMERA.has(next) && next !== "live";
+    if (live !== "off" && leaveLive && !NO_RIG.has(next)) {
+      pendingMode = next;
+      return returnLive();
+    }
+    if (active && !NO_RIG.has(next) && (next === "live" || next === "manual" || NO_RIG.has(mode))) {
+      pendingMode = next;
+      pendingLive = false;
+      notify();
+      return ok({ waiting: true });
+    }
+    const previous = mode;
+    if (NO_RIG.has(next)) stop("請核對進度後手動繼續");
+    mode = next;
+    pendingMode = null;
+    if (next === "manual") paused = true;
+    if (NO_RIG.has(previous) && !NO_RIG.has(next)) paused = true;
+    configure({ startCamera: CAMERA.has(mode), stopCamera: !CAMERA.has(mode) });
+    notify("mc-mode");
+    if (next === "live" && live === "off") return startLive();
+    if (next === "auto" && !lastFailed && !sequence?.needsReview && !NO_RIG.has(previous) && !blocked()) {
+      paused = false;
+      continueFlow();
+    }
+    return ok();
+  }
+
+  function report(body) {
+    const { event, cueId } = body;
+    if (event === "muted" || event === "mute-failed") {
+      if (mute.seq !== body.seq || mute.status !== "pending") return false;
+      clearTimeout(muteDeadline);
+      mute.status = event === "muted" ? "confirmed" : "unknown";
+      notify("mc-muted");
+      return true;
+    }
+    if (liveToken && liveToken === cueId && body.seq === liveSeq) {
+      if (event === "live-started" && live === "starting") {
+        clearTimeout(stopLease);
+        live = "on";
+        notify();
+        return true;
+      }
+      if (event === "live-error") {
+        liveError(body.detail || "變聲失效，已停聲");
+        return true;
+      }
+      if (event === "live-ended" && live === "returning") {
+        clearTimeout(stopLease);
+        live = "off";
+        liveToken = "";
+        liveSeq = 0;
+        paused = Boolean(lastFailed || returnHold || sequence?.needsReview);
+        returnHold = false;
+        applyRole();
+        if (pendingMode || mode === "live") switchMode(pendingMode || "auto");
+        else continueFlow();
+        notify();
+        return true;
+      }
+      return false;
+    }
+    if (!active || active.status === "loading" || !Number.isSafeInteger(active.seq) ||
+        active.id !== cueId || active.seq !== body.seq || blocked()) return false;
+    if (event === "started" && active.status === "sent") {
+      active.status = "playing";
+      clearTimeout(guard);
+      const duration = Number.isFinite(body.durationMs) ? body.durationMs : active.durationMs;
+      guard = deadline(() => playbackFailure(cueId, "未能確認播放完成"), Math.max(4000, Math.min(180000, duration + 3500)));
+      const item = active.item;
+      if (item.kind === "name") highlight(item.index, item.text);
+      notify("mc-started");
+      return true;
+    }
+    if (event === "ended") return advance(cueId);
+    if (event === "failed") {
+      playbackFailure(cueId, body.detail);
+      return true;
+    }
+    return false;
+  }
+
+  function onVoid(item) {
+    if (!automatic() || !enabled() || paused || live !== "off") return;
+    return speak(item);
+  }
+
+  function speak(item) {
+    if (!enabled() || live !== "off" || pendingLive) return fail("請確認主持已啟用、冇播放影片及真人已交回");
+    if (active) {
+      if (active.item.clipKey === item.clipKey && active.item.text === item.text) return fail("同一句正在播放");
+      if (pendingInsert) return fail("已有一句等候插播");
+      pendingInsert = item;
+      notify();
+      return ok({ waiting: true });
+    }
+    clearTimeout(gap);
+    return dispatch(item);
+  }
+  function control(cmd) {
+    const action = String(cmd.action || "").trim().toLowerCase();
+    if (action === "panic-hide") {
+      updateAvatar({ action });
+      stop("緊急停止。核對輸出後先恢復。", { panic: true });
+      if (!channel.view().connected) mute.status = "unknown";
+      return ok();
+    }
+    if (action === "restore") {
+      if (av().enabled) return ok();
+      updateAvatar({ action });
+      paused = true;
+      message = "靜音待命，請手動選擇下一步";
+      mute = { seq: 0, status: "idle" };
+      configure({ stopCamera: true });
+      notify();
+      return ok();
+    }
+    if (!av().enabled) return fail("緊急停止中，請先按獨立恢復鍵");
+    switch (action) {
+      case "set-mode": return switchMode(cmd.mode);
+      case "takeover": return startLive();
+      case "return": return returnLive();
+      case "set-voice":
+      case "set-role": return setRole(cmd);
+      case "cancel-role":
+        pendingRole = null;
+        break;
+      case "set-emotion":
+        if (!tts.EMOTIONS?.some(v => v.id === cmd.emotion)) return fail("無效情緒");
+        emotion = cmd.emotion;
+        if (!getShow().video.active && active?.item.kind !== "name") configure();
+        break;
+      case "pause":
+        stop("已暫停，請核對讀名位置", { remember: true });
+        break;
+      case "resume":
+      case "skip":
+      case "retry":
+      case "read-from": {
+        if (!enabled() || active || live !== "off") return fail("請先確認已停聲");
+        if (cmd.revision && (cmd.revision !== sequence?.revision ||
+            (cmd.expectedPosition != null && cmd.expectedPosition !== sequence?.next))) {
+          return fail("播報進度已改變，請核對最新位置");
+        }
+        if (sequence?.needsReview && action !== "read-from") return fail("名單已改變，請指定繼續位置");
+        const retryItem = lastFailed;
+        if (action === "read-from") {
+          if (!sequence || cmd.revision !== sequence.revision || !Number.isInteger(cmd.index) || !sequence.items[cmd.index]) {
+            return fail("名單已改變，請重新選擇");
+          }
+          sequence.next = cmd.index;
+          sequence.needsReview = false;
+        }
+        if (action === "skip" && sequence && sequence.next < sequence.items.length) sequence.next++;
+        paused = false;
+        message = "";
+        lastFailed = null;
+        mute.status = "idle";
+        if (action === "retry" && retryItem) void dispatch(retryItem);
+        else if (sequence && sequence.next < sequence.items.length) void dispatch(sequence.items[sequence.next]);
+        else continueFlow();
+        break;
+      }
+      case "retry-rig":
+      case "calibrate":
+      case "reconnect-camera":
+      case "stop-camera":
+      case "refresh-devices":
+      case "set-devices":
+      case "sound-check":
+      case "dismiss":
+        if (!channel.view().connected) return fail("未連接正式主投影");
+        if (["sound-check", "set-devices"].includes(action) && (active || live !== "off" || getShow().video.active)) {
+          return fail("請先停聲再設定裝置");
+        }
+        if (action === "reconnect-camera" && !CAMERA.has(mode)) return fail("請先選擇追蹤模式");
+        channel.send("operator", {
+          action, mode, ...role(),
+          camera: String(cmd.camera || "").slice(0, 180),
+          input: String(cmd.input || "").slice(0, 180),
+          output: String(cmd.output || "").slice(0, 180),
+          roundId: String(cmd.roundId || "").slice(0, 100), attempt: cmd.attempt
+        });
+        return ok();
+      case "set-slot":
+      case "set-award-presenter":
+      case "set-lottery-mute":
+      case "set-expression": {
+        const r = updateAvatar(cmd);
+        if (!r.ok) return r;
+        if (r.interruptRequired) stop("主持已暫停");
+        if (action === "set-expression" && !getShow().video.active && !NO_RIG.has(mode)) {
+          const keyframes = bridge.MOTION_PRESETS[cmd.motionPreset] || [];
+          configure({
+            expression: bridge.mapLogicalExpressionToStudio(av().expression),
+            props: bridge.buildAvatarPartsPatch(av().props),
+            keyframes, durationMs: (keyframes.at(-1)?.t || 0) * 1000
+          });
+        }
+        break;
+      }
+      default: return fail("不支援嘅主持操作");
+    }
+    notify();
+    return ok();
+  }
+  function close() {
+    closed = true;
+    clearTimeout(guard);
+    clearTimeout(gap);
+    clearTimeout(stopLease);
+    clearTimeout(muteDeadline);
+    generation++;
+    active = null;
+  }
+  return { view, role, control, report, round, page, exitAward, speak, onVoid, lost, stop, close };
+}
+
+module.exports = { createDirector, MODES };

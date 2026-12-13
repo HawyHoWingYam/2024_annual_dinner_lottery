@@ -112,7 +112,38 @@ function buildAvatarPartsPatch(activeIds = []) {
   return patch;
 }
 
+// Keep the reading posture quiet. The nod is a separate post-audio cue.
+function gesture(...beats) {
+  return Object.freeze(beats.map(([t, params]) => ({ t, ease: "easeInOut", params })));
+}
 const MOTION_PRESETS = Object.freeze({
+  listening: gesture(
+    [0, { ParamArmR: 0.18 }],
+    [0.38, { ParamAngleZ: -7, ParamAngleY: -3, ParamBodyAngleZ: -3, ParamArmL: 0.27 }],
+    [1.45, { ParamAngleZ: -5, ParamAngleY: 2, ParamBodyAngleZ: -2, ParamArmL: 0.2 }],
+    [1.96, { ParamAngleZ: 0, ParamAngleY: 0, ParamBodyAngleZ: 0, ParamArmL: 0.12 }]),
+  anticipation: gesture(
+    [0, { ParamAngleY: 0, ParamBodyY: 0 }],
+    [0.4, { ParamAngleY: -6, ParamBodyY: -0.15, ParamArmL: 0.22 }],
+    [1.13, { ParamAngleY: 8, ParamEyeBallY: 0.52, ParamBodyY: 0.27, ParamArmL: 0.59 }],
+    [1.62, { ParamAngleY: 3, ParamEyeBallY: 0.2, ParamBodyY: 0.12, ParamArmL: 0.43 }],
+    [2.03, { ParamAngleY: 0, ParamEyeBallY: 0, ParamBodyY: 0, ParamArmL: 0.14 }]),
+  introduce: gesture(
+    [0, { ParamArmL: 0.12 }],
+    [0.43, { ParamArmL: 0.86, ParamAngleX: 10, ParamBodyAngleZ: 4, ParamEyeBallX: 0.55 }],
+    [1.38, { ParamArmL: 0.78, ParamAngleX: 7, ParamBodyAngleZ: 2, ParamEyeBallX: 0.42 }],
+    [1.94, { ParamArmL: 0.15, ParamAngleX: 0, ParamBodyAngleZ: 0, ParamEyeBallX: 0 }]),
+  name_read: gesture(
+    [0, { ParamArmR: 0.2 }], [0.34, { ParamAngleY: -2, ParamArmR: 0.28 }],
+    [1.37, { ParamAngleY: 0, ParamArmR: 0.24 }]),
+  name_nod: gesture(
+    [0, { ParamAngleY: 0 }], [0.16, { ParamAngleY: -6, ParamBodyAngleY: -1.8 }],
+    [0.35, { ParamAngleY: 1, ParamBodyAngleY: 0 }], [0.43, { ParamAngleY: 0 }]),
+  photo: gesture(
+    [0, { ParamArmL: 0.12, ParamArmR: 0.22 }],
+    [0.45, { ParamArmL: 0.8, ParamArmR: 0.34, ParamAngleZ: 6, ParamBodyAngleZ: 3 }],
+    [2.68, { ParamArmL: 0.8, ParamArmR: 0.34, ParamAngleZ: 6, ParamBodyAngleZ: 3 }],
+    [3.2, { ParamArmL: 0.12, ParamArmR: 0.22, ParamAngleZ: 0, ParamBodyAngleZ: 0 }]),
   greet_wave: Object.freeze([
     { t: 0.0, params: { ParamAngleZ: 0, ParamArmL: 0.1, ParamArmR: 0.25 } },
     { t: 0.35, ease: "easeOut", params: { ParamAngleZ: 6, ParamAngleY: 5, ParamArmL: 0.9, ParamArmR: 0.35 } },
@@ -223,6 +254,7 @@ function mapLogicalExpressionToStudio(expression) {
 function createAvatarBridge({
   studioUrl = DEFAULT_STUDIO_URL,
   fetchImpl = globalThis.fetch,
+  autoSelect = true,
   statusTtlMs = 2500
 } = {}) {
   const baseUrl = String(studioUrl || DEFAULT_STUDIO_URL).replace(/\/+$/, "");
@@ -249,8 +281,11 @@ function createAvatarBridge({
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new Error("Studio 未回傳有效 JSON");
+      }
+      if (!response.ok || data.ok === false) {
         throw new Error(data?.error || `HTTP ${response.status}`);
       }
       return data;
@@ -266,6 +301,9 @@ function createAvatarBridge({
     }
     try {
       const data = await requestJson("/api/agent/status", { method: "GET", timeoutMs });
+      if (!Array.isArray(data.clients) && !data.primary && !data.characterId) {
+        throw new Error("此服務並非 Studio Agent");
+      }
       const primary =
         (Array.isArray(data?.clients)
           ? data.clients.find(
@@ -282,7 +320,7 @@ function createAvatarBridge({
       const available = Array.isArray(primary.availableCharacters) ? primary.availableCharacters : [];
       const activeChar = primary.characterId || null;
 
-      if (activeChar && activeChar !== TARGET_CHARACTER_ID && available.includes(TARGET_CHARACTER_ID)) {
+      if (autoSelect && activeChar && activeChar !== TARGET_CHARACTER_ID && available.includes(TARGET_CHARACTER_ID)) {
         await requestJson("/api/agent/state", {
           method: "POST",
           body: { characterId: TARGET_CHARACTER_ID },
@@ -293,7 +331,7 @@ function createAvatarBridge({
       cachedHealth = {
         online: true,
         studioUrl: baseUrl,
-        characterId: available.includes(TARGET_CHARACTER_ID) ? TARGET_CHARACTER_ID : activeChar,
+        characterId: autoSelect && available.includes(TARGET_CHARACTER_ID) ? TARGET_CHARACTER_ID : activeChar,
         expressions: Array.isArray(primary.expressions) ? primary.expressions : [],
         props: Array.isArray(primary.props) ? primary.props : [],
         checkedAt: now,
@@ -347,14 +385,11 @@ function createAvatarBridge({
     props = null,
     text = "",
     audioBuffer = null,
+    audioUrl = null,
     audioMime = "audio/mpeg",
     motionPreset = null,
     keyframes = null
   } = {}) {
-    if (props && typeof props === "object") {
-      await setState({ props });
-    }
-
     const resolvedKeyframes =
       Array.isArray(keyframes) && keyframes.length > 0
         ? keyframes
@@ -363,10 +398,13 @@ function createAvatarBridge({
     const payload = {
       mode: mode === "queue" ? "queue" : "interrupt",
       expression: mapLogicalExpressionToStudio(expression),
+      ...(props && typeof props === "object" ? { props } : {}),
       keyframes: resolvedKeyframes
     };
 
-    if (Buffer.isBuffer(audioBuffer) && audioBuffer.length > 0) {
+    if (audioUrl) {
+      payload.speech = { text: String(text || ""), audioUrl };
+    } else if (Buffer.isBuffer(audioBuffer) && audioBuffer.length > 0) {
       payload.speech = {
         text: String(text || ""),
         audioBase64: audioBuffer.toString("base64"),

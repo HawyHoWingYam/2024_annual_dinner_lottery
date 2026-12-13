@@ -97,6 +97,52 @@ function buildStandard700Dataset() {
   return { participants, prizes, poolQuotas };
 }
 
+test("engine rejects duplicate people/tickets and non-FT reserved tiers before sampling", () => {
+  for (const key of ["participantId", "ticketNo", "Grand", "Large"]) {
+    const data = buildStandard700Dataset();
+    if (key === "Grand" || key === "Large") data.poolQuotas.at(-1).allowedTiers.push(key);
+    else data.participants[1][key] = data.participants[0][key];
+    const validation = validateDataset(data);
+    assert.equal(validation.ok, false);
+    assert.match(validation.errors.join(" "), /第 \d+ 列/);
+    const result = drawForPrize({ ...data, prizeId: "P01", random: () => assert.fail("sampled invalid inputs") });
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.drawnRecords, []);
+  }
+});
+
+test("forward, reverse and four shuffled orders preserve all quotas and FT safeguards", () => {
+  const data = buildStandard700Dataset();
+  for (let order = 0; order < 6; order++) {
+    const random = createSeededRandom(371 + order);
+    const ids = data.prizes.map(p => p.prizeId);
+    if (order === 1) ids.reverse();
+    if (order > 1) {
+      for (let i = ids.length - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1));
+        [ids[i], ids[j]] = [ids[j], ids[i]];
+      }
+    }
+    const byId = new Map(data.participants.map(p => [p.participantId, p]));
+    let records = [];
+    for (const prizeId of ids) {
+      const result = drawForPrize({ ...data, records, prizeId, random });
+      assert.equal(result.ok, true, result.error);
+      assert.ok(result.stats.ft.validSmallMedium <= result.stats.ft.smallMediumCap);
+      records = result.records;
+    }
+    assert.equal(new Set(records.map(r => r.participantId)).size, 250);
+    assert.equal(new Set(records.map(r => r.ticketNo)).size, 250);
+    for (const r of records) {
+      const pool = resolvePool(byId.get(r.participantId), data.poolQuotas);
+      assert.ok(pool.allowedTiers.includes(r.tier));
+      if (LARGE_GRAND_TIERS.has(r.tier)) assert.ok(isFtPool(pool));
+    }
+    const stats = computeQuotaStats({ ...data, records });
+    assert.ok(stats.pools.every(pool => pool.validWinners === pool.winnerQuota));
+  }
+});
+
 test("constants, isFtPool, and resolvePool identify pools cleanly", () => {
   assert.deepEqual(TIERS, ["Small", "Medium", "Large", "Grand"]);
   assert.equal(LARGE_GRAND_TIERS.has("Large"), true);

@@ -103,19 +103,20 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
   });
 
   // 1. Unique ticket_no
-  const ticketSeen = new Set();
+  const ticketSeen = new Map();
   const duplicateTickets = [];
   let blankTickets = 0;
-  for (const participant of participants) {
+  for (const [index, participant] of participants.entries()) {
     const ticketNo = String(participant?.ticketNo ?? "").trim();
+    const row = participant?.rowNumber || index + 2;
     if (!ticketNo) {
       blankTickets += 1;
       continue;
     }
     if (ticketSeen.has(ticketNo)) {
-      duplicateTickets.push(ticketNo);
+      duplicateTickets.push(`第 ${row} 列與第 ${ticketSeen.get(ticketNo)} 列重複`);
     } else {
-      ticketSeen.add(ticketNo);
+      ticketSeen.set(ticketNo, row);
     }
   }
 
@@ -136,6 +137,25 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
           ]
             .filter(Boolean)
             .join("；")
+  });
+
+  const identities = new Map();
+  const identityErrors = [];
+  participants.forEach((participant, index) => {
+    const id = String(participant?.participantId ?? "").trim();
+    const line = participant?.rowNumber || index + 2;
+    if (!id) identityErrors.push(`第 ${line} 列：participant_id 不可為空`);
+    else if (identities.has(id)) identityErrors.push(`第 ${line} 列：participant_id 與第 ${identities.get(id)} 列重複`);
+    else identities.set(id, line);
+    if (typeof participant?.eligible !== "boolean") identityErrors.push(`第 ${line} 列：eligible 無效`);
+  });
+  pushCheck({
+    key: "unique_participant_id",
+    label: "參加者身分及資格",
+    actual: identities.size,
+    expected: participants.length,
+    status: identityErrors.length ? "ERROR" : "OK",
+    detail: identityErrors.slice(0, 5).join("；") || "每個 participant_id 只有一張票"
   });
 
   // 2. Unique prize_id & valid tiers
@@ -255,6 +275,9 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
       if (badTiers.length > 0) {
         invalidPoolIssues.push(`組別 ${poolName} 包含無效 tier：${badTiers.join(", ")}`);
       }
+      if (!isFtPool(poolConfig) && poolConfig.allowedTiers.some(tier => LARGE_GRAND_TIERS.has(tier))) {
+        invalidPoolIssues.push(`第 ${poolConfig.rowNumber || poolQuotas.indexOf(poolConfig) + 2} 列：非 FT 組別的 allowed_tiers 不可包含 Large 或 Grand`);
+      }
     }
   }
 
@@ -290,7 +313,7 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
     const key = makePoolKey(participant.group, participant.role);
     const matched = byGroupRole.get(key);
     if (!matched) {
-      unmappedParticipants.push(`${participant.ticketNo}(${participant.group}/${participant.role})`);
+      unmappedParticipants.push(`第 ${participant.rowNumber || participants.indexOf(participant) + 2} 列 group/role (${participant.group}/${participant.role})`);
       continue;
     }
     const counter = poolCounts.get(matched.pool);
@@ -803,6 +826,10 @@ function drawForPrize({
   idFactory = defaultIdFactory
 } = {}) {
   const prize = prizes.find(p => p.prizeId === prizeId);
+  const validation = validateDataset({ participants, prizes, poolQuotas, existingRecords: records });
+  if (!validation.ok) {
+    return { ok: false, error: validation.errors.join("；"), drawnRecords: [], records: [...records], poolWarnings: [] };
+  }
   const initialStats = computeQuotaStats({ participants, prizes, poolQuotas, records });
 
   if (!prize) {
@@ -887,6 +914,7 @@ function drawForPrize({
       slotStats.pools
         .filter(poolStat => {
           if (!poolStat.allowedTiers.includes(prize.tier)) return false;
+          if (LARGE_GRAND_TIERS.has(prize.tier) && !poolStat.isFt) return false;
           if (poolStat.effectiveRemainingQuota <= 0) return false;
           if (isSmallOrMedium && poolStat.isFt && !ftCanDrawSmallMedium) return false;
           return true;
@@ -899,11 +927,12 @@ function drawForPrize({
     }
 
     const excludedTickets = new Set(updatedRecords.map(rec => rec.ticketNo));
+    const excludedParticipants = new Set(updatedRecords.map(rec => rec.participantId));
     const candidates = [];
 
     for (const participant of participants) {
       if (!participant.eligible) continue;
-      if (excludedTickets.has(participant.ticketNo)) continue;
+      if (excludedTickets.has(participant.ticketNo) || excludedParticipants.has(participant.participantId)) continue;
       const poolConfig = byGroupRole.get(makePoolKey(participant.group, participant.role));
       if (!poolConfig || !openPools.has(poolConfig.pool)) continue;
       candidates.push({ participant, pool: poolConfig.pool });
@@ -936,7 +965,7 @@ function drawForPrize({
       ticketNo: chosen.participant.ticketNo,
       participantId: chosen.participant.participantId,
       name: chosen.participant.name,
-      department: chosen.participant.department || chosen.participant.group,
+      department: chosen.participant.department || "",
       pool: chosen.pool,
       status: "VALID",
       drawnAt: nowIso(),

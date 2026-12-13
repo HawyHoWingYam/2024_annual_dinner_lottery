@@ -641,7 +641,10 @@ function presentAwardWithLinkedVideo(
 
   let nextState = awardResult.showState;
   const linkedFilename = awardResult.section.videoFile;
-  if (playLinkedVideo && linkedFilename) {
+  if (playLinkedVideo && !linkedFilename) {
+    return { ok: false, error: "這個頒獎部分未設定關聯影片，請選擇只上屏或先指定影片" };
+  }
+  if (playLinkedVideo) {
     const videoResult = applyVideoControl(nextState, playlist, {
       action: "load-play",
       filename: linkedFilename,
@@ -839,7 +842,7 @@ function buildStageAvatarView(
     speakingText: av.speakingText || "",
     expression: av.expression || "default",
     props: Array.isArray(av.props) ? av.props : [],
-    embedUrl: `${String(studioUrl).replace(/\/+$/, "")}/?mode=pet&character=onigiri_mc&stage=1`
+    embedUrl: `${String(studioUrl).replace(/\/+$/, "")}/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary${process.env.MC_INFERENCE === "cpu" ? "&inference=cpu" : ""}`
   };
 }
 
@@ -912,7 +915,6 @@ function applyAvatarControl(showState, command = {}) {
         showSeq: showState.showSeq + 1,
         avatar: {
           ...prev,
-          enabled: true,
           mode: "manual",
           slotOverride: rawSlot
         }
@@ -990,7 +992,6 @@ function applyAvatarControl(showState, command = {}) {
         showSeq: showState.showSeq + 1,
         avatar: {
           ...prev,
-          enabled: true,
           expression: safeExpr,
           props: incomingProps
         }
