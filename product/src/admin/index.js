@@ -1047,21 +1047,30 @@ function bindEvents() {
     });
   }
 
+  let csvRead = 0;
   const fileInputs = root.querySelectorAll("[data-csv-input]");
   fileInputs.forEach(input => {
     input.addEventListener("change", () => {
       const file = input.files && input.files[0];
       const kind = input.dataset.csvInput;
       if (!file || !kind) return;
+      if (ui.csvPreview?.applying) {
+        input.value = "";
+        return showToast("請先等候目前檔案完成套用", "info");
+      }
+      const read = ++csvRead;
+      ui.csvPreview = null;
+      renderCsvValidationPanel();
+      input.value = "";
 
       const reader = new FileReader();
       reader.onload = () => {
+        if (read !== csvRead) return;
         const csvText = typeof reader.result === "string" ? reader.result : "";
-        input.value = "";
         handleValidateCsv(kind, file.name, csvText);
       };
       reader.onerror = () => {
-        input.value = "";
+        if (read !== csvRead) return;
         showToast(`讀取檔案「${file.name}」失敗，請確認檔案未受損且為 UTF-8 編碼`, "error");
       };
       reader.readAsText(file, "UTF-8");
@@ -2936,19 +2945,28 @@ function scheduleNextPoll() {
   }, POLL_INTERVAL_MS);
 }
 
+function editExpectation(view) {
+  return {
+    expectedVersion: view.version,
+    expectedServerEpoch: view.serverEpoch,
+    expectedNextRoundId: view.nextRoundId
+  };
+}
+
 async function handleSelectPrize(prizeId, triggerButton) {
-  if (ui.isMutating) return;
+  if (ui.isMutating || !ui.state) return;
   ui.isMutating = true;
   if (triggerButton) triggerButton.disabled = true;
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/select-prize", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/select-prize", {
       method: "POST",
-      body: JSON.stringify({ prizeId })
+      body: JSON.stringify({ prizeId, ...editExpectation(ui.state) })
     });
 
     if (networkError || !httpOk || !data?.ok) {
       showToast(data?.error || networkError || "切換下一輪獎項失敗", "error");
+      if (status === 409) await fetchAdminState();
       return;
     }
 
@@ -2975,7 +2993,7 @@ function openVoidModal(recordId) {
     return;
   }
 
-  ui.voidModalRecord = rec;
+  ui.voidModalRecord = { ...rec, expected: editExpectation(ui.state) };
   ui.voidSubmitting = false;
 
   const modal = document.getElementById("void-modal");
@@ -3047,16 +3065,22 @@ async function handleConfirmVoid() {
   }
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/void", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/void", {
       method: "POST",
       body: JSON.stringify({
         recordId: rec.recordId,
+        ...rec.expected,
         selectForRedraw
       })
     });
 
     if (networkError || !httpOk || !data?.ok) {
       showToast(data?.error || networkError || "作廢操作失敗", "error");
+      if (status === 409) {
+        ui.voidSubmitting = false;
+        closeVoidModal();
+        await fetchAdminState();
+      }
       return;
     }
 
@@ -3086,7 +3110,11 @@ async function handleConfirmVoid() {
 }
 
 async function handleResetAll() {
-  if (ui.isMutating) return;
+  if (ui.isMutating || !ui.state) return;
+  if (ui.state.round && ui.state.round.status !== "completed") {
+    return showToast("請先完成本輪揭曉", "error");
+  }
+  const expected = editExpectation(ui.state);
 
   const firstConfirm = window.confirm(
     "確定要重置所有抽獎紀錄嗎？\n\n此操作將清除所有已抽出（VALID）與已作廢（VOIDED）的紀錄，並將各組別配額與獎項進度全部歸零。"
@@ -3103,13 +3131,14 @@ async function handleResetAll() {
   if (resetBtn) resetBtn.disabled = true;
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/reset", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/reset", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify(expected)
     });
 
     if (networkError || !httpOk || !data?.ok) {
       showToast(data?.error || networkError || "重置所有紀錄失敗", "error");
+      if (status === 409) await fetchAdminState();
       return;
     }
 
@@ -3127,7 +3156,7 @@ async function handleResetAll() {
 }
 
 async function handleValidateCsv(kind, fileName, csvText) {
-  ui.csvPreview = {
+  const pending = {
     kind,
     fileName,
     csvText,
@@ -3135,6 +3164,7 @@ async function handleValidateCsv(kind, fileName, csvText) {
     loading: true,
     applying: false
   };
+  ui.csvPreview = pending;
   updateActiveCsvCardHighlight();
   renderCsvValidationPanel();
 
@@ -3142,6 +3172,7 @@ async function handleValidateCsv(kind, fileName, csvText) {
     method: "POST",
     body: JSON.stringify({ kind, csvText })
   });
+  if (ui.csvPreview !== pending) return;
 
   if (networkError) {
     ui.csvPreview = {
@@ -3197,7 +3228,7 @@ async function handleValidateCsv(kind, fileName, csvText) {
 
 async function handleApplyCsv() {
   const preview = ui.csvPreview;
-  if (!preview || preview.loading || preview.applying) return;
+  if (!preview || preview.loading || preview.applying || ui.isMutating) return;
 
   const dataset = CSV_DATASET_MAP.get(preview.kind);
   const blocked = Boolean(
@@ -3213,10 +3244,11 @@ async function handleApplyCsv() {
   renderCsvValidationPanel();
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/csv/apply", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/csv/apply", {
       method: "POST",
       body: JSON.stringify({
         kind: preview.kind,
+        csvRevision: preview.result.csvRevision,
         csvText: preview.csvText
       })
     });
@@ -3226,11 +3258,13 @@ async function handleApplyCsv() {
       preview.result = {
         ...(preview.result || {}),
         ...(data || {}),
+        ...(status === 409 ? { health: null, csvRevision: null } : {}),
         ok: false,
         error: data?.error || networkError || "套用設定檔失敗"
       };
       renderCsvValidationPanel();
       showToast(preview.result.error, "error", 5000);
+      if (status === 409) await fetchAdminState();
       return;
     }
 

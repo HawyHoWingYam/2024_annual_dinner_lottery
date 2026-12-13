@@ -87,14 +87,18 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
   async function report(cue, event, extra = {}) {
     if (!owns()) return false;
-    try {
-      const r = await send("/api/stage/mc", { cueId: cue.cueId, seq: cue.seq, event, ...extra });
-      return !!r.accepted;
-    } catch {
-      deviceWarning = "播放回報失敗，請核對進度";
-      announce();
-      return false;
+    const body = { cueId: cue.cueId, seq: cue.seq, event, ...extra };
+    // Retry delivery of a lost acknowledgement only. Never replay the cue.
+    const attempts = event.startsWith("live-") || event === "started" ? 2 : 1;
+    for (let i = 0; i < attempts && owns(); i++) {
+      try {
+        const r = await send("/api/stage/mc", i ? { ...body, retry:true } : body, attempts === 2 ? 850 : 1800);
+        return !!r.accepted;
+      } catch { /* A later lease or cue will reject obsolete reports. */ }
     }
+    deviceWarning = "播放回報失敗，請核對進度";
+    announce();
+    return false;
   }
 
   function post(payload) {
@@ -258,7 +262,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     }
     posting = true;
     try {
-      const r = await send("/api/stage/presence", { claim: true, stats: {
+      const route = audio.active();
+      const r = await send("/api/stage/presence", { claim: true, instanceId: epoch, receivedSeq: lastSeq,
+        activeLive: route?.live && !route.checking ? route.cue.cueId : null, stats: {
         ...stats, rigReady, selected, phase: phase(),
         warning: [deviceWarning, stats.warning, rigWarning].filter(Boolean).join(" · ")
       } });
@@ -332,13 +338,13 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         if (CAMERA_MODES.has(cue.mode)) config({ mode: cue.mode, calibrate: true });
         break;
       case "refresh-devices":
-        await devices(true);
+        await devices(latest?.director?.vcPort !== null);
         break;
       case "set-devices":
         selected = { input: cue.input, output: cue.output, camera: cue.camera };
         stats.voiceDevice = stats.devices?.find(d => d.id === cue.input)?.label || "";
         stats.output = stats.devices?.find(d => d.id === cue.output)?.label || "";
-        stats.liveReady = false;
+        audio.invalidateCheck();
         deviceWarning = "";
         try { await audio.route(); } catch (err) { deviceWarning = err.message; }
         announce();
@@ -384,6 +390,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   function sync(view) {
     latest = view;
     if (!owns()) return;
+    audio.invalidateCheck(view.avatar?.voiceId);
     if (!view.avatar?.enabled || view.video?.active || view.avatar.slotOverride === "hidden" ||
         ["human", "video"].includes(view.director?.mode)) {
       if (audio.active()) audio.cut();

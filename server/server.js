@@ -13,7 +13,7 @@ const { isDeepStrictEqual } = require("node:util");
 const csvData = require("./csvData");
 const help = require("./help");
 const { LotteryStore } = require("./lotteryStore");
-const { digest } = require("./lotteryState");
+const { digest, datasetDigest } = require("./lotteryState");
 const lotteryRounds = require("./lotteryRounds");
 const mediaStore = require("./mediaStore");
 const showController = require("./showController");
@@ -632,19 +632,64 @@ function createApp({
     }
   }
 
-  function canEditLottery(req, res) {
+  function staleEdit(body, required = "optional") {
+    // Bind destructive confirmations to the snapshot the operator saw,
+    // including a freshly restored server that happens to have the same version.
+    return ((required !== "optional" || body.expectedVersion !== undefined) &&
+        body.expectedVersion !== state.version) ||
+      ((required === "reset" || body.expectedServerEpoch !== undefined) &&
+        body.expectedServerEpoch !== serverEpoch) ||
+      ((required === "reset" || body.expectedNextRoundId !== undefined) &&
+        body.expectedNextRoundId !== state.nextRoundId);
+  }
+
+  function lotteryFilesMatch(replacing) {
+    const disk = csvData.loadDataFiles(resolvedDataDir);
+    if (Object.entries(disk.errors).some(([kind, errors]) => kind !== replacing && errors.length)) return false;
+    // A CSV edit can repair its target. Its other inputs still have to agree
+    // with the in-memory lottery used by the validator and the saved results.
+    if (replacing) {
+      const key = replacing === "pool_quotas" ? "poolQuotas" : replacing;
+      disk[key] = dataset[key];
+    }
+    return datasetDigest(disk) === datasetDigest(dataset);
+  }
+
+  function canEditLottery(req, res, { required, replacing } = {}) {
     if (lotteryStore.error) {
       res.status(503).json({ ok: false, code: "STORAGE_LOCKED", error: "請先核對抽獎主檔。" });
       return false;
     }
-    if (lotteryStore.active() || (req.body?.expectedVersion !== undefined && req.body.expectedVersion !== state.version)) {
+    if (lotteryStore.active() || staleEdit(req.body || {}, required)) {
       res.status(409).json({
         ok: false, code: lotteryStore.active() ? "ROUND_ACTIVE" : "STALE_REQUEST",
-        error: "請核對輪次及完成揭曉後再操作。", state: buildStageState()
+        error: lotteryStore.active() ? "請先完成本輪揭曉，再操作抽獎資料。" :
+          "資料版本已改變或未能確認。請核對最新紀錄，再重新選擇或確認。", state: buildStageState()
       });
       return false;
     }
+    if (!lotteryFilesMatch(replacing)) {
+      res.status(409).json({ ok: false, code: "DATA_CHANGED", error: "抽獎資料檔案已變更，請先核對現有檔案。" });
+      return false;
+    }
     return true;
+  }
+
+  // Include the file being replaced and the lottery files on which validation
+  // depended. Reading the bytes catches edits before the file watcher fires.
+  function csvRevision(kind, csvText) {
+    const files = kind === "awards" ? [kind] : ["participants", "pool_quotas", "prizes"];
+    const hashes = files.map(name => {
+      const bytes = help.readOptional(path.join(resolvedDataDir, name + ".csv"));
+      return bytes === null ? null : digest(bytes);
+    });
+    return digest(JSON.stringify([serverEpoch, state.version, state.nextRoundId, kind, digest(csvText), hashes]));
+  }
+
+  function rejectCsv(res) {
+    return res.status(409).json({
+      ok: false, code: "STALE_CSV", error: "未能核對本次檢核。請確認最新設定及檔案，再重新上傳檢核。"
+    });
   }
 
   // Body parsers (5MB limit for CSV uploads)
@@ -695,6 +740,9 @@ function createApp({
 
   apiRouter.post("/stage/presence", (req, res) => {
     const result = channel.presence(req.body || {});
+    if (result.primary && result.instanceId === req.body.instanceId && Object.hasOwn(req.body, "activeLive")) {
+      director.observeOutput(req.body);
+    }
     res.status(result.ok ? 200 : 400).json(result);
   });
 
@@ -732,6 +780,12 @@ function createApp({
   apiRouter.post("/stage/select-prize", (req, res) => {
     if (!canEditLottery(req, res)) return;
     const body = req.body || {};
+    if ((body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+      return res.status(409).json({ ok: false, code: "NOT_PRIMARY", error: "只接受主投影切換獎項。" });
+    }
+    if (lotteryRounds.blockedByShow(showState)) {
+      return res.status(409).json({ ok: false, code: "STAGE_BLOCKED", error: "請先返回抽獎畫面。" });
+    }
     const stats = computeQuotaStats({
       participants: dataset.participants,
       prizes: dataset.prizes,
@@ -814,7 +868,7 @@ function createApp({
 
   // 5. POST /api/admin/void
   apiRouter.post("/admin/void", (req, res) => {
-    if (!canEditLottery(req, res)) return;
+    if (!canEditLottery(req, res, { required: "void" })) return;
     const recordId =
       req.body && typeof req.body.recordId === "string" ? req.body.recordId.trim() : "";
     const selectForRedraw = Boolean(req.body && req.body.selectForRedraw);
@@ -858,7 +912,7 @@ function createApp({
 
   // 6. POST /api/admin/reset
   apiRouter.post("/admin/reset", (req, res) => {
-    if (!canEditLottery(req, res)) return;
+    if (!canEditLottery(req, res, { required: "reset" })) return;
     if (!persistState(res, {
       records: [], rounds: [], legacyRecords: 0,
       retiredRequestHashes: [...state.retiredRequestHashes, ...state.rounds.map(round => digest(round.requestId))],
@@ -895,8 +949,15 @@ function createApp({
     }
 
     const result = validateCsvCandidate(kind, csvText);
+    let revision;
+    if (result.ok) {
+      if (kind !== "awards" && !lotteryFilesMatch(kind)) return rejectCsv(res);
+      try { revision = csvRevision(kind, csvText); }
+      catch { return rejectCsv(res); }
+    }
     return res.json({
       ok: result.ok,
+      csvRevision: revision,
       kind: result.kind,
       blockedByHistory: result.blockedByHistory,
       parseErrors: result.parseErrors,
@@ -911,11 +972,10 @@ function createApp({
   apiRouter.post("/admin/csv/apply", (req, res) => {
     const kind = req.body && typeof req.body.kind === "string" ? req.body.kind.trim() : "";
     const csvText = req.body && typeof req.body.csvText === "string" ? req.body.csvText : "";
-    if (kind !== "awards" && !canEditLottery(req, res)) return;
-
     if (!CSV_KINDS.has(kind)) {
       return res.status(400).json({ ok: false, error: `不支援的 CSV 類型：${kind}` });
     }
+    if (kind !== "awards" && !canEditLottery(req, res, { replacing: kind })) return;
 
     const result = validateCsvCandidate(kind, csvText);
     if (!result.ok) {
@@ -937,6 +997,11 @@ function createApp({
       });
     }
 
+    try {
+      if (staleEdit(req.body || {}) || req.body?.csvRevision !== csvRevision(kind, csvText)) {
+        return rejectCsv(res);
+      }
+    } catch { return rejectCsv(res); }
     const targetFilePath = path.join(resolvedDataDir, `${kind}.csv`);
     const formattedCsv = formatRowsAsBomCsv(kind, result.parsedRows);
     if (kind === "awards") {
@@ -1125,6 +1190,12 @@ function createApp({
     const result = showController.applyVideoControl(showState, playlist, req.body || {});
     if (!result.ok) {
       return res.status(400).json({ ok: false, error: result.error });
+    }
+    // Check the resolved mode, including playlist defaults and next/prev.
+    if (lotteryStore.active() && result.showState.video.active && result.showState.video.mode === "fullscreen") {
+      return res.status(409).json({
+        ok: false, code: "ROUND_ACTIVE", error: "請先完成本輪揭曉，再切換至全屏影片。"
+      });
     }
     showState = result.showState;
     if (showState.video.active) {

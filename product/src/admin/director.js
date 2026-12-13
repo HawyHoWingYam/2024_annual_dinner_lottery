@@ -251,7 +251,8 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     text("mc-tracking", camera ? "鏡頭 " + format(st.cameraFps) + " fps　·　已略過 " + format(st.dropped) +
       " 幀　·　分析 fps　臉 " + format(st.faceFps) + "　身體 " + format(st.poseFps) + "　手 " + format(st.handFps) +
       "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge : "鏡頭停用");
-    text("mc-voice-ms", (st.engine || "LLVC") + " · 回傳 " + format(st.vcMs) + " ms · 預計輸出 " + format(st.audioLatencyMs) + " ms · 緩衝中斷 " + format(st.glitches) + " 次");
+    text("mc-voice-ms", (st.engine || "LLVC") + " · 回傳 " + format(st.vcMs) + " ms · 近期最慢 " + format(st.vcPeakMs) +
+      " ms · 預計輸出 " + format(st.audioLatencyMs) + " ms · 緩衝中斷 " + format(st.glitches) + " 次");
     text("mc-device-report", `輸入　${st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇")}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
     text("mc-pack-info", "角色音庫　" + (pack.activeVersion || "原有快取") + "　·　已核音組合 " +
       (pack.roles?.length || 0) + "　·　Edge 備援 " + (pack.edgeVersion || "未匯入") +
@@ -359,7 +360,8 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     const cmd = mcShortcut(event);
     if (!cmd || (blocked() && cmd.action !== "panic-hide")) return;
     event.preventDefault();
-    const btn = root.querySelector(`[data-direct="${cmd.action}"]`);
+    const choice = cmd.mode ? `[data-mode="${cmd.mode}"]` : "";
+    const btn = root.querySelector(`[data-direct="${cmd.action}"]` + choice);
     if (!btn?.disabled) void apply(cmd);
   });
   return { render, transport };

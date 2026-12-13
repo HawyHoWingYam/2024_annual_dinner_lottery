@@ -95,6 +95,14 @@ async function fetchJson(url, options = {}) {
   return { status: res.status, headers: res.headers, body };
 }
 
+async function editExpectation(srv) {
+  const { body: snapshot } = await fetchJson(srv.baseUrl + "/api/state?view=admin");
+  return {
+    expectedVersion: snapshot.version, expectedServerEpoch: snapshot.serverEpoch,
+    expectedNextRoundId: snapshot.nextRoundId
+  };
+}
+
 // Exercise the production draw protocol in existing end-to-end scenarios.
 // New interruption and failure cases intentionally control each ACK separately.
 async function drawAndComplete(srv, prizeId) {
@@ -339,7 +347,7 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
   // Void winner #1 with selectForRedraw: false
   const void1 = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: firstWinner.recordId, selectForRedraw: false })
+    body: JSON.stringify({ recordId: firstWinner.recordId, selectForRedraw: false, ...await editExpectation(srv) })
   });
   assert.equal(void1.status, 200);
   assert.equal(void1.body.ok, true);
@@ -362,14 +370,14 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
   // Re-voiding the same record returns 400
   const dupVoid = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: firstWinner.recordId })
+    body: JSON.stringify({ recordId: firstWinner.recordId, ...await editExpectation(srv) })
   });
   assert.equal(dupVoid.status, 400);
 
   // Void winner #2 with selectForRedraw: true
   const void2 = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: secondWinner.recordId, selectForRedraw: true })
+    body: JSON.stringify({ recordId: secondWinner.recordId, selectForRedraw: true, ...await editExpectation(srv) })
   });
   assert.equal(void2.status, 200);
   assert.equal(void2.body.state.selectedPrizeId, "P32");
@@ -545,7 +553,7 @@ test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and 
 
   const validApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
     method: "POST",
-    body: JSON.stringify({ kind: "participants", csvText: validExtraParticipantCsv })
+    body: JSON.stringify({ kind: "participants", csvText: validExtraParticipantCsv, csvRevision: validVal.body.csvRevision })
   });
   assert.equal(validApply.status, 200);
   assert.equal(validApply.body.ok, true);
@@ -590,9 +598,13 @@ test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and 
     "P31,第 2 輪,旅遊享受類,Klook 旅遊禮券 $500:1|迪士尼門票 2 張:1|KKday 餐飲 $500:1|Trip.com $500:1|永安旅遊禮券 $500:1,Small,5,5",
     "P31,加碼第 2 輪,精選旅遊好禮,Klook 旅遊禮券 $500:1|迪士尼門票 2 張:1|KKday 餐飲 $500:1|Trip.com $500:1|永安旅遊禮券 $500:1,Small,5,5"
   );
-  const p31Apply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+  const p31Preview = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
     method: "POST",
     body: JSON.stringify({ kind: "prizes", csvText: updatedP31Csv })
+  });
+  const p31Apply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: updatedP31Csv, csvRevision: p31Preview.body.csvRevision })
   });
   assert.equal(p31Apply.status, 200);
   assert.equal(p31Apply.body.ok, true);
@@ -673,7 +685,7 @@ test("audit CSV and XLSX exports include UTF-8 BOM, exact 13 headers (A+B), and 
 
   await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: targetRecord.recordId, selectForRedraw: true })
+    body: JSON.stringify({ recordId: targetRecord.recordId, selectForRedraw: true, ...await editExpectation(srv) })
   });
   await drawAndComplete(srv);
 
@@ -750,7 +762,7 @@ test("POST /api/admin/reset clears records, resets selectedPrizeId, rewrites emp
 
   const resetRes = await fetchJson(`${srv.baseUrl}/api/admin/reset`, {
     method: "POST",
-    body: JSON.stringify({})
+    body: JSON.stringify(await editExpectation(srv))
   });
   assert.equal(resetRes.status, 200);
   assert.equal(resetRes.body.ok, true);
@@ -839,7 +851,7 @@ test("blank prize label stays empty string in stage displayLabel and completing 
   const winnerRecordId = drawRes.body.winners[0].recordId;
   const voidRes = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: winnerRecordId, selectForRedraw: false })
+    body: JSON.stringify({ recordId: winnerRecordId, selectForRedraw: false, ...await editExpectation(srv) })
   });
   assert.equal(voidRes.status, 200);
   assert.equal(voidRes.body.state.selectedPrizeId, "P01");
@@ -877,7 +889,7 @@ test("POST /api/draw -> void -> redraw preserves exact subItem slot on P31 (旅�
   const disneyWinner = drawRes.body.winners[1];
   const voidRes = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: disneyWinner.recordId, selectForRedraw: true })
+    body: JSON.stringify({ recordId: disneyWinner.recordId, selectForRedraw: true, ...await editExpectation(srv) })
   });
   assert.equal(voidRes.status, 200);
   assert.equal(voidRes.body.voidedRecord.subItem, "迪士尼門票 2 張");
@@ -930,7 +942,7 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
 
   const applyRes = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
     method: "POST",
-    body: JSON.stringify({ kind: "awards", csvText: tplText })
+    body: JSON.stringify({ kind: "awards", csvText: tplText, csvRevision: validateRes.body.csvRevision })
   });
   assert.equal(applyRes.status, 200);
   assert.equal(applyRes.body.ok, true);

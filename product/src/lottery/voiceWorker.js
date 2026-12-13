@@ -11,6 +11,8 @@ let received = 0;
 let size;
 let glitches = 0;
 let lastStats = 0;
+let peakMs = 0;
+let lastGlitches = 0;
 let lastInput = 0;
 let closed = false;
 
@@ -61,9 +63,12 @@ function receive({ data }) {
   if (latency > 320) return release("變聲回傳超時");
   if (samples.some(x => !Number.isFinite(x) || Math.abs(x) > 1.01)) return release("變聲音量無效");
   link.postMessage(converted, [converted]);
-  if (now - lastStats > 1000) {
+  peakMs = Math.max(peakMs, latency);
+  if (!lastStats || now - lastStats > 1000 || lastGlitches !== glitches) {
     lastStats = now;
-    postMessage({ type: "metrics", vcMs: latency, glitches });
+    lastGlitches = glitches;
+    postMessage({ type: "metrics", vcMs: latency, peakMs, glitches });
+    peakMs = 0;
   }
 }
 

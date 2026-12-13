@@ -76,6 +76,20 @@ function fixture(t) {
   }
   const stage = () => request("/state");
   const admin = () => request("/state?view=admin");
+  async function preview(kind, csvText) {
+    const response = await request("/admin/csv/validate", { kind, csvText });
+    assert.equal(response.ok, true);
+    assert.match(response.csvRevision, /^[a-f0-9]{64}$/);
+    return { kind, csvText, csvRevision: response.csvRevision };
+  }
+  async function edit() {
+    const current = await admin();
+    return {
+      expectedVersion: current.version,
+      expectedServerEpoch: current.serverEpoch,
+      expectedNextRoundId: current.nextRoundId
+    };
+  }
   async function drawRequest(requestId = "first") {
     const view = await stage();
     return {
@@ -95,7 +109,7 @@ function fixture(t) {
     }
   }
   const fetchImpl = (url, options) => fetch("http://127.0.0.1:" + server.address().port + url, options);
-  return { dataDir, cacheDir, start, close, stage, admin, request, drawRequest, primary, complete, ack, fetchImpl,
+  return { dataDir, cacheDir, start, close, stage, admin, request, drawRequest, primary, complete, ack, fetchImpl, edit, preview,
     stateFile: path.join(cacheDir, help.STATE_FILENAME), samples: () => samples };
 }
 
@@ -258,18 +272,19 @@ test("failed primary, locked audit, repair and failed edits never publish uncomm
     help.buildAuditCsv(help.loadState(f.cacheDir).records));
 
   const failEdits = t.mock.method(help, "saveStateAtomic", fail);
-  await f.request("/admin/void", { recordId: saved.winners[0].recordId }, 503);
-  await f.request("/admin/reset", {}, 503);
+  const edit = await f.edit();
+  await f.request("/admin/void", { recordId: saved.winners[0].recordId, ...edit }, 503);
+  await f.request("/admin/reset", edit, 503);
   await f.request("/stage/select-prize", { prizeId: "P01" }, 503);
   const csvText = prizes.replace("Medium Roast", "Updated");
-  await f.request("/admin/csv/apply", { kind: "prizes", csvText }, 503);
+  await f.request("/admin/csv/apply", await f.preview("prizes", csvText), 503);
   assert.equal(fs.readFileSync(path.join(f.dataDir, "prizes.csv"), "utf8"), prizes);
   assert.deepEqual(fs.readFileSync(f.stateFile), stateBytes);
   const admin = await f.admin();
   assert.equal(admin.version, 2);
   assert.equal(admin.stats.totals.totalValidWinners, 10);
   failEdits.mock.restore();
-  await f.request("/admin/reset", { expectedVersion: 2 });
+  await f.request("/admin/reset", edit);
   await f.start();
   assert.equal((await f.request("/draw", body, 409)).code, "REQUEST_RETIRED");
   assert.equal((await f.admin()).records.length, 0);
@@ -316,7 +331,7 @@ test("normalized CSV input and legacy winner records survive migration and remai
   await f.start();
   for (const [kind, csvText] of Object.entries({ participants, prizes, pool_quotas: quotas })) {
     const version = (await f.admin()).version;
-    const changed = await f.request("/admin/csv/apply", { kind, csvText, expectedVersion: version });
+    const changed = await f.request("/admin/csv/apply", { ...await f.preview(kind, csvText), expectedVersion: version });
     assert.equal(changed.state.version, version + 1);
   }
   const first = await f.request("/draw", await f.drawRequest());
@@ -359,6 +374,111 @@ test("award and full-screen controls block draws despite unchanged version, corn
   assert.equal((await f.request("/draw", withoutSeq)).winners.length, 10);
 });
 
+test("a second console cannot erase a newly completed round or use an old selection or void dialog", async t => {
+  const f = fixture(t);
+  await f.start();
+  const before = await f.edit();
+  const draw = await f.request("/draw", await f.drawRequest("different-console"));
+  await f.complete(draw.round);
+  const recordId = draw.winners[0].recordId;
+  const afterDraw = await f.edit();
+  const files = [help.STATE_FILENAME, help.BACKUP_FILENAME, help.AUDIT_CSV_FILENAME];
+  const snapshot = () => files.map(file => fs.readFileSync(path.join(f.cacheDir, file)));
+  const saved = snapshot();
+  for (const action of [
+    {}, before, { expectedVersion: afterDraw.expectedVersion },
+    { ...afterDraw, expectedNextRoundId: before.expectedNextRoundId },
+    { ...afterDraw, expectedServerEpoch: afterDraw.expectedServerEpoch - 1 }
+  ]) {
+    assert.equal((await f.request("/admin/reset", action, 409)).code, "STALE_REQUEST");
+  }
+  await f.request("/admin/void", { recordId }, 409);
+  await f.request("/admin/select-prize", { prizeId: "P01", ...before }, 409);
+  await f.request("/stage/select-prize", { direction: 1, stageId: "main", ...before }, 409);
+  assert.equal((await f.request("/stage/select-prize", { direction: 1, stageId: "preview", ...afterDraw }, 409)).code,
+    "NOT_PRIMARY");
+  const roster = path.join(f.dataDir, "participants.csv");
+  fs.writeFileSync(roster, participants.replace("PERSON-0", "PERSON-100"));
+  for (const [url, params] of [["/admin/reset", {}], ["/admin/void", { recordId }],
+    ["/admin/select-prize", { prizeId: "P01" }]]) {
+    assert.equal((await f.request(url, { ...params, ...afterDraw }, 409)).code, "DATA_CHANGED");
+  }
+  fs.writeFileSync(roster, participants);
+  assert.deepEqual(snapshot(), saved);
+  const changed = await f.request("/stage/select-prize", { stageId: "main", prizeId: "P01", ...afterDraw });
+  assert.equal(changed.state.version, afterDraw.expectedVersion + 1);
+  await f.request("/admin/void", { recordId, ...afterDraw }, 409);
+  assert.equal((await f.admin()).records.find(r => r.recordId === recordId).status, "VALID");
+  const current = await f.edit();
+  const voided = await f.request("/admin/void", { recordId, selectForRedraw: true, ...current });
+  assert.equal(voided.voidedRecord.status, "VOIDED");
+  assert.equal(voided.state.selectedPrizeId, "P02");
+  await f.request("/admin/void", { recordId, ...current }, 409);
+  const priorServer = await f.edit();
+  await f.start();
+  await f.request("/admin/reset", priorServer, 409);
+  const confirmed = await f.edit();
+  assert.equal((await f.request("/admin/reset", confirmed)).state.records.length, 0);
+  await f.request("/admin/reset", confirmed, 409);
+  const [primary, backup, audit] = snapshot();
+  assert.deepEqual(backup, primary);
+  assert.equal(audit.toString("utf8"), help.buildAuditCsv([]));
+});
+
+test("CSV approval binds exact content, source files and the state that was validated", async t => {
+  const f = fixture(t);
+  await f.start();
+  const apply = (payload, code = 200) => f.request("/admin/csv/apply", payload, code);
+  const first = await f.preview("awards", awards.replace("Large Bag", "First"));
+  const second = await f.preview("awards", awards.replace("Large Bag", "Second"));
+  await apply({ ...first, csvRevision: undefined }, 409);
+  await apply({ ...first, csvText: second.csvText }, 409);
+  assert.equal((await apply(second)).state.awards.sections[0].title, "Second");
+  assert.equal((await apply(first, 409)).code, "STALE_CSV");
+  const file = path.join(f.dataDir, "awards.csv");
+  assert.ok(fs.readFileSync(file, "utf8").includes("Second"));
+  const third = await f.preview("awards", first.csvText);
+  fs.writeFileSync(file, awards.replace("Large Bag", "External"));
+  await apply(third, 409);
+  assert.ok(fs.readFileSync(file, "utf8").includes("External"));
+  assert.equal((await apply(await f.preview("awards", first.csvText))).state.awards.sections[0].title, "First");
+  const stale = await f.preview("prizes", prizes);
+  await f.request("/admin/select-prize", { prizeId: "P01", ...await f.edit() });
+  await apply(stale, 409);
+  const next = await f.preview("prizes", prizes);
+  fs.writeFileSync(path.join(f.dataDir, "pool_quotas.csv"), quotas + "\n");
+  await apply(next, 409);
+  const fresh = await f.preview("prizes", prizes);
+  await f.start();
+  await apply(fresh, 409);
+  fs.writeFileSync(path.join(f.dataDir, "prizes.csv"), "invalid");
+  await f.request("/admin/csv/validate", { kind: "participants", csvText: participants }, 409);
+  assert.ok((await apply(await f.preview("prizes", prizes))).state.health.ok);
+});
+
+test("the active round holds priority over any command that would activate full-screen video", async t => {
+  const f = fixture(t);
+  await f.start();
+  const video = (body, code) => f.request("/admin/videos/control", body, code);
+  const load = { action: "load-play", filename: "test.mp4" };
+  const draw = await f.request("/draw", await f.drawRequest("visibility"));
+  const initial = await f.stage();
+  assert.equal((await video(load, 409)).code, "ROUND_ACTIVE");
+  assert.equal((await f.stage()).showSeq, initial.showSeq);
+  assert.equal((await video({ ...load, mode: "corner" })).state.videos.active.mode, "corner");
+  await f.primary();
+  await f.ack(draw.round, "started");
+  for (const cmd of [{ ...load, mode: "fullscreen" }, { action: "config", mode: "fullscreen" }]) {
+    await video(cmd, 409);
+    assert.equal((await f.stage()).video.mode, "corner");
+  }
+  await f.ack(draw.round, "revealed");
+  await video({ action: "config", mode: "fullscreen" }, 409);
+  await video({ action: "stop" });
+  await f.ack(draw.round, "completed");
+  assert.equal((await video({ ...load, mode: "fullscreen" })).state.videos.active.mode, "fullscreen");
+});
+
 test("bad people, tickets and pool permissions report row/column without replacing data; public errors are generic", async t => {
   const f = fixture(t);
   await f.start();
@@ -371,7 +491,7 @@ test("bad people, tickets and pool permissions report row/column without replaci
     assert.match(result.error, new RegExp("第 \\d+ 列：" + ".*" + field));
     assert.equal(fs.readFileSync(path.join(f.dataDir, kind + ".csv"), "utf8"), original);
   }
-  await f.request("/admin/csv/apply", { kind: "awards", csvText: awards });
+  await f.request("/admin/csv/apply", await f.preview("awards", awards));
   const parsed = csvData.loadAwardsFile(f.dataDir);
   assert.equal(parsed.sections[0].winners[0].winnerId, "PRIVATE-ID");
   assert.equal(parsed.sections[0].winners[0].pronunciation, "PRIVATE-NAME");

@@ -1435,7 +1435,11 @@ async function selectPrize(direction) {
   state.selectingPrize = true;
   state.mutationSeq += 1;
   try {
-    const result = await postJson("/api/stage/select-prize", { direction, stageId: projection.stageId });
+    const view = state.machine.stageState;
+    const result = await postJson("/api/stage/select-prize", {
+      direction, stageId: projection.stageId, expectedVersion: view.version,
+      expectedServerEpoch: view.serverEpoch, expectedNextRoundId: view.nextRoundId
+    });
     if (!result?.ok) throw new Error(result?.error || "無法切換獎項");
     state.mutationSeq += 1;
     if (result.state) {
@@ -1445,6 +1449,7 @@ async function selectPrize(direction) {
     }
   } catch (error) {
     showToast(error.message || "無法切換獎項");
+    void pollStageState();
   } finally {
     state.selectingPrize = false;
   }

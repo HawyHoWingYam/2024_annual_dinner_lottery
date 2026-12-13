@@ -469,6 +469,12 @@ function createDirector({
     return ok();
   }
 
+  // A lost failure report must not leave the console permanently inviting a
+  // host to speak. Ignore heartbeats sent before the current live command.
+  function observeOutput({ receivedSeq, activeLive }) {
+    if (live !== "on" || !Number.isSafeInteger(receivedSeq) || receivedSeq < liveSeq) return;
+    if (activeLive !== liveToken) liveError("投影變聲已中斷，請核對咪高峰再手動接手");
+  }
   function report(body) {
     const { event, cueId } = body;
     if (event === "muted" || event === "mute-failed") {
@@ -479,6 +485,7 @@ function createDirector({
       return true;
     }
     if (liveToken && liveToken === cueId && body.seq === liveSeq) {
+      if (event === "live-started" && live === "on") return body.retry === true;
       if (event === "live-started" && live === "starting") {
         clearTimeout(stopLease);
         live = "on";
@@ -506,6 +513,7 @@ function createDirector({
     }
     if (!active || active.status === "loading" || !Number.isSafeInteger(active.seq) ||
         active.id !== cueId || active.seq !== body.seq || blocked()) return false;
+    if (event === "started" && active.status === "playing") return body.retry === true;
     if (event === "started" && active.status === "sent") {
       active.status = "playing";
       clearTimeout(guard);
@@ -657,7 +665,7 @@ function createDirector({
     generation++;
     active = null;
   }
-  return { view, role, control, report, round, page, exitAward, speak, onVoid, lost, stop, close };
+  return { view, role, control, report, observeOutput, round, page, exitAward, speak, onVoid, lost, stop, close };
 }
 
 module.exports = { createDirector, MODES };

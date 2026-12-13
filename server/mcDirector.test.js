@@ -126,6 +126,29 @@ scenario("A03 an old event sequence cannot authorize a live start, or release th
   assert.equal(h.view().live, "off");
 });
 
+scenario("A03 lost live reports cannot leave a closed microphone marked on", t => {
+  const h = setup(t);
+  h.control("takeover");
+  const first = h.last("live-start");
+  h.ack("live-started", first);
+  const revision = h.view().revision;
+  h.ack("live-started", first, { retry:true });
+  assert.equal(h.view().revision, revision);
+  h.director.observeOutput({receivedSeq:first.seq - 1,activeLive:null});
+  h.director.observeOutput({receivedSeq:first.seq,activeLive:first.cueId});
+  assert.equal(h.view().live, "on");
+  h.director.observeOutput({receivedSeq:first.seq,activeLive:null});
+  assert.equal(h.view().live, "off");
+  assert.equal(h.view().paused, true);
+  assert.match(h.view().message, /中斷/);
+  h.control("takeover");
+  const second = h.last("live-start");
+  h.ack("live-started", second);
+  h.director.observeOutput({receivedSeq:first.seq,activeLive:null});
+  assert.equal(h.report("live-started", first, { retry:true }), false);
+  assert.equal(h.view().live, "on");
+});
+
 scenario("A05 disconnected projection cannot turn an old panic acknowledgement into a confirmed mute", t => {
   const h = setup(t);
   h.control("panic-hide");

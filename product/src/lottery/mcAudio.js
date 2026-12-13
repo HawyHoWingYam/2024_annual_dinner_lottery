@@ -10,6 +10,11 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
   let current = null;
   let generation = 0;
   let workletLoaded = null;
+  let testedRoute = "";
+  const routeId = voiceId => {
+    const { port, input, output } = selected();
+    return JSON.stringify([voiceId, port, input, output]);
+  };
   let raf = 0;
   let timer = 0;
   const outputActive = () => ctx && ctx.state === "running";
@@ -20,6 +25,13 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     Object.assign(S, info);
     status(S);
   };
+
+  function invalidateCheck(voiceId) {
+    if (voiceId && testedRoute === routeId(voiceId)) return;
+    if (current?.checking && current.route !== routeId(voiceId)) cut();
+    testedRoute = "";
+    if (S.liveReady) update({ liveReady:false, glitches:undefined, vcMs:undefined, vcPeakMs:undefined });
+  }
 
   function cut(keepLive = false) {
     if (keepLive && current?.live) return;
@@ -159,6 +171,9 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
   async function live(cue, checkOnly = false) {
     if (checkOnly && current) return;
     const item = begin({ ...cue, live: true }, true);
+    item.checking = checkOnly;
+    item.route = routeId(cue.voiceId);
+    update({ glitches:0, vcMs:undefined, vcPeakMs:undefined });
     try {
       await route();
       if (!isCurrent(item)) return;
@@ -178,6 +193,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
       item.release = liveInput.close;
       if (checkOnly) {
         cut();
+        testedRoute = item.route;
         update({ liveReady: true, warning: "", engine: liveInput.engine });
         return;
       }
@@ -186,10 +202,13 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
       liveInput.converted.connect(master.input);
       if (!await liveInput.primed || !isCurrent(item)) return;
       master.gain.value = 1;
+      testedRoute = item.route;
       update({ silent: false, liveReady: true, warning: "", engine: liveInput.engine });
       frame(item.cue, "started", 0, 0, 0);
       tick(item);
-      if (!await report(cue, "live-started") && isCurrent(item)) cut();
+      if (!await report(cue, "live-started") && isCurrent(item)) {
+        fail(item, new Error("主控未確認接手，已切斷變聲，請重新接手"));
+      }
     } catch (err) {
       if (checkOnly && isCurrent(item)) {
         cut();
@@ -209,7 +228,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     update({ liveReady: false, warning: "指定裝置已離線" });
   }
 
-  return { unlock, cut, play, live, endLive, deviceLost, route,
+  return { unlock, cut, play, live, endLive, deviceLost, route, invalidateCheck,
     active: () => current, quiet: () => !current && (!master || master.gain.value === 0),
     hide: () => { cut(); if (ctx?.state === "running") void ctx.suspend().catch(() => {}); }
   };
