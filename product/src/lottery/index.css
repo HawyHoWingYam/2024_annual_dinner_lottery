@@ -780,7 +780,24 @@ button {
 .draw-wash {
   position: absolute;
   inset: 0;
-  background: radial-gradient(ellipse at 50% 45%, #fffaf0f5 0, #f6edddf0 68%, #eee1cdeb 100%);
+  /* Completely cover the previous prize, running ticker and animated shop.
+     The title and names stay legible even on a high-contrast projector. */
+  background: radial-gradient(ellipse at 50% 42%, #fffdf7 0, #faf3e6 67%, #f2e3ca 100%);
+}
+
+.draw-wash::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 50% 100%, transparent 11%, #b9915140 12% 13%, transparent 14% 22%,
+      #b9915140 23% 24%, transparent 25% 33%, #b9915140 34% 35%, transparent 36% 44%,
+      #b9915140 45% 46%, transparent 47%) 0 0 / 7.5vmin 3.75vmin,
+    radial-gradient(circle at 50% 100%, transparent 11%, #b9915140 12% 13%, transparent 14% 22%,
+      #b9915140 23% 24%, transparent 25% 33%, #b9915140 34% 35%, transparent 36% 44%,
+      #b9915140 45% 46%, transparent 47%) 3.75vmin 1.875vmin / 7.5vmin 3.75vmin;
+  mask-image: linear-gradient(to top, #0009, transparent 17%, transparent 85%, #0004);
+  pointer-events: none;
 }
 
 .rain-field {

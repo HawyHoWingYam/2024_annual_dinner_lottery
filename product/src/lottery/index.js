@@ -776,7 +776,10 @@ function syncAwardLayer(stageState) {
   state.awardTimeline?.kill();
 
   const reduced = isReducedMotion();
+  // Cut the old prize on entry. Animate only the incoming award content
+  // so a name cannot appear over a different prize, even on the first frame.
   dom.awardMoment.classList.add("is-active");
+  gsap.set(dom.awardMoment, { autoAlpha: 1 });
   dom.awardMoment.setAttribute("aria-hidden", "false");
   dom.lineStatus.textContent = `頒獎中：${award.title}`;
 
@@ -796,12 +799,6 @@ function syncAwardLayer(stageState) {
 
     gsap.set(dom.awardCover, { autoAlpha: 0, y: 18, scale: .96 });
     const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
-    if (!wasVisible) {
-      gsap.set(dom.awardMoment, { autoAlpha: 0 });
-      tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .15 : .38, ease: "power2.out" }, 0);
-    } else {
-      gsap.set(dom.awardMoment, { autoAlpha: 1 });
-    }
     tl.to(dom.awardCover, { autoAlpha: 1, y: 0, scale: 1, duration: reduced ? .16 : .48, ease: "power2.out" }, wasVisible ? 0 : .08);
     state.awardTimeline = tl;
     return;
@@ -835,12 +832,6 @@ function syncAwardLayer(stageState) {
   gsap.set(cards, { y: 24, scale: .9, autoAlpha: 0 });
 
   const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
-  if (!wasVisible) {
-    gsap.set(dom.awardMoment, { autoAlpha: 0 });
-    tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .16 : .4, ease: "power2.out" }, 0);
-  } else {
-    gsap.set(dom.awardMoment, { autoAlpha: 1 });
-  }
   tl.to(
     cards,
     {
