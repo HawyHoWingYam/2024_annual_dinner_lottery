@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: 'self'; media-src file: 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>飯糰主持 · 年會綵排室</title>
+<style>
+:root{--ink:#153f35;--deep:#123930;--green:#216c56;--gold:#b08339;--red:#ad4228;--dim:#53655e;--paper:#f8f5ec;--line:#dcdacc;color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:16px/1.6 "Microsoft JhengHei UI","PingFang HK",sans-serif}
+header,nav,.brand,.caption,.tag,.links a,.choice,.stat,.band,.pair,.num,.small-row,footer{display:flex;align-items:center}
+main,header,footer{margin:auto;width:min(92%,1330px)}
+header{justify-content:space-between;gap:24px;min-height:90px}
+.brand{font-size:1.15rem;gap:13px;font-weight:800;letter-spacing:.07em;white-space:nowrap}
+.brand svg{width:46px;height:46px}
+nav{gap:32px;font-weight:600}nav a{color:var(--dim)}
+a,button,input,summary{font:inherit;color:inherit}
+a{text-decoration:none}a:hover{text-decoration:underline;text-underline-offset:5px}
+a:focus-visible,button:focus-visible,summary:focus-visible,input:focus-visible{outline:3px solid #d1781f;outline-offset:4px}
+header .tag{padding:5px 11px;border:1px solid #bbcbbd;border-radius:30px;font-size:13px;gap:8px;white-space:nowrap}
+i.dot{display:inline-block;width:8px;height:8px;background:var(--green);border-radius:50%}
+.caption,.band,footer{justify-content:space-between;gap:16px}
+.hero{color:var(--paper);background:var(--deep);border-radius:21px;display:grid;grid-template-columns:1.85fr 1fr;overflow:hidden;box-shadow:0 15px 42px #384d3410}
+figure{margin:0;display:grid;align-content:center;position:relative;background:#0b221d}
+video{display:block;width:100%;height:auto;aspect-ratio:16/9;background:#0b221d}
+.caption{padding:11px 5%;font-size:13px;color:#dceadf;letter-spacing:.035em;font-variant-numeric:tabular-nums}
+.hero section{padding:clamp(24px,3.2vw,52px);align-self:center}
+.eyebrow{font-size:13px;letter-spacing:.12em;color:#f5d490;font-weight:700;margin:0 0 12px}
+h1,h2,h3,p{margin:0}
+h1,h2{font-family:"PMingLiU","Noto Serif TC",serif;line-height:1.25}
+h1{font-size:clamp(29px,2.65vw,39px);text-wrap:balance;font-weight:700;letter-spacing:.04em}
+.hero p:not(.eyebrow){margin-top:14px;color:#d1dfd5;line-height:1.75;max-width:32em}
+.links{margin-top:22px;display:grid;gap:10px}
+.links a{font-size:16px;font-weight:700;justify-content:space-between;padding:12px 18px;border-radius:8px;border:1px solid #7a9a87;color:white}
+.links a:first-child{background:#f6d694;color:#143d32;border-color:#f6d694}
+.links a:hover{background:white;color:var(--deep);text-decoration:none}
+.arrow{font-size:20px;line-height:1}
+.band{padding:42px 0 17px}
+h2{font-size:clamp(24px,2.1vw,31px);letter-spacing:.035em}
+.band:after{content:"";height:1px;background:var(--line);flex:auto}
+.number{color:#966847;font-size:13px;letter-spacing:.09em;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px}
+.route{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:13px;background:#fffef8;padding:22px 24px;min-width:0}
+.route b{font-weight:700;color:var(--red);font-size:13px;letter-spacing:.08em}
+.route h3{font-size:20px;margin:5px 0 6px}
+.route p,.notes p{font-size:15px;color:var(--dim)}
+.route p{flex:1}
+.go{font-weight:700;color:var(--green);margin-top:17px}
+small{font-size:14px;color:var(--dim)}
+.panel{border:1px solid var(--line);border-radius:13px;background:#fffef8}
+details{padding:15px 24px;scroll-margin:12px}details+details{border-top:1px solid var(--line)}
+summary{font-weight:700;cursor:pointer;line-height:2}
+summary::marker{color:var(--gold)}
+.notes{display:grid;gap:12px;padding:8px 0 12px}
+.seats{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.seats a,button{border:1px solid #b7cabe;color:var(--ink);background:#f2f6ee;font-size:15px;border-radius:7px;padding:8px 14px;cursor:pointer}
+.seats a:hover,button:hover{background:var(--deep);border-color:var(--deep);color:#fff;text-decoration:none}
+.rehearse{display:grid;grid-template-columns:1fr 1.16fr;gap:30px;align-items:start}
+.setup{background:#efeada;border-radius:13px;padding:24px}
+.setup h3{font-size:20px}
+.setup p{margin:8px 0 15px;font-size:15px;color:var(--dim)}
+label{font-size:15px;display:flex;align-items:center;gap:6px;margin:7px 0}
+input{accent-color:var(--pine,#144a3d);width:17px;height:17px}
+pre{font:14px/1.55 Consolas,monospace;border-radius:8px;background:var(--deep);padding:15px 17px;color:#ffebb8;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+.small-row{gap:12px;flex-wrap:wrap}.small-row button{background:#fffefa}
+.small-row button:hover{color:var(--green);border-color:var(--green)}
+.guide p{padding:0 0 11px}
+dl{margin:0}dl div{padding:11px 0;border-bottom:1px solid var(--line);display:grid;grid-template-columns:104px 1fr}
+dt{font-weight:700}dd{margin:0;color:#324d43}
+kbd{font:700 13px/1.8 Consolas,monospace;border:1px solid #becabf;border-bottom-width:2px;background:#fffef8;color:var(--deep);padding:2px 6px;border-radius:5px;white-space:nowrap}
+.urgent{color:var(--red)}
+footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
+@media(max-width:1080px){.hero{grid-template-columns:1.55fr 1fr}.hero section{padding:22px}.links{margin-top:15px}.links a{padding:10px 14px}.grid{gap:10px;grid-template-columns:repeat(2,minmax(0,1fr))}.route{padding:18px}nav{gap:18px}.hero p:not(.eyebrow){font-size:15px}.rehearse{grid-template-columns:1fr}}
+@media(max-width:810px){header{flex-wrap:wrap;gap:12px;padding:18px 0}nav{order:3;width:100%;justify-content:space-between;font-size:14px}.hero,.grid{grid-template-columns:1fr}.band{padding-top:28px}.hero section{padding:24px}.route{padding:19px}.go{margin-top:11px}.caption{font-size:12px}.setup{padding:16px}dl div{grid-template-columns:84px 1fr}.tag{font-size:12px!important}header .brand{font-size:17px;gap:6px}.brand svg{width:37px;height:37px}details{padding:12px 15px}footer{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<header id="start">
+ <a class="brand" href="#start">
+  <svg viewBox="0 0 56 56" aria-hidden="true"><rect width="56" height="56" rx="14" fill="#153f35"/>
+  <path d="M10 35 21 16Q28 6 35 16L46 35Q50 46 38 46H18Q6 46 10 35" fill="#fff9e8"/><path d="m18 15 20 4m-17-5 1-8 13 3-1 8" stroke="#b73e25" stroke-linejoin="round" stroke-linecap="round" stroke-width="4" fill="#b73e25"/><circle cx="22" cy="29" r="2.5" fill="#153f35"/><circle cx="34" cy="29" r="2.5" fill="#153f35"/><path d="M25 33q3 5 6 0" fill="none" stroke="#153f35" stroke-width="2"/><path d="M20 39H36V47H20Z" fill="#153f35"/></svg>
+  飯糰主持 · 綵排室</a>
+ <nav><a href="#show">看示範</a><a href="#listen">揀聲線</a><a href="#panel">觀眾試評</a><a href="#practice">開綵排</a></nav>
+ <span class="tag"><i class="dot"></i> 本機預覽</span>
+</header>
+<main>
+<div class="hero" id="show">
+ <figure><video id="demo" controls preload="none" playsinline poster="{{showcase}}/frames/00093.jpg" src="{{showcase}}/onigiri-rehearsal.mp4">請在 Edge 開啟影片。</video>
+ <figcaption class="caption"><span>女聲倒數　／　十人抽獎　／　男聲讀名</span><a href="{{showcase}}/onigiri-rehearsal.mp4">完整影片 ↗</a></figcaption></figure>
+ <section>
+  <p class="eyebrow">年會 · 香港粵語</p>
+  <h1>今晚，飯糰做司儀</h1>
+  <p>同一句倒數、祝賀同加碼，試聽男女聲嘅兩種演繹。睇埋口型同手勢，邊個版本最有現場感？</p>
+  <div class="links">
+   <a href="onigiri-whole.html">睇 6 句粵語 A/B 試演 <span class="arrow">↗</span></a>
+   <a href="onigiri-voice.html">試聽 70 組聲線配搭 <span class="arrow">↗</span></a>
+   <a href="onigiri-poses.html">細睇 15 段動作 <span class="arrow">↗</span></a>
+  </div>
+ </section>
+</div>
+
+<div class="band" id="listen"><span class="number">01</span><h2>仔細聽一聽</h2></div>
+<section class="grid">
+ <article class="route">
+ <b>節奏對照</b><h3>倒數有冇帶起氣氛？</h3>
+ <p>男女聲各試倒數、恭喜同加碼。音量已配平，留意數字重音、停頓同收尾。</p>
+ <a class="go" href="voice-pilot-v1/review.html">聽原版同分拍版 ↗</a></article>
+ <article class="route">
+ <b>整句演繹</b><h3>聽落似唔似真人司儀？</h3>
+ <p>試聽本機 AI 生成嘅整句候選。逐個音節聽清楚，有冇錯讀、漏字、口音飄移或者太浮誇。</p>
+ <a class="go" href="{{comparison}}/review.html">比較整句演繹 ↗</a></article>
+ <article class="route">
+ <b>咬字核對</b><h3>長獎名同句尾清唔清楚？</h3>
+ <p>聽長獎名、混語同虛構姓名。唔肯定可以重聽尾兩秒，寫低聽到嘅字，再揭稿核對。</p>
+ <a class="go" href="demo-speech-v1/demo-listening.html">聽 18 段試音 ↗</a></article>
+ <article class="route">
+ <b>主持交接</b><h3>接手前後似唔似同一角色？</h3>
+ <p>用合成粵語做一致輸入，對比原音同變聲效果。現場 USB 咪、耳機咪同喇叭要另外試。</p>
+ <a class="go" href="vc-audition-02/review.html">試聽變聲對照 ↗</a></article>
+</section>
+
+<div class="band" id="panel"><span class="number">02</span><h2>五位觀眾試評</h2></div>
+<div class="panel">
+ <details>
+  <summary>粵語自然度與角色聲線</summary>
+  <div class="notes">
+   <p>每位聽眾用自己嘅座位，按頁面指示播放，再匯出答案。未收齊評分前，唔好將參考版本講畀聽眾知。</p>
+   <div class="seats">
+   <a href="{{listening}}/listen-1.html">第 1 席</a>
+   <a href="{{listening}}/listen-2.html">第 2 席</a>
+   <a href="{{listening}}/listen-3.html">第 3 席</a>
+   <a href="{{listening}}/listen-4.html">第 4 席</a>
+   <a href="{{listening}}/listen-5.html">第 5 席</a>
+   </div><p>請由主持人保存每份答案。<a class="go" href="{{listening}}/index.html">查看試聽指引 ↗</a></p>
+  </div>
+ </details>
+ <details>
+  <summary>後排觀眾睇唔睇得明動作？</summary>
+  <div class="notes"><p>每位觀眾坐喺預定位置，睇九段靜音投影。完整睇完先揀最接近嘅動作，真係睇唔出就照實揀。交回答案前可以重播。</p>
+  <div class="seats">
+   <a href="{{gestures}}/seat-1.html">第 1 席</a>
+   <a href="{{gestures}}/seat-2.html">第 2 席</a>
+   <a href="{{gestures}}/seat-3.html">第 3 席</a>
+   <a href="{{gestures}}/seat-4.html">第 4 席</a>
+   <a href="{{gestures}}/seat-5.html">第 5 席</a>
+  </div></div>
+ </details>
+</div>
+<div class="band" id="practice"><span class="number">03</span><h2>自己接手試一場</h2></div>
+<div class="rehearse">
+ <section class="setup">
+ <h3>只開隔離綵排</h3>
+ <p>喺抽獎專案根目錄開 PowerShell，先執行預檢，通過後再啟動。預設使用虛構名單、兩把聲同獨立備播音檔。</p>
+ <label><input type="checkbox" id="whole">試用 6 句 AI 全句演繹</label>
+ <label><input type="checkbox" id="devices">容許之後人手開咪及電腦鏡頭</label>
+ <label><input type="checkbox" id="noRig">只練應急備播、影片同真人主持</label>
+ <pre id="command"></pre>
+ <div class="small-row"><button id="copy">複製指令</button><small id="result" role="status"></small></div>
+ <p id="hint"></p>
+ <small>本頁唔會開啟任何服務。啟動後用終端列出嘅網址開後台，確認「隔離綵排」，再按「開啟獨立投影」。投影要保持可見，喺空白角落按一下解鎖聲音。</small>
+ </section>
+ <section class="guide">
+ <p>喺控制台或主投影按住 <kbd>Shift</kbd> 配合以下按鍵。輸入緊文字就先移走焦點。呢頁唔會接收舞台快捷鍵。</p>
+ <dl>
+ <div><dt>主持</dt><dd><kbd>M</kbd> 要求接手　<kbd>B</kbd> 交回　<kbd>P</kbd> 停聲　<kbd>R</kbd> 繼續</dd></div>
+ <div><dt class="urgent">緊急</dt><dd><kbd>X</kbd> 急停主持聲畫。確認現場情況，再喺後台揀「恢復至待命」。</dd></div>
+ <div><dt>抽獎</dt><dd><kbd>D</kbd> 開抽　<kbd>G</kbd> 結果退場　<kbd>V</kbd> 只播補抽提示</dd></div>
+ <div><dt>鏡頭</dt><dd><kbd>1</kbd> 面捕　<kbd>2</kbd> 上半身　<kbd>3</kbd> 全身</dd></div>
+ <div><dt>無鏡頭</dt><dd><kbd>4</kbd> 即時變聲　<kbd>5</kbd> 手動聲卡　<kbd>6</kbd> 自動主持</dd></div>
+ <div><dt>無角色</dt><dd><kbd>7</kbd> 備播　<kbd>8</kbd> 影片待選　<kbd>9</kbd> 真人主持</dd></div>
+ <div><dt>聲卡</dt><dd><kbd>W</kbd> 歡迎　<kbd>C</kbd> 倒數　<kbd>H</kbd> 祝賀　<kbd>F</kbd> 領獎提示　<kbd>A</kbd> 加碼</dd></div>
+ <div><dt>動作</dt><dd><kbd>L</kbd> 聆聽　<kbd>I</kbd> 引導名單　<kbd>N</kbd> 點頭　<kbd>O</kbd> 合照</dd></div>
+ </dl>
+ </section>
+</div>
+<footer><span>本機私人預覽 · 只作綵排 · 未核准正式音庫</span><a href="#start">回到頂部 ↑</a></footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+function command(){
+  const bare=el('noRig').checked;
+  for(const id of ['devices','whole']){
+    if(bare) el(id).checked=false;
+    el(id).disabled=bare;
+  }
+  const whole=el('whole').checked;
+  const use=el('devices').checked;
+  const launch='.\\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup'+(whole?' -DemoWhole':'')+(bare?' -NoStudio -NoVoice':use?' -EnableDevices':'');
+  el('command').textContent=launch+' -CheckOnly\nif ($LASTEXITCODE -eq 0) { '+launch+' }';
+  el('result').textContent='';
+  el('hint').textContent=(whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀同 A 加碼。讀名同備播保留原聲。':'')+(bare?'用後台人手揀備播、影片或真人主持。':use?'用耳機，關閉原咪直通。用鏡頭就先預載追蹤模型，站好位再手動開鏡確認畫面。試咪後按 Shift + M，等到「可以講嘢」先開始，講完按 Shift + B。':'只用現成對白及動作，咪同鏡頭預設鎖定。');
+}
+el('whole').onchange=el('devices').onchange=el('noRig').onchange=command;
+el('copy').onclick=async()=>{
+ try{ await navigator.clipboard.writeText(el('command').textContent);el('result').textContent='已複製'; }
+ catch { const selection=getSelection();selection.removeAllRanges();selection.selectAllChildren(el('command'));el('result').textContent='已選取，請按 Ctrl + C'; }
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden)el('demo').pause()});
+for(const a of document.links) a.addEventListener('click',()=>{ if(!a.getAttribute('href').startsWith('#'))el('demo').pause(); });
+command();
+</script>
+</body>
+</html>
