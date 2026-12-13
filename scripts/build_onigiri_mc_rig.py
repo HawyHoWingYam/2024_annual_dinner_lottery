@@ -1,22 +1,21 @@
+"""Rebuild the private, numbered source layers into a *new* rehearsal directory."""
+import argparse
+import hashlib
 import json
 import math
-import os
 import pathlib
+import platform
+import shutil
+import sys
 from collections import deque
 import numpy as np
+import PIL
 from PIL import Image, ImageDraw, ImageFilter
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-LIVE2D_ROOT = REPO_ROOT.parent / "langcore-live2d-studio"
-AIMC_DIR = REPO_ROOT / "aimc"
-LAYERS_DIR = AIMC_DIR / "layers"
-
-QA_OUT_ENV = os.environ.get("QA_OUT_DIR", "").strip()
-QA_OUT_DIR = pathlib.Path(QA_OUT_ENV) if QA_OUT_ENV else None
-
-PACK_PUBLIC_DIR = LIVE2D_ROOT / "public" / "characters" / "onigiri_mc"
-PARTS_OUT_DIR = PACK_PUBLIC_DIR / "parts"
-PACK_JSON_PATH = LIVE2D_ROOT / "src" / "characters" / "onigiri_mc" / "pack.json"
+SOURCE_PROFILE = pathlib.Path(__file__).with_name("onigiri_mc_manifest.json")
+PACK_REL = pathlib.Path("public/characters/onigiri_mc")
+DESCRIPTOR_REL = pathlib.Path("src/characters/onigiri_mc/pack.json")
 
 CANVAS_W = 864
 CANVAS_H = 1152
@@ -32,21 +31,9 @@ DST_CENTER_X = 432.0
 DST_HAT_TOP_Y = 264.0
 
 
-def resolve_layer(filename: str) -> pathlib.Path | None:
-    for base in (LAYERS_DIR, AIMC_DIR):
-        p = base / filename
-        if p.exists():
-            return p
-    return None
-
-
-def load_rgba_png(filename: str, required: bool = True) -> Image.Image | None:
-    p = resolve_layer(filename)
-    if p is None:
-        if required:
-            raise FileNotFoundError(f"Missing required layer {filename} in {LAYERS_DIR} or {AIMC_DIR}")
-        return None
-    raw = p.read_bytes()[:8]
+def read_layer(p: pathlib.Path) -> Image.Image:
+    with p.open("rb") as source:
+        raw = source.read(8)
     if raw != b"\x89PNG\r\n\x1a\n":
         raise ValueError(f"{p} is not a real PNG file (bad signature: {raw!r})")
     im = Image.open(p)
@@ -394,6 +381,7 @@ def measure_master_mouth_box(im_master: Image.Image) -> tuple[int, int, int, int
 
 
 def save_padded_part(
+    parts_dir: pathlib.Path,
     part_img: Image.Image,
     part_id: str,
     name: str,
@@ -414,7 +402,7 @@ def save_padded_part(
     w, h = part_img.size
     padded = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
     padded.paste(part_img, (pad, pad), part_img)
-    out_file = PARTS_OUT_DIR / f"{part_id}.png"
+    out_file = parts_dir / f"{part_id}.png"
     padded.save(out_file, "PNG")
 
     entry: dict = {
@@ -449,13 +437,19 @@ def fit_prop_to_max(im: Image.Image, max_w: int, max_h: int) -> Image.Image:
     return im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
 
 
-def main() -> None:
-    PARTS_OUT_DIR.mkdir(parents=True, exist_ok=True)
-    PACK_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if QA_OUT_DIR is not None:
-        QA_OUT_DIR.mkdir(parents=True, exist_ok=True)
+def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: bool) -> dict:
+    public_dir = output / PACK_REL
+    parts_dir = public_dir / "parts"
+    descriptor = output / DESCRIPTOR_REL
+    parts_dir.mkdir(parents=True)
+    descriptor.parent.mkdir(parents=True)
 
-    # Load and validate required core Batch A + C layers BEFORE cleaning old output parts
+    def load_rgba_png(filename: str, required: bool = True) -> Image.Image | None:
+        # Historical optional variants are all required for a complete v2 copy.
+        if filename not in sources:
+            raise ValueError(f"Unlisted layer {filename}")
+        return read_layer(sources[filename])
+
     im_master = load_rgba_png("00_master_front.png", required=True)
     im_body = load_rgba_png("01_body_clean.png", required=True)
     im_hat = load_rgba_png("02_hat.png", required=True)
@@ -472,9 +466,6 @@ def main() -> None:
     if body_bb is None:
         raise ValueError("01_body_clean.png has empty alpha channel")
 
-    # Clean old parts only after core inputs are validated
-    for old_png in PARTS_OUT_DIR.glob("*.png"):
-        old_png.unlink()
     body_cx_src = (body_bb[0] + body_bb[2]) * 0.5  # 1351
     shoulder_r_src = (882.0, 822.0)  # right tuxedo shoulder (viewer left)
     shoulder_l_src = (1822.0, 822.0)  # left tuxedo shoulder (viewer right)
@@ -521,7 +512,7 @@ def main() -> None:
         pose_tag: str | None = None,
     ):
         entry, padded, pos = save_padded_part(
-            part_img, part_id, name, name_zh, group, z_index,
+            parts_dir, part_img, part_id, name, name_zh, group, z_index,
             dest_x, dest_y, pivot, mesh_cols, mesh_rows,
             visible=visible, opacity=opacity, clip_by=clip_by, pose_tag=pose_tag,
         )
@@ -976,7 +967,7 @@ def main() -> None:
         "variantGroups": variant_groups,
         "parts": parts_manifest,
     }
-    (PACK_PUBLIC_DIR / "rig.json").write_text(json.dumps(rig_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(public_dir / "rig.json", rig_manifest)
 
     pack_json = {
         "schema": 1,
@@ -1044,11 +1035,11 @@ def main() -> None:
             },
         },
     }
-    PACK_JSON_PATH.write_text(json.dumps(pack_json, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(descriptor, pack_json)
 
     def render_pose(active_ids: set[str]) -> Image.Image:
         comp = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-        layers = [part_images[pid] for pid in active_ids if pid in part_images]
+        layers = [part_images[pid] for pid in sorted(active_ids) if pid in part_images]
         for _, im_l, pos in sorted(layers, key=lambda item: item[0]):
             comp.alpha_composite(im_l, dest=pos)
         return comp
@@ -1061,9 +1052,9 @@ def main() -> None:
     }
     base_body = {"shoe_R", "shoe_L", "face_base", "headdress_top_hat"}
     avatar_comp = render_pose(base_body | base_face | {"arm_R", "arm_L"})
-    avatar_comp.save(PACK_PUBLIC_DIR / "avatar.png", "PNG")
+    avatar_comp.save(public_dir / "avatar.png", "PNG")
 
-    if QA_OUT_DIR is not None:
+    if qa:
         scenarios = [
             ("1. Default Host (Mic+Wave)", base_body | base_face | {"arm_R", "arm_L"}),
             ("2. Hollow Heart + Heart Eyes", base_body | {"blush_R", "blush_L", "brow_R", "brow_L", "eye_R_alt_heart", "eye_L_alt_heart", "mouth_cavity", "mouth_tongue", "arm_both_heart_hollow", "prop_floating_hearts_notes"}),
@@ -1086,10 +1077,160 @@ def main() -> None:
             qa.paste(bg.convert("RGB"), (c * tw, r * th))
             draw.rectangle([c * tw, r * th, c * tw + tw - 1, r * th + 24], fill=(12, 16, 24))
             draw.text((c * tw + 6, r * th + 5), title, fill=(255, 224, 130))
-        qa.save(QA_OUT_DIR / "onigiri_mc_v2_8tile_qa.png", "PNG")
+        qa.save(output / "onigiri_mc_v2_8tile_qa.png", "PNG")
 
-    print(f"[build_onigiri_mc_rig] Successfully packed {len(parts_manifest)} parts & {len(props_pack_specs)} props into {PACK_PUBLIC_DIR}")
+    return {
+        "sourceSize": [SRC_W, SRC_H],
+        "stageSize": [CANVAS_W, CANVAS_H],
+        "stageScale": STAGE_SCALE,
+        "sourceCenterX": SRC_CENTER_X,
+        "sourceHatTopY": SRC_HAT_TOP_Y,
+        "stageCenterX": DST_CENTER_X,
+        "stageHatTopY": DST_HAT_TOP_Y,
+        "sourceShoulderL": shoulder_l_src,
+        "sourceShoulderR": shoulder_r_src,
+        "sourceCollarY": collar_y_src,
+        "sourceEyeL": eye_l_src,
+        "sourceEyeR": eye_r_src,
+        "sourceMouth": [mouth_cx_src, mouth_cy_src],
+        "pivots": {part["id"]: part["pivot"] for part in parts_manifest},
+        "anchors": {key: rig_manifest[key] for key in
+                    ("headPivot", "neckPivot", "mouthCenter", "eyeLCenter", "eyeRCenter")},
+    }
+
+
+def write_json(path: pathlib.Path, value: dict) -> None:
+    with path.open("x", encoding="utf-8", newline="\n") as file:
+        json.dump(value, file, ensure_ascii=False, indent=2, allow_nan=False)
+
+
+def digest(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def input_files(root: pathlib.Path, expected: dict[str, str]) -> dict[str, pathlib.Path]:
+    """Prefer a private layered master, but never silently substitute a changed file."""
+    root = root.resolve(strict=True)
+    if len(expected) != 35:
+        raise ValueError("Expected exactly 35 source hashes for v2")
+    found = {}
+    problems = []
+    for name, expected_hash in expected.items():
+        if pathlib.Path(name).name != name or not name.endswith(".png"):
+            raise ValueError("Invalid layer name in source profile")
+        src = root / "layers" / name
+        if not src.exists():
+            src = root / name
+        if not src.resolve().is_relative_to(root) or not src.is_file():
+            problems.append(f"missing {name}")
+        elif digest(src) != expected_hash:
+            problems.append(f"SHA-256 mismatch {name}")
+        else:
+            found[name] = src
+    if problems:
+        raise ValueError("Source check failed: " + ", ".join(problems))
+    return found
+
+
+def product_fingerprints(root: pathlib.Path) -> dict[str, str]:
+    """Compare portable JSON values and exact PNG bytes, including the avatar."""
+    folder = root / PACK_REL
+    rig = json.loads((folder / "rig.json").read_text(encoding="utf-8"))
+    pack = json.loads((root / DESCRIPTOR_REL).read_text(encoding="utf-8"))
+    parts = {p["id"] for p in rig["parts"]}
+    if len(parts) != 65 or len(rig["parts"]) != 65 or len(pack["props"]) != 15:
+        raise ValueError("Incomplete v2 pack, expected 65 parts and 15 props")
+    if {p.stem for p in (folder / "parts").glob("*.png")} != parts:
+        raise ValueError("Layer files do not correspond to the rig")
+    if any(p["id"] not in parts for p in pack["props"]):
+        raise ValueError("Pack props missing from the rig")
+    result = {}
+    for key, data in (("rig.json", rig), ("pack.json", pack)):
+        normalized = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        result[key] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    for item in [folder / "avatar.png", *sorted((folder / "parts").glob("*.png"))]:
+        result[item.relative_to(folder).as_posix()] = digest(item)
+    return result
+
+
+def compare(expected: dict[str, str], actual: dict[str, str], what: str) -> None:
+    changed = [k for k in sorted(expected.keys() | actual.keys()) if expected.get(k) != actual.get(k)]
+    if changed:
+        raise ValueError(f"{what} mismatch: {', '.join(changed)}")
+
+
+def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: pathlib.Path | None) -> None:
+    out = output.resolve()
+    if output.exists() or output.is_symlink():
+        raise ValueError("Output must be a new directory. Existing directories are never reused.")
+    protected = [source, REPO_ROOT / "aimc", REPO_ROOT.parent / "langcore-live2d-studio"]
+    if reference:
+        protected.append(reference)
+    if any(out.is_relative_to(path.resolve()) for path in protected):
+        raise ValueError("Output must be outside the original artwork and reference Studio")
+    if any((p / DESCRIPTOR_REL).exists() for p in out.parents):
+        raise ValueError("Output must be isolated from the installed character pack")
+
+
+def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | None = None,
+          *, backup_sources: bool = False, qa: bool = False) -> dict:
+    validate_destination(output, source, reference)
+    profile = json.loads(SOURCE_PROFILE.read_text(encoding="utf-8"))
+    files = input_files(source, profile["sources"])
+    if reference:
+        compare(profile["products"], product_fingerprints(reference), "Reference Studio")
+    output.mkdir(parents=True, exist_ok=False)
+    if backup_sources:
+        backup = output / "private-backup"
+        (backup / "aimc").mkdir(parents=True)
+        (backup / "scripts").mkdir()
+        for name, src in files.items():
+            shutil.copyfile(src, backup / "aimc" / name)
+        for src in (SOURCE_PROFILE, pathlib.Path(__file__), SOURCE_PROFILE.with_name("requirements-rig.txt")):
+            shutil.copyfile(src, backup / "scripts" / src.name)
+        files = input_files(backup / "aimc", profile["sources"])
+    geometry = json.loads(json.dumps(build_layers(files, output, qa), allow_nan=False))
+    if geometry != profile["geometry"]:
+        raise ValueError("Source anchors or exported part pivots differ from the reference")
+    products = product_fingerprints(output)
+    compare(profile["products"], products, "Rebuilt character")
+    compare(profile["sources"], {name: digest(src) for name, src in files.items()}, "Input after rebuild")
+    report = {
+        "schema": 1,
+        "verified": True,
+        "referenceStudio": profile["referenceStudio"],
+        "referenceChecked": bool(reference),
+        "toolchain": {"python": platform.python_version(), "numpy": np.__version__, "Pillow": PIL.__version__},
+        "scriptSha256": digest(pathlib.Path(__file__)),
+        "sources": profile["sources"],
+        "products": products,
+        "geometry": geometry,
+    }
+    if backup_sources:
+        write_json(output / "private-backup" / "source-pivots.json", geometry)
+    write_json(output / "verified-rig.json", report)
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-root", type=pathlib.Path, default=REPO_ROOT / "aimc",
+                        help="Directory containing numbered PNG layers, optionally inside layers/")
+    parser.add_argument("--output-root", type=pathlib.Path, required=True,
+                        help="New isolated directory. Never point at the live Studio.")
+    parser.add_argument("--reference-root", type=pathlib.Path, help="Read-only Studio checkout to compare")
+    parser.add_argument("--backup-sources", action="store_true", help="Include a private offline rebuild kit")
+    parser.add_argument("--qa", action="store_true", help="Also render a contact sheet inside the output")
+    args = parser.parse_args()
+    try:
+        build(args.input_root, args.output_root, args.reference_root,
+              backup_sources=args.backup_sources, qa=args.qa)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        print(f"Rebuild failed. Do not deploy this directory. {err}", file=sys.stderr)
+        return 1
+    print("Verified 35 source layers, 65 parts, 15 props, avatar, rig and pack. See verified-rig.json.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

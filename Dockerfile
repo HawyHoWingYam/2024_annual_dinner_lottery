@@ -1,25 +1,17 @@
-FROM node:20-slim AS builder
+# Isolated lottery rehearsal only. The compiled UI, data and results are mounts.
+FROM node:22-bookworm-slim
+ENV NODE_ENV=production NO_OPEN=1 PORT=18888
+WORKDIR /app/server
+COPY server/package.json server/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY server/*.js ./
+COPY server/scripts/container-health.js ./scripts/
+COPY product/src/lottery/lotteryEngine.cjs /app/product/src/lottery/
+RUN node -e "require('./server.js')"
 
-WORKDIR /app
-
-COPY package*.json ./
-COPY server/package*.json ./server/
-COPY product/package*.json ./product/
-
-RUN cd server && npm install && \
-    cd ../product && npm install
-
-COPY . .
-
-RUN cd product && npm run build
-
-FROM node:20-slim
-
-WORKDIR /app
-
-COPY --from=builder /app/server ./server
-COPY --from=builder /app/product/dist ./product/dist
-
+WORKDIR /app/product/dist
+USER node
 EXPOSE 18888
-
-CMD ["node", "server/server.js"]
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["node", "../../server/scripts/container-health.js"]
+CMD ["node", "../../server/server.js"]
