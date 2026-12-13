@@ -1,0 +1,311 @@
+#!/usr/bin/env node
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { createHash, randomUUID } = require("node:crypto");
+const { parseArgs, isDeepStrictEqual } = require("node:util");
+const { validateDataset } = require("../../product/src/lottery/lotteryEngine.cjs");
+const { loadDataFiles, loadAwardsFile } = require("../csvData");
+const { MEDIA_CONFIG_FILENAME } = require("../mediaStore");
+const help = require("../help");
+const { digest } = require("../lotteryState");
+const recovery = require("./recover-lottery");
+
+const FORMAT = "lottery-event-v1";
+const MANIFEST = "manifest.json";
+const CHECKSUM = "manifest.sha256";
+const DATA = ["participants.csv", "pool_quotas.csv", "prizes.csv", "awards.csv"];
+const CACHE = [help.STATE_FILENAME, help.BACKUP_FILENAME, help.AUDIT_CSV_FILENAME, MEDIA_CONFIG_FILENAME];
+const HEX = /^[0-9a-f]{64}$/;
+const USAGE = [
+  "node server/scripts/eventBackup.cjs create --stopped --data DIR --cache DIR --out NEW [--audio] [--videos] [--initial]",
+  "node server/scripts/eventBackup.cjs verify --from BACKUP [--sha256 HEX]",
+  "node server/scripts/eventBackup.cjs restore --from BACKUP --sha256 HEX --out NEW",
+  "node server/scripts/eventBackup.cjs status --data DIR --cache DIR"
+].join("\n");
+
+function requireSafe(value, code) {
+  if (!value) throw Object.assign(new Error(code), { code });
+}
+
+function localPath(value) {
+  requireSafe(typeof value === "string" && value.trim() && !/^[\\/]{2}|^[a-z]+:\/\//i.test(value), "LOCAL_PATH_REQUIRED");
+  return path.resolve(value);
+}
+
+function directory(value) {
+  const dir = localPath(value);
+  // Also rejects Windows junctions, device files and file aliases as roots.
+  requireSafe(fs.lstatSync(dir).isDirectory(), "EXPECTED_DIRECTORY");
+  const real = fs.realpathSync.native(dir);
+  requireSafe(!/^[\\/]{2}/.test(real), "LOCAL_PATH_REQUIRED");
+  return real;
+}
+
+function contains(root, candidate) {
+  const rel = path.relative(root, candidate);
+  return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+}
+
+function sources({ data, cache }) {
+  const roots = { data: directory(data), cache: directory(cache) };
+  requireSafe(!contains(roots.data, roots.cache) && !contains(roots.cache, roots.data), "OVERLAPPING_DIRECTORIES");
+  return roots;
+}
+
+function destination(out, inputs) {
+  const target = localPath(out);
+  const canonical = path.join(directory(path.dirname(target)), path.basename(target));
+  const exists = fs.lstatSync(canonical, { throwIfNoEntry: false });
+  const real = exists ? directory(canonical) : canonical;
+  for (const input of inputs) {
+    requireSafe(!contains(input, real) && !contains(real, input), "OVERLAPPING_DIRECTORIES");
+  }
+  if (exists) requireSafe(fs.readdirSync(real).length === 0, "OUTPUT_NOT_EMPTY");
+  else fs.mkdirSync(real, { mode: 0o700 });
+  return real;
+}
+
+function regular(file) {
+  const stat = fs.lstatSync(file);
+  requireSafe(stat.isFile() && stat.nlink === 1, "NOT_A_REGULAR_FILE");
+  return stat;
+}
+
+function portable(name) {
+  requireSafe(!/[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(name) &&
+    !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name), "NONPORTABLE_FILENAME");
+}
+
+// Build every source and destination path from enumerated filesystem entries.
+// In particular, never join an untrusted manifest path to the restore root.
+function inventory(roots, scope, strict = false) {
+  const entries = [];
+  function visit(dir, relative, accept) {
+    const seen = new Set();
+    for (const name of fs.readdirSync(dir).sort()) {
+      if (accept && !accept.includes(name)) {
+        requireSafe(!strict, "UNEXPECTED_FILE");
+        continue;
+      }
+      portable(name);
+      const folded = name.normalize("NFC").toLowerCase();
+      requireSafe(!seen.has(folded), "NONPORTABLE_FILENAME");
+      seen.add(folded);
+      const file = path.join(dir, name);
+      const key = relative + "/" + name;
+      const tree = !accept || key === "data/audio_cache" || key === "data/videos";
+      const info = fs.lstatSync(file);
+      if (tree && info.isDirectory()) {
+        entries.push({ key, file, folder: true });
+        visit(file, key);
+      } else {
+        requireSafe(!accept || !tree, "EXPECTED_DIRECTORY");
+        const stat = regular(file);
+        entries.push({ key, file, size: stat.size, modified: stat.mtimeMs, inode: stat.ino });
+      }
+    }
+  }
+  const names = [...DATA];
+  if (scope.audio) names.push("audio_cache");
+  if (scope.videos) names.push("videos");
+  visit(roots.data, "data", names);
+  visit(roots.cache, "cache", CACHE);
+  const keys = new Set(entries.map(e => e.key));
+  requireSafe(names.filter(name => name !== "awards.csv").every(name => keys.has("data/" + name)), "MISSING_DATA");
+  return entries;
+}
+
+// Read in bounded chunks. Exclusive creation prevents an existing file from
+// being replaced, even when a destination changes after the empty-dir check.
+function transfer(entries, out) {
+  const buffer = Buffer.allocUnsafe(512 * 1024);
+  if (out) for (const part of ["data", "cache"]) fs.mkdirSync(path.join(out, part), { mode: 0o700 });
+  return entries.map(entry => {
+    const { file, key, size } = entry;
+    const target = out && path.join(out, key);
+    if (entry.folder) {
+      if (out) fs.mkdirSync(target, { mode: 0o700 });
+      return { path: key, folder: true };
+    }
+    regular(file);
+    const hash = createHash("sha256");
+    const source = fs.openSync(file, "r");
+    try {
+      const dest = out ? fs.openSync(target, "wx", 0o600) : null;
+      try {
+        let count;
+        let bytes = 0;
+        while ((count = fs.readSync(source, buffer))) {
+          hash.update(buffer.subarray(0, count));
+          bytes += count;
+          if (out) {
+            let offset = 0;
+            while (offset < count) {
+              const written = fs.writeSync(dest, buffer, offset, count - offset);
+              requireSafe(written > 0, "WRITE_FAILED");
+              offset += written;
+            }
+          }
+        }
+        requireSafe(bytes === size, "SOURCE_CHANGED");
+        if (out) fs.fsyncSync(dest);
+      } finally {
+        if (out) fs.closeSync(dest);
+      }
+    } finally {
+      fs.closeSync(source);
+    }
+    return { path: key, size, sha256: hash.digest("hex") };
+  });
+}
+
+function compatibility() {
+  const hash = createHash("sha256");
+  for (const name of ["../package-lock.json", "../lotteryState.js", "../csvData.js", "../help.js",
+    "../../product/src/lottery/lotteryEngine.cjs"]) {
+    hash.update(fs.readFileSync(path.join(__dirname, name), "utf8").replace(/\r\n/g, "\n"));
+  }
+  return hash.digest("hex");
+}
+
+function describe(roots) {
+  const data = loadDataFiles(roots.data);
+  const awards = loadAwardsFile(roots.data);
+  requireSafe(data.ok && validateDataset(data).ok && !awards.errors.length, "INVALID_DATA");
+  const media = help.readOptional(path.join(roots.cache, MEDIA_CONFIG_FILENAME));
+  if (media) {
+    let config;
+    try { config = JSON.parse(media.toString("utf8").replace(/^\uFEFF/, "")); }
+    catch { requireSafe(false, "INVALID_MEDIA_CONFIG"); }
+    requireSafe(Array.isArray(config?.items), "INVALID_MEDIA_CONFIG");
+  }
+  const result = recovery.inspect(roots.cache, roots.data);
+  const initial = result.primary === "missing" && result.audit === "missing" && result.backup === "missing";
+  requireSafe(initial || result.primary === "valid", "INVALID_PRIMARY");
+  const state = initial ? null : help.loadState(roots.cache);
+  const latest = state?.rounds.at(-1);
+  return {
+    initial, version: state?.version ?? null, records: state?.records.length ?? 0,
+    roundId: latest?.roundId ?? null, attempt: latest?.attempt ?? null, status: latest?.status ?? null,
+    audit: result.audit, mirror: result.backup === "valid"
+      ? (result.backupHash === digest(fs.readFileSync(path.join(roots.cache, help.STATE_FILENAME))) ? "matched" : "stale")
+      : result.backup
+  };
+}
+
+function status(options) {
+  const roots = sources(options);
+  inventory(roots, {});
+  return describe(roots);
+}
+
+function writeNew(dir, filename, text) {
+  fs.writeFileSync(path.join(dir, filename), text, { flag: "wx", mode: 0o600, flush: true });
+}
+
+function payload(root) {
+  return sources({ data: path.join(root, "data"), cache: path.join(root, "cache") });
+}
+
+function summarize(manifest, sha256) {
+  return {
+    ok: true, format: FORMAT, snapshot: manifest.snapshot, createdAt: manifest.createdAt, sha256,
+    node: manifest.node, sameDataCode: manifest.dataCode === compatibility(),
+    scope: manifest.scope, event: manifest.event,
+    files: manifest.files.filter(f => !f.folder).length,
+    bytes: manifest.files.reduce((n, f) => n + (f.size || 0), 0)
+  };
+}
+
+function create(options) {
+  requireSafe(options.stopped === true, "STOP_SERVICE_FIRST");
+  const roots = sources(options);
+  const scope = { audio: options.audio === true, videos: options.videos === true };
+  const entries = inventory(roots, scope);
+  const event = describe(roots);
+  requireSafe(event.initial === (options.initial === true), "CHECK_INITIAL_STATE");
+  const out = destination(options.out, Object.values(roots));
+  const files = transfer(entries, out);
+  requireSafe(isDeepStrictEqual(entries, inventory(roots, scope)), "SOURCE_CHANGED");
+  const copy = payload(out);
+  requireSafe(isDeepStrictEqual(files, transfer(inventory(copy, scope, true))) &&
+    isDeepStrictEqual(event, describe(copy)), "COPY_MISMATCH");
+  const manifest = {
+    format: FORMAT, snapshot: randomUUID(), createdAt: new Date().toISOString(), node: process.version,
+    dataCode: compatibility(), scope, event, files
+  };
+  const text = JSON.stringify(manifest, null, 2) + "\n";
+  const sha256 = digest(text);
+  writeNew(out, MANIFEST, text);
+  writeNew(out, CHECKSUM, sha256 + "\n");
+  return summarize(manifest, sha256);
+}
+
+function check({ from, sha256 }, restoring) {
+  const folder = directory(from);
+  requireSafe(isDeepStrictEqual(fs.readdirSync(folder).sort(), ["cache", "data", MANIFEST, CHECKSUM]), "INCOMPLETE_BACKUP");
+  const manifestFile = path.join(folder, MANIFEST);
+  const checksumFile = path.join(folder, CHECKSUM);
+  regular(manifestFile);
+  requireSafe(regular(checksumFile).size === 65, "BAD_CHECKSUM");
+  const content = fs.readFileSync(manifestFile);
+  const hash = digest(content);
+  requireSafe(fs.readFileSync(checksumFile, "utf8") === hash + "\n", "BAD_CHECKSUM");
+  if (restoring || sha256 !== undefined) requireSafe(sha256 === hash, "EXPECTED_SHA256_MISMATCH");
+  const manifest = JSON.parse(content);
+  requireSafe(manifest?.format === FORMAT && typeof manifest.dataCode === "string" && HEX.test(manifest.dataCode) &&
+    typeof manifest.scope?.audio === "boolean" && typeof manifest.scope?.videos === "boolean" &&
+    isDeepStrictEqual(manifest.scope, { audio: manifest.scope.audio, videos: manifest.scope.videos }) &&
+    typeof manifest.snapshot === "string" && typeof manifest.node === "string" &&
+    /^[0-9a-f-]{36}$/.test(manifest.snapshot) && /^v\d+\.\d+\.\d+$/.test(manifest.node) &&
+    new Date(manifest.createdAt).toISOString() === manifest.createdAt, "INCOMPATIBLE_BACKUP");
+  const roots = payload(folder);
+  const entries = inventory(roots, manifest.scope, true);
+  requireSafe(isDeepStrictEqual(manifest.files, transfer(entries)), "FILE_MISMATCH");
+  requireSafe(isDeepStrictEqual(manifest.event, describe(roots)), "EVENT_MISMATCH");
+  return { folder, manifest, entries, report: summarize(manifest, hash) };
+}
+
+function verify(options) {
+  return check(options, false).report;
+}
+
+function restore(options) {
+  const { folder, manifest, entries, report } = check(options, true);
+  const out = destination(options.out, [folder]);
+  requireSafe(isDeepStrictEqual(transfer(entries, out), manifest.files), "SOURCE_CHANGED");
+  const copy = payload(out);
+  requireSafe(isDeepStrictEqual(transfer(inventory(copy, manifest.scope, true)), manifest.files) &&
+    isDeepStrictEqual(describe(copy), manifest.event), "COPY_MISMATCH");
+  writeNew(out, "restore-complete.json", JSON.stringify(report, null, 2) + "\n");
+  return report;
+}
+
+function main(argv) {
+  const [action, ...args] = argv;
+  if (action === "--help") return USAGE;
+  const cli = {
+    create: [create, "data cache out stopped initial audio videos"],
+    verify: [verify, "from sha256"], restore: [restore, "from sha256 out"], status: [status, "data cache"]
+  };
+  requireSafe(Object.hasOwn(cli, action), "INVALID_COMMAND");
+  const [run, keys] = cli[action];
+  const options = Object.fromEntries(keys.split(" ").map(key => [key, {
+    type: ["stopped", "initial", "audio", "videos"].includes(key) ? "boolean" : "string"
+  }]));
+  const { values } = parseArgs({ args, options });
+  return JSON.stringify(run(values), null, 2);
+}
+
+if (require.main === module) {
+  try { console.log(main(process.argv.slice(2))); }
+  catch (error) {
+    // File and parser errors can contain actual names and source paths.
+    console.error("備份或核對未完成，請保留原檔。", /^[A-Z_]+$/.test(error.code) ? error.code : "CHECK_FAILED");
+    process.exitCode = 1;
+  }
+}
+
+module.exports = { create, verify, restore, status };

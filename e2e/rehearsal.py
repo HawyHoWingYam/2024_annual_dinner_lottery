@@ -21,6 +21,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 from playwright.sync_api import sync_playwright
+from stage_cases import StageCases
 
 ROOT = Path(__file__).resolve().parents[1]
 EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
@@ -41,6 +42,7 @@ PROBE = """
 if (window.parent === window) {
   window.measurements = {events:[], media:[], visuals:[], levels:[], muted:[], frames:[]};
   const log = window.measurements;
+  addEventListener("keydown", e=>{ if(e.shiftKey) log.events.push({ms:Date.now(),key:e.code}); },true);
   const nativeFetch = window.fetch.bind(window);
   window.fetch = function(url, opts) {
     if (url==='/api/stage/mc' || url==='/api/admin/avatar/control' || url==='/api/draw' ||
@@ -60,12 +62,19 @@ if (window.parent === window) {
       return fn.call(this,event);
     },opts);
   };
+  const masters = new WeakSet();
+  const param = Object.getOwnPropertyDescriptor(AudioParam.prototype,'value');
+  Object.defineProperty(AudioParam.prototype, 'value', {...param, set(v) {
+    param.set.call(this,v);
+    if (v===0 && masters.has(this)) log.muted.push({ms:Date.now()});
+  }});
   const connect = AudioNode.prototype.connect;
   AudioNode.prototype.connect = function(dest, ...more) {
     if(this instanceof MediaStreamAudioSourceNode && !(dest instanceof AudioWorkletNode)) {
       log.media.push("DRY BYPASS");
       throw Error("Raw microphone connected to an unconverted output");
     }
+    if (this instanceof GainNode && dest instanceof AnalyserNode) masters.add(this.gain);
     if (this instanceof AnalyserNode && dest instanceof AudioDestinationNode) {
       const bins = new Float32Array(256);
       let positive = false;
@@ -74,6 +83,8 @@ if (window.parent === window) {
         if(node.context.state==='closed') return clearInterval(timer);
         node.getFloatTimeDomainData(bins);
         const audible=bins.some(x=>Math.abs(x)>0.001);
+        const cut=log.muted.at(-1);
+        if (!audible && cut && !cut.zero) cut.zero=Date.now();
         if(audible !== positive) {log.levels.push({ms:Date.now(),audible});positive=audible;}
         if(log.levels.length>5000) log.levels.splice(0,500);
       },8);
@@ -140,7 +151,7 @@ def stop(proc, graceful=True):
         proc.wait(8)
 
 
-class Show:
+class Show(StageCases):
     def __init__(self, args, temp):
         self.args = args
         self.temp = Path(temp)
@@ -244,6 +255,7 @@ class Show:
         self.browser = pw.chromium.launch(headless=True,
             executable_path=str(EDGE) if EDGE.exists() else None,
             args=[*angular, "--mute-audio",
+                  *(["--use-file-for-fake-audio-capture=" + str(self.args.mic_wav.resolve())] if self.args.mic_wav else []),
                   "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
                   "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                   "--disable-backgrounding-occluded-windows", "--autoplay-policy=user-gesture-required"])
@@ -289,6 +301,191 @@ class Show:
         self.wait_mc(lambda d: d["live"] == "off")
         self.note("converted mic handback")
 
+
+    def extra_pages(self):
+        self.note("second console and silent preview")
+        self.assistant = self.page("second", "/admin.html#mc-round")
+        self.assistant.locator("#mc-draw").wait_for(state="visible")
+        self.preview = self.page("preview", "/?preview=1", 960, 540)
+        self.preview.wait_for_function("document.querySelector('#stagePrizeTitle')?.textContent.length > 0")
+        self.preview.keyboard.press("Space")
+        self.stage.wait_for_timeout(250)
+        assert self.api()["round"] is None
+        assert not self.preview.locator("#avatarIframe").get_attribute("src")
+        self.stage.bring_to_front()
+
+    def wait_idle(self, timeout=8):
+        return self.wait_mc(lambda d: d["active"] is None and d["live"] == "off", timeout, "idle")
+
+    def wait_playing(self, kind=None, timeout=8, next_index=None):
+        return self.wait_mc(lambda d: d["active"] and d["active"]["status"] == "playing"
+                            and (kind is None or d["active"]["kind"] == kind)
+                            and (next_index is None or d["progress"]["next"] == next_index), timeout, "playing " + str(kind))
+
+    def spin(self, key, page=None):
+        p = page or self.stage
+        p.evaluate("document.activeElement?.blur()")
+        p.keyboard.press(key)
+
+    def draw_case(self, voice=True):
+        self.note("A19 A20 A21 draw and reveal with ten cards")
+        before = self.api()
+        assert not before["records"] and before["health"]["ok"]
+        self.admin.locator("#aimc-adhoc-input").fill("操作中")
+        self.admin.keyboard.press("Shift+D")
+        self.admin.keyboard.press("Shift+X")
+        self.admin.locator("#aimc-adhoc-input").fill("")
+        self.admin.wait_for_timeout(200)
+        assert self.api()["avatar"]["enabled"] and not self.api()["records"]
+        self.assistant.locator("#mc-draw").click()
+        self.stage.bring_to_front()
+        opened = self.until(lambda s: s["round"] and s["round"]["status"] == "started", 12, "started")
+        assert len(opened["records"]) == 10
+        rid = opened["round"]["roundId"]
+        self.note("ten results saved", voice=voice)
+        if voice:
+            self.wait_playing("opening")
+            self.control("set-voice", voiceId="male_host")
+            self.control("set-role", personality="warm")
+            pending = self.control("set-emotion", emotion="happy")
+            assert pending["avatar"]["voiceId"] == "female_lively"
+            assert pending["director"]["pendingRole"] == {"voiceId":"male_host","personality":"warm"}
+        self.api("/admin/awards/present", {"sectionId":"B1"}, 409)
+        self.spin("Space")
+        self.preview.keyboard.press("Space")
+        visible = self.until(lambda s: bool(s["round"]["revealedAt"]), 16, "cards")
+        assert len(visible["records"]) == 10 and visible["round"]["roundId"] == rid
+        self.stage.wait_for_function("document.querySelectorAll('#winnerGrid .winner-card').length === 10")
+        self.layout("#winnerGrid", 10)
+        if voice:
+            self.wait_playing("congrats", 8)
+            self.wait_idle()
+            now = self.api()
+            assert now["avatar"]["voiceId"] == "female_lively"
+        self.until(lambda s: s["director"]["stage"]["phase"] == "holding", 12, "hold")
+        self.geometry(10, "#winnerGrid", label="ten drawing results")
+        self.shot("ten-cards")
+        self.note("A02 reveal acknowledged")
+        self.assistant.locator("#mc-dismiss").click()
+        end = self.until(lambda s: s["round"]["status"] == "completed", 10, "dismiss")
+        assert len(end["records"]) == 10
+        if voice:
+            assert end["avatar"]["voiceId"] == "male_host" and not end["director"]["pendingRole"]
+            assert end["director"]["personality"] == "warm"
+            log = self.get_log()
+            plays = [e for e in log if e.get("type") == "play"]
+            assert len(plays) == 2, plays
+            started, ended = [[e for e in log if e.get("event") == action] for action in ("started", "ended")]
+            assert len(started) == len(ended) == 2
+            revealed = next(e for e in log if e.get("status") == "revealed")
+            assert started[1]["ms"] >= max(ended[0]["ms"], revealed["ms"])
+            for cue in plays:
+                assert all(r["name"] not in cue["text"] for r in opened["records"])
+            assert not [e for e in self.get_log(page=self.preview) if e.get("event")]
+            assert not self.get_log("media", self.preview) and not self.get_log("levels", self.preview)
+        self.note("A02 A04 cue order and delayed role")
+
+    def layout(self, selector, count):
+        positions = self.stage.evaluate("""sel => [...document.querySelectorAll(sel+' .winner-card')].map(el=>{
+          const bounds=el.getBoundingClientRect();
+          const title=el.querySelector('.winner-name').getBoundingClientRect();
+          return [bounds.left,bounds.top,bounds.right,bounds.bottom,title.left,title.right];
+        })""", selector)
+        assert len(positions) == count, (selector, positions)
+        w, h = self.stage.viewport_size.values()
+        assert all(-1 <= a < c <= w+1 and -1 <= b < d <= h+1 and x >= 0 and y <= w+1
+                   for a,b,c,d,x,y in positions), positions
+
+    def redraw(self):
+        self.note("A19 void and redraw from stage keyboard")
+        before = self.api()
+        prior = before["records"][2]
+        self.api("/admin/void", {"recordId":prior["recordId"],"selectForRedraw":True,
+                                  "expectedVersion":before["version"]})
+        self.until(lambda s: s["selectedPrizeId"] == "P3")
+        self.wait_idle()
+        self.stage.wait_for_timeout(250)
+        self.spin("Space")
+        redraw = self.until(lambda s: s["round"] and s["round"]["status"] == "started", 8, "redraw")
+        assert len(redraw["records"]) == 11
+        data = self.api("/rounds/" + redraw["round"]["roundId"])
+        assert data["prize"]["isRedraw"] and len(data["winners"]) == 1
+        assert data["winners"][0]["recordId"] != prior["recordId"]
+        self.wait_playing("congrats", 18)
+        self.wait_idle()
+        self.until(lambda s: s["director"]["stage"]["phase"] == "holding", 10)
+        self.geometry(1, "#winnerGrid", label="redraw")
+        self.shot("redraw")
+        self.spin("Enter")
+        self.until(lambda s: s["round"]["status"] == "completed", 8)
+        self.control("set-role", voiceId="female_lively", personality="lively")
+        self.control("set-emotion", emotion="neutral")
+
+    def present(self, section="A1", **data):
+        return self.api("/admin/awards/present", {"sectionId":section,"skipCover":True,**data})["state"]
+
+    def clean_exit(self):
+        return self.api("/admin/awards/exit", {"stopVideo": True})["state"]
+
+    def click(self, action, page=None):
+        (page or self.admin).locator('#mc-controls [data-direct="' + action + '"]').click()
+
+    def awards(self, voice=True):
+        self.note("A03 A04 A15 12-person award and handback")
+        self.admin.locator('[data-action=award-present][data-section-id=A1][data-skip-cover=true]:not([data-display-only])').click()
+        self.stage.bring_to_front()
+        if not voice:
+            self.until(lambda s: s["stageMode"] == "award")
+            self.stage.wait_for_timeout(750)
+            self.layout("#awardGrid", 10)
+            self.spin("ArrowRight")
+            self.until(lambda s: s["awards"]["active"]["page"] == 1)
+            self.clean_exit()
+            return
+        self.wait_playing("name", next_index=0)
+        self.control("set-voice", voiceId="male_host")
+        self.control("set-role", personality="warm")
+        self.control("set-emotion", emotion="happy")
+        self.wait_playing("name", next_index=2, timeout=10)
+        self.spin("Shift+M", self.assistant)
+        pending = self.wait_mc(lambda d: d["pendingLive"], 1.8)
+        assert pending["progress"]["next"] == 2
+        self.stage.wait_for_function("document.querySelectorAll('#awardGrid .is-speaking-highlight').length === 1")
+        assert self.stage.locator("#awardGrid .is-speaking-highlight .winner-name").inner_text() == "阿星"
+        self.layout("#awardGrid", 10)
+        self.geometry(10, label="ten names with caption")
+        self.shot("award-ten")
+        live = self.wait_mc(lambda d: d["live"] == "on", 8, "third name fully acknowledged")
+        assert live["progress"]["next"] == 3
+        assert self.api()["avatar"]["activeAwardHighlightIndex"] == -1
+        self.stage.wait_for_timeout(250)
+        self.spin("Shift+B", self.assistant)
+        self.wait_playing("name", next_index=3)
+        self.control("pause")
+        self.wait_idle()
+        self.stage.wait_for_function("!document.querySelector('#awardGrid .is-speaking-highlight')")
+        self.spin("ArrowRight")
+        self.wait_playing("name", next_index=0)
+        current = self.api()
+        assert current["avatar"]["voiceId"] == "female_lively" and current["awards"]["active"]["page"] == 1
+        assert "夏田" not in json.dumps(self.api("/state?view=stage"), ensure_ascii=False)
+        self.wait_playing("name", next_index=1)
+        self.control("takeover")
+        end = self.wait_mc(lambda d: d["live"] == "on")
+        assert end["progress"]["next"] == 2
+        self.control("return")
+        end = self.wait_idle()
+        assert end["progress"]["next"] == 2
+        self.stage.wait_for_timeout(550)
+        self.layout("#awardGrid", 2)
+        self.geometry(2, label="two names with portrait")
+        self.shot("award-two")
+        switched = self.clean_exit()
+        assert switched["avatar"]["voiceId"] == "male_host"
+        self.control("set-role", voiceId="female_lively", personality="lively")
+        self.control("set-emotion", emotion="neutral")
+        self.note("A03 position verified after 3rd and last handback")
+
     def report(self, success):
         self.out.mkdir(parents=True, exist_ok=True)
         for name, page in self.pages.items():
@@ -312,16 +509,34 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts/show-check")
     parser.add_argument("--normal", action="store_true")
-    parser.add_argument("--suite", choices=["smoke", "stage", "voice"], default="smoke")
+    parser.add_argument("--samples", type=int, default=20)
+    parser.add_argument("--mic-wav", type=Path, help="Optional synthetic WAV for Chromium fake input")
+    parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video", "safety"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         success = False
         try:
-            show.launch(pw, with_rig=args.suite not in ("stage", "voice"), voice=args.suite != "stage")
-            if args.suite in ("smoke", "voice"):
+            show.launch(pw, with_rig=args.suite not in ("stage", "voice", "video"), voice=args.suite not in ("stage", "video"))
+            if args.suite in ("show", "stage", "draw", "awards", "video", "safety"):
+                show.extra_pages()
+            if args.suite == "safety":
+                show.panic_case()
+            if args.suite == "video":
+                show.video_case()
+            if args.suite == "stage":
+                show.control("set-mode", mode="human")
+            if args.suite in ("smoke", "voice", "awards"):
                 show.smoke()
+            if args.suite in ("draw", "show", "stage"):
+                show.draw_case(args.suite != "stage")
+            if args.suite in ("show", "draw"):
+                show.redraw()
+            if args.suite == "show":
+                show.smoke()
+            if args.suite in ("show", "stage", "awards"):
+                show.awards(args.suite != "stage")
             assert not show.errors, show.errors[:4]
             success = True
             show.note("ok")

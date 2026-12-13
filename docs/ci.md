@@ -5,7 +5,7 @@
 | 工作 | 執行環境 | 檢查範圍 |
 | --- | --- | --- |
 | Tests and build | Ubuntu 24.04，Node.js 22 和 24 各一次 | 按鎖檔安裝依賴、伺服器測試、前端測試、兩頁正式建置 |
-| Stage and Admin | Ubuntu 24.04，Node.js 24，Python 3.12，Playwright 1.58.0 | 重新建置，啟動獨立抽獎服務，以無介面的 Chromium 開啟主投影和控制台，核對連線、音訊解鎖和網頁錯誤 |
+| Stage and Admin | Ubuntu 24.04，Node.js 24，Python 3.12，Playwright 1.58.0 | 重新建置，啟動獨立抽獎服務，以無介面的 Chromium 開啟主投影和控制台，核對雙控台、無聲預覽、十人開抽、跨頁、WebM 實播、跳播、四角、全屏、急停和網頁錯誤 |
 
 ## 測試資料
 
@@ -21,9 +21,9 @@
 set -euo pipefail
 scratch="$(mktemp -d)"
 git archive --format=tar HEAD product ':(glob)server/*.js' \
-  ':(glob)server/package*.json' ':(glob)server/scripts/*.js' server/testing \
+  ':(glob)server/package*.json' ':(glob)server/scripts/*.js' ':(glob)server/scripts/*.cjs' server/testing \
   server/data/prizes.csv server/data/pool_quotas.csv \
-  e2e/rehearsal.py e2e/show-server.cjs | tar -x -C "$scratch"
+  e2e/rehearsal.py e2e/stage_cases.py e2e/show-server.cjs | tar -x -C "$scratch"
 cd "$scratch"
 node server/testing/prepareCiData.cjs
 npm --prefix server ci --ignore-scripts --no-audit --no-fund
@@ -42,6 +42,7 @@ export PLAYWRIGHT_BROWSERS_PATH="$PWD/.browsers"
 python -m pip install playwright==1.58.0
 python -m playwright install chromium
 python e2e/rehearsal.py --suite stage --out artifacts/ci
+python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
 ```
 
 建置結果在 `artifacts/e2e-static/`，本機瀏覽器核對結果在 `artifacts/ci/summary.json`。若遇到找不到模組或圖片，先檢查相關檔案有否提交和列入工作流程的取出清單。若 `npm ci` 失敗，檢查鎖檔及安裝環境能否讀取 npm registry 和 SheetJS 套件來源。
