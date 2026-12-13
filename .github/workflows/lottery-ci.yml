@@ -63,9 +63,9 @@ jobs:
             /server/*.js
             /server/package*.json
             /server/testing/
-            /e2e/rehearsal.py
-            /e2e/stage_cases.py
-            /e2e/concurrency.py
+            /server/scripts/listening*.cjs
+            /e2e/*.py
+            /e2e/*.js
             /e2e/show-server.cjs
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -83,6 +83,8 @@ jobs:
       - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
       - name: Launch isolated synthetic show without Studio or voice models
         run: |
+          python -B -m unittest discover -s e2e -p "*_test.py"
+          python -B e2e/listening_test.py
           python e2e/rehearsal.py --suite stage --out artifacts/ci
           python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
           python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery

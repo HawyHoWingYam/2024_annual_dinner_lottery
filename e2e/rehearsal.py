@@ -286,7 +286,7 @@ class Show(StageCases):
         angular = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if self.args.gpu == "software" else (
             ["--enable-gpu", "--use-angle=d3d11"] if self.args.gpu == "d3d11" else ["--enable-gpu"])
         camera = []
-        if self.args.suite in ("modes", "soak") and not self.args.default_camera:
+        if self.args.suite in ("modes", "soak", "dress") and not self.args.default_camera:
             camera = ["--use-file-for-fake-video-capture=" + str(camera_pattern(self.temp))]
         self.browser = pw.chromium.launch(headless=True,
             executable_path=str(EDGE) if EDGE.exists() else None,
@@ -357,13 +357,17 @@ class Show(StageCases):
 
     def extra_pages(self):
         self.note("second console and silent preview")
+        old = self.api()
         self.assistant = self.page("second", "/admin.html#mc-round")
         self.assistant.locator("#mc-draw").wait_for(state="visible")
         self.preview = self.page("preview", "/?preview=1", 960, 540)
         self.preview.wait_for_function("document.querySelector('#stagePrizeTitle')?.textContent.length > 0")
         self.preview.keyboard.press("Space")
         self.stage.wait_for_timeout(250)
-        assert self.api()["round"] is None
+        current = self.api()
+        assert current["round"] == old["round"]
+        assert current["nextRoundId"] == old["nextRoundId"]
+        assert current["records"] == old["records"]
         assert not self.preview.locator("#avatarIframe").get_attribute("src")
         self.stage.bring_to_front()
 
@@ -568,7 +572,7 @@ def main():
     parser.add_argument("--mic-wav", type=Path, help="Optional synthetic WAV for Chromium fake input")
     parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video",
                         "safety", "outage", "modes", "recovery", "soak", "handoffs", "lipsync",
-                        "consistency", "latency", "concurrency"], default="smoke")
+                        "consistency", "latency", "concurrency", "demo", "dress", "rig"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
     parser.add_argument("--inference", choices=["cpu", "auto"], default="cpu",
                         help="CPU projection detectors or Studio's standard WebGL preference")
@@ -579,9 +583,18 @@ def main():
         try:
             offline = args.suite in ("stage", "video", "recovery", "concurrency")
             show.launch(pw, with_rig=not offline and args.suite not in ("voice", "outage", "consistency"),
-                        voice=not offline)
-            if args.suite not in ("smoke", "voice"):
+                        voice=not offline and args.suite not in ("demo", "rig"))
+            if args.suite == "demo":
+                from demo import run_demo
+                run_demo(show)
+            if args.suite == "dress":
+                from dress import run_dress
+                run_dress(show)
+            if args.suite not in ("smoke", "voice", "demo", "dress"):
                 show.extra_pages()
+            if args.suite == "rig":
+                from rig_recovery import run_rig_recovery
+                run_rig_recovery(show)
             if args.suite == "outage":
                 show.outage()
             if args.suite == "modes":
