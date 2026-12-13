@@ -68,6 +68,8 @@ jobs:
             /scripts/test_pa_latency.py
             /scripts/pose_panel.py
             /scripts/pose_panel.html
+            /scripts/rehearsal_room.py
+            /scripts/rehearsal_room.html
             /scripts/test_pose_panel.py
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py
@@ -80,6 +82,7 @@ jobs:
             /e2e/*.py
             /e2e/*.js
             /e2e/show-server.cjs
+            /e2e/console_load_server.cjs
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -107,3 +110,5 @@ jobs:
           python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
           python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery
           python e2e/rehearsal.py --suite concurrency --out artifacts/ci-concurrency
+      - name: Verify the projection popup and isolated single and dual operator actions
+        run: python -B -X utf8 e2e/console_load.py --stage-only --out artifacts/ci-console

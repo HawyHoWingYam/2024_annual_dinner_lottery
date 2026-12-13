@@ -74,22 +74,24 @@ python -B -X utf8 e2e/programme.py --case latency resync --mic-wav $mic
 | `soak` | [六模式負荷測試](soak-test.md)，每模式 300 秒 | 有 | 有 |
 | `dress` | [整場綵排](dress.md)，最少 1800 秒 | 有 | 有 |
 
-## 包含本機示範素材的 31 項綵排
+## 包含本機示範素材的 33 項綵排
 
-`--extended` 保留上面全部 27 項，另加四項需要私人綵排素材的瀏覽器測試。四項在長測前分開執行，各自寫入所在案例的 `results/`。缺少素材時只會列為 `blocked`，不下載相片、模型或語音，不會自行開啟實體裝置。`--full` 仍供上述 27 項使用。
+`--extended` 保留上面全部 27 項，另加六項本機瀏覽器測試。六項在長測前分開執行，各自寫入所在案例的 `results/`。缺少素材時只會列為 `blocked`，不下載相片、模型或語音，不會自行開啟實體裝置。`--full` 仍供上述 27 項使用。
 
 | 額外案例 | 預先準備 | 核對甚麼 |
 | --- | --- | --- |
+| `demo_listening_browser` | [合成長句及混語](demo-listening.md) | 離線播放 18 段、尾音重聽、揭稿及匯出測試筆記 |
+| `console_load` | [單雙控台負荷](console-load.md) | 由後台開獨立投影，輪詢、縮細、切換焦點、12 次急停、音檔更換及復原。無頭瀏覽器無法確認的失焦另列為 `review` |
 | `landmarks` | [三份人像及 FFmpeg](detector-fixtures.md) | 面部、雙手、身體及雙腳的有效訊號，消失、重現與手動重連 |
 | `crew` | [主版示範及 3A 備播](demo-speech.md#示範備播) | 單人女聲及雙人男聲，分別操作全部九模式、兩人讀名、備播、急停及恢復 |
 | `offline_preview` | [配對 Studio 產生的試音頁](voice-preview.md) | 420 個對白選項、8 次播放、主動停止、同句比較及重疊檢查 |
 | `pose_browser` | [九段無聲主投影](pose-panel.md) | 臨時批次逐段解碼、全屏、鎖票、重開及再次匯出。這一項不收真人評分 |
 
-在主庫根目錄執行，可用 `--voice-preview` 及 `--pose-clips` 改用其他本機成品。新四項使用測試程式自身指定的預設顯示卡、CPU 偵測及正常動態設定。
+在主庫根目錄執行，可用 `--voice-preview` 及 `--pose-clips` 改用其他本機成品。新六項使用測試程式自身指定的預設顯示卡、CPU 偵測及正常動態設定。
 
 ```powershell
 python -B -X utf8 e2e/programme.py --extended --dry-run
-python -B -X utf8 e2e/programme.py --case landmarks crew offline_preview pose_browser --dist artifacts/e2e-static --out artifacts/extra-01
+python -B -X utf8 e2e/programme.py --case landmarks crew offline_preview pose_browser demo_listening_browser console_load --dist artifacts/e2e-static --out artifacts/extra-01
 python -B -X utf8 e2e/programme.py --extended --dist artifacts/e2e-static --out artifacts/extended-01
 ```
 
@@ -102,7 +104,7 @@ python -B -X utf8 e2e/programme.py --extended --dist artifacts/e2e-static --out 
 | 0 | 所選軟件測試均為 `passed`，或預覽成功 |
 | 1 | 有 `failed` 或 `blocked`。先查看該項的 `run.log` |
 | 2 | 參數不合用，或無法建立全新輸出目錄 |
-| 3 | 無失敗，但延遲、嘴形、負荷或連續綵排的變聲緩衝列為 `review`。請逐項查看 `notes` 和原始報告 |
+| 3 | 無失敗，但延遲、嘴形、負荷、視窗焦點或連續綵排的變聲緩衝列為 `review`。請逐項查看 `notes` 和原始報告 |
 | 130 | 執行途中收到中斷，當前項標示 `interrupted`，後續項目列入 `notRun` |
 
 快速測試及長測都只反映合成場次的軟件行為。真人粵語聽感、聲線辨認、真實咪高峰與音響延遲、相機追蹤、投影和操作員簽收仍須另行驗收。

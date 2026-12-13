@@ -92,7 +92,7 @@ class ProgrammeTests(unittest.TestCase):
     def test_extended_plan_is_offline_and_separate_from_full(self):
         self.assertEqual(self.invoke("--dry-run","--extended",runtime=self.fail), 0)
         cmds = json.loads(self.text)["commands"]
-        self.assertEqual(len(cmds), len(matrix.FULL)+4)
+        self.assertEqual(len(cmds), len(matrix.FULL)+6)
         self.assertEqual(list(cmds)[-2:], ["soak", "dress"])
         self.assertFalse(self.root.exists())
         for name in matrix.EXTRA:
@@ -100,6 +100,8 @@ class ProgrammeTests(unittest.TestCase):
             self.assertNotIn("--fetch", args)
             self.assertNotIn("--mic-wav", args)
             self.assertEqual(args[args.index("--out")+1], str(self.out/name/"results"))
+        self.assertIn("--studio", cmds["console_load"])
+        self.assertNotIn("--studio", cmds["demo_listening_browser"])
         self.assertIn("--studio", cmds["landmarks"])
         self.assertIn("--voice-python", cmds["crew"])
         self.assertIn("--clips", cmds["pose_browser"])
@@ -107,6 +109,37 @@ class ProgrammeTests(unittest.TestCase):
         self.assertEqual(self.invoke("--case", *matrix.EXTRA), 1)
         self.assertFalse(self.calls)
         self.assertTrue(all(row["status"]=="blocked" for row in self.report()["cases"]))
+
+    def test_console_window_measurements_require_all_phases_and_retain_diagnostic_flags(self):
+        rows = []
+        for n in (1, 2):
+            for phase in ("poll", "fixed", "switch", "minimized", "panic", "assets"):
+                rows.append(dict(consoles=n, phase=phase,
+                    io=dict(syncAudioReads={"panic":6,"assets":2}.get(phase,0),
+                            fullEdgeSetInWindow=False,otherSyncAudioReads=0),
+                    consoleBounds={str(i):"minimized" for i in range(n)},
+                    panicMs=dict(observed=dict(n=6,max=27)), assetChecks=dict(restored=True,completed=1)))
+        report = dict(review=[], rows=rows, layout="windows", withStudio=True,
+                      windowsByPage=dict(stage=1, admin=2, second=3))
+        def status():
+            return matrix.assess_console(dict(success=True, metrics=dict(consoleLoad=report)))[0]
+        self.assertEqual(status(), "passed")
+        report["review"] = ["focus unconfirmed"]
+        self.assertEqual(status(), "review")
+        report["review"] = []
+        report["windowsByPage"]["admin"] = 1
+        self.assertEqual(status(), "failed")
+        report["windowsByPage"]["admin"] = 2
+        rows[4]["panicMs"]["observed"]["max"] = 201
+        self.assertEqual(status(), "review")
+        rows[4]["panicMs"]["observed"]["max"] = 27
+        rows[0]["io"]["otherSyncAudioReads"] = 1
+        self.assertEqual(status(), "review")
+        rows[4]["io"]["syncAudioReads"] = 0
+        self.assertEqual(status(), "failed")
+        rows[4]["io"]["syncAudioReads"] = 6
+        rows.pop()
+        self.assertEqual(status(), "failed")
 
     def test_extra_reports_require_both_crews_all_regions_and_complete_browser_runs(self):
         folder = self.out/"results"
@@ -116,6 +149,10 @@ class ProgrammeTests(unittest.TestCase):
             (folder/name).write_text(json.dumps(data),encoding="utf-8")
             self.assertEqual(matrix.assess(case,self.out)[0], expected)
 
+        samples = dict(testOnly=True, decoded=18, pairs=2, single=14, tailRepeat=True, hiddenBeforeReveal=True,
+                       external=0, pageErrors=0)
+        verify("demo_listening_browser","passed","result.json",samples)
+        verify("demo_listening_browser","failed","result.json",{**samples,"hiddenBeforeReveal":False})
         modes = ["face","upper","full","live","manual","auto","audio","video","human"]
         sessions = [dict(consoles=n,voice=v,reads=2,backup=2,panic=1,switches=[dict(mode=m) for m in modes])
                     for n,v in enumerate(("female_lively","male_host"),1)]

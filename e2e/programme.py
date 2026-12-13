@@ -22,11 +22,11 @@ QUICK = BASIC + STANDALONE
 FULL = QUICK + ("continuity", "resync", "races", "introduce", "shortcuts", "rig", "show", "demo",
                 "modes", "consistency", "outage", "latency", "safety", "handoffs", "lipsync",
                 "voice", "smoke", "draw", "awards", "soak", "dress")
-EXTRA = ("landmarks", "crew", "offline_preview", "pose_browser")
+EXTRA = ("landmarks", "crew", "offline_preview", "pose_browser", "demo_listening_browser", "console_load")
 EXTENDED = FULL[:-2] + EXTRA + FULL[-2:]
 STUDIO = set(FULL) - set(QUICK) - {"voice", "outage", "consistency"}
 VOICE = set(FULL) - set(QUICK) - {"demo", "rig", "shortcuts", "introduce"}
-STUDIO.update(("crew", "landmarks"))
+STUDIO.update(("crew", "landmarks", "console_load"))
 VOICE.add("crew")
 MIC = {"continuity", "resync", "races", "latency", "dress"}
 SECONDS = {"soak": 300, "dress": 1800}
@@ -47,7 +47,7 @@ def arguments(argv, root):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--case", action="extend", nargs="+", choices=EXTENDED, help="One or more checks in order")
     group.add_argument("--full", action="store_true", help="All checks including six 300 s modes and 1800 s dress")
-    group.add_argument("--extended", action="store_true", help="Full programme plus four optional media checks")
+    group.add_argument("--extended", action="store_true", help="Full programme plus six optional media and production checks")
     parser.add_argument("--voice-preview", type=Path, default=root / "artifacts/onigiri-voice.html")
     parser.add_argument("--pose-clips", type=Path, default=root / "artifacts/pose-capture-01/clips")
     parser.add_argument("--dry-run", action="store_true", help="Print commands only. No file or model checks.")
@@ -55,7 +55,7 @@ def arguments(argv, root):
     parser.add_argument("--dist", type=Path, default=root / "artifacts/e2e-static")
     parser.add_argument("--studio", type=Path, default=root.parent / "langcore-live2d-studio")
     parser.add_argument("--voice-python", type=Path, default=root / "artifacts/mc-onnx/Scripts/python.exe")
-    parser.add_argument("--mic-wav", type=Path, help="Synthetic mono PCM WAV for continuity, resync, latency and dress")
+    parser.add_argument("--mic-wav", type=Path, help="Synthetic mono PCM WAV for continuity, resync, races, latency and dress")
     parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
     parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
     args = parser.parse_args(argv)
@@ -76,6 +76,8 @@ def command(root, args, case, mic):
         return cmd
     if case in EXTRA:
         cmd.extend(["--out", str(args.out / case / "results")])
+        if case == "demo_listening_browser":
+            return cmd
         if case == "offline_preview":
             return cmd + ["--page", str(args.voice_preview.absolute())]
         if case == "pose_browser":
@@ -134,7 +136,7 @@ def runtime_issues():
 
 
 def prerequisites(root, args, case, mic):
-    if case in STANDALONE + ("offline_preview", "pose_browser"):
+    if case in STANDALONE + ("offline_preview", "pose_browser", "demo_listening_browser"):
         files = [root / "e2e" / (case + ".py")]
     else:
         files = [root / "e2e/rehearsal.py", root / "e2e/show-server.cjs",
@@ -142,9 +144,13 @@ def prerequisites(root, args, case, mic):
         files.extend(args.dist / f for f in ("index.html", "admin.html", "mc-voice-worklet.js"))
     if case == "races":
         files.append(root / "e2e/director_races.py")
-    if case in ("pose_browser", "offline_preview"):
+    if case in ("pose_browser", "offline_preview", "demo_listening_browser"):
         files.append(root / "e2e/local_page.py")
-    if case in ("crew", "landmarks"):
+    if case == "console_load":
+        files.append(root / "e2e/console_load_server.cjs")
+    if case == "demo_listening_browser":
+        files.extend([root / "e2e/offline_preview.py", root / "artifacts/demo-speech-v1/demo-listening.html"])
+    if case in ("crew", "landmarks", "console_load"):
         files.append(root / "e2e" / (case + ".py"))
     if case == "offline_preview":
         files += [args.voice_preview, args.voice_preview.parent / "demo-speech-v1/manifest.json"]
@@ -172,10 +178,49 @@ def prerequisites(root, args, case, mic):
     return issues
 
 
+def assess_console(data):
+    measured = data["metrics"]["consoleLoad"]
+    rows = measured["rows"]
+    phases = {"poll", "fixed", "switch", "minimized", "panic", "assets"}
+    ids = measured["windowsByPage"]
+    expected = {(n, phase) for n in (1, 2) for phase in phases}
+    if (data["success"] is not True or data.get("errors") or measured["layout"] != "windows"
+            or set(ids) != {"stage", "admin", "second"} or len(set(ids.values())) != 3
+            or not measured["withStudio"] or len(rows) != len(expected)
+            or {(r["consoles"], r["phase"]) for r in rows} != expected):
+        return "failed", ["未完成單、雙控台獨立視窗測試"]
+    notes = list(measured["review"])
+    for r in rows:
+        phase, io = r["phase"], r["io"]
+        if phase in ("panic", "assets") and io["syncAudioReads"] < (6 if phase == "panic" else 2):
+            return "failed", ["未能觀察到單句讀取"]
+        if phase == "panic":
+            timing = r["panicMs"]["observed"]
+            if timing["n"] != 6:
+                return "failed", ["缺少急停取樣"]
+            if timing["max"] > 200:
+                notes.append(f'{r["consoles"]} 控台 · 急停超過 200 ms')
+        if phase == "assets" and (not r["assetChecks"]["restored"] or r["assetChecks"]["completed"] != 1):
+            return "failed", ["備播音檔未正確恢復"]
+        if phase == "minimized":
+            states = r["consoleBounds"]
+            if len(states) != r["consoles"] or set(states.values()) != {"minimized"}:
+                return "failed", ["未核對後台縮細狀態"]
+        if io["fullEdgeSetInWindow"] or io["otherSyncAudioReads"]:
+            notes.append(f'{r["consoles"]}/{phase} · 檢查同步讀取')
+    return ("review", notes) if notes else ("passed", [])
+
+
 def assess_extra(case, folder):
-    if case in ("pose_browser", "offline_preview"):
+    if case == "console_load":
+        return assess_console(json.loads((folder / "summary.json").read_text(encoding="utf-8")))
+    if case in ("pose_browser", "offline_preview", "demo_listening_browser"):
         data = json.loads((folder / "result.json").read_text(encoding="utf-8"))
-        if case == "pose_browser":
+        if case == "demo_listening_browser":
+            ok = (data["testOnly"] is True and data["decoded"] == 18 and data["single"] == 14
+                  and data["pairs"] == 2 and data["tailRepeat"] and data["hiddenBeforeReveal"]
+                  and data["external"] == data["pageErrors"] == 0)
+        elif case == "pose_browser":
             ok = data["testOnly"] is True and data["decoded"] == 9 and data["reload"] and data["sameExport"]
         else:
             ok = (data["matrix"] == {"count":420,"unique":420,"requests":0}

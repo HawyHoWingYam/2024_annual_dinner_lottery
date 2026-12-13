@@ -9,11 +9,11 @@
 | 工作 | 環境 | 核對內容 |
 | --- | --- | --- |
 | Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
-| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、合成音聽評、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列五組 Chromium 綵排 |
+| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、合成音聽評、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列六組 Chromium 綵排 |
 
 單元測試只取出兩份非個人資料的獎項及配額樣本。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
 
-瀏覽器工作使用 [show-server.cjs](../e2e/show-server.cjs) 在系統臨時目錄另建虛構場次及測試音庫。五組測試均不啟動 Studio 或變聲服務，沒有實體相機、咪高峰或私人錄音需求。
+瀏覽器工作使用 [show-server.cjs](../e2e/show-server.cjs) 在系統臨時目錄另建虛構場次及測試音庫。六組測試均不啟動 Studio 或變聲服務，沒有實體相機、咪高峰或私人錄音需求。
 
 | 套件 | 核對內容 | 本機報告目錄 |
 | --- | --- | --- |
@@ -21,6 +21,7 @@
 | `stage --normal` | 完整動畫再測同一流程，確認縮放後短名維持目標字級，文字在飯糰斜邊之內 | `artifacts/ci-normal` |
 | `video --normal` | 合成 WebM、跳播、角落與全屏切換、急停及只顯示名單 | `artifacts/ci-video` |
 | `recovery` | 音檔失效、名單更改、回應遺失、投影重載、服務重啟和手動重顯 | `artifacts/ci-recovery` |
+| `console_load --stage-only` | 從後台開獨立投影，單雙控台輪詢、切換、急停、讀檔及復原。CI 核對功能，無頭機效能和焦點資訊只供診斷 | `artifacts/ci-console` |
 | `concurrency` | 雙控台同時操作時的過期指令、資料匯入、作廢、重設及全屏影片保護 | `artifacts/ci-concurrency` |
 
 ## 從乾淨副本重現
@@ -65,8 +66,9 @@
     ':(glob)server/scripts/meanvc*.py' ':(glob)server/scripts/test_meanvc*.py' \
     server/scripts/demo_listening.py server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
     scripts/pa_latency.py scripts/test_pa_latency.py scripts/pose_panel.py scripts/pose_panel.html scripts/test_pose_panel.py \
+    scripts/rehearsal_room.py scripts/rehearsal_room.html \
     ':(glob)e2e/*.py' \
-    ':(glob)e2e/*.js' e2e/show-server.cjs | tar -x -C "$work"
+    ':(glob)e2e/*.js' e2e/show-server.cjs e2e/console_load_server.cjs | tar -x -C "$work"
   cd "$work"
   npm --prefix server ci --ignore-scripts --no-audit --no-fund
   npm --prefix product ci --ignore-scripts --no-audit --no-fund
@@ -87,6 +89,7 @@
   python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
   python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery
   python e2e/rehearsal.py --suite concurrency --out artifacts/ci-concurrency
+  python -B -X utf8 e2e/console_load.py --stage-only --out artifacts/ci-console
 )
 ```
 
