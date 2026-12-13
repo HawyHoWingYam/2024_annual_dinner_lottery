@@ -1317,7 +1317,9 @@ button:focus-visible {
     scroll-behavior: auto !important;
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: .01ms !important;
+    /* A positive duration creates transitions even for otherwise static
+       labels. Synchronous fitting would read the PREVIOUS card's size. */
+    transition-duration: 0s !important;
   }
 }
 

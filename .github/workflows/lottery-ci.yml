@@ -89,6 +89,7 @@ jobs:
           python -B e2e/listening_test.py
           python -B -X utf8 e2e/review_browser.py
           python e2e/rehearsal.py --suite stage --out artifacts/ci
+          python e2e/rehearsal.py --suite stage --normal --out artifacts/ci-normal
           python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
           python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery
           python e2e/rehearsal.py --suite concurrency --out artifacts/ci-concurrency

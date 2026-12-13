@@ -430,6 +430,17 @@ class Show(StageCases):
         self.until(lambda s: s["director"]["stage"]["phase"] == "holding", 12, "hold")
         self.geometry(10, "#winnerGrid", label="ten drawing results")
         self.shot("ten-cards")
+        if self.args.suite == "stage":
+            # A short transition on every property left the original 700px
+            # card's font size active during synchronous fitting. Exercise
+            # shrinking and enlarging within the same reveal as well.
+            original = self.stage.viewport_size
+            for viewport in ({"width": 1024, "height": 768},
+                             {"width": 1920, "height": 1080}, original):
+                self.stage.set_viewport_size(viewport)
+                self.stage.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+                self.geometry(10, "#winnerGrid", label="resized draw")
+            assert self.api()["round"]["roundId"] == rid
         self.note("A02 reveal acknowledged")
         self.assistant.locator("#mc-dismiss").click()
         end = self.until(lambda s: s["round"]["status"] == "completed", 10, "dismiss")

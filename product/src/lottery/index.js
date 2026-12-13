@@ -690,7 +690,12 @@ function fitWinnerLabels(grid, ball) {
       else row.high = row.size;
     }
   }
-  pending.forEach(row => { row.label.style.fontSize = (row.low || row.high) + "px"; });
+  for (const row of pending) {
+    // An unmeasurable element must never keep the last failed bisection
+    // attempt (as small as 1/256 of the original name).
+    if (row.low > 0) row.label.style.fontSize = row.low + "px";
+    else row.label.style.removeProperty("font-size");
+  }
 }
 
 function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForCount, boxField = "subItem" } = {}) {
@@ -1138,7 +1143,7 @@ function syncProjectionLayout() {
   const notes = activeGrid.dataset.hasSubItems === "true";
   const slot = dom.avatarStageSlot.dataset.slot;
   const video = state.latestVideoState;
-  const key = [innerWidth, innerHeight, count, notes, slot, video?.active, video?.corner, video?.mode, video?.cornerSize].join("|");
+  const key = [activeGrid.id, innerWidth, innerHeight, count, notes, slot, video?.active, video?.corner, video?.mode, video?.cornerSize].join("|");
   if (layoutKey === key) return;
   layoutKey = key;
   const l = projectionLayout({ width: innerWidth, height: innerHeight, count, notes, slot, video });
@@ -1299,6 +1304,7 @@ function openReveal(prize, winners, ticket) {
   dom.drawMoment.classList.add("is-active");
   dom.drawMoment.classList.remove("is-holding");
   dom.drawMoment.setAttribute("aria-hidden", "false");
+  syncProjectionLayout();
   gsap.set(dom.drawWash, { autoAlpha: 0 });
   gsap.set(dom.rainField, { autoAlpha: 0 });
   gsap.set(dom.winnerReveal, { autoAlpha: 0 });
