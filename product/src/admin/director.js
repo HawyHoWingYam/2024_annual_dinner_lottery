@@ -1,6 +1,6 @@
 import "./director.css";
 const { cameraNotice, roleNotice } = require("./directorStatus.cjs");
-const { MODES, mcShortcut } = require("../lottery/mcKeys.cjs");
+const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
 
 const $ = id => document.getElementById(id);
@@ -59,6 +59,7 @@ function mount(root) {
     <div class="mc-summary" aria-label="舞台狀態">
       <span id="mc-owner"></span><span id="mc-engine"></span><span id="mc-rig"></span>
       <span id="mc-unlock"></span><span id="mc-vc"></span>
+      <span id="mc-offline" class="mc-good" hidden>語音 · 限本機</span>
     </div>
     <p class="mc-notice" id="mc-notice" role="status" hidden></p>
     <div class="mc-performance">
@@ -149,7 +150,7 @@ function phaseLabel(s) {
   return "待命";
 }
 
-export function setupDirector({ root, state, request, refresh, error, control, blocked }) {
+export function setupDirector({ root, state, request, refresh, error, control, speak, blocked }) {
   mount(root);
   $("mc-setup").addEventListener("toggle", event => {
     if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: "instant" });
@@ -168,6 +169,11 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     const disabled = !a.enabled;
     const devicesBlocked = d.rehearsal && !d.rehearsal.enableDevices;
     display("rehearsalNotice", !!d.rehearsal);
+    display("mc-offline", !!d.offline);
+    root.querySelectorAll('[data-action="avatar-prebake"]').forEach(btn => {
+      btn.hidden = !!d.offline;
+      btn.disabled = !!d.offline;
+    });
     if (d.rehearsal) text("rehearsalNotice", [
       "隔離綵排",
       d.rehearsal.demoVoices ? "男女聲 70 組試聽，備援為測試音" : "所有對白為測試音",
@@ -178,6 +184,10 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     const pendingMic = d.pendingLive || d.pendingMode === "live";
     const isLive = d.live === "on";
     const held = !!p?.needsReview;
+    document.querySelectorAll('[data-action="avatar-cmd"][data-cmd="set-expression"]').forEach(btn => {
+      btn.disabled = !cueAllowed(s, {action: "set-expression"});
+      btn.title = d.active?.kind === "name" ? "讀名期間維持原有姿勢" : "";
+    });
     const progress = p && p.next < p.total;
     const status = phaseLabel(s);
     const live = $("mc-controls").querySelector(".mc-bus");
@@ -191,7 +201,7 @@ export function setupDirector({ root, state, request, refresh, error, control, b
       ["mc-engine", "Studio", a.live2dHealth?.online, d.studioDisabled ? "已停用" : "離線"],
       ["mc-rig", "飯糰", st.rigReady, d.noRig || d.studioDisabled ? "已停用" : "未有首幀"],
       ["mc-unlock", "音訊", st.audioReady, "待解鎖"],
-      ["mc-vc", "變聲", st.liveReady, d.voiceDisabled ? "已停用" : "未測試"]
+      ["mc-vc", "變聲", st.liveReady, devicesBlocked ? "綵排鎖定" : d.voiceDisabled ? "已停用" : "未測試"]
     ];
     for (const [id, label, good, reason] of flags) {
       $(id).classList.toggle("mc-good", !!good);
@@ -221,13 +231,18 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     text("mc-role-next", pending ? "待切換　" + voice[role.voiceId] + " · " + mood(d.personalities, role.personality)
       : "聲線、性格在整輪結束後切換。姓名維持清晰穩定。");
     display("mc-cancel-role", !!pending);
-    text("mc-step", p ? `本頁已讀 ${p.next} / ${p.total}` : d.segment === "draw" ? "抽獎氣氛" : "播報");
+    const position = progress ? `位置 ${p.next + 1}` : "頁末";
+    text("mc-step", p ? `本頁本次已完成 ${p.completed ?? 0} / ${p.total} · ${position}${p.displayOnly ? " · 只顯示" : ""}`
+      : d.segment === "draw" ? "抽獎氣氛" : "播報");
     text("mc-speech", d.active?.text || (isLive ? "真人接手中" : d.failed?.text ||
       (progress ? "下一句　" + p.titles[p.next] : p ? "本頁完結" : "等候下一句")));
     text("mc-last", d.queued ? "等候插播　" + d.queued : d.lastEnded ? "最後播畢　" + d.lastEnded : "");
     display("mc-pick", !!p?.total);
     display("mc-retry", !!d.failed);
-    display("mc-skip", progress);
+    const canSkip = !!(progress || d.failed);
+    display("mc-skip", canSkip);
+    text("mc-skip", d.failed && !d.failed.atPosition ? "略過失敗插播" :
+      progress ? `跳過第 ${p.next + 1} 句` : "跳過");
     if (p && lastRevision !== p.revision) {
       setOptions("mc-position", p.titles.map((t, i) => [i, (i + 1) + " · " + t]), p.next, p.revision);
       lastRevision = p.revision;
@@ -261,13 +276,17 @@ export function setupDirector({ root, state, request, refresh, error, control, b
       " 幀　·　分析 fps　臉 " + format(st.faceFps) + "　身體 " + format(st.poseFps) + "　手 " + format(st.handFps) +
       "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge : "鏡頭停用");
     text("mc-voice-ms", (st.engine || "LLVC") + " · 回傳 " + format(st.vcMs) + " ms · 近期最慢 " + format(st.vcPeakMs) +
-      " ms · 預計輸出 " + format(st.audioLatencyMs) + " ms · 緩衝中斷 " + format(st.glitches) + " 次");
+      " ms · 緩衝 " + format(st.reserveMs) + " ms · 預計輸出 " + format(st.audioLatencyMs) +
+      " ms · 緩衝中斷 " + format(st.glitches) + " 次" +
+      (st.glitches ? " · 最長空隙 " + format(st.maxGapMs) + " ms · 溢出 " + format(st.queueDrops) + " 段" : ""));
     text("mc-device-report", `輸入　${st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇")}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
-    text("mc-pack-info", "角色音庫　" + (pack.activeVersion || "原有快取") + "　·　已核音組合 " +
+    text("mc-pack-info", "角色音庫　" + (pack.activeVersion || "原有快取") +
+      (d.rehearsal ? "　·　合成示範組合 " : "　·　已核音組合 ") +
       (pack.roles?.length || 0) + "　·　Edge 備援 " + (pack.edgeVersion || "未匯入") +
       "　·　上一版 " + (pack.previousVersion || "—"));
     const cov = a.cacheCoverage || {};
-    text("mc-missing", `本機音檔 ${cov.readyTotal || 0} / ${cov.totalExpected || 0}　${cov.verified ? "版本已核對" : "未有完整核音標記"}` +
+    text("mc-missing", cov.invalidAwards ? "頒獎名單待修正，未能核對本機音檔" :
+      `本機音檔 ${cov.readyTotal || 0} / ${cov.totalExpected || 0}　${d.rehearsal ? "只供綵排" : cov.verified ? "版本已核對" : "未有完整核音標記"}` +
       (cov.missingKeys?.length ? "　缺少 " + cov.missingKeys.slice(0, 5).join("、") : ""));
 
     void rounds.sync(s);
@@ -298,7 +317,7 @@ export function setupDirector({ root, state, request, refresh, error, control, b
       return: active && (pendingMic || ["on", "starting"].includes(d.live)),
       pause: active && !noSound, resume: active && !busy && !noSound && !held && (progress || d.paused),
       "read-from": active && !busy && !noSound && !!p,
-      skip: active && !busy && !noSound && !held && progress,
+      skip: active && !busy && !noSound && !held && canSkip,
       retry: active && !busy && !noSound && !held && !!d.failed
     };
     root.querySelectorAll("[data-direct]").forEach(btn => {
@@ -318,6 +337,8 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     const r = s.round;
     const p = s.director.progress;
     const { action } = cmd;
+    if (!cueAllowed(s, cmd)) return;
+    if (action === "speak-preset") return speak({ presetId: cmd.presetId });
     if (action === "draw") {
       if (!s.director.stage.connected || blocked() || rounds.busy || Date.now() - lastPress < 600) return;
       lastPress = Date.now();
@@ -345,9 +366,13 @@ export function setupDirector({ root, state, request, refresh, error, control, b
       cmd.revision = lastRevision;
       cmd.index = Number($("mc-position").value);
     }
-    if (["skip", "resume", "retry", "read-from"].includes(action) && p) {
-      cmd.expectedPosition = p.next;
-      cmd.revision = cmd.revision || p.revision;
+    if (action === "restore") cmd.panicRevision = s.director.panicRevision;
+    if (["skip", "resume", "retry", "read-from"].includes(action)) {
+      cmd.expectedFailure = s.director.failed?.id || null;
+      if (p) {
+        cmd.expectedPosition = p.next;
+        cmd.revision = cmd.revision || p.revision;
+      }
     }
     if (action === "set-devices") {
       for (const id of ["input", "output", "camera"]) cmd[id] = $("mc-" + id).value;

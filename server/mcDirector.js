@@ -38,6 +38,7 @@ function createDirector({
   let guard = null;
   let gap = null;
   let mute = { status: initial?.avatar?.enabled === false ? "unknown" : "idle", seq: 0 };
+  let panicRevision = initial?.avatar?.enabled === false ? randomUUID() : null;
   let message = "";
   let lastEnded = "";
   let live = "off";
@@ -52,16 +53,20 @@ function createDirector({
   const blocked = () => !av().enabled || av().slotOverride === "hidden" || getShow().video.active;
   const automatic = () => !NO_SPEECH.has(mode) && mode !== "manual" && mode !== "live";
   const enabled = () => !blocked() && !NO_SPEECH.has(mode);
+  const failureAtPosition = () => Boolean(lastFailed && sequence?.items[sequence.next] === lastFailed.item);
   const view = () => ({
     mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole,
     live, pendingLive, pendingMode, paused, revision, message,
-    segment: segment?.kind || null, mute: mute.status, lastEnded,
+    segment: segment?.kind || null, mute: mute.status, panicRevision, lastEnded,
     active: active ? { id: active.id, kind: active.item.kind, status: active.status, text: active.item.text } : null,
-    failed: lastFailed ? { text: lastFailed.text, kind: lastFailed.kind } : null,
+    failed: lastFailed ? { id: lastFailed.id, text: lastFailed.item.text,
+      kind: lastFailed.item.kind, atPosition: failureAtPosition() } : null,
     queued: pendingInsert?.text || "",
     progress: sequence ? {
       sectionId: sequence.sectionId, step: sequence.step, page: sequence.page,
       next: sequence.next, total: sequence.items.length,
+      completed: sequence.completed.size, completedIndexes: [...sequence.completed].sort((a,b) => a-b),
+      displayOnly: sequence.displayOnly,
       titles: sequence.items.map(i => i.text), revision: sequence.revision, needsReview: sequence.needsReview
     } : null
   });
@@ -90,13 +95,13 @@ function createDirector({
     channel.send("config", { config });
     return config;
   }
-  function applyRole() {
+  function applyRole(sendConfig = true) {
     if (!pendingRole || segment || active || live !== "off" || pendingLive) return;
     const next = pendingRole;
     pendingRole = null;
     personality = next.personality;
     if (next.voiceId !== av().voiceId) updateAvatar({ action: "set-voice", voiceId: next.voiceId });
-    configure();
+    if (sendConfig) configure();
   }
   function setRole(cmd) {
     const base = pendingRole || role();
@@ -116,12 +121,17 @@ function createDirector({
     timer.unref?.();
     return timer;
   }
+  function rememberFailure(item) {
+    // The cursor does not move for an interjection. Two different failures
+    // can therefore have the same page revision and next position.
+    lastFailed = { id: randomUUID(), item, held: Boolean(sequence && (sequence.hold || paused || !automatic())) };
+  }
   function stop(reason, { hold = true, panic = false, keepLive = false, remember = false } = {}) {
     generation++;
     clearTimeout(guard);
     clearTimeout(gap);
     guard = gap = null;
-    if (remember && active) lastFailed = active.item;
+    if (remember && active) rememberFailure(active.item);
     else if (!remember) lastFailed = null;
     active = null;
     pendingInsert = null;
@@ -135,6 +145,7 @@ function createDirector({
       clearTimeout(stopLease);
     }
     paused = hold;
+    if (sequence && hold) sequence.hold = true;
     message = reason;
     highlight();
     const seq = channel.send("stop", { panic, keepLive });
@@ -150,6 +161,9 @@ function createDirector({
     }
     if (!panic && mute.status === "pending") mute.status = "unknown";
     if (segment?.kind === "draw") segment.cancelled = true;
+    // A standalone clip or live exchange might be interrupted instead of
+    // reporting ended. The next performance must pick up the requested role.
+    if (!panic && av().enabled) applyRole();
     notify("mc-stop");
   }
   function lost(reason) {
@@ -191,7 +205,8 @@ function createDirector({
   async function dispatch(item) {
     const error = canServe();
     if (error) {
-      lastFailed = item;
+      rememberFailure(item);
+      if (sequence) sequence.hold = true;
       paused = true;
       message = error;
       notify();
@@ -241,14 +256,14 @@ function createDirector({
   }
 
   function nextName() {
-    if (!sequence || sequence.needsReview || sequence.next >= sequence.items.length || paused || !automatic() ||
+    if (!sequence || sequence.hold || sequence.needsReview || sequence.next >= sequence.items.length || paused || !automatic() ||
         live !== "off" || active || !enabled() || av().awardPresenterMode !== "aimc") return;
     const item = sequence.items[sequence.next];
     void dispatch(item);
   }
   function lotteryCongrats() {
     if (segment?.kind !== "draw" || !segment.openEnded || !segment.revealed || segment.cancelled ||
-        segment.sent || paused || !automatic() || !enabled() || active || live !== "off") return;
+        segment.sent || paused || !automatic() || !enabled() || active || pendingInsert || live !== "off") return;
     const { prize, count } = segment;
     segment.sent = true;
     void dispatch({
@@ -281,6 +296,9 @@ function createDirector({
     highlight();
     if (item.kind === "opening" && segment?.kind === "draw") segment.openEnded = true;
     if (sequence?.items[sequence.next] === item) {
+      // A cursor can move backwards, skip positions or point at a namesake.
+      // Only the matching terminal acknowledgement counts as completion.
+      sequence.completed.add(sequence.next);
       sequence.next++;
       if (item.kind === "name" && !NO_RIG.has(mode)) {
         configure({ expression: "happy", keyframes: bridge.MOTION_PRESETS.name_nod, durationMs: 430 });
@@ -290,6 +308,7 @@ function createDirector({
       const next = pendingMode;
       pendingMode = null;
       switchMode(next);
+      applyRole();
     } else if (pendingLive) startLive();
     else {
       applyRole();
@@ -326,8 +345,10 @@ function createDirector({
             motionPreset: "name_read", props: []
           };
         });
-    sequence = { items, next: 0, revision: randomUUID(), needsReview: edited, sectionId: current.sectionId, step: current.step, page: current.page };
+    sequence = { items, next: 0, completed: new Set(), hold: false, displayOnly: onlyDisplay,
+      revision: randomUUID(), needsReview: edited, sectionId: current.sectionId, step: current.step, page: current.page };
     if (edited || onlyDisplay || blocked() || av().awardPresenterMode !== "aimc" || NO_SPEECH.has(mode)) {
+      sequence.hold = true;
       if (wasLive) returnHold = true;
       paused = true;
       if (edited) message = "名單已更新，請核對並指定繼續位置";
@@ -381,7 +402,7 @@ function createDirector({
       // Let a clip already audible finish. Never enqueue late congratulations.
       segment = null;
       if (active && active.status !== "playing") stop("", { hold: false });
-      if (lastFailed && ["opening", "congrats"].includes(lastFailed.kind)) lastFailed = null;
+      if (lastFailed && ["opening", "congrats"].includes(lastFailed.item.kind)) lastFailed = null;
       applyRole();
       notify();
     }
@@ -404,7 +425,7 @@ function createDirector({
       return ok({ waiting: true });
     }
     clearTimeout(gap);
-    returnHold = Boolean(sequence?.needsReview || lastFailed ||
+    returnHold = Boolean(sequence?.hold || sequence?.needsReview || lastFailed ||
       (paused && mode !== "live" && sequence && sequence.next < sequence.items.length));
     if (!returnHold) message = "";
     paused = true;
@@ -448,6 +469,7 @@ function createDirector({
       return returnLive();
     }
     if (active && !NO_RIG.has(next) && (next === "live" || next === "manual" || NO_RIG.has(mode))) {
+      pendingInsert = null;
       pendingMode = next;
       pendingLive = false;
       notify();
@@ -455,14 +477,18 @@ function createDirector({
     }
     const previous = mode;
     if (NO_RIG.has(next)) stop("請核對進度後手動繼續");
+    if (next === "auto") pendingLive = false;
     mode = next;
     pendingMode = null;
-    if (next === "manual") paused = true;
+    if (next === "manual") {
+      pendingInsert = null;
+      paused = true;
+    }
     if (NO_RIG.has(previous) && !NO_RIG.has(next)) paused = true;
     configure({ startCamera: CAMERA.has(mode), stopCamera: !CAMERA.has(mode) });
     notify("mc-mode");
     if (next === "live" && live === "off") return startLive();
-    if (next === "auto" && !lastFailed && !sequence?.needsReview && !segment?.displayOnly && !NO_RIG.has(previous) && !blocked()) {
+    if (next === "auto" && !lastFailed && !sequence?.needsReview && !sequence?.hold && !NO_RIG.has(previous) && !blocked()) {
       paused = false;
       continueFlow();
     }
@@ -501,7 +527,7 @@ function createDirector({
         live = "off";
         liveToken = "";
         liveSeq = 0;
-        paused = Boolean(lastFailed || returnHold || sequence?.needsReview);
+        paused = Boolean(lastFailed || returnHold || sequence?.hold || sequence?.needsReview);
         returnHold = false;
         applyRole();
         if (pendingMode || mode === "live") switchMode(pendingMode || "auto");
@@ -539,9 +565,12 @@ function createDirector({
 
   function speak(item) {
     if (!enabled() || live !== "off" || pendingLive) return fail("請確認主持已啟用、冇播放影片及真人已交回");
+    if (pendingMode) return fail("演出模式即將切換，請稍後再插播");
+    // The reserved slot also belongs to the first operator during the
+    // inter-sentence gap, when there is no active cue to test against.
+    if (pendingInsert) return fail("已有一句等候插播");
     if (active) {
       if (active.item.clipKey === item.clipKey && active.item.text === item.text) return fail("同一句正在播放");
-      if (pendingInsert) return fail("已有一句等候插播");
       pendingInsert = item;
       notify();
       return ok({ waiting: true });
@@ -552,17 +581,23 @@ function createDirector({
   function control(cmd) {
     const action = String(cmd.action || "").trim().toLowerCase();
     if (action === "panic-hide") {
+      panicRevision = randomUUID();
       updateAvatar({ action });
       stop("緊急停止。核對輸出後先恢復。", { panic: true });
       if (!channel.view().connected) mute.status = "unknown";
       return ok();
     }
     if (action === "restore") {
-      if (av().enabled) return ok();
+      if (!panicRevision || cmd.panicRevision !== panicRevision || av().enabled) {
+        return fail("急停狀態已更新，請核對最新狀態後再恢復");
+      }
+      clearTimeout(muteDeadline);
+      panicRevision = null;
       updateAvatar({ action });
       paused = true;
       message = "靜音待命，請手動選擇下一步";
       mute = { seq: 0, status: "idle" };
+      applyRole(false);
       configure({ stopCamera: true });
       notify();
       return ok();
@@ -590,12 +625,17 @@ function createDirector({
       case "retry":
       case "read-from": {
         if (!enabled() || active || live !== "off") return fail("請先確認已停聲");
+        if (pendingInsert) return fail("已有一句等候插播，請待播畢或先停聲");
+        if (Object.hasOwn(cmd, "expectedFailure") && cmd.expectedFailure !== (lastFailed?.id ?? null)) {
+          return fail("待處理的播報已改變，請重新核對");
+        }
         if (cmd.revision && (cmd.revision !== sequence?.revision ||
             (cmd.expectedPosition != null && cmd.expectedPosition !== sequence?.next))) {
           return fail("播報進度已改變，請核對最新位置");
         }
         if (sequence?.needsReview && action !== "read-from") return fail("名單已改變，請指定繼續位置");
-        const retryItem = lastFailed;
+        const retryItem = lastFailed?.item;
+        if (action === "retry" && !retryItem) return fail("目前沒有待重試的播報");
         if (action === "read-from") {
           if (!sequence || cmd.revision !== sequence.revision || !Number.isInteger(cmd.index) || !sequence.items[cmd.index]) {
             return fail("名單已改變，請重新選擇");
@@ -603,13 +643,20 @@ function createDirector({
           sequence.next = cmd.index;
           sequence.needsReview = false;
         }
-        if (action === "skip" && sequence && sequence.next < sequence.items.length) sequence.next++;
-        paused = false;
+        const failedInsert = retryItem && !failureAtPosition();
+        if (action === "skip" && !failedInsert && sequence && sequence.next < sequence.items.length) sequence.next++;
+        // Retrying or dropping a sound card must not release a list that
+        // was already on hold when the operator requested that card.
+        paused = Boolean(failedInsert && lastFailed.held && (action === "retry" || action === "skip"));
+        if (sequence && !paused) {
+          sequence.hold = false;
+          sequence.displayOnly = false;
+        }
         message = "";
         lastFailed = null;
         mute.status = "idle";
         if (action === "retry" && retryItem) void dispatch(retryItem);
-        else if (sequence && sequence.next < sequence.items.length) void dispatch(sequence.items[sequence.next]);
+        else if (!paused && sequence && sequence.next < sequence.items.length) void dispatch(sequence.items[sequence.next]);
         else continueFlow();
         break;
       }
@@ -638,15 +685,19 @@ function createDirector({
       case "set-award-presenter":
       case "set-lottery-mute":
       case "set-expression": {
+        if (action === "set-expression" && active?.item.kind === "name") {
+          return fail("讀名期間維持原有姿勢，請在讀完後再選動作");
+        }
         const r = updateAvatar(cmd);
         if (!r.ok) return r;
         if (r.interruptRequired) stop("主持已暫停");
         if (action === "set-expression" && !getShow().video.active && !NO_RIG.has(mode)) {
-          const keyframes = bridge.MOTION_PRESETS[cmd.motionPreset] || [];
+          const motionPreset = Object.hasOwn(bridge.MOTION_PRESETS, cmd.motionPreset) ? cmd.motionPreset : undefined;
+          const keyframes = bridge.MOTION_PRESETS[motionPreset] || [];
           configure({
             expression: bridge.mapLogicalExpressionToStudio(av().expression),
             props: bridge.buildAvatarPartsPatch(av().props),
-            keyframes, durationMs: (keyframes.at(-1)?.t || 0) * 1000
+            motionPreset, keyframes, durationMs: (keyframes.at(-1)?.t || 0) * 1000
           });
         }
         break;

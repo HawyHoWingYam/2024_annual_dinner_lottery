@@ -175,6 +175,7 @@ function createApp({
   staticDir,
   watchFiles = false,
   rehearsal = null,
+  offline = false,
   random = Math.random,
   ttsService,
   avatarBridge,
@@ -185,8 +186,9 @@ function createApp({
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
+  const offlinePlayback = Boolean(rehearsal || offline);
   const activeTtsService =
-    ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir });
+    ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir, offline: offlinePlayback });
   const studioDisabled = process.env.MC_NO_STUDIO === "1";
   const voiceDisabled = process.env.MC_NO_VOICE === "1";
   const disabledHealth = () => ({
@@ -277,6 +279,12 @@ function createApp({
   }
 
   function cacheCoverage() {
+    // On a bad hot reload the old page stays visible. Its cached speech
+    // must never serve as evidence of coverage for a different roster.
+    if (awardsDataset.errors.length) {
+      return { invalidAwards: true, verified: false, allReady: false,
+        allAwardsReady: false, missingKeys: [] };
+    }
     return activeTtsService.inspectCacheCoverage({
       ...director.role(), edgeOnly: director.view().mode === "audio",
       awardsSections: awardsDataset.sections, prizes: dataset.prizes
@@ -398,10 +406,10 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
-    const { mode, noRig, personality, emotion, revision, progress } = director.view();
+    const { mode, noRig, personality, emotion, revision, progress, active } = director.view();
 
     return {
-      director: { mode, noRig: studioDisabled || noRig, personality, emotion, revision,
+      director: { mode, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
         vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
       version: state.version,
       showSeq: showState.showSeq,
@@ -484,7 +492,7 @@ function createApp({
       ...roundView(health),
       director: {
         ...director.view(), settingsWarning: settings.warning(), studioDisabled, voiceDisabled,
-        ...(rehearsal ? { rehearsal } : {}),
+        offline: offlinePlayback, ...(rehearsal ? { rehearsal } : {}),
         stage: channel.view(), personalities: ttsModule.PERSONALITIES,
         emotions: ttsModule.EMOTIONS, pack: activeTtsService.getPackStatus?.()
       },
@@ -1454,7 +1462,7 @@ function createApp({
       props,
       motionPreset,
       silent: false,
-      synthesizeIfMissing: true
+      synthesizeIfMissing: !offlinePlayback
     });
     if (!cueRes.ok) return res.status(409).json(cueRes);
     return res.json({
@@ -1464,6 +1472,7 @@ function createApp({
   });
 
   apiRouter.post("/admin/avatar/prebake", async (req, res) => {
+    if (offlinePlayback) return res.status(409).json({ok:false, error:"離線播放中。請用「重新核對音庫」檢查本機檔案。"});
     const body = req.body || {};
     const targetVoices = body.allVoices
       ? Object.keys(ttsModule.VOICE_PROFILES)

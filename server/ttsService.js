@@ -79,7 +79,8 @@ async function defaultSynthesizeSegment({ text, voice, lang, rate = "default", p
 
 function createTtsService({
   cacheDir,
-  synthesizeSegment = defaultSynthesizeSegment
+  synthesizeSegment = defaultSynthesizeSegment,
+  offline = false
 } = {}) {
   const resolvedCacheDir = path.resolve(cacheDir || path.join(__dirname, "data", "audio_cache"));
   const overridesDir = path.join(resolvedCacheDir, "overrides");
@@ -207,6 +208,7 @@ function createTtsService({
       if (existing) return existing;
     }
     if (packs.handles(req)) throw new Error("指定的音庫缺句，請先核音及匯入完整版本。");
+    if (offline) throw new Error("已鎖定離線播放，請先在本機準備並核對音檔。");
     if (options.pronunciation || getPronunciation(options.winner)) {
       throw new Error("修正讀音須經本機製作及核音。");
     }
@@ -273,21 +275,30 @@ function createTtsService({
     let readyTotal = 0, readyAwards = 0, awardExpected = 0;
     const checked = packs.handles({edgeOnly});
     const missingKeys = [];
+    // A previously verified clip cannot identify either recipient after a
+    // key collision. Count all affected rows, report each ambiguous key once.
+    const byKey = new Map();
     for (const item of plan) {
-      const award = item.category.startsWith("award-");
-      if (award) awardExpected++;
+      if (item.category.startsWith("award-")) awardExpected++;
+      byKey.set(item.key, byKey.has(item.key) ? null : item);
+    }
+    for (const [clipKey, item] of byKey) {
+      if (!item) {
+        missingKeys.push(clipKey);
+        continue;
+      }
       const req = {...role, edgeOnly, clipKey: item.key, text: item.text, pronunciation: item.pronunciation};
       const hit = checked ? packs.lookup(req, false) : legacyPath(req);
       if (hit) {
         readyTotal++;
-        if (award) readyAwards++;
+        if (item.category.startsWith("award-")) readyAwards++;
       } else missingKeys.push(item.key);
     }
     const summary = Object.freeze({
       ...role, edgeOnly, verified: checked && !missingKeys.length,
       totalExpected: plan.length, readyTotal, awardExpected, readyAwards,
       allAwardsReady: awardExpected === readyAwards,
-      allReady: !missingKeys.length, missingCount: missingKeys.length,
+      allReady: !missingKeys.length, missingCount: plan.length - readyTotal,
       missingKeys: Object.freeze(missingKeys.slice(0, 25))
     });
     coverage.set(key, summary);

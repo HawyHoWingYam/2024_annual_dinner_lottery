@@ -30,7 +30,7 @@ function check(condition, reason) {
 }
 
 function config(argv) {
-  const flags = ["rehearsal", "demo-voices", "enable-devices", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
+  const flags = ["rehearsal", "demo-voices", "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
     "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
@@ -64,6 +64,7 @@ function config(argv) {
   return {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
     demoVoices: !!opts["demo-voices"], enableDevices: !!opts["enable-devices"],
+    offline: !!(opts.rehearsal || opts.offline),
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
     noBuild: !!opts["no-build"], rebuild: !!opts.rebuild,
     rehearsalDir: opts["rehearsal-dir"] && path.resolve(opts["rehearsal-dir"]),
@@ -125,7 +126,9 @@ function checkDist(dir) {
   const stage = fs.readFileSync(path.join(dir, "lottery.js"), "utf8");
   const admin = fs.readFileSync(path.join(dir, "admin.js"), "utf8");
   check(stage.includes("vcPort") && stage.includes("noRig") && stage.includes("stage/presence") &&
-    admin.includes("voiceDisabled") && admin.includes("studioDisabled") && admin.includes("rehearsalNotice"), "Incompatible Stage or Admin bundle");
+    admin.includes("voiceDisabled") && admin.includes("studioDisabled") && admin.includes("rehearsalNotice") &&
+    admin.includes("mc-offline") && admin.includes("panicRevision") && admin.includes("expectedFailure"),
+    "Incompatible Stage or Admin bundle");
   check(fs.readFileSync(path.join(dir, "mc-voice-worker.js"), "utf8").includes("onigiri.llvc.1") &&
     fs.readFileSync(path.join(dir, "mc-voice-worklet.js"), "utf8").includes("onigiri-converter"),
     "Voice worker version mismatch. Rebuild the front-end");
@@ -247,11 +250,16 @@ function voiceInfo(c) {
   return { python, profiles: names, reference: !c.profiles, buildReference, protocol: "onigiri.llvc.1" };
 }
 
-function verifyData({ dataDir, cacheDir }) {
+function verifyData({ dataDir, cacheDir }, isolated = false) {
   check(directory(dataDir), "Missing event data directory");
   check(!fs.existsSync(cacheDir) || directory(cacheDir), "Invalid event cache directory");
   const dataPath = fs.realpathSync.native(dataDir);
   const cachePath = cacheLocation(cacheDir);
+  if (!isolated) {
+    check(!fs.existsSync(path.join(dataPath, "audio_cache", ".synthetic-testing")) &&
+      ![dataPath, cachePath].some(folder => fs.existsSync(path.join(path.dirname(folder), "synthetic.only"))),
+      "Rehearsal files are not event data. Use --rehearsal with a dedicated folder");
+  }
   const separate = (base, dir) => {
     const relative = path.relative(base, dir);
     return path.isAbsolute(relative) || relative === ".." || relative.startsWith(".." + path.sep);
@@ -311,7 +319,7 @@ function checkRehearsal(dir, demoVoices) {
   check(regular(path.join(dir, "synthetic.only")) &&
     fs.readFileSync(path.join(dir, "synthetic.only"), "utf8") === "isolated" &&
     regular(path.join(dir, "data/audio_cache/.synthetic-testing")), "Not an isolated rehearsal");
-  verifyData({ dataDir: path.join(dir, "data"), cacheDir: path.join(dir, "results") });
+  verifyData({ dataDir: path.join(dir, "data"), cacheDir: path.join(dir, "results") }, true);
 }
 
 // A short PCM tone for the file-serving check. The fixture's indexed packs
@@ -481,7 +489,7 @@ async function checkStage(c, dir) {
   check(stage.healthOk && admin.health?.ok && !admin.storageError && stage.serverEpoch > 0 &&
     stage.serverEpoch === admin.serverEpoch && stage.version === admin.version &&
     stage.nextRoundId === admin.nextRoundId && admin.director?.studioDisabled === !c.studio &&
-    admin.director.voiceDisabled === !c.voice && stage.director?.vcPort === (c.voice ? c.voicePort : null),
+    admin.director.offline === c.offline && admin.director.voiceDisabled === !c.voice && stage.director?.vcPort === (c.voice ? c.voicePort : null),
     "Lottery identity, state or version mismatch");
   if (c.rehearsal) {
     check(admin.director.rehearsal?.demoVoices === c.demoVoices && admin.director.rehearsal?.enableDevices === c.enableDevices &&
@@ -516,7 +524,7 @@ async function main(argv) {
     const { createApp } = require("../server");
     if (c.rehearsal) checkRehearsal(c.rehearsalDir, c.demoVoices);
     const info = {
-      rehearsal: c.rehearsal, demoVoices: c.demoVoices, enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
+      offline: c.offline, rehearsal: c.rehearsal, demoVoices: c.demoVoices, enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
       eventData: c.rehearsal ? "synthetic" : verifyData(c), build: frontend(c)
     };
@@ -533,7 +541,7 @@ async function main(argv) {
     });
     await Promise.race([startDependencies(c, info, children, stop.signal), stopped]);
     if (stop.signal.aborted) return;
-    app = createApp({ ...dirs, staticDir: info.build.dir, watchFiles: true, live2dStudioUrl: url(c.studioPort) });
+    app = createApp({ ...dirs, offline: c.offline, staticDir: info.build.dir, watchFiles: true, live2dStudioUrl: url(c.studioPort) });
     server = http.createServer((req, res) => {
       if (c.rehearsal && !c.enableDevices) res.setHeader("Permissions-Policy", POLICY);
       else if (!c.voice) res.setHeader("Permissions-Policy", "microphone=()");
@@ -551,6 +559,7 @@ async function main(argv) {
         : "REHEARSAL ONLY - no physical camera or microphone.");
       console.log(c.demoVoices ? "Offline demo - 70 voice combinations. Backup uses test tones." : "Test tones only.");
     }
+    if (c.offline) console.log("Offline playback - no network speech synthesis or pre-baking.");
     console.log("Stage   " + base + "/");
     console.log("Admin   " + base + "/admin.html");
     console.log("Press Ctrl+C or enter stop to close the services started here.");

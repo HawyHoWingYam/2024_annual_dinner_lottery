@@ -76,6 +76,7 @@ async function launch(ports, dir, args, action) {
       if (info.event === "error") assert.fail(info.reason);
       if (info.event !== "ready") continue;
       assert.equal(info.rehearsal, true);
+      assert.equal(info.offline, true);
       assert.equal(info.eventData.participants, 32);
       assert.equal(info.eventData.audioCoverage, true);
       assert.equal(fs.realpathSync.native(info.rehearsalDir), dir);
@@ -180,9 +181,30 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
     const other = await available();
     const duplicate = invoke(options(other, dir, [...offline, "--dist-dir", info.build.dir]));
     assert.match(duplicate.reason, /cache is already in use/);
+    const formal = [...offline, "--check-only", "--offline", "--dist-dir", info.build.dir];
+    const data = path.join(dir, "data");
+    const cache = path.join(dir, "results");
+    assert.match(invoke([...formal, "--data-dir", data, "--cache-dir", cache]).reason, /not event data/);
+    // Exercise the event check path with a clean set of fictional CSVs only.
+    const empty = fixture(t);
+    const clonedData = path.join(empty, "csv");
+    fs.mkdirSync(clonedData);
+    for (const name of ["awards", "participants", "prizes", "pool_quotas"]) {
+      fs.copyFileSync(path.join(data, name + ".csv"), path.join(clonedData, name + ".csv"));
+    }
+    const checked = invoke([...formal, "--data-dir", clonedData, "--cache-dir", path.join(empty, "records")], 0);
+    assert.equal(checked.event, "check");
+    assert.equal(checked.rehearsal, false);
+    assert.equal(checked.offline, true);
+    assert.equal(checked.eventData.participants, 32);
+    assert.deepEqual(fs.readdirSync(empty), ["csv"]);
     const stage = await api("state");
     const admin = await api("state?view=admin");
     assert.deepEqual(admin.director.rehearsal, {demoVoices:false, enableDevices:false});
+    assert.equal(admin.director.offline,true);
+    const bake = await fetch(info.stage+"api/admin/avatar/prebake", {method:"POST"});
+    assert.equal(bake.status,409);
+    assert.match((await bake.json()).error,/離線播放/);
     assert.equal(stage.director.rehearsal, undefined);
     assert.equal(admin.director.studioDisabled, true);
     assert.equal(admin.director.voiceDisabled, true);

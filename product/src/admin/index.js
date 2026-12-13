@@ -1,5 +1,6 @@
 import "./index.css";
 import { setupDirector } from "./director";
+const { SPEECH_KEYS, REACTIONS } = require("../lottery/mcKeys.cjs");
 const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
 let director;
 
@@ -829,7 +830,7 @@ function bindEvents() {
     root, state: () => ui.state, request: apiRequest,
     refresh: () => fetchAdminState({ forceRender: true }),
     error: message => showToast(message, "error"),
-    control: handleAvatarControl, blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.connectionError)
+    control: handleAvatarControl, speak: handleAvatarSpeak, blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.connectionError)
   });
   root.addEventListener("click", event => {
     const prizeFilterBtn = event.target.closest("[data-prize-filter]");
@@ -2208,7 +2209,8 @@ function renderAwardsSection() {
         </div>
         <div class="award-cache-status">
           <span class="badge ${cov.allAwardsReady ? "badge-ok" : "badge-warn"}">
-            ${cov.allAwardsReady ? "✓" : "⚠"} 頒獎本地語音快取：${cov.readyAwards ?? 0} / ${cov.awardExpected ?? 0} 句就緒
+            ${cov.invalidAwards ? "⚠ 頒獎名單有誤，待修正再核音" :
+              `${cov.allAwardsReady ? "✓" : "⚠"} 頒獎本地語音快取：${cov.readyAwards ?? 0} / ${cov.awardExpected ?? 0} 句就緒`}
           </span>
           <button type="button" class="btn btn-secondary btn-xs" data-action="avatar-prebake" data-all-voices="false">
             重新檢查／補齊快取
@@ -2572,17 +2574,17 @@ function renderAimcSection() {
             ? `data-prop="${escapeHtml(b.prop)}"`
             : `data-clear-props="true"`;
         const motionAttr = b.motion ? `data-motion="${escapeHtml(b.motion)}"` : "";
-        return `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${escapeHtml(b.expr)}" ${propsAttr} ${motionAttr}>${b.label}</button>`;
+        return `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${escapeHtml(b.expr)}" ${propsAttr} ${motionAttr}>${b.label}${b.key ? ` <kbd>⇧ ${b.key}</kbd>` : ""}</button>`;
       })
       .join("");
 
   const poseButtons = renderHotkeyList([
-    { label: "聆聽", expr: "focused", motion: "listening" },
+    { ...REACTIONS.listening, motion: "listening" },
     { label: "期待揭曉", expr: "starry", motion: "anticipation" },
-    { label: "引導名單", expr: "happy", motion: "introduce" },
-    { label: "點頭", expr: "focused", motion: "name_nod" },
+    { ...REACTIONS.introduce, motion: "introduce" },
+    { ...REACTIONS.name_nod, motion: "name_nod" },
     { label: "祝賀收勢", expr: "happy", motion: "congrats_bow" },
-    { label: "合照", expr: "happy", props: "arm_L_finger_heart,arm_R", motion: "photo" },
+    { ...REACTIONS.photo, motion: "photo" },
     { label: "🎤 主持標配", expr: "happy", props: "arm_R,arm_L,headdress_top_hat" },
     { label: "😌 雙手待機", expr: "default", props: "arm_R_idle,arm_L_idle,headdress_top_hat" },
     { label: "🙌 雙手歡呼", expr: "starry", props: "arm_R_cheer,arm_L_cheer", motion: "double_cheer" },
@@ -2625,7 +2627,7 @@ function renderAimcSection() {
   const soundboardHtml = soundboard
     .map(
       p =>
-        `<button type="button" class="btn btn-accent btn-sm" data-action="avatar-speak-preset" data-preset-id="${escapeHtml(p.id)}" title="${escapeHtml(p.text)}">🔊 ${escapeHtml(p.label)}</button>`
+        `<button type="button" class="btn btn-accent btn-sm" data-action="avatar-speak-preset" data-preset-id="${escapeHtml(p.id)}" title="${escapeHtml(p.text)}">🔊 ${escapeHtml(p.label)}${Object.hasOwn(SPEECH_KEYS,p.id) ? ` <kbd>⇧ ${SPEECH_KEYS[p.id]}</kbd>` : ""}</button>`
     )
     .join("");
 
@@ -2651,7 +2653,7 @@ function renderAimcSection() {
             </span>
             ${av.suppressedByVideo ? `<span class="badge badge-teal">🎬 目前正自動避讓影片播放</span>` : ""}
             <span class="badge ${cov.allReady ? "badge-ok" : "badge-warn"}">
-              全場語音快取：${cov.readyTotal ?? 0} / ${cov.totalExpected ?? 0} 句
+              ${cov.invalidAwards ? "頒獎名單待修正，無法核對全場語音" : `全場語音快取：${cov.readyTotal ?? 0} / ${cov.totalExpected ?? 0} 句`}
             </span>
             <span id="aimc-current-cue" class="badge badge-teal" ${av.speakingText ? "" : "hidden"}>${av.speakingText ? "🔊 正在播報　" + escapeHtml(av.speakingText) : ""}</span>
           </div>
@@ -2851,7 +2853,8 @@ function applyAdminState(data, forceRender = false) {
   const coverage = a.cacheCoverage;
   const packChanged = coverage?.readyTotal !== old.cacheCoverage?.readyTotal ||
     coverage?.totalExpected !== old.cacheCoverage?.totalExpected ||
-    coverage?.verified !== old.cacheCoverage?.verified || a.voiceId !== old.voiceId;
+    coverage?.verified !== old.cacheCoverage?.verified || coverage?.invalidAwards !== old.cacheCoverage?.invalidAwards ||
+    a.voiceId !== old.voiceId;
   if (packChanged || a.awardPresenterMode !== old.awardPresenterMode) renderAwardsSection();
   else if (a.activeAwardHighlightIndex !== old.activeAwardHighlightIndex) {
     document.querySelectorAll("#award-active-spotlight .award-winner-chip").forEach((chip, index) => {

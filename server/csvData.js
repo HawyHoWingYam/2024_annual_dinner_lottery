@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("csv-parse/sync");
+const { sanitizeDepartment } = require("./speechPlan");
 
 const UTF8_BOM = "\uFEFF";
 
@@ -399,6 +400,7 @@ function parseAwardsCsv(csvText) {
   const sectionsMap = new Map();
   const sections = [];
   const winnerIds = new Map();
+  const publicNames = new Map();
 
   for (const { raw, rowNumber } of parsed.dataRows) {
     const rowErrors = [];
@@ -411,12 +413,22 @@ function parseAwardsCsv(csvText) {
     const perPageRaw = String(raw.per_page ?? "").trim();
     const videoFile = String(raw.video_file ?? "").trim();
     const privateFields = {};
+    // Match the name and department used by buildAwardWinnerKey. Notes,
+    // pronunciation and row order cannot distinguish two recipients.
+    if (sectionId && name) {
+      const identity = JSON.stringify([sectionId, sanitizeDepartment(department), name]);
+      const first = publicNames.get(identity);
+      if (!first) {
+        publicNames.set(identity, { rowNumber, hasId: Boolean(raw.winner_id) });
+      } else if (!first.hasId || !raw.winner_id) {
+        rowErrors.push(`第 ${rowNumber} 列：與第 ${first.rowNumber} 列在同一部分的公開部門及姓名相同，請為兩列分別填寫不同的 winner_id`);
+      }
+    }
     if (raw.winner_id) {
       const key = JSON.stringify([sectionId, raw.winner_id]);
       if (winnerIds.has(key)) {
-        rowErrors.push(`第 ${rowNumber} 列：同一部分的 winner_id 與第 ${winnerIds.get(key)} 列重複`);
-      }
-      winnerIds.set(key, rowNumber);
+        rowErrors.push(`第 ${rowNumber} 列：同一部分的 winner_id 與第 ${winnerIds.get(key)} 列重複，請為兩列分別填寫不同的 winner_id`);
+      } else winnerIds.set(key, rowNumber);
       privateFields.winnerId = raw.winner_id;
     }
     if (raw.pronunciation) privateFields.pronunciation = raw.pronunciation;

@@ -184,6 +184,9 @@ def run_demo(show):
         assert sorted(actual) == sorted(choices), (selector, actual)
     assert show.admin.locator('#mc-controls [data-direct="takeover"]').is_disabled()
     assert not show.stage.locator("#rehearsalNotice:visible").count()
+    assert show.admin.locator("#mc-offline").is_visible()
+    assert not show.admin.locator('[data-action="avatar-prebake"]:visible').count()
+    assert "只供綵排" in show.admin.locator("#mc-missing").text_content()
     show.shot("demo-console", show.admin)
     admin_audio = []
     show.admin.on("response", lambda r: admin_audio.append(r.url) if urlsplit(r.url).path.startswith(AUDIO) else None)

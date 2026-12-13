@@ -456,6 +456,18 @@ test("CSV approval binds exact content, source files and the state that was vali
   assert.ok((await apply(await f.preview("prizes", prizes))).state.health.ok);
 });
 
+test("a broken awards sheet never counts as a verified empty voice library", async t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.dataDir, "awards.csv"), "invalid\nwrong");
+  await f.start();
+  const state = await f.admin();
+  assert.ok(state.awards.errors.length);
+  const cov = state.avatar.cacheCoverage;
+  assert.equal(cov.invalidAwards, true);
+  for (const key of ["verified", "allReady", "allAwardsReady"]) assert.equal(cov[key], false);
+  await f.request("/admin/awards/present", {sectionId:"A1"}, 409);
+});
+
 test("the active round holds priority over any command that would activate full-screen video", async t => {
   const f = fixture(t);
   await f.start();
@@ -529,12 +541,18 @@ test("server restart retains the panic and role but no pending requests, devices
   assert.equal(state.avatar.slotOverride, "corner-left");
   await control("set-mode",{mode:"human"});
   await control("panic-hide");
+  const beforeRestart = (await f.admin()).director.panicRevision;
   await f.start();
   state = await f.admin();
   assert.equal(state.director.mode,"human");
   assert.equal(state.director.mute,"unknown");
   assert.equal(state.avatar.enabled,false);
-  await control("restore");
+  assert.ok(beforeRestart && state.director.panicRevision);
+  assert.notEqual(beforeRestart, state.director.panicRevision);
+  await f.request("/admin/avatar/control", {action:"restore"}, 400);
+  await f.request("/admin/avatar/control", {action:"restore",panicRevision:beforeRestart}, 400);
+  assert.equal((await f.admin()).avatar.enabled,false);
+  await control("restore",{panicRevision:state.director.panicRevision});
   assert.equal((await f.admin()).director.paused,true);
   const bytes = fs.readFileSync(path.join(f.cacheDir,"mc_settings.json"),"utf8");
   assert.doesNotMatch(bytes, /stageId|device|cueId|name|pending|camera|Guest|PERSON-/);
@@ -552,7 +570,7 @@ test("invalid presenter preferences stay silent until explicit restore, independ
   assert.equal(fs.readFileSync(file,"utf8"),'{"schema":1,"enabled":true}');
   const first = await f.request("/draw",await f.drawRequest());
   await f.complete(first.round);
-  await f.request("/admin/avatar/control",{action:"restore"});
+  await f.request("/admin/avatar/control",{action:"restore",panicRevision:invalid.director.panicRevision});
   await f.start();
   const recovered = await f.admin();
   assert.equal(recovered.director.settingsWarning,"");

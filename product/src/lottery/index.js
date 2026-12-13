@@ -1,7 +1,7 @@
 import "./index.css";
 import { createProjection } from "./projection";
 const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
-const { mcShortcut } = require("./mcKeys.cjs");
+const { mcShortcut, cueAllowed } = require("./mcKeys.cjs");
 import { gsap } from "gsap";
 const { revealLayoutForCount, awardLayoutForCount, projectionLayout } = require("./revealLayout.cjs");
 const { SLOT_COUNT } = require("./logisticsModel.cjs");
@@ -1535,6 +1535,11 @@ function bindEvents() {
     const shortcut = mcShortcut(event);
     if (shortcut) {
       event.preventDefault();
+      if (!cueAllowed(state.machine.stageState, shortcut)) return;
+      if (shortcut.action === "speak-preset") {
+        void postJson("/api/admin/avatar/speak", { presetId:shortcut.presetId }).catch(() => {});
+        return;
+      }
       if (shortcut.action === "draw") return void runDraw();
       if (shortcut.action === "dismiss") return dismissReveal();
       if (shortcut.action === "panic-hide") projection.panic();

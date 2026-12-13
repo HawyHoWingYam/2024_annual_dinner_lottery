@@ -27,6 +27,7 @@ function scenario(name, run) {
 
 function setup(t, options = {}) {
   let state = show.createDefaultShowState();
+  if (options.initial?.avatar) Object.assign(state.avatar, options.initial.avatar);
   const names = Array.from({ length: 12 }, (_, i) => ({
     name: i < 2 ? "同名" : "示例" + i, department: "測試部", winnerId: "id-" + i
   }));
@@ -49,7 +50,7 @@ function setup(t, options = {}) {
     synthesizeToCache: options.synthesize || (() => { throw new Error("unexpected synthesis"); })
   };
   const director = createDirector({
-    service, channel, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
+    service, channel, initial: options.initial, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
     getShow: () => state, setShow: next => { state = next; }, getAwards: () => sections, changed() {}
   });
   t.after(() => { director.close(); channel.close(); });
@@ -439,7 +440,7 @@ scenario("A05 repeated panic remains hidden, clears queued speech, accepts only 
   assert.equal(h.view().mute, "confirmed");
   h.tick(5000);
   assert.equal(h.view().mute, "confirmed");
-  h.control("restore");
+  h.control("restore", { panicRevision: h.view().panicRevision });
   h.tick(5000);
   assert.equal(h.view().mute, "idle");
   assert.equal(h.view().paused, true);
@@ -473,7 +474,7 @@ scenario("A05 pending synthesis cannot outlive panic, video, timeout or a replac
     assert.equal(h.view().active.status, "loading");
     if (interrupt === "panic") {
       h.control("panic-hide");
-      h.control("restore");
+      h.control("restore", { panicRevision: h.view().panicRevision });
     } else if (interrupt === "video") {
       h.video(true);
       assert.equal((await h.director.speak(insert)).ok, false);
@@ -506,7 +507,7 @@ scenario("A05 video or emergency stop cuts active live speech, keeps the mic clo
     else h.video(true);
     assert.equal(h.last("stop").keepLive, false);
     assert.equal(h.view().live, "off");
-    if (panic) h.control("restore");
+    if (panic) h.control("restore", { panicRevision: h.view().panicRevision });
     else h.video(false);
     assert.equal(h.report("live-started", start), false);
     h.tick(20000);
@@ -783,4 +784,306 @@ scenario("A02 a muted draw keeps visual acknowledgements but never requests an a
     assert.equal(cue.silent, true);
     assert.ok(!cue.audioUrl);
   }
+});
+
+scenario("A03 both consoles respect the queued interjection through the entire name gap", async t => {
+  const h = setup(t);
+  h.page();
+  h.ack("started");
+  assert.equal((await h.director.speak(insert)).waiting, true);
+  h.ack("ended");
+  h.tick(149);
+  assert.equal(h.view().active, null);
+  assert.equal((await h.director.speak(insert)).ok, false);
+  assert.equal((await h.director.speak({ ...insert, text:"第二句" })).ok, false);
+  const { revision, next } = h.view().progress;
+  for (const action of ["skip", "read-from", "resume", "retry"]) {
+    assert.equal(h.cmd(action, { index:0, revision, expectedPosition:next }).ok, false);
+  }
+  assert.equal(h.view().queued, insert.text);
+  h.tick(1);
+  assert.equal(h.view().active.kind, "insert");
+  h.finish();
+  h.tick(100);
+  assert.equal(h.view().queued, "");
+  assert.deepEqual(h.lookups.map(row => row.winner?.winnerId || row.clipKey), ["id-0", "sample", "id-1"]);
+});
+
+scenario("A02 a reveal during a reserved gap does not jump in front of a queued sound card", async t => {
+  const h = setup(t);
+  h.director.round("saved", draw);
+  h.director.round("started", draw);
+  h.ack("started");
+  assert.equal((await h.director.speak(insert)).waiting, true);
+  h.ack("ended");
+  h.director.round("revealed", draw);
+  assert.equal(h.events("play").length, 1);
+  h.tick(100);
+  h.finish();
+  h.tick(100);
+  assert.deepEqual(h.lookups.map(row => row.clipKey), ["lottery_open_P1", "sample", "lottery_congrats_single_P1"]);
+});
+
+scenario("A13 manual or live handoff cancels a reserved card and leaves no deferred playback", async t => {
+  for (const target of ["manual", "live"]) {
+    for (const duringGap of [false, true]) {
+      const h = setup(t);
+      h.page();
+      h.ack("started");
+      await h.director.speak(insert);
+      if (duringGap) h.ack("ended");
+      h.mode(target);
+      assert.equal(h.view().queued, "");
+      if (!duringGap) {
+        assert.equal((await h.director.speak(insert)).ok, false);
+        h.ack("ended");
+      }
+      if (target === "live") {
+        h.ack("live-started", h.last("live-start"));
+        h.control("return");
+        h.ack("live-ended", h.last("live-end"));
+      } else h.mode("auto");
+      h.tick(300);
+      assert.deepEqual(h.lookups.map(row => row.winner?.winnerId), ["id-0", "id-1"]);
+    }
+  }
+});
+
+scenario("A03 an interrupted sound card cannot skip a name or make a stale second skip valid", async t => {
+  for (const fail of ["pause", "failed"]) {
+    const h = setup(t);
+    h.page();
+    h.ack("started");
+    await h.director.speak(insert);
+    h.ack("ended");
+    h.tick(150);
+    h.ack("started");
+    if (fail === "pause") h.control("pause");
+    else h.ack("failed", h.last(), { detail:"測試中斷" });
+    const { failed, progress } = h.view();
+    assert.equal(failed.atPosition, false);
+    assert.equal(failed.kind, "insert");
+    assert.ok(failed.id);
+    assert.equal(progress.next, 1);
+    const old = { revision:progress.revision, expectedPosition:1, expectedFailure:failed.id };
+    assert.equal(h.cmd("skip", { ...old, expectedFailure:null }).ok, false);
+    h.control("skip", old);
+    assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
+    h.ack("started");
+    h.control("pause");
+    const fresh = h.view().failed;
+    assert.equal(fresh.atPosition, true);
+    assert.notEqual(fresh.id, failed.id);
+    assert.equal(h.view().progress.next, 1);
+    for (const action of ["skip", "retry", "resume", "read-from"]) {
+      assert.equal(h.cmd(action, { ...old, index:0 }).ok, false);
+    }
+    h.control("retry", { ...old, expectedFailure:fresh.id });
+    h.finish();
+    assert.deepEqual(h.view().progress.completedIndexes, [0, 1]);
+  }
+});
+
+scenario("A03 only distinct acknowledged positions on the current page count as complete", t => {
+  const h = setup(t);
+  h.page();
+  h.ack("started");
+  h.control("pause");
+  const old = h.last();
+  h.control("skip");
+  assert.equal(h.view().progress.next, 1);
+  assert.equal(h.view().progress.completed, 0);
+  assert.equal(h.report("ended", old), false);
+  h.finish();
+  h.control("pause");
+  const { revision } = h.view().progress;
+  for (const index of [5, 1, 0, 5]) {
+    h.control("read-from", { revision, index });
+    h.finish();
+    h.control("pause");
+  }
+  assert.equal(h.view().progress.next, 6);
+  assert.equal(h.view().progress.completed, 3);
+  assert.deepEqual(h.view().progress.completedIndexes, [0, 1, 5]);
+  const snapshot = h.view().progress;
+  snapshot.completedIndexes.push(2);
+  assert.equal(h.view().progress.completed, 3);
+  h.navigate("next");
+  assert.equal(h.view().progress.completed, 0);
+  h.finish();
+  h.director.page({ edited:true });
+  assert.deepEqual(h.view().progress.completedIndexes, []);
+});
+
+scenario("A03 A13 display-only, stop and movie holds survive both microphone paths and another card", async t => {
+  for (const cause of ["display", "movie", "pause", "panic", "lost"]) {
+    for (const changeMode of [false, true]) {
+      const h = setup(t);
+      h.page({ displayOnly:cause === "display" });
+      if (cause !== "display") h.finish();
+      if (cause === "movie") {
+        h.video(true);
+        h.video(false);
+      } else if (cause === "pause") h.control("pause");
+      else if (cause === "panic") {
+        h.control("panic-hide");
+        h.control("restore", { panicRevision:h.view().panicRevision });
+      } else if (cause === "lost") {
+        h.channel.presence({stageId:"main",release:true});
+        h.channel.presence({stageId:"replacement"});
+      }
+      const before = h.view().progress;
+      if (changeMode) h.mode("live");
+      else h.control("takeover");
+      h.ack("live-started", h.last("live-start"));
+      h.control("return");
+      h.ack("live-ended", h.last("live-end"));
+      assert.equal(h.view().paused, true, cause);
+      h.mode("auto");
+      assert.equal((await h.director.speak(insert)).ok, true);
+      h.finish();
+      h.tick(400);
+      assert.equal(h.view().active, null, cause);
+      assert.deepEqual(h.view().progress, before);
+      assert.equal(h.view().progress.displayOnly, cause === "display");
+      h.control("resume", { expectedFailure:null });
+      assert.equal(h.view().progress.displayOnly, false);
+      assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + before.next);
+      h.finish();
+      h.tick(150);
+      assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + (before.next + 1));
+    }
+  }
+});
+
+scenario("A03 skipping or retrying a failed card on a display-only page cannot release the list", async t => {
+  for (const action of ["skip", "retry"]) {
+    const h = setup(t);
+    h.page({ displayOnly:true });
+    await h.director.speak(insert);
+    h.ack("failed");
+    h.control(action, { expectedFailure:h.view().failed.id });
+    if (action === "retry") h.finish();
+    h.tick(1000);
+    assert.equal(h.view().progress.next, 0);
+    assert.equal(h.view().progress.completed, 0);
+    assert.equal(h.view().progress.displayOnly, true);
+    assert.equal(h.view().paused, true);
+    assert.equal(h.view().active, null);
+    assert.ok(h.lookups.every(row => row.clipKey === "sample"));
+  }
+});
+
+scenario("A05 only the current emergency stop can be restored, even after restarting disabled", t => {
+  const h = setup(t);
+  assert.equal(h.view().panicRevision, null);
+  h.control("panic-hide");
+  const first = h.view().panicRevision;
+  assert.ok(first);
+  h.control("panic-hide");
+  const second = h.view().panicRevision;
+  assert.notEqual(second, first);
+  h.ack("muted", h.last("stop"));
+  for (const params of [{}, { panicRevision:null }, { panicRevision:first }]) {
+    assert.equal(h.cmd("restore", params).ok, false);
+    assert.equal(h.avatar().enabled, false);
+    assert.equal(h.view().mute, "confirmed");
+    assert.equal(h.view().panicRevision, second);
+  }
+  h.control("restore", { panicRevision:second });
+  assert.equal(h.view().panicRevision, null);
+  assert.equal(h.cmd("restore", { panicRevision:second }).ok, false);
+  const fresh = setup(t, { initial:{ avatar:{enabled:false} } });
+  assert.equal(fresh.cmd("restore", { panicRevision:second }).ok, false);
+  assert.ok(fresh.view().panicRevision);
+  fresh.control("restore", { panicRevision:fresh.view().panicRevision });
+  assert.equal(fresh.view().paused, true);
+  assert.equal(fresh.events("play").length, 0);
+});
+
+scenario("A04 stopped standalone performances release their pending role before the next cue", async t => {
+  for (const reason of ["pause", "manual", "movie", "lost", "live-error", "panic"]) {
+    const h = setup(t);
+    if (reason === "live-error") {
+      h.control("takeover");
+      h.ack("live-started", h.last("live-start"));
+    } else {
+      await h.director.speak(insert);
+      h.ack("started");
+    }
+    h.control("set-voice", { voiceId:"male_host" });
+    h.control("set-role", { personality:"warm" });
+    assert.equal(h.avatar().voiceId, "female_lively");
+    if (reason === "pause") h.control("pause");
+    if (reason === "manual") {
+      h.mode("manual");
+      h.ack("ended");
+    }
+    if (reason === "movie") {
+      h.video(true);
+      h.video(false);
+    }
+    if (reason === "lost") {
+      h.channel.presence({ stageId:"main", release:true });
+      h.channel.presence({ stageId:"backup" });
+    }
+    if (reason === "live-error") h.ack("live-error", h.last("live-start"));
+    if (reason === "panic") {
+      h.control("panic-hide");
+      assert.equal(h.avatar().voiceId, "female_lively");
+      h.control("restore", { panicRevision:h.view().panicRevision });
+    }
+    h.tick(1500);
+    assert.equal(h.view().active, null, reason);
+    assert.equal(h.view().pendingRole, null, reason);
+    assert.equal(h.view().live, "off", reason);
+    assert.equal((await h.director.speak(insert)).ok, true);
+    assert.equal(h.last().voiceId, "male_host", reason);
+    assert.equal(h.last().personality, "warm", reason);
+  }
+});
+
+scenario("A04 stopping an award keeps its role locked until the section exits", t => {
+  const h = setup(t);
+  h.page();
+  h.ack("started");
+  h.control("set-voice", { voiceId:"male_host" });
+  h.control("pause");
+  assert.equal(h.view().pendingRole.voiceId, "male_host");
+  h.control("retry");
+  assert.equal(h.last().voiceId, "female_lively");
+  h.finish();
+  h.leave();
+  assert.equal(h.avatar().voiceId, "male_host");
+});
+
+scenario("A13 an explicit switch to auto supersedes a second console's pending microphone", t => {
+  const h = setup(t);
+  h.page();
+  h.ack("started");
+  h.control("takeover");
+  assert.equal(h.view().pendingLive, true);
+  h.mode("auto");
+  assert.equal(h.view().pendingLive, false);
+  h.ack("ended");
+  h.tick(150);
+  assert.equal(h.events("live-start").length, 0);
+  assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
+});
+
+scenario("A10 a name keeps its pose through load and playback, then accepts the next manual gesture", t => {
+  const h = setup(t);
+  const photo = {expression:"happy", motionPreset:"photo", props:["arm_L_finger_heart","arm_R"]};
+  h.page();
+  const id = h.view().active.id;
+  const before = h.events("config").length;
+  assert.match(h.cmd("set-expression",photo).error,/讀名/);
+  h.ack("started");
+  assert.equal(h.cmd("set-expression",photo).ok,false);
+  assert.equal(h.view().active.id,id);
+  assert.equal(h.events("config").length,before);
+  h.ack("ended");
+  h.control("set-expression",photo);
+  assert.equal(h.last("config").config.motionPreset,"photo");
+  assert.equal(h.view().progress.completed,1);
 });

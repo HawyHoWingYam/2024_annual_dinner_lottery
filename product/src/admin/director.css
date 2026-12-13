@@ -23,7 +23,7 @@ html { scroll-padding-block:80px 150px; }
   margin-bottom:12px; font-size:14px; line-height:1.6; font-weight:600; border-radius:4px;
 }
 #mc-controls { margin-block:8px 20px; font-size:14px; }
-#mc-controls kbd, #mc-round kbd, .dock-aimc-cluster kbd {
+#mc-controls kbd, #mc-round kbd, .dock-aimc-cluster kbd, .aimc-deck kbd {
   font:600 11px/1.5 "Segoe UI",system-ui,sans-serif;
   opacity:.86;
   letter-spacing:.06em;
