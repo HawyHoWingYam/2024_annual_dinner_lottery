@@ -1,231 +1,92 @@
-# 抽奖程序
+# 年会抽奖与粤语主持
 
-年会抽奖程序，3D 球体抽奖，支持奖品信息配置，参与抽奖人员信息`Excel`导入，抽奖结果`Excel`导出
+[English](README.MD) · [繁中现场操作卡](docs/operator-card.md) · [Windows 启动说明](docs/start-show.md) · [CI 检查](docs/ci.md)
 
-如果该程序对你有帮助😎😎😎，希望给个⭐**star**⭐喔。😘😘😘😍🥰🎉🎈🎃
+一台 Windows 电脑可以运行抽奖、固定名单颁奖、影片及饭团主持。主投影负责主持音频和角色画面，操作员可使用一个或两个控制台。第一次请用隔离彩排，测试抽奖记录会保存在临时目录。
 
-> 立即体验一下： [https://moshang-xc.github.io/lottery/](https://moshang-xc.github.io/lottery/)
+## 第一次启动，使用测试音
 
-## 技术
+准备 Windows PowerShell、Node.js 22 或更新版本、自带的 npm，以及近期版本的 Edge 或 Chrome。在包含 `start-show.ps1` 的本项目根目录打开 PowerShell。联网安装锁定版本的依赖。已有演出运行时，请在独立副本准备新环境。
 
-技术：Node + Express + Three.js
-
-后台通过`Express`实现
-
-前端抽奖界面通过`Three.js`实现 3D 抽奖球，引用了`Three.js`的官方 3D 示例
-
-## 功能描述：
-
-1. 可将抽奖结果进行保存实时下载到 excel 中🎉
-2. 已抽取人员不在参与抽取，抽中的人员不在现场可以重新抽取🎁
-3. 刷新或者关掉服务器，会保存当前已抽取的数据，不会进行数据重置，只有点击界面上的重置按钮，才能重置抽奖数据🧧
-4. 每次抽取的奖品数目可配置🎈
-5. 抽取完所有奖品后还可以继续抽取特别奖(例如：现在抽取红包，追加的奖品等)，此时默认一次抽取一个🧨
-
-## 预览
-
-![lottery.gif](https://raw.githubusercontent.com/moshang-xc/blog/master/share/lottery.gif)
-
-![index.jpg](https://raw.githubusercontent.com/moshang-xc/blog/master/share/index.jpg)
-
-![start.jpg](https://raw.githubusercontent.com/moshang-xc/blog/master/share/start.jpg)
-
-![end.jpg](https://raw.githubusercontent.com/moshang-xc/blog/master/share/end.jpg)
-
-## 安装
-
-```
-git clone https://github.com/moshang-xc/lottery.git
-
-cd lottery
-
-# 服务端插件安装
-cd server
-npm install
-
-# 前端插件安装
-cd ../product
-npm install
-
-# 打包
-npm run build
-
-# 运行
-npm run serve
-
-# 开发调试
-npm run dev
-
+```powershell
+node --version
+npm.cmd --prefix server ci --ignore-scripts --no-audit --no-fund
+npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
+.\start-show.ps1 -Rehearsal -NoStudio -NoVoice -CheckOnly
 ```
 
-## 目录结构
+检查终端是否报错。`-CheckOnly` 只做准备检查，显示 `needed` 代表启动时仍需构建网页。确认无误后运行以下命令。
 
-```
-Lottery
-├── product
-│   ├── src
-│   │   ├── lottery
-│   │   │   └── index.js
-│   │   ├── lib
-│   │   ├── img
-│   │   ├── css
-│   │   └── data
-│   ├── package.json
-│   └── webpack.config.js
-├── server
-│   ├── config.js
-│   ├── server.js
-│   └── package.js
+```powershell
+.\start-show.ps1 -Rehearsal -NoStudio -NoVoice
 ```
 
-> 1. product 为前端页面目录
-> 2. package.josn web 项目配置文件
-> 3. webpack.config.js 打包配置文件
-> 4. server 为服务器目录
-> 5. config 为奖品信息的配置文件
+1. 等待终端出现 `"event":"ready"`，保持 PowerShell 窗口开启。启动器按需在 `artifacts/show-dist` 下独立构建网页。
+2. 只打开一个[主投影](http://127.0.0.1:18888/)，点击空白角落解锁声音。在另一个窗口打开[控制台](http://127.0.0.1:18888/admin.html#aimc)。自定义端口时使用终端显示的网址。
+3. 核对画面上的「隔離綵排」「主投影 · 就緒」「音訊 · 就緒」。让键盘焦点离开输入框，按 `Shift+W` 应听到测试音。这套配置只需 Node.js 和网页依赖，Studio、Python、变声模型和实体设备均可省略。
+4. 确认选中的测试奖品，按一次 `Shift+D`。等中奖卡片出现并停稳，按 `Shift+G` 退场，再到控制台核对已保存的轮次。可另开[静音预览](http://127.0.0.1:18888/?preview=1)查看舞台。
+5. 在 PowerShell 输入 `stop` 并回车，等候 `stopped` 后再换配置启动。每次彩排默认新建临时场次。要继续上一场，请把之前输出的 `rehearsalDir` 路径传给 `-RehearsalDir`，并使用同一种彩排音库。
 
-## 配置信息
+## 加入饭团和粤语示范人声
 
-### 抽奖用户信息配置
+按下一次彩排要用的功能准备。启动器只使用本机已有环境，不会自动安装依赖或下载模型。
 
-抽奖用户信息在**`server/data/user.xlsx`**文件中，按文件格式进行填充，不能修改文件名和列头
+| 组件 | 准备方法 |
+| --- | --- |
+| Studio 角色 | 需有与本版本兼容的本地 Studio、依赖及角色素材。默认检查同层 `..\langcore-live2d-studio`，也可用 `-StudioDir` 指定其他位置。`-NoStudio` 会停用角色及镜头追踪。 |
+| 示范音库 | 按[示范音库说明](docs/demo-speech.md)准备本机 `artifacts/demo-speech-v1`。重制需要公开对白录音和时间数据、固定虚构姓名片段及混音工具。Git 不包含成品，生成虚构读名时需要联网。 |
+| 即时变声 | 按下一节安装。只试听已有对白时可用 `-NoVoice` 关闭即时变声及麦克风。 |
 
-### 奖品信息配置
+三项都备妥后，先检查再启动。仅使用角色和录制对白时，在两行命令末尾都加 `-NoVoice`。
 
-奖品的配置信息填写在**server/config.js**文件中，不能修改文件名。
-
-**其中奖品 prizes 的配置描述如下：**
-
-| 参数  | 值类型 | 描述                                                         |
-| ----- | ------ | ------------------------------------------------------------ |
-| type  | Number | 奖品类型，唯一标识，0 是默认特别奖的占位符，其它奖品不可使用 |
-| count | Number | 奖品数量                                                     |
-| text  | String | 奖项名称                                                     |
-| title | String | 奖品描述                                                     |
-| img   | String | 奖品的图片地址，图片在**img**目录下                          |
-
-```js
-// 奖品信息，第一项为预留项不可修改，其他项可根据需要修改
-let prizes = [{
-        type: 0,
-        count: 1000,
-        title: "",
-        text: "特别奖"
-    },
-    {
-        type: 1,
-        count: 2,
-        text: "特等奖",
-        title: "神秘大礼",
-        img: "../img/secrit.jpg"
-    },
-    {
-        type: 2,
-        count: 5,
-        text: "一等奖",
-        title: "Mac Pro",
-        img: "../img/mbp.jpg"
-    }
-    ...
-];
+```powershell
+.\start-show.ps1 -Rehearsal -DemoVoices -CheckOnly
+.\start-show.ps1 -Rehearsal -DemoVoices
 ```
 
-### 奖品每次抽取个数配置
+示范音库有两把声音、五种性格、七种情绪。彩排中的 3A 备用音库仍是测试音。省略 `-DemoVoices` 后，彩排里的固定对白都会使用测试音。所有彩排均停用在线合成，默认锁定镜头及麦克风。请只使用虚构数据，并将示范音库、临时结果与正式活动目录分开存放。
 
-**EACH_COUNT**用于配置每次的抽奖个数，与 prizes 奖品一一对应，例如上面的奖品配置对应的抽奖个数配置如下：
+### 可选的本机即时变声
 
-```js
-const EACH_COUNT = [1, 1, 5];
+如要使用参考模型，准备 64 位 Python 3.11 和 Windows Python 启动器。使用前请确认模型的使用权限。最后一行会在缺少原始参考模型时下载并校验。
+
+```powershell
+py -3.11 -m venv .\artifacts\mc-onnx
+$py = '.\artifacts\mc-onnx\Scripts\python.exe'
+& $py -m pip install -r .\server\scripts\requirements-voice.txt
+& $py .\server\scripts\live_voice.py --install
 ```
 
-如上配置，表示一次抽取的奖品个数顺序为：特别奖每次抽一个，特等奖每次抽一个，一等奖每次抽五个
+默认变声配置共用一个参考音色。如有独立模型，请参阅[启动说明](docs/start-show.md)中的 `-Profiles`。要试用本机镜头或麦克风，先停止上一场，再运行 `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices`。没有示范包时省略 `-DemoVoices`。操作员仍需手动启用设备。
 
-### 企业标识配置
+接好耳机，在投影解锁声音后到控制台选择并应用输入和输出，按「變聲自檢」。用 `Shift+M` 接手，看到「可以講嘢」才开始讲话。用 `Shift+B` 交回。固定环节可用 `Shift+6` 自动主持。其他模式、双人分工和镜头故障处理见[现场操作卡](docs/operator-card.md)。
 
-该标识用于显示在抽奖卡片上。
+## 正式活动，使用离线语音
 
-```js
-const COMPANY = "MoShang";
+**省略 `-Rehearsal` 会选用正式活动数据。** 先停止彩排服务并关闭相关网页，再核对活动目录并备份。按[活动备份说明](docs/event-backup.md)及[正式音库制作说明](docs/voice-production.md)分别准备正式数据和录音。
+
+- 按控制台的 UTF-8 CSV 模板准备参加者、配额、奖品和可选的颁奖名单。修改时先上传检查，通过后再应用。同一颁奖部分内，公开部门及姓名相同的每个人都要填写不同的 `winner_id`。
+- 默认输入及媒体目录为 `server/data`，抽奖结果放在 `server/cache`。自定义时必须成对提供 `-DataDir` 和 `-CacheDir`，两次命令使用相同的独立本机目录。名单、音视频、备份和导出文件只限授权人员查阅。
+- `-Offline` 停用在线语音合成和预生成。开场前逐项检查本地音库覆盖、备用录音、影片、投影及实际音响。启动器仍会检查未明确关闭的 Studio 和变声服务。
+
+```powershell
+.\start-show.ps1 -Offline -CheckOnly
 ```
 
+核对路径、参加人数、已保存结果笔数和版本。确认属于本次活动后，用相同的组件及目录选项启动。
 
-## Docker部署方案
-
-### 概述
-
-该项目现在支持使用Docker进行部署。Docker是一个轻量级的容器化平台，可以让您快速地部署、测试和运行应用程序。本文档将向您介绍如何使用Docker部署该项目。
-
-### 系统要求
-
-在您开始使用Docker部署该项目之前，您需要确保已经安装了以下软件：
-
-- Docker（请参阅Docker的官方文档以获取安装说明）
-- Docker Compose
-
-### 安装
-
-1. 下载并解压该项目的源代码。
-
-2. 进入解压后的项目目录。
-
-3. 执行以下命令以构建Docker镜像：
-
-   ```
-   ./build.sh [TAG]
-   ```
-
-   这将使用Dockerfile构建一个名为`lottery:[TAG]`的Docker镜像。如果未指定标签，则默认使用`latest`标签。
-
-4. 执行以下命令以在本地运行容器：
-
-   ```
-   ./dev.sh [TAG]
-   ```
-
-   这将启动容器并将应用程序部署在Docker容器中。您可以在本地进行测试，确保一切正常。请注意，容器内部的应用程序将会监听8888端口和443端口。
-
-5. 执行以下命令以将Docker镜像标记并推送到远程Docker仓库：
-
-   ```
-   ./tagpush.sh [TAG]
-   ```
-
-   这将为Docker镜像打上标签并将其推送到远程Docker仓库，如果要使用docker官方的hub请先在https://hub.docker.com/新建自己的repo，然后将文件中的用户名改为自己。请注意，`[TAG]`应替换为您要使用的标签名称。
-
-6. 确保有一个名为`docker-compose.yml`的文件，并添加以下内容：
-
-   ```
-   version: '3.8'
-   
-   volumes:
-     lottery_log:
-   
-   services:
-     lottery:
-       container_name: lottery
-       expose:
-         - 8888
-       ports:
-         - "28458:8888"
-         - "443:443"
-       volumes:
-         - "lottery_log:/var/log"
-       image: "panda1024/lottery:[TAG]" 
-       restart: always
-   ```
-
-   请注意，`[TAG]`应替换为您推送到Docker仓库的镜像名称。
-
-7. 在服务器上的项目目录中运行以下命令以使用Docker Compose部署应用程序：
-
-```
-	docker-compose up -d
+```powershell
+.\start-show.ps1 -Offline
 ```
 
-​		这将启动一个Docker Compose堆栈，并将该项目部署在其中。请注意，此处将容器的8888端口和443端口映射		到了服务器上的8888端口和443端口。如果您希望使用其他端口，请相应地更改`docker-compose.yml`文件。
+进入控制台后确认「語音 · 限本機」及活动信息，画面应没有「隔離綵排」标记。此时 `Shift+D` 会写入正式抽奖记录。`Shift+V` 只播重抽提示，作废必须在控制台单独确认。
 
+**紧急停止**可按 `Shift+X` 或「急停」。核对静音回报和实际声音，必要时另行停止影片。按「恢復至待命」后保持静音，核对上一句再决定从哪里继续。揭晓中断时，先核对已保存的轮次，按「重顯本輪」重新展示。详见[抽奖恢复说明](docs/lottery-recovery.md)。
 
+## 其他核对
 
-## License
+[快捷键测试](docs/shortcut-tests.md) · [角色恢复](docs/rig-recovery.md) · [完整彩排](docs/dress.md) · [隔离 CI 检查](docs/ci.md) · [容器彩排](docs/container-rehearsal.md)
 
-MIT
+## 来源与授权
+
+本项目基于 [moshang-xc/lottery](https://github.com/moshang-xc/lottery) 及其 Three.js 抽奖界面，保留原有 [MIT 授权及版权声明](LICENSE)。使用或分发 Studio、媒体、声音及模型权重前，请分别核对相应条款。
