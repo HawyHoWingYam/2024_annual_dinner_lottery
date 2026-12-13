@@ -117,22 +117,30 @@ function gesture(...beats) {
   return Object.freeze(beats.map(([t, params]) => ({ t, ease: "easeInOut", params })));
 }
 const MOTION_PRESETS = Object.freeze({
+  // Lean toward the free hand. Give the audience time to answer before
+  // lowering it. The microphone settles away from the mouth a little first.
   listening: gesture(
-    [0, { ParamArmR: 0.18 }],
-    [0.38, { ParamAngleZ: -7, ParamAngleY: -3, ParamBodyAngleZ: -3, ParamArmL: 0.27 }],
-    [1.45, { ParamAngleZ: -5, ParamAngleY: 2, ParamBodyAngleZ: -2, ParamArmL: 0.2 }],
-    [1.96, { ParamAngleZ: 0, ParamAngleY: 0, ParamBodyAngleZ: 0, ParamArmL: 0.12 }]),
+    [0,    { ParamAngleZ: 0, ParamAngleY: 0, ParamBodyAngleZ: 0, ParamArmL: 0.08, ParamArmR: 0.1, ParamBodyY: 0 }],
+    [0.21, { ParamAngleZ: -2, ParamAngleY: -4, ParamBodyAngleZ: -1, ParamArmL: 0.24, ParamArmR: -0.44, ParamBodyY: -0.08 }],
+    [0.62, { ParamAngleZ: 10, ParamAngleY: 2, ParamBodyAngleZ: 6.5, ParamArmL: 1, ParamArmR: -0.56, ParamBodyY: 0.07 }],
+    [1.38, { ParamAngleZ: 9, ParamAngleY: 3, ParamBodyAngleZ: 5.5, ParamArmL: 0.97, ParamArmR: -0.48, ParamBodyY: 0.01 }],
+    [1.72, { ParamAngleZ: 7, ParamAngleY: 0, ParamBodyAngleZ: 4.8, ParamArmL: 0.91, ParamArmR: -0.36, ParamBodyY: -0.03 }],
+    [2.23, { ParamAngleZ: 0, ParamAngleY: 0, ParamBodyAngleZ: 0, ParamArmL: 0.08, ParamArmR: 0.1, ParamBodyY: 0 }]),
   anticipation: gesture(
     [0, { ParamAngleY: 0, ParamBodyY: 0 }],
     [0.4, { ParamAngleY: -6, ParamBodyY: -0.15, ParamArmL: 0.22 }],
     [1.13, { ParamAngleY: 8, ParamEyeBallY: 0.52, ParamBodyY: 0.27, ParamArmL: 0.59 }],
     [1.62, { ParamAngleY: 3, ParamEyeBallY: 0.2, ParamBodyY: 0.12, ParamArmL: 0.43 }],
     [2.03, { ParamAngleY: 0, ParamEyeBallY: 0, ParamBodyY: 0, ParamArmL: 0.14 }]),
+  // Eyes lead the turn, then the torso carries it. Directional values are
+  // scaled by the projection from the actual label centres, never by flipping
+  // the artwork, lettering or the microphone to the other hand.
   introduce: gesture(
-    [0, { ParamArmL: 0.12 }],
-    [0.43, { ParamArmL: 0.86, ParamAngleX: 10, ParamBodyAngleZ: 4, ParamEyeBallX: 0.55 }],
-    [1.38, { ParamArmL: 0.78, ParamAngleX: 7, ParamBodyAngleZ: 2, ParamEyeBallX: 0.42 }],
-    [1.94, { ParamArmL: 0.15, ParamAngleX: 0, ParamBodyAngleZ: 0, ParamEyeBallX: 0 }]),
+    [0,    { ParamArmL: 0.08, ParamArmR: 0.1, ParamAngleX: 0, ParamAngleZ: 0, ParamBodyAngleX: 0, ParamBodyAngleZ: 0, ParamEyeBallX: 0 }],
+    [0.35, { ParamArmL: 0.28, ParamArmR: -0.08, ParamAngleX: 10, ParamAngleZ: 1.8, ParamBodyAngleX: 3, ParamBodyAngleZ: 2.8, ParamEyeBallX: 0.9 }],
+    [0.7,  { ParamArmL: 0.76, ParamArmR: -0.44, ParamAngleX: 17, ParamAngleZ: 3, ParamBodyAngleX: 9.5, ParamBodyAngleZ: 7.4, ParamEyeBallX: 0.82 }],
+    [1.47, { ParamArmL: 0.68, ParamArmR: -0.36, ParamAngleX: 15, ParamAngleZ: 2, ParamBodyAngleX: 8.2, ParamBodyAngleZ: 6.1, ParamEyeBallX: 0.77 }],
+    [2.14, { ParamArmL: 0.08, ParamArmR: 0.1, ParamAngleX: 0, ParamAngleZ: 0, ParamBodyAngleX: 0, ParamBodyAngleZ: 0, ParamEyeBallX: 0 }]),
   name_read: gesture(
     [0, { ParamArmR: 0.2 }], [0.34, { ParamAngleY: -2, ParamArmR: 0.28 }],
     [1.37, { ParamAngleY: 0, ParamArmR: 0.24 }]),

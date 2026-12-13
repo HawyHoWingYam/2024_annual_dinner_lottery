@@ -41,7 +41,9 @@ function aimIntroduction(frames, actor, labels, width, height) {
       ParamAngleX: p.ParamAngleX * x || 0, ParamEyeBallX: p.ParamEyeBallX * x || 0,
       ParamAngleY: p.ParamAngleX * y || 0, ParamEyeBallY: p.ParamEyeBallX * y || 0
     };
-    if (Number.isFinite(p.ParamBodyAngleZ)) params.ParamBodyAngleZ = p.ParamBodyAngleZ * x || 0;
+    for (const key of ["ParamAngleZ", "ParamBodyAngleX", "ParamBodyAngleZ"]) {
+      if (Number.isFinite(p[key])) params[key] = p[key] * x || 0;
+    }
     return { ...frame, params };
   });
 }

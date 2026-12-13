@@ -8,6 +8,27 @@ const {
   createAvatarBridge
 } = require("./avatarBridge");
 
+test("listening and introduction keep the mic, settle the arms and leave lip sync alone", () => {
+  const arms = buildAvatarPartsPatch([]);
+  assert.deepEqual(Object.keys(arms).filter(id => id.startsWith("arm_") && arms[id]).sort(), ["arm_L", "arm_R"]);
+  const { listening, introduce } = MOTION_PRESETS;
+  for (const motion of [listening, introduce]) {
+    assert.deepEqual(motion.at(-1).params, motion[0].params);
+    assert.equal(motion[0].t, 0);
+    assert.ok(motion.at(-1).t > 2);
+    for (const [i, frame] of motion.entries()) {
+      assert.ok(i === 0 || frame.t > motion[i - 1].t);
+      assert.ok(Object.keys(frame.params).every(id => !/^ParamMouth/.test(id)));
+      assert.ok(frame.params.ParamArmR > -0.78 && frame.params.ParamArmR < 0.34);
+      assert.ok(Math.abs(frame.params.ParamArmL) <= 1);
+    }
+  }
+  const listen = listening.filter(f => f.params.ParamArmL > 0.9 && f.params.ParamAngleZ > 6);
+  assert.ok(listen.at(-1).t - listen[0].t >= 1);
+  const peak = name => introduce.reduce((a, b) => a.params[name] > b.params[name] ? a : b).t;
+  assert.ok(peak("ParamEyeBallX") < peak("ParamBodyAngleX"));
+});
+
 test("avatarBridge degrades gracefully without throwing when sibling Live2D studio is offline", async () => {
   const bridge = createAvatarBridge({
     studioUrl: "http://127.0.0.1:59999",

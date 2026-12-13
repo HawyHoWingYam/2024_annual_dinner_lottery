@@ -19,6 +19,11 @@ test("single award turns towards its label from either side, including above and
       assert.equal(Math.sign(p.ParamEyeBallX), Math.sign(p.ParamAngleX));
       assert.equal(Math.sign(p.ParamEyeBallY), Math.sign(p.ParamAngleY));
       assert.equal(Math.sign(p.ParamBodyAngleZ), Math.sign(p.ParamAngleX));
+      for (const {params} of aim(actor, [box(660, top)]).slice(1, -1)) {
+        for (const key of ["ParamAngleZ", "ParamBodyAngleX", "ParamBodyAngleZ", "ParamEyeBallX"]) {
+          assert.equal(Math.sign(params[key]), Math.sign(p.ParamAngleX), key);
+        }
+      }
     }
   }
 });
@@ -51,7 +56,7 @@ test("keep the same timing, arms and return to neutral without changing the orig
       assert.ok(Math.abs(params.ParamEyeBallX) <= original.ParamEyeBallX);
     }
   }
-  for (const key of ["ParamAngleX", "ParamAngleY", "ParamEyeBallX", "ParamEyeBallY", "ParamBodyAngleZ"]) {
+  for (const key of ["ParamAngleX", "ParamAngleY", "ParamAngleZ", "ParamEyeBallX", "ParamEyeBallY", "ParamBodyAngleX", "ParamBodyAngleZ"]) {
     assert.equal(result.at(-1).params[key], 0);
   }
 });

@@ -50,6 +50,7 @@ WATCH = """async () => {
       const shown = this.parts.filter(t=>t.meta.visible && t.liveOpacity>.01).map(t=>t.meta.id);
       current.samples.push({ms, eyeU, eyeV, x:p.ParamAngleX, y:p.ParamAngleY,
         gx:p.ParamEyeBallX, gy:p.ParamEyeBallY, tilt:p.ParamBodyAngleZ,
+        turn:p.ParamBodyAngleX, lean:p.ParamAngleZ,
         left:p.ParamArmL, right:p.ParamArmR, micX:centre('arm_R')[0], freeX:centre('arm_L')[0],
         parts:shown.filter(id=>/^(arm_|prop_|headdress_)/.test(id))});
     }
@@ -127,6 +128,7 @@ def run_introduce(show):
         assert abs(peak["ParamAngleY"] / 7 - aim_y) * vertical < 15, stats[-1]
         assert all(0 < mid[k] < 1 for k in ("eyeU", "eyeV")), stats[-1]
         assert dx * mid["x"] > 0 and dx * mid["gx"] > 0 and dx * mid["tilt"] > 0, stats[-1]
+        assert dx * mid["turn"] > 0 and dx * mid["lean"] > 0, stats[-1]
         if abs(dy) > h * .1:
             assert dy * mid["y"] > 0 and dy * mid["gy"] > 0, stats[-1]
         assert mid["left"] > .45 and mid["right"] < .3 and mid["micX"] < mid["freeX"], stats[-1]
