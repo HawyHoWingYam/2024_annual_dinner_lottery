@@ -1,0 +1,237 @@
+"""CPU-only MeanVC2 pilot. Precomputed synthetic timbres, one stream per handover.
+
+No downloads or microphone I/O here. ONNX export interface and model sources:
+https://huggingface.co/moonbox-dev/MeanVC2-ONNX
+https://github.com/ASLP-lab/MeanVC2
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+
+import numpy as np
+
+if __package__:
+    from .meanvc_dsp import fbank, istft
+else:
+    from meanvc_dsp import fbank, istft
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT = ROOT / "artifacts/meanvc2-pilot"
+REVISION = "efb0d9bcca3c96511e7a120d2f0f10d73d479610"
+PINS = {
+    "content_80ms.onnx": (75781949, "74466705219e625223b0584b5aced1fd0bdf1188149c4c09b5a9b1a029d9ff3c"),
+    "dit_40ms.onnx": (18410812, "ae5ecb1c244f2e667385a139860dfeea4b87c1abc17c3599b5cfd3b8ad8022fe"),
+    "speaker.onnx": (352627179, "24764e4095c917db72078cf8490947a0d623a61e078b72dbfb8efbc8d76f2b46"),
+    "vocoder.onnx": (8498430, "8f1153cee321abc3e684744390f0f1c41848c9fa0038af34fc9be2ef0f4fc0f2"),
+}
+RATE = 16000
+BLOCK = 640
+FLOW = "dit_40ms.onnx"
+ENCODER = "content_80ms.onnx"
+SYNTH = "vocoder.onnx"
+SPEAKER = "speaker.onnx"
+ROLES = ("female_lively", "male_host")
+VOICE_FORMAT = "onigiri-synthetic-timbres-v1"
+
+
+def digest(path):
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_file(path):
+    path = Path(path)
+    size, sha = PINS[path.name]
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != size or digest(path) != sha:
+        raise ValueError(f"Missing or incorrect MeanVC2 model: {path.name}")
+
+
+def session(root, name, threads):
+    import onnxruntime as ort
+    path = root / name
+    check_file(path)
+    if not 1 <= threads <= 8:
+        raise ValueError("Choose 1 to 8 CPU threads")
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = threads
+    opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    opts.log_severity_level = 3
+    # Retain only the lightweight graphs at the event. The speaker encoder
+    # runs once during offline preparation and can have a much higher peak.
+    if name == SPEAKER:
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
+    return ort.InferenceSession(os.fspath(path), sess_options=opts, providers=["CPUExecutionProvider"])
+
+
+def timbre(value):
+    value = np.asarray(value, dtype=np.float32)
+    if value.shape != (1, 256) or not np.isfinite(value).all() or np.linalg.norm(value) < 1e-6:
+        raise ValueError("Unusable reference embedding")
+    return value.copy()
+
+
+def load_anchors(folder):
+    record = folder / "anchors.json"
+    if record.is_symlink() or not record.is_file() or record.stat().st_size > 8192:
+        raise ValueError("Missing synthetic timbres")
+    data = json.loads(record.read_bytes())
+    if (data.get("format") != VOICE_FORMAT or data.get("revision") != REVISION
+            or data.get("synthetic") is not True or set(data["voices"]) != set(ROLES)):
+        raise ValueError("Unrecognized synthetic timbres")
+    result, sources = {}, set()
+    for role in ROLES:
+        row = data["voices"][role]
+        file = folder / (role + ".f32")
+        if (row["origin"] != "expressive-pilot-v1" or row["scene"] not in ("countdown", "congrats", "bonus_hype")
+                or not re.fullmatch("[0-9a-f]{64}", row["sourceSha256"])
+                or row["sourceSha256"] in sources or file.is_symlink() or not file.is_file()
+                or file.stat().st_size != 1024):
+            raise ValueError("Invalid synthetic voice record")
+        sources.add(row["sourceSha256"])
+        raw = file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != row["vectorSha256"]:
+            raise ValueError("Reference vector changed")
+        result[role] = timbre(np.frombuffer(raw, "<f4").reshape(1, 256))
+    if np.array_equal(*result.values()):
+        raise ValueError("Duplicate reference embedding")
+    return result
+
+
+def encode_reference(encoder, audio):
+    x = np.asarray(audio, dtype=np.float32)
+    if (x.ndim != 1 or not 2 * RATE <= x.size <= 12 * RATE or not np.isfinite(x).all()
+            or np.max(np.abs(x)) > 1.01 or np.mean(x*x) < 1e-6):
+        raise ValueError("Expected 2–12 seconds of nonsilent 16 kHz synthetic mono speech")
+    return timbre(encoder.run(None, {"wave": x[None] * np.float32(32768/32767)})[0])
+
+
+class Models:
+    def __init__(self, folder=DEFAULT, threads=1):
+        self.encoder = session(folder, ENCODER, threads)
+        self.flow = session(folder, FLOW, threads)
+        self.synth = session(folder, SYNTH, threads)
+
+
+class _Content:
+    """One encoder lane with 80 ms stride. The model has 45 ms context."""
+    def __init__(self):
+        self.att = np.zeros((6, 4, 4, 128), np.float32)
+        self.conv = np.zeros((6, 1, 256, 8), np.float32)
+        self.pos = 4
+
+    def encode(self, model, window):
+        features = fbank(window)
+        pair, self.att, self.conv = model.run(None, {
+            "fbank": features[None], "offset": np.array(self.pos, dtype=np.int64),
+            "att_cache": self.att, "cnn_cache": self.conv})
+        self.pos = (self.pos + 2 if self.pos < 3998 else 4)
+        if pair.shape != (1, 2, 256):
+            raise ValueError("Incorrect content features")
+        return pair
+
+
+def _expand(previous, pair):
+    # Each bottleneck frame spans 4 mel frames. Between consecutive encoder
+    # steps keep the same grid; do not stretch a short block to a new length.
+    start = np.concatenate((previous, pair[:, :1]), axis=1)
+    alpha = np.arange(1, 5, dtype=np.float32).reshape(1, 1, 4, 1) * .25
+    return (start[:, :, None] + (pair-start)[:, :, None] * alpha).reshape(1, 8, 256)
+
+
+class Voice:
+    """Exactly 40 ms of converted output for 40 ms in. No dry bypass.
+
+    The two encoder histories are out of phase by one 40 ms hop. Each sees
+    correctly spaced windows so we can request the next 40+40 ms context
+    without buffering a further 80 ms packet. Also supports one lane for
+    benchmarking the reduced CPU option, with more startup padding.
+    """
+    n = BLOCK
+
+    def __init__(self, models, speaker, steps=2, seed=77, dual=True, history=128):
+        if steps not in (1, 2, 3) or history not in (32, 64, 128, 256, 512):
+            raise ValueError("Unsupported flow or cache settings")
+        self.models = models
+        self.speaker = timbre(speaker)
+        self.rng = np.random.default_rng(seed)
+        self.window = np.zeros(2000, np.float32)
+        self.lanes = [_Content() for _ in range(2 if dual else 1)]
+        self.index = 0
+        self.prior = self.tail_features = None
+        self.noise = self.rng.standard_normal((1, 4, 80), dtype=np.float32)
+        self.times = np.linspace(1, 0, steps+1, dtype=np.float32)
+        self.previous_mel = None
+        self.fade = np.linspace(0, 1, 160, dtype=np.float32)
+        self.tail = np.zeros(160, np.float32)
+        self.kv = np.empty((4, 1, 2, 0, 64), np.float32)
+        self.keys = self.values = self.kv
+        self.history = history
+        self.offset = 0
+
+    def _features(self):
+        half = self.index % 2
+        self.index += 1
+        if len(self.lanes) == 2:
+            pair = self.lanes[half].encode(self.models.encoder, self.window)
+            inputs = _expand(self.prior if self.prior is not None else pair[:, :1], pair)
+            self.prior = pair[:, :1].copy()
+            return inputs
+        if half == 0:
+            pair = self.lanes[0].encode(self.models.encoder, self.window)
+            block = _expand(self.prior if self.prior is not None else pair[:, :1], pair)
+            self.prior = pair[:, 1:].copy()
+            prev = block[:, :4] if self.tail_features is None else self.tail_features
+            self.tail_features = block
+            return np.concatenate((prev, block[:, :4]), axis=1)
+        block = self.tail_features
+        self.tail_features = block[:, 4:].copy()
+        return block
+
+    def _mel(self, conditioning):
+        # A frame reused as future context gets the same noise on the next
+        # call. Only the final solver step may advance the history.
+        if self.offset >= 4000:
+            self.keys = self.values = self.kv
+            self.offset = 0
+        fresh = self.rng.standard_normal(self.noise.shape, dtype=np.float32)
+        x = np.concatenate((self.noise, fresh), axis=1)
+        self.noise = fresh
+        args = dict(cond=conditioning, spk=self.speaker, offset=np.array(self.offset, np.int64),
+                    k_cache=self.keys, v_cache=self.values)
+        for i in range(len(self.times)-1):
+            t, r = self.times[i:i+1], self.times[i+1:i+2]
+            velocity, keys, values = self.models.flow.run(None, dict(x=x, t=t, r=r, **args))
+            x -= (t-r) * velocity
+        self.offset += 4
+        self.keys, self.values = (np.ascontiguousarray(z[:, :, :, -self.history:]) for z in (keys, values))
+        return np.ascontiguousarray(((x[:, :4] + 1) * .5).transpose(0, 2, 1))
+
+    def _wave(self, mel):
+        if self.previous_mel is None:
+            self.previous_mel = np.repeat(mel[:, :, :1], 2, axis=2)
+        context = np.concatenate((self.previous_mel, mel), axis=2)
+        self.previous_mel = mel[:, :, -2:].copy()
+        y = istft(*self.models.synth.run(None, {"mel": context}))
+        if y.size != self.n + self.tail.size:
+            raise RuntimeError("Wrong vocoder window length")
+        y[:160] = self.tail * (1-self.fade) + y[:160] * self.fade
+        self.tail[:] = y[-160:]
+        return y[:self.n]
+
+    def convert(self, pcm):
+        if pcm.shape != (self.n,) or not np.isfinite(pcm).all():
+            raise ValueError("Invalid microphone frame")
+        self.window[:-self.n] = self.window[self.n:]
+        self.window[-self.n:] = np.clip(pcm, -1, 1)
+        try:
+            audio = self._wave(self._mel(self._features()))
+        except Exception as exc:
+            raise RuntimeError("MeanVC2 conversion unavailable") from exc
+        if not np.isfinite(audio).all() or (np.any(pcm) and np.allclose(audio, pcm, rtol=1e-5, atol=1e-9)):
+            raise RuntimeError("Invalid converted samples")
+        return np.clip(audio, -.97, .97).astype("<f4", copy=False)

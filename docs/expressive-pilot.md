@@ -90,6 +90,8 @@ Get-ChildItem -Path 'artifacts/expressive-pilot/*/run.json' | ForEach-Object {
 - `failed`、`timeout`、`interrupted`、未完成的 `running`、缺檔或校驗失敗都會保留原目錄。待上一次程序已停止後重跑，工具會另開新目錄。某條失敗時仍會繼續餘下批次。整批完成回傳 0，執行或校驗失敗回傳 1，參數錯誤回傳 2，手動中止回傳 130。
 - `ok` 只表示程序成功及 WAV 結構可讀。等音量比較、粵語咬字、數拍、說話自然度、角色一致性和完整收尾仍需另行試聽。請保留原檔，在另一目錄製作比較版本。
 
+另一條[指定角色音色的 CPU 轉換試驗](meanvc-trial.md)只接受本工具核實的無參考樣本，未接上即時變聲。在本機最快的試驗組合，每 40 ms 輸入仍需約 60 至 69 ms 處理。
+
 ## 隔離測試
 
 ```powershell
