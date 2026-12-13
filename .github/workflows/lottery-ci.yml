@@ -64,6 +64,11 @@ jobs:
             /server/package*.json
             /server/testing/
             /server/scripts/listening*.cjs
+            /scripts/pa_latency.py
+            /scripts/test_pa_latency.py
+            /scripts/pose_panel.py
+            /scripts/pose_panel.html
+            /scripts/test_pose_panel.py
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py
             /server/scripts/pilot_mix.py
@@ -89,6 +94,8 @@ jobs:
       - name: Launch isolated synthetic show without Studio or voice models
         run: |
           python -B -m unittest discover -s e2e -p "*_test.py"
+          python -B scripts/test_pa_latency.py
+          python -B scripts/test_pose_panel.py
           python -B e2e/listening_test.py
           python -B -X utf8 e2e/review_browser.py
           python e2e/rehearsal.py --suite stage --out artifacts/ci
