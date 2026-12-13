@@ -26,7 +26,7 @@ PROTOCOL = "onigiri.llvc.1"
 RATE = 16000
 # These are audition profiles over one neural reference timbre. A separate
 # licensed model can be assigned to each voice without changing the UI.
-PITCH = {"female_lively": 1.0, "female_warm": 0.929, "male_host": 0.713}
+PITCH = {"female_lively": 0.93, "female_warm": 0.89, "male_host": 0.61}
 
 
 def fetch_reference():
@@ -75,8 +75,8 @@ def load_session(model, expected_sha):
 class Pitch:
     """Pitch only the converted stream with correlation-aligned overlap-add."""
 
-    def __init__(self, ratio, n):
-        self.hop = next((h for h in range(120, 63, -1) if n % h == 0), 0)
+    def __init__(self, ratio, n, longer=False):
+        self.hop = 208 if longer and n % 208 == 0 else next((h for h in range(120, 63, -1) if n % h == 0), 0)
         if not self.hop or not 0.6 <= ratio <= 1.3:
             raise ValueError("Invalid pitch ratio or incompatible block length.")
         self.ratio = ratio
@@ -87,6 +87,7 @@ class Pitch:
         self.pos = np.arange(2 * h) * ratio
         self.index = self.pos.astype(np.int32)
         self.frac = (self.pos - self.index).astype(np.float32)
+        self.delay = 0 if ratio == 1 else 82 + int(self.index[-1]) - h
         self.look = np.arange(0, 161, 2)[:, None] + self.index[None, :h]
         self.bias = np.abs(np.arange(-80, 81, 2)) * 0.00065
 
@@ -98,7 +99,9 @@ class Pitch:
         out = np.empty_like(neural)
         for start in range(0, len(neural), h):
             base = start + 512 + h - 162 - self.index[-1]
-            candidates = buf[base + self.look]
+            # Match on the same interpolated waveform used for synthesis.
+            left = base + self.look
+            candidates = buf[left] * (1 - self.frac[:h]) + buf[left+1] * self.frac[:h]
             energy = np.einsum("ij,ij->i", candidates, candidates)
             score = np.einsum("ij,j->i", candidates, self.tail) / np.sqrt(
                 np.maximum(energy * np.dot(self.tail, self.tail), 1e-10))
@@ -111,13 +114,88 @@ class Pitch:
         return out
 
 
+class ReferenceTimbre:
+    """Post-process only LLVC output. Preserve consonants when lowering voiced pitch.
+
+    The built-in graph has a soft top end. Pitching the whole spectrum down moves
+    already faint fricatives lower still. Use the unshifted *neural* high band,
+    and restore part of the vocal tract envelope on the shifted low band. Both
+    inputs here have been through the same neural model, never a microphone tap.
+    """
+
+    def __init__(self, role, pitch):
+        if role not in PITCH:
+            raise ValueError("Unknown reference voicing.")
+        h = 104  # 6.5 ms hop, sine-windowed 50% overlap
+        self.hop = h
+        self.delay = np.zeros(pitch.delay, np.float32)
+        self.history = np.zeros((2, h), np.float32)
+        self.tail = np.zeros(h, np.float32)
+        self.window = np.sin(np.pi * (np.arange(h * 2) + 0.5) / (2*h)).astype(np.float32)
+        f = np.fft.rfftfreq(h * 2, 1 / RATE)
+        male = role == "male_host"
+        warm = role == "female_warm"
+        # The formant shift is gentler than the fundamental-frequency shift.
+        formant = 0.87 if male else 0.97 if warm else 1.
+        bands = np.minimum(np.arange(h + 1) / formant, h)
+        self.lo = np.floor(bands).astype(np.int32)
+        self.hi = np.minimum(self.lo + 1, h)
+        self.blend = (bands - self.lo).astype(np.float32)
+        self.strength = (np.minimum(1., f / 220) * (0.88 if male else 0.5)).astype(np.float32)
+        distance = np.minimum(np.arange(h*2), h*2 - np.arange(h*2))
+        self.lifter = np.exp(-0.5 * (distance / 19)**2).astype(np.float32)
+        # Apply the same equalization to every frame of a given role. There is
+        # no per-word automatic gain pumping or normalization of ambient noise.
+        hz = [0,70,160,380,580,860,1200,1600,2500,3500,5500,6800,8000]
+        gains = ([-12,-6,-1,-1,0,1,2,4,7,8,11,12,8] if male else
+                 [-12,-5,-1,-1,-1,0,3,6,7,8,10,10,6])
+        amount = 1.05 if male else 1.15 if warm else 1.40
+        trim = 3.3 if male else 1.15 if warm else 0.9
+        self.eq = np.power(10., (np.interp(f, hz, gains) * amount + trim) / 20).astype(np.float32)
+        self.crossover = np.clip((f - 2100) / 1500, 0, 1).astype(np.float32)
+        self.sibilants = int(np.searchsorted(f, 2200))
+
+    def process(self, neural, shifted):
+        h = self.hop
+        delayed = np.concatenate((self.delay, neural))
+        self.delay[:] = delayed[len(neural):]
+        pair = np.stack((delayed[:len(neural)], shifted))
+        samples = np.concatenate((self.history, pair), axis=1)
+        self.history[:] = pair[:, -h:]
+        frames = np.lib.stride_tricks.sliding_window_view(samples, h*2, axis=1)[:, ::h] * self.window
+        spectrum = np.fft.rfft(frames)
+        magnitude = np.abs(spectrum)
+        # Smooth log spectra in the cepstral domain to avoid transferring
+        # individual harmonics or flattening Cantonese lexical pitch contours.
+        cepstrum = np.fft.irfft(np.log(np.maximum(magnitude, 1e-5)))
+        source, current = np.fft.rfft(cepstrum * self.lifter).real
+        target = source[:, self.lo] * (1-self.blend) + source[:, self.hi] * self.blend
+        correction = np.exp(np.clip(target-current, -1.7, 1.7) * self.strength)
+        power = np.square(magnitude[0])
+        high_ratio = np.sqrt(power[:, self.sibilants:].sum(1) / (power.sum(1) + 1e-10))
+        fricative = np.clip((high_ratio - 0.25) / 0.35, 0, 1)
+        angle = np.maximum(self.crossover, fricative[:, None]) * (np.pi * 0.5)
+        mixed = spectrum[1] * correction * np.cos(angle) + spectrum[0] * np.sin(angle)
+        # Suppress the graph's own very low-level idle residual, with the same
+        # overlap window as the voice so that silence transitions do not click.
+        level = np.sqrt(2 * np.mean(np.square(frames[0]), axis=1))
+        gate = np.clip((level - 0.00012) / 0.0005, 0, 1)
+        output = np.fft.irfft(mixed * self.eq) * self.window * gate[:, None]
+        ready = output[:, :h].copy()
+        ready[0] += self.tail
+        ready[1:] += output[:-1, h:]
+        self.tail[:] = output[-1, h:]
+        return ready.reshape(-1)
+
+
 class Stream:
     """One fresh recurrent state per handover. Only the model output leaves the worker."""
 
-    def __init__(self, session, ratio):
+    def __init__(self, session, ratio, reference_role=None):
         self.session = session
         self.n = session.get_outputs()[0].shape[-1]
-        self.pitch = Pitch(ratio, self.n)
+        self.pitch = Pitch(ratio, self.n, longer=reference_role == "male_host")
+        self.timbre = ReferenceTimbre(reference_role, self.pitch) if reference_role else None
         self.state = {i.name: np.zeros(i.shape, np.float32) for i in session.get_inputs()[1:]}
         self.context = np.zeros(32, np.float32)
 
@@ -127,7 +205,10 @@ class Stream:
         # One millisecond of left context plus one millisecond of lookahead.
         block = np.concatenate((self.context, np.clip(pcm, -1, 1)))
         self.context[:] = block[-32:]
-        result = self.session.run(None, {"pcm": block[None, None, :], **self.state})
+        try:
+            result = self.session.run(None, {"pcm": block[None, None, :], **self.state})
+        except Exception as exc:
+            raise RuntimeError("Neural conversion unavailable.") from exc
         for name, value in zip(self.state, result[1:]):
             self.state[name] = value
         neural = result[0].reshape(-1)
@@ -137,6 +218,10 @@ class Stream:
             if np.any(dry) and np.allclose(dry, neural, rtol=1e-5, atol=1e-9):
                 raise ValueError("Model bypass detected.")
         converted = self.pitch.process(neural)
+        if self.timbre is not None:
+            converted = self.timbre.process(neural, converted)
+        if not np.isfinite(converted).all():
+            raise ValueError("Invalid converted audio.")
         return np.clip(converted, -0.97, 0.97).astype("<f4", copy=False)
 
 
@@ -157,7 +242,8 @@ def load_profiles(path):
         key = (model, spec["sha256"])
         if key not in sessions:
             sessions[key] = load_session(*key)
-        profiles[voice_id] = (sessions[key], float(spec.get("ratio", 1)))
+        # Custom licensed graphs keep their existing per-model ratio and EQ.
+        profiles[voice_id] = (sessions[key], float(spec.get("ratio", 1)), None if path else voice_id)
         # Fail before any microphone can be requested.
         probe = Stream(*profiles[voice_id])
         tone = (0.12 * np.sin(2 * np.pi * np.arange(probe.n) * 181 / RATE)).astype(np.float32)
@@ -168,7 +254,34 @@ def load_profiles(path):
 
 async def run_service(profiles, port, stage_port, reference):
     origins = [f"http://{name}:{stage_port}" for name in ("127.0.0.1", "localhost", "[::1]")]
+    if not profiles:
+        raise ValueError("Load at least one verified voice before binding.")
+    lengths = {key: profile[0].get_outputs()[0].shape[-1] for key, profile in profiles.items()}
+    ready = json.dumps({
+        "id": "onigiri-llvc", "ready": True, "profiles": list(profiles),
+        "engine": "LLVC", "sampleRate": RATE, "protocol": PROTOCOL,
+        "blockSize": next(iter(lengths.values())) if len(set(lengths.values())) == 1 else None,
+        "blockSizes": lengths,
+    })
     active = None
+
+    def health(socket, request):
+        # websockets 15 only parses GET requests. Leave the existing conversion
+        # protocol, its origin check and its one-at-a-time lock unchanged.
+        if request.path != "/health":
+            return None
+        port_number = socket.local_address[1]
+        hosts = {f"{host}:{port_number}" for host in ("127.0.0.1", "localhost")}
+        requested_hosts = request.headers.get_all("Host")
+        if (socket.remote_address[0] != "127.0.0.1" or len(requested_hosts) != 1
+                or requested_hosts[0].lower() not in hosts or "Upgrade" in request.headers
+                or any(o not in origins for o in request.headers.get_all("Origin"))):
+            return socket.respond(403, "Local health check only.")
+        response = socket.respond(200, ready)
+        del response.headers["Content-Type"]
+        response.headers["Content-Type"] = "application/json; charset=utf-8"
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     async def connection(socket):
         nonlocal active
@@ -206,6 +319,8 @@ async def run_service(profiles, port, stage_port, reference):
                 expected += 1
         except (ConnectionClosed, TimeoutError):
             pass
+        except RuntimeError:
+            await socket.close(1011)
         except (ValueError, KeyError, TypeError, AttributeError):
             await socket.close(1008)
         finally:
@@ -213,7 +328,7 @@ async def run_service(profiles, port, stage_port, reference):
                 active = None
 
     async with serve(connection, "127.0.0.1", port, origins=origins, subprotocols=[PROTOCOL],
-                     compression=None, max_size=8200, max_queue=4, close_timeout=1):
+                     process_request=health, compression=None, max_size=8200, max_queue=4, close_timeout=1):
         print(json.dumps({"ready": True, "port": port, "engine": "LLVC", "voices": list(profiles)}), flush=True)
         await asyncio.Future()
 

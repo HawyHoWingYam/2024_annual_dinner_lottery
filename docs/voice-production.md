@@ -103,6 +103,40 @@ node server/scripts/voice_pack.js export --data server/data --cache $cache --out
 
 用 `prepare --edge --cache $cache --data server/data --out artifacts/edge-01 --version edge-01` 另建本機 Edge 備援。只查聲線及正確文字雜湊對應的 MP3。舊的 `award_winner_*` 順序檔、全域覆蓋或其他名字不能補缺。重新核音、`build` 後，另在 `install`、`verify`、`export` 或 `rollback` 加上 `--edge`。正式切換前確認備援版本及讀名覆蓋完整。角色音庫和備援是兩個獨立指標，只有手動選中的已核音 Edge 可供這個模式使用。普通模式在從未啟用角色庫時保留舊本機快取相容性，這些舊快取沒有核音保證。
 
+## 即場粵語變聲與對照
+
+`server/scripts/live_voice.py` 只用經神經網絡轉換後的訊號調聲。預設的三把聲線共用一個本機 LLVC 參考模型。男女聲試音仍會帶有同一模型的音色。`--profiles` 配置的獨立模型保留各自的升降調設定，不會套用這套參考模型專用等化。
+
+- 內建明亮女聲、溫暖女聲及男聲的音高倍率分別為 0.93、0.89 及 0.61。這是相對神經模型輸出的倍率。處理保留每句原有的音高起伏。
+- 低頻按波形相似度對齊再疊加，男聲用較長的片段。聲道共鳴只作部分調整。較高頻的「聲」、「晒」等子音使用同一個模型的未降調輸出，避免變得含糊。這一段也沒有接入原咪聲。
+- 啟用前核對模型摘要和串流狀態，再以測試音確認可轉換。推理例外、回傳原聲、無效數值或次序錯誤會結束連線。新一輪接手使用新的串流狀態。現場仍需核實咪高峰硬件的直接監聽已關閉。
+- 模型通過檢查後可從同一台電腦讀 `http://127.0.0.1:19982/health`。回覆的 `id` 應為 `onigiri-llvc`，`ready` 為 `true`，`profiles` 只列當次載入的聲線。若啟動時另設連接埠，請改用對應數字。查詢不會佔用變聲連線，也不代表咪高峰及現場擴音已通過測試。
+
+### 離線比對
+
+已製作的 `artifacts/vc-audition-02/review.html` 可直接在本機開啟。先聽預製參考，再按隨機次序聽舊版與調校版，按粵語咬字、自然程度及角色聲線一致性評分。聽完六組可下載 `vc-ratings.json`。HTML 內每組試聽按 RMS 配平，原始輸出保留在同一資料夾。沒有聽眾評分前，不應將量度數字當成主觀喜好。
+
+在已備妥 `server/scripts/requirements-voice.txt` 所列依賴及已核對參考模型的本機環境，可用以下命令重做。`--compare` 選用上次對照資料夾，程式會核對每句輸入的 SHA-256。首次試音可略去此選項，只產生預製與變聲對照。請選新輸出資料夾。命令不會開咪、播放聲音或下載權重。
+
+```powershell
+$vc = ".\artifacts\mc-onnx\Scripts\python.exe"
+& $vc -B -m unittest discover -s e2e -p test_live_voice.py
+& $vc -B e2e/test_live_voice.py --audition artifacts/voice-pilot-v1 --compare artifacts/vc-audition-01 --out artifacts/vc-audition-03
+```
+
+### 本次六句固定稿量度
+
+每把聲線分別以倒數、祝賀和加碼同字稿對照。下表用每句中位數與預製參考的絕對差，再取三句平均。基頻由短時間自相關估算，頻譜重心反映高低頻的分布。兩者都不能代替真人聽辨。
+
+| 量度 | 舊版 | 調校版 |
+| --- | ---: | ---: |
+| 女聲基頻差 | 19.9 Hz | 6.6 Hz |
+| 男聲基頻差 | 43.9 Hz | 18.2 Hz |
+| 女聲頻譜重心差 | 676.6 Hz | 150.0 Hz |
+| 男聲頻譜重心差 | 608.1 Hz | 42.3 Hz |
+
+調校後六句的 RMS 相對上一版最多相差 0.20 dB。這次單執行緒共量度 532 幀，模型每幀 832 個樣本，即 52 毫秒。每句處理耗時 P95 介乎 13.66 至 19.37 毫秒，最慢一幀約 25.72 毫秒。另有約 14 至 17 毫秒的調聲歷史窗口。這些數字只供這部電腦在本次離線測試時參考。現場延遲還包括咪高峰、收集輸入、瀏覽器緩衝、輸出裝置及場地混音。正式活動前應用實際主持試讀三句及測試字音相近的名字，另行量度由開口到喇叭出聲的延遲。
+
 ## 測試
 
 `node --test server/ttsService.test.js server/audioPacks.test.js` 在隔離臨時目錄運行。`server/testing/buildFixturePack.js` 的 1.728 秒測試音只供控制流程測試，不是人聲。測試音庫有專用記號，正式匯入和匯出均會拒絕。
