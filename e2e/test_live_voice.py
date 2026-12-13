@@ -59,17 +59,18 @@ def packet(pcm, seq=1):
 
 
 class SyntheticGraph:
-    """Small test double on the same block boundary as the reference graph."""
+    """Test both the original 832-sample contract and shorter graphs."""
 
-    def __init__(self, mode="working"):
+    def __init__(self, mode="working", n=832):
         self.mode = mode
+        self.n = n
         self.calls = 0
 
     def get_outputs(self):
-        return [SimpleNamespace(shape=[1, 1, 832])]
+        return [SimpleNamespace(shape=[1, 1, self.n])]
 
     def get_inputs(self):
-        return [SimpleNamespace(name="pcm", shape=[1, 1, 864]),
+        return [SimpleNamespace(name="pcm", shape=[1, 1, self.n+32]),
                 SimpleNamespace(name="state", shape=[1])]
 
     def run(self, outputs, inputs):
@@ -131,8 +132,9 @@ class StreamTests(unittest.TestCase):
             profiles.write_text('{"unknown":{}}', encoding="utf-8")
             with self.assertRaises(ValueError):
                 voice.load_profiles(profiles)
-        with patch.object(voice, "load_session", return_value=SyntheticGraph("empty")):
-            with self.assertRaises(ValueError):
+        with patch.object(voice, "prepare_reference", return_value=voice.REFERENCE_MODEL), \
+             patch.object(voice, "load_session", return_value=SyntheticGraph("empty",416)):
+            with self.assertRaisesRegex(ValueError,"No neural output"):
                 voice.load_profiles(None)
 
     def test_pitch_summary_on_known_signals(self):
@@ -162,9 +164,11 @@ class StreamTests(unittest.TestCase):
             presets = Path(folder) / "references.json"
             presets.write_text(json.dumps({ROLE: {"file": "example.onnx", "sha256":"0"*64, "ratio":1.0}}),
                                encoding="utf-8")
-            with patch.object(voice, "load_session", return_value=SyntheticGraph()):
+            with patch.object(voice, "load_session", return_value=SyntheticGraph()), \
+                 patch.object(voice, "prepare_reference", side_effect=AssertionError("custom model changed")):
                 spec = voice.load_profiles(presets)[ROLE]
             stream = voice.Stream(*spec)
+            self.assertEqual(stream.n,832)
             x = tone(stream.n)
             np.testing.assert_allclose(stream.convert(x), -x*0.4)
             self.assertIsNone(stream.timbre)
@@ -181,6 +185,11 @@ class StreamTests(unittest.TestCase):
     @unittest.skipUnless(voice.MODEL.is_file(), "No local LLVC model installed")
     def test_actual_reference_silence_and_stream_boundaries(self):
         profiles = reference()
+        health = voice.health_status(profiles,True)
+        self.assertTrue(health["reference"])
+        self.assertEqual(health["blockSize"],416)
+        self.assertEqual(health["blockMs"],26)
+        self.assertEqual(health["blockSizes"],dict.fromkeys(voice.PITCH,416))
         for role in [ROLE, MALE]:
             session = profiles[role][0]
             self.assertEqual(session.get_session_options().intra_op_num_threads, 1)
@@ -197,6 +206,48 @@ class StreamTests(unittest.TestCase):
             self.assertFalse(np.allclose(y, np.tile(x, 5)))
             next_call = voice.Stream(*profiles[role]).convert(silence)
             np.testing.assert_allclose(next_call, baseline[:stream.n], atol=1e-6)
+
+    def test_custom_health_preserves_individual_sizes(self):
+        profiles = {ROLE:(SyntheticGraph(),1), MALE:(SyntheticGraph(n=416),1)}
+        health = voice.health_status(profiles,False)
+        self.assertFalse(health["reference"])
+        self.assertIsNone(health["blockSize"])
+        self.assertIsNone(health["blockMs"])
+        self.assertEqual(health["blockSizes"], {ROLE:832, MALE:416})
+
+    @unittest.skipUnless(voice.MODEL.is_file(), "No local LLVC model installed")
+    def test_install_and_normal_startup_require_verified_source_and_derivative(self):
+        original = voice.MODEL.read_bytes()
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp)/voice.MODEL.name
+            copy = Path(temp)/voice.REFERENCE_MODEL.name
+            with patch.object(voice, "MODEL", source), \
+                 patch.object(voice, "urlopen", side_effect=AssertionError("network access")):
+                with self.assertRaises(ValueError):
+                    voice.prepare_reference()
+                source.write_bytes(original)
+                with patch.object(sys,"argv",["live_voice.py","--install"]), patch("builtins.print"):
+                    voice.main()
+                self.assertEqual(hashlib.sha256(copy.read_bytes()).hexdigest(),voice.REFERENCE_SHA)
+                self.assertEqual(source.read_bytes(),original)
+                copy.unlink()
+                self.assertEqual(voice.prepare_reference(),copy)
+                source.write_bytes(b"bad source")
+                with self.assertRaises(ValueError):
+                    voice.load_profiles(None)
+                source.write_bytes(original)
+                copy.write_bytes(b"bad derivative")
+                with self.assertRaises(FileExistsError):
+                    voice.load_profiles(None)
+                self.assertEqual(copy.read_bytes(),b"bad derivative")
+
+    def test_offline_reference_keeps_old_audition_tail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            src,dst = Path(temp)/"input.wav",Path(temp)/"output.wav"
+            sf.write(src,tone(832+32),SAMPLE_RATE)
+            data = voice.render((SyntheticGraph(n=416),voice.PITCH[ROLE],ROLE),src,dst)
+            self.assertEqual(data["frame_ms"],26)
+            self.assertEqual(sf.info(dst).frames,832*3)
 
 
 class LoopbackTests(unittest.IsolatedAsyncioTestCase):
@@ -289,6 +340,8 @@ class LoopbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reply["profiles"], [ROLE, MALE])
             self.assertEqual(reply["sampleRate"], SAMPLE_RATE)
             self.assertEqual(reply["blockSize"], 832)
+            self.assertEqual(reply["blockMs"], 52)
+            self.assertTrue(reply["reference"])
         async with self.open_socket() as ws:
             self.assertTrue((await self.hello(ws))["ready"])
             self.assertIn("200 ok", (await self.get_health())[0])

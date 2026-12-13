@@ -9,7 +9,6 @@ import struct
 import sys
 import time
 from urllib.request import urlopen
-from uuid import uuid4
 
 import numpy as np
 import onnxruntime as ort
@@ -17,11 +16,19 @@ import soundfile as sf
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
+if __package__:
+    from . import llvc_blocks
+else:
+    import llvc_blocks
+
 ROOT = Path(__file__).resolve().parents[2]
-MODEL = ROOT / "artifacts" / "llvc" / "KoeAI-LLVC.llvc.onnx"
+MODEL = llvc_blocks.SOURCE
 MODEL_URL = ("https://media.githubusercontent.com/media/Kukumba-777/ai_pretrained_models_for_avcrt/"
              "cf367f6dc96e1d62ce1d7526a9f8b43212717875/llvc_models/KoeAI-LLVC.llvc.onnx")
-MODEL_SHA = "4ae5246f25828e1dd8d2f44d1af690f6273573560bf2df9199f295d27fe6f656"
+MODEL_SHA = llvc_blocks.SOURCE_SHA
+REFERENCE_BLOCK = 416
+REFERENCE_MODEL = llvc_blocks.candidate_path(REFERENCE_BLOCK, MODEL.parent)
+REFERENCE_SHA = llvc_blocks.BLOCK_SHA[REFERENCE_BLOCK]
 PROTOCOL = "onigiri.llvc.1"
 RATE = 16000
 # These are audition profiles over one neural reference timbre. A separate
@@ -39,9 +46,13 @@ def fetch_reference():
         blob = response.read(14_000_000)
     if hashlib.sha256(blob).hexdigest() != MODEL_SHA:
         raise ValueError("Reference model hash does not match.")
-    tmp = MODEL.with_suffix("." + uuid4().hex + ".part")
-    tmp.write_bytes(blob)
-    tmp.replace(MODEL)
+    llvc_blocks.write_verified(MODEL, blob, MODEL_SHA)
+
+
+def prepare_reference():
+    # Normal startup is strictly offline. Verify the source even with a
+    # cached derivative. A mismatch must never silently select another graph.
+    return llvc_blocks.build(REFERENCE_BLOCK, MODEL.parent, source=MODEL)
 
 
 def load_session(model, expected_sha):
@@ -233,7 +244,8 @@ def load_profiles(path):
             raise ValueError("Invalid voice profile IDs.")
         directory = path.parent
     else:
-        specs = {k: {"file": str(MODEL), "sha256": MODEL_SHA, "ratio": v}
+        reference = prepare_reference()
+        specs = {k: {"file": str(reference), "sha256": REFERENCE_SHA, "ratio": v}
                  for k, v in PITCH.items()}
         directory = ROOT
     profiles = {}
@@ -242,6 +254,8 @@ def load_profiles(path):
         key = (model, spec["sha256"])
         if key not in sessions:
             sessions[key] = load_session(*key)
+            if not path and sessions[key].get_outputs()[0].shape != [1,1,REFERENCE_BLOCK]:
+                raise ValueError("Unexpected reference frame size")
         # Custom licensed graphs keep their existing per-model ratio and EQ.
         profiles[voice_id] = (sessions[key], float(spec.get("ratio", 1)), None if path else voice_id)
         # Fail before any microphone can be requested.
@@ -252,17 +266,23 @@ def load_profiles(path):
             raise ValueError("No neural output.")
     return profiles
 
-async def run_service(profiles, port, stage_port, reference):
-    origins = [f"http://{name}:{stage_port}" for name in ("127.0.0.1", "localhost", "[::1]")]
+
+def health_status(profiles, reference):
     if not profiles:
         raise ValueError("Load at least one verified voice before binding.")
     lengths = {key: profile[0].get_outputs()[0].shape[-1] for key, profile in profiles.items()}
-    ready = json.dumps({
+    common = next(iter(lengths.values())) if len(set(lengths.values())) == 1 else None
+    return {
         "id": "onigiri-llvc", "ready": True, "profiles": list(profiles),
         "engine": "LLVC", "sampleRate": RATE, "protocol": PROTOCOL,
-        "blockSize": next(iter(lengths.values())) if len(set(lengths.values())) == 1 else None,
-        "blockSizes": lengths,
-    })
+        "blockSize": common, "blockSizes": lengths, "reference": reference,
+        "blockMs": 1000*common/RATE if common else None,
+    }
+
+
+async def run_service(profiles, port, stage_port, reference):
+    origins = [f"http://{name}:{stage_port}" for name in ("127.0.0.1", "localhost", "[::1]")]
+    ready = json.dumps(health_status(profiles,reference))
     active = None
 
     def health(socket, request):
@@ -342,7 +362,10 @@ def render(profile, src, dst):
         x = np.interp(np.arange(0, x.size, rate / RATE), np.arange(x.size), x).astype(np.float32)
     stream = Stream(*profile)
     n = stream.n
-    padded = np.pad(x, (0, (-len(x)) % n + n))
+    # Preserve the existing reference audition's WAV length and flush tail
+    # so old and new clips can still be compared sample for sample.
+    alignment = 832 if stream.timbre is not None and n == REFERENCE_BLOCK else n
+    padded = np.pad(x, (0, (-len(x)) % alignment + alignment))
     blocks, costs = [], []
     for i in range(0, len(padded), n):
         start = time.perf_counter()
@@ -377,7 +400,7 @@ def benchmark(profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profiles", type=Path, help="local JSON with licensed per-voice graphs")
-    parser.add_argument("--install", action="store_true", help="download and verify reference model only")
+    parser.add_argument("--install", action="store_true", help="verify or download the source and prepare the reference graph")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--port", type=int, default=int(os.getenv("MC_VOICE_PORT", "19982")))
     parser.add_argument("--stage-port", type=int, default=18888)
@@ -387,7 +410,8 @@ def main():
     args = parser.parse_args()
     if args.install:
         fetch_reference()
-        print("Reference model verified.")
+        reference = prepare_reference()
+        print(f"Reference model verified: {reference.name} ({REFERENCE_BLOCK} samples)")
         return
     profiles = load_profiles(args.profiles)
     if args.benchmark:
