@@ -1103,6 +1103,10 @@ function createApp({
       res.status(409).json({ ok: false, error: "正在等候接手，請先完成或取消接手再切換頒獎頁面" });
       return false;
     }
+    if (pendingMode === "manual") {
+      res.status(409).json({ ok: false, error: "正在切換手動聲卡，請待當句結束或交還咪後再切換頒獎頁面" });
+      return false;
+    }
     if (!stale) return true;
     res.status(409).json({ ok: false, error: "舞台已改變，請核對最新一頁", state: fromStage ? buildStageState() : buildAdminState() });
     return false;

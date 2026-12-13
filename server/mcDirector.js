@@ -140,7 +140,7 @@ function createDirector({
     else if (!remember) lastFailed = null;
     active = null;
     pendingInsert = null;
-    if (panic || awaitingMic()) liveRevision = randomUUID();
+    if (panic || awaitingMic() || (!keepLive && live !== "off")) liveRevision = randomUUID();
     pendingLive = false;
     pendingMode = null;
     if (!keepLive) {
@@ -314,9 +314,9 @@ function createDirector({
     if (pendingMode) {
       const next = pendingMode;
       pendingMode = null;
-      switchMode(next);
+      switchMode(next, true);
       applyRole();
-    } else if (pendingLive) startLive();
+    } else if (pendingLive) startLive(true);
     else {
       applyRole();
       clearTimeout(gap);
@@ -415,7 +415,8 @@ function createDirector({
     }
   }
 
-  function startLive() {
+  function startLive(afterCue = false) {
+    const continuingRequest = afterCue || awaitingMic();
     pendingLive = false;
     if (blocked() || NO_RIG.has(mode) || !channel.view().connected) {
       message = "請確認主投影、角色模式同咪高峰，然後再接手";
@@ -424,6 +425,9 @@ function createDirector({
       return fail(message);
     }
     if (live !== "off") return ok();
+    // One handback key covers this request from queueing through mic open.
+    // A return sent as the last syllable ends must still close that same mic.
+    if (!continuingRequest) liveRevision = randomUUID();
     pendingInsert = null;
     pendingMode = null;
     if (active) {
@@ -438,7 +442,6 @@ function createDirector({
     paused = true;
     if (segment?.kind === "draw") segment.cancelled = true;
     live = "starting";
-    liveRevision = randomUUID();
     liveToken = randomUUID();
     liveSeq = channel.send("live-start", { cueId: liveToken, ...role() });
     clearTimeout(stopLease);
@@ -471,7 +474,7 @@ function createDirector({
     }
     return ok();
   }
-  function switchMode(next) {
+  function switchMode(next, afterCue = false) {
     if (!MODES.includes(next)) return fail("無效演出模式");
     if (!av().enabled) return fail("請先解除緊急停止");
     const leaveLive = !CAMERA.has(next) && next !== "live";
@@ -482,6 +485,7 @@ function createDirector({
     if ((pendingMode === "live" && next !== "live") ||
         (pendingLive && (next === "auto" || next === "manual"))) liveRevision = randomUUID();
     if (active && !NO_RIG.has(next) && (next === "live" || next === "manual" || NO_RIG.has(mode))) {
+      if (next === "live" && !awaitingMic()) liveRevision = randomUUID();
       pendingInsert = null;
       pendingMode = next;
       pendingLive = false;
@@ -500,7 +504,7 @@ function createDirector({
     if (NO_RIG.has(previous) && !NO_RIG.has(next)) paused = true;
     configure({ startCamera: CAMERA.has(mode), stopCamera: !CAMERA.has(mode) });
     notify("mc-mode");
-    if (next === "live" && live === "off") return startLive();
+    if (next === "live" && live === "off") return startLive(afterCue);
     if (next === "auto" && !lastFailed && !sequence?.needsReview && !sequence?.hold && !NO_RIG.has(previous) && !blocked()) {
       paused = false;
       continueFlow();
@@ -538,6 +542,7 @@ function createDirector({
       if (event === "live-ended" && live === "returning") {
         clearTimeout(stopLease);
         live = "off";
+        liveRevision = randomUUID();
         liveToken = "";
         liveSeq = 0;
         paused = Boolean(retryAfterReturn || lastFailed || returnHold || sequence?.hold || sequence?.needsReview);
@@ -599,6 +604,9 @@ function createDirector({
     const action = String(cmd.action || "").trim().toLowerCase();
     if (action === "panic-hide") {
       panicRevision = randomUUID();
+      // Preserve the cursor and completed positions, but fence off commands
+      // sent before the stop or while the stage was disabled.
+      if (sequence) sequence.revision = randomUUID();
       updateAvatar({ action });
       stop("緊急停止。核對輸出後先恢復。", { panic: true });
       if (!channel.view().connected) mute.status = "unknown";
@@ -610,6 +618,8 @@ function createDirector({
       }
       clearTimeout(muteDeadline);
       panicRevision = null;
+      liveRevision = randomUUID();
+      if (sequence) sequence.revision = randomUUID();
       updateAvatar({ action });
       paused = true;
       message = "靜音待命，請手動選擇下一步";
@@ -637,7 +647,11 @@ function createDirector({
     switch (action) {
       case "set-mode": return switchMode(cmd.mode);
       case "takeover": return startLive();
-      case "return": return returnLive();
+      case "return":
+        if (Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision) {
+          return fail("接手狀態已改變，請核對後再交還");
+        }
+        return returnLive();
       case "set-voice":
       case "set-role": return setRole(cmd);
       case "cancel-role":

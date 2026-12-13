@@ -1557,6 +1557,7 @@ function bindEvents() {
         shortcut.expectedPosition = view?.director?.position ?? null;
         shortcut.expectedFailure = view?.director?.failureId ?? null;
       }
+      if (shortcut.action === "return") shortcut.expectedLiveRevision = view?.director?.liveRevision;
       if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
         shortcut.expectedLive = view?.director?.live;
         shortcut.expectedLiveRevision = view?.director?.liveRevision;

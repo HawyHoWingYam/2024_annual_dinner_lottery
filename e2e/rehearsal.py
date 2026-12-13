@@ -241,6 +241,8 @@ class Show(StageCases):
     def control(self, action, **props):
         if action == "restore" and "panicRevision" not in props:
             props["panicRevision"] = self.api()["director"]["panicRevision"]
+        if action == "return" and "expectedLiveRevision" not in props:
+            props["expectedLiveRevision"] = self.api()["director"]["liveRevision"]
         return self.api("/admin/avatar/control", {"action": action, **props})["state"]
 
     def note(self, step, **data):

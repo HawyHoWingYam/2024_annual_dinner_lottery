@@ -389,6 +389,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       cmd.index = Number($("mc-position").value);
     }
     if (action === "restore") cmd.panicRevision = s.director.panicRevision;
+    if (action === "return") cmd.expectedLiveRevision = s.director.liveRevision;
     if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
       cmd.expectedLive = s.director.live;
       cmd.expectedLiveRevision = s.director.liveRevision;

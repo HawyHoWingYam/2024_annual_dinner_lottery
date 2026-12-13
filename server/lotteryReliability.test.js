@@ -184,7 +184,7 @@ test("interrupted draw remains the owner of the voice across a restart and manua
   assert.deepEqual(done.records, before.records);
 });
 
-test("award changes on either console cannot drop a pending microphone request", async t => {
+test("award changes on either console cannot drop a pending microphone or manual switch", async t => {
   const f = fixture(t);
   await f.start({ ttsService: {
     cacheDir: f.cacheDir, inspectCacheCoverage: () => ({}),
@@ -203,10 +203,12 @@ test("award changes on either console cannot drop a pending microphone request",
   assert.equal(view.director.live, "off");
   assert.equal(view.director.failureId, null);
   const page = { expectedAwardRevision: view.awardRevision };
-  for (const cmd of [{ action: "takeover" }, { action: "set-mode", mode: "live" }]) {
+  for (const cmd of [{ action: "takeover" }, { action: "set-mode", mode: "live" },
+    { action: "set-mode", mode: "manual" }]) {
+    const manual = cmd.mode === "manual";
     const current = (await f.stage()).director;
     const guard = { expectedLive: current.live, expectedLiveRevision: current.liveRevision };
-    await f.request("/admin/avatar/control", { ...cmd, ...guard });
+    await f.request("/admin/avatar/control", manual ? cmd : { ...cmd, ...guard });
     for (const [endpoint, props] of [
       ["/admin/awards/navigate", { action: "next" }],
       ["/stage/awards/navigate", { action: "next", stageId: "main" }],
@@ -214,14 +216,19 @@ test("award changes on either console cannot drop a pending microphone request",
       ["/admin/awards/exit", {}]
     ]) {
       const reply = await f.request(endpoint, { ...page, ...props }, 409);
-      assert.match(reply.error, /接手/);
+      assert.match(reply.error, manual ? /手動聲卡/ : /接手/);
     }
     const waiting = (await f.admin()).director;
-    assert.ok(waiting.pendingLive || waiting.pendingMode === "live");
+    if (manual) assert.equal(waiting.pendingMode, "manual");
+    else assert.ok(waiting.pendingLive || waiting.pendingMode === "live");
     assert.equal(waiting.active.id, award.active.id);
     assert.deepEqual(waiting.progress, award.progress);
-    await control("return");
-    await f.request("/admin/avatar/control", { ...cmd, ...guard }, 400);
+    if (manual) await control("set-mode", { mode: "auto" });
+    else {
+      await f.request("/admin/avatar/control", { action: "return", ...guard }, 400);
+      await control("return", { expectedLiveRevision: waiting.liveRevision });
+      await f.request("/admin/avatar/control", { ...cmd, ...guard }, 400);
+    }
   }
   await f.request("/admin/awards/navigate", { ...page, action: "next", displayOnly: true });
   for (const old of [standby, view]) {

@@ -224,6 +224,61 @@ scenario("A03 duplicates cannot cut an active mic or block an ordinary handback,
   }
 });
 
+scenario("A03 a return follows the same mic from queue to open, never a later operator's mic", t => {
+  for (const action of ["takeover", "set-mode"]) {
+    const h = setup(t);
+    h.page();
+    let previous;
+    for (let i = 0; i < 2; i++) {
+      h.ack("started");
+      const idle = micSnapshot(h);
+      h.control(action, { ...idle, mode: "live" });
+      const queued = { expectedLiveRevision: h.view().liveRevision };
+      assert.notEqual(queued.expectedLiveRevision, idle.expectedLiveRevision);
+      const stale = previous || idle;
+      assert.equal(h.cmd("return", stale).ok, false);
+      assert.ok(h.view().pendingLive || h.view().pendingMode === "live");
+      h.ack("ended");
+      assert.equal(h.view().live, "starting");
+      assert.equal(h.cmd("return", stale).ok, false);
+      h.ack("live-started", h.last("live-start"));
+      assert.equal(h.cmd("return", stale).ok, false);
+      assert.equal(h.cmd("return", { expectedLiveRevision: null }).ok, false);
+      assert.equal(h.view().live, "on");
+      assert.equal(h.events("live-end").length, i);
+      assert.equal(h.events("play").length, i + 1);
+      h.control("return", queued);
+      h.ack("live-ended", h.last("live-end"));
+      assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + (i + 1));
+      previous = queued;
+    }
+  }
+});
+
+scenario("A03 an off-phase key from a pending request cannot reopen the mic after handback or loss", t => {
+  for (const reason of ["return", "live-error", "pause"]) {
+    const h = setup(t);
+    h.page();
+    h.ack("started");
+    h.control("takeover", micSnapshot(h));
+    const old = micSnapshot(h);
+    assert.equal(old.expectedLive, "off");
+    h.ack("ended");
+    h.ack("live-started", h.last("live-start"));
+    if (reason === "return") {
+      h.control("return", { expectedLiveRevision: old.expectedLiveRevision });
+      h.ack("live-ended", h.last("live-end"));
+    } else if (reason === "live-error") h.ack("live-error", h.last("live-start"));
+    else h.control("pause");
+    assert.equal(h.view().live, "off");
+    assert.equal(h.cmd("takeover", old).ok, false);
+    assert.equal(h.cmd("set-mode", { ...old, mode: "live" }).ok, false);
+    assert.equal(h.view().pendingLive, false);
+    assert.equal(h.view().pendingMode, null);
+    assert.equal(h.events("live-start").length, 1);
+  }
+});
+
 scenario("A03 a refused takeover cannot survive panic or make a late handback acknowledgement valid", t => {
   const h = setup(t);
   h.control("takeover");
@@ -572,6 +627,59 @@ scenario("A04 preserve role from award cover through photos and takeover, withou
   assert.equal(h.view().progress, null);
 });
 
+scenario("A05 old name commands cannot cross panic and manual restore on the same page", t => {
+  for (const displayOnly of [true, false]) {
+    const h = setup(t);
+    h.page({ displayOnly });
+    if (!displayOnly) {
+      h.finish();
+      h.control("pause");
+    }
+    const before = h.view().progress;
+    const played = h.events("play").length;
+    h.control("panic-hide");
+    h.ack("muted", h.last("stop"));
+    const disabled = h.view().progress;
+    h.control("restore", { panicRevision: h.view().panicRevision });
+    const fresh = h.view().progress;
+    for (const past of [before, disabled]) {
+      assert.notEqual(fresh.revision, past.revision);
+      assert.deepEqual({ ...past, revision: fresh.revision }, fresh);
+      for (const action of ["resume", "skip", "read-from", "retry"]) {
+        const rejected = h.cmd(action, {
+          revision: past.revision, index: 2, expectedPosition: past.next, expectedFailure: null
+        });
+        assert.equal(rejected.ok, false);
+        assert.match(rejected.error, /進度/);
+      }
+    }
+    h.tick(1000);
+    assert.equal(h.view().paused, true);
+    assert.deepEqual(h.view().progress, fresh);
+    assert.equal(h.events("play").length, played);
+    h.control("resume", { revision: fresh.revision, expectedPosition: fresh.next, expectedFailure: null });
+    assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + before.next);
+  }
+});
+
+scenario("A05 standby takeover keys before or during panic cannot reopen an off mic after restore", t => {
+  const h = setup(t);
+  const before = micSnapshot(h);
+  h.control("panic-hide");
+  const muted = micSnapshot(h);
+  h.control("restore", { panicRevision: h.view().panicRevision });
+  for (const old of [before, muted]) {
+    assert.equal(old.expectedLive, "off");
+    assert.equal(h.cmd("takeover", old).ok, false);
+    assert.equal(h.cmd("set-mode", { mode: "live", ...old }).ok, false);
+  }
+  assert.equal(h.view().live, "off");
+  assert.equal(h.view().paused, true);
+  assert.equal(h.events("live-start").length, 0);
+  h.control("takeover", micSnapshot(h));
+  assert.equal(h.events("live-start").length, 1);
+});
+
 scenario("A05 repeated panic remains hidden, clears queued speech, accepts only the last mute ACK, restores silently", async t => {
   const h = setup(t);
   h.page();
@@ -755,6 +863,32 @@ scenario("A13 changing to live or manual during speech waits for the current lin
     assert.equal(h.view().progress.next, 1);
     assert.equal(h.events("live-start").length, target === "live" ? 1 : 0);
     assert.equal(h.events("play").length, 1);
+  }
+});
+
+scenario("A13 manual mode after a line or live handback allows subsequent silent navigation", t => {
+  for (const live of [false, true]) {
+    const h = setup(t);
+    h.page();
+    h.ack("started");
+    if (live) {
+      h.control("takeover");
+      h.ack("ended");
+      h.ack("live-started", h.last("live-start"));
+    }
+    h.mode("manual");
+    assert.equal(h.view().pendingMode, "manual");
+    if (live) h.ack("live-ended", h.last("live-end"));
+    else h.ack("ended");
+    assert.equal(h.view().mode, "manual");
+    assert.equal(h.view().pendingMode, null);
+    h.navigate("next");
+    h.tick(1000);
+    assert.equal(h.view().progress.page, 1);
+    assert.equal(h.view().progress.next, 0);
+    assert.equal(h.events("play").length, 1);
+    h.control("resume");
+    assert.equal(h.lookups.at(-1).winner.winnerId, "id-6");
   }
 });
 
