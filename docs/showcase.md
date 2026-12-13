@@ -1,0 +1,21 @@
+# 錄一段飯糰主持示範
+
+[綵排錄影程式](../e2e/showcase.py) 在本機另開一個空白場次，使用[虛構粵語音庫](demo-speech.md)、配對 Studio、實際投影及後台。不要提供正式名單或錄音。程式檢查場次標記、空白抽獎紀錄及裝置鎖，只連本機。只有主投影分頁的畫面和飯糰播音匯流排會入片。瀏覽器靜音，不錄桌面、其他應用程式或實體咪。
+
+## 在 Windows 重新製作
+
+先按[綵排清單](e2e-matrix.md)備妥前端、Studio、Edge 及瀏覽器測試環境。另須本機示範音庫和提供 H.264、AAC 編碼器的 FFmpeg。如已安裝 FFmpeg 並可從命令列找到，省略第一行。選一個尚未存在的 `artifacts` 直屬目錄，保留舊紀錄。
+
+```powershell
+python -m pip install --target artifacts/capture-deps imageio-ffmpeg==0.6.0
+python -B -X utf8 e2e/showcase.py --dist artifacts/e2e-static --out artifacts/showcase-01
+```
+
+- 順序為女聲倒數 → 抽十人 → 飯糰指向名單 → 女聲祝賀 → 退場，然後轉男聲，穩定讀一個虛構部門和姓名，再邀請合照。每次結果會隨機抽出。
+- 正常結束時四句各有一次開始和結束，共十筆抽獎紀錄，沒有要求實體裝置。每幀須為 1440 × 810。若 Edge 的主控台視窗比投影高，程式會先校正無頭瀏覽器的內容區。
+- `onigiri-rehearsal.mp4` 為 30 fps、48 kHz 單聲道。FFmpeg 會從頭解碼到尾檢查兩條軌道。`recording.json` 包括來源更新率、幀距、時鐘差及音訊跳格。`summary.json` 是主持流程結果，`timing.json`、`frames`、`host.wav` 供本機核對，保留約數百 MB 空間。
+- 可用 `--record-only` 先錄原檔，再給相同輸出位置加 `--encode-only` 編碼。已存在的成片不會被覆蓋。
+- 瀏覽器以畫面時間戳回傳 JPEG，音訊取自主音量之後。程式以兩個時鐘的同步紀錄配對，靜音區跳格用等長靜音保留時間。若遇倒退或距有聲樣本 50 毫秒內的跳格會拒絕輸出。
+- 錄影會額外消耗資源。瀏覽器有時會合併畫面，成片幀數不能用來驗收現場動畫速度、實際咪延遲或擴音。效能請看[六模式長測](soak-test.md)。
+
+這段示範沒有測試真人變聲。要看交接、變聲、急停與失聯處理，請跑 `show`、`handoffs`、`lipsync`、`safety` 及 `outage`。
