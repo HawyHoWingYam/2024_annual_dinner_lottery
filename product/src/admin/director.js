@@ -231,7 +231,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       pack.error, pack.pendingRefresh && "待環節完成後核對新音庫",
       roleNotice(d, a), d.mode === "audio" && !a.cacheCoverage?.verified && "核音備援未齊，缺檔時會停聲",
       st.glitches > 0 && d.live === "on" && "即時變聲緩衝曾經中斷，請核對收音及電腦負荷",
-      slow && "主投影幀時間偏高，請核對現場流暢度"
+      slow && "主投影幀時間偏高，請將投影移至獨立視窗並保持可見，再核對電腦負荷"
     ].filter(Boolean);
     text("mc-notice", [...new Set(warn)].join("　·　"));
     display("mc-notice", !!warn.length);

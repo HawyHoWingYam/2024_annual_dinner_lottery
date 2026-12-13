@@ -39,7 +39,10 @@ console.log('READY '+server.httpServer.address().port);
 process.stdin.once('data',async()=>{await server.close();process.exit(0)});
 """
 PROBE = """
-if (window.parent === window) {
+if (location.protocol === "about:") {
+  // A fresh noopener popup starts with an opaque about:blank document.
+  // It has no mediaDevices. The probe runs again on the actual stage.
+} else if (window.parent === window) {
   window.measurements = {events:[], media:[], visuals:[], levels:[], muted:[], frames:[]};
   const log = window.measurements;
   addEventListener("pointerdown", e=>{
@@ -270,13 +273,17 @@ class Show(StageCases):
     def get_log(self, key="events", page=None):
         return (page or self.stage).evaluate("key=>measurements[key]", key)
 
-    def page(self, name, path, width=1440, height=940):
-        p = self.ctx.new_page()
+    def open_stage(self):
+        return self.page("stage", "/", 1440, 810)
+
+    def page(self, name, path, width=1440, height=940, *, opened=None):
+        p = opened if opened is not None else self.ctx.new_page()
         self.pages[name] = p
         p.set_default_timeout(6500)
         p.on("pageerror", lambda e: self.errors.append([name, str(e)[:320]]))
         p.on("console", lambda m: self.browser_log(name, m))
-        p.goto(self.url + path, wait_until="domcontentloaded", timeout=18000)
+        navigate = p.wait_for_url if opened is not None else p.goto
+        navigate(self.url + path, wait_until="domcontentloaded", timeout=18000)
         p.set_viewport_size({"width": width, "height": height})
         return p
 
@@ -303,6 +310,8 @@ class Show(StageCases):
             camera = ["--use-file-for-fake-video-capture=" + str(camera_pattern(self.temp))]
         self.browser = pw.chromium.launch(headless=True,
             executable_path=str(EDGE) if EDGE.exists() else None,
+            # The window comparison needs Chromium's real window manager.
+            channel="chromium" if not EDGE.exists() and self.args.suite == "console-load" else None,
             args=[*angular, "--mute-audio",
                   *(["--use-file-for-fake-audio-capture=" + str(self.args.mic_wav.resolve())] if self.args.mic_wav else []),
                   "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", *camera,
@@ -333,7 +342,7 @@ class Show(StageCases):
             def delay(route):
                 delayed.append((route, route.fetch()))
             self.ctx.route("**/api/stage/presence", delay, times=1)
-        self.stage = self.page("stage", "/", 1440, 810)
+        self.stage = self.open_stage()
         self.wait_mc(lambda d: d["stage"]["connected"])
         if self.args.suite == "stage":
             until = time.monotonic() + 1.2
@@ -347,7 +356,7 @@ class Show(StageCases):
         if self.args.suite != "stage":
             self.stage.mouse.click(18, 18)
         self.wait_mc(lambda d: d["stage"]["audioReady"], what="projection unlock")
-        self.admin = self.page("admin", "/admin.html#aimc")
+        self.admin = self.pages.get("admin") or self.page("admin", "/admin.html#aimc")
         self.admin.locator("#mc-controls").wait_for(state="visible")
         self.admin.evaluate("document.querySelector('#aimc').scrollIntoView({behavior:'instant'})")
         if with_rig:

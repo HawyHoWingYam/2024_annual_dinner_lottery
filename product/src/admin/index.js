@@ -410,8 +410,9 @@ function mountShell() {
               <p>HYAKUNOUSHA ANNUAL DINNER ADMIN</p>
             </div>
           </div>
-          <a class="stage-link" href="/" target="_blank" rel="noopener noreferrer">
-            開啟投影舞台 ↗
+          <a class="stage-link" href="/" target="_blank" rel="noopener noreferrer"
+             title="以獨立視窗開啟主投影，請保持可見。若被攔截，按住 Shift 再按連結。">
+            開啟獨立投影 ↗
           </a>
         </div>
 
@@ -833,6 +834,17 @@ function bindEvents() {
     control: handleAvatarControl, speak: handleAvatarSpeak, blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.connectionError)
   });
   root.addEventListener("click", event => {
+    const stageLink = event.target.closest("a.stage-link");
+    if (stageLink) {
+      if (event.defaultPrevented || event.button || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+      event.preventDefault();
+      // A background tab may stop drawing while the operator works. Request
+      // one separate top-level window from this gesture. With noopener a
+      // successful open can return null too, so never retry automatically.
+      window.open(stageLink.href, "_blank", "popup,width=1440,height=810,noopener,noreferrer");
+      showToast("投影請保持獨立視窗可見。若未有新視窗，按住 Shift 再按連結。", "info", 5500);
+      return;
+    }
     const prizeFilterBtn = event.target.closest("[data-prize-filter]");
     if (prizeFilterBtn) {
       ui.prizeFilter = prizeFilterBtn.dataset.prizeFilter || "all";
@@ -1287,7 +1299,7 @@ function renderAlertBanners() {
         <div class="alert-banner is-warning" role="alert">
           <div class="alert-body">
             <div class="alert-title">🔇 大螢幕尚未解鎖聲音（自動降級為靜音起播）</div>
-            <div>瀏覽器安全限制會阻擋未點擊過頁面的有聲自動播放；請到投影大螢幕視窗任意點擊一下（或按任意鍵），聲音就會立即恢復、無須重播。</div>
+            <div>瀏覽器安全限制會阻擋未點擊過頁面的有聲自動播放；請在獨立投影視窗的空白角落按一下，避開開抽區。核對音訊就緒及目前播報位置。</div>
           </div>
         </div>
       `);
