@@ -71,6 +71,9 @@ jobs:
             /scripts/test_pose_panel.py
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py
+            /server/scripts/demo_listening.py
+            /server/scripts/meanvc*.py
+            /server/scripts/test_meanvc*.py
             /server/scripts/pilot_mix.py
             /server/scripts/requirements-audition.txt
             /server/scripts/voice_pack.js
@@ -94,6 +97,7 @@ jobs:
       - name: Launch isolated synthetic show without Studio or voice models
         run: |
           python -B -m unittest discover -s e2e -p "*_test.py"
+          python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
           python -B scripts/test_pa_latency.py
           python -B scripts/test_pose_panel.py
           python -B e2e/listening_test.py

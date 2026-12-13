@@ -9,7 +9,7 @@
 | 工作 | 環境 | 核對內容 |
 | --- | --- | --- |
 | Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
-| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、合成音聽評、逐句核音和用途改動測試及下列五組 Chromium 綵排 |
+| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、合成音聽評、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列五組 Chromium 綵排 |
 
 單元測試只取出兩份非個人資料的獎項及配額樣本。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
 
@@ -62,7 +62,8 @@
   git archive --format=tar HEAD product ':(glob)server/*.js' \
     ':(glob)server/package*.json' server/testing \
     ':(glob)server/scripts/listening*.cjs' ':(glob)server/scripts/expressive*.py' server/scripts/voice_pack.js \
-    server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
+    ':(glob)server/scripts/meanvc*.py' ':(glob)server/scripts/test_meanvc*.py' \
+    server/scripts/demo_listening.py server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
     scripts/pa_latency.py scripts/test_pa_latency.py scripts/pose_panel.py scripts/pose_panel.html scripts/test_pose_panel.py \
     ':(glob)e2e/*.py' \
     ':(glob)e2e/*.js' e2e/show-server.cjs | tar -x -C "$work"
@@ -76,6 +77,7 @@
   python -m playwright install chromium
   npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
   python -B -m unittest discover -s e2e -p "*_test.py"
+  python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
   python -B scripts/test_pa_latency.py
   python -B scripts/test_pose_panel.py
   python -B e2e/listening_test.py
