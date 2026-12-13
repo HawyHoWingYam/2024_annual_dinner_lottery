@@ -174,6 +174,7 @@ function createApp({
   cacheDir = path.join(__dirname, "cache"),
   staticDir,
   watchFiles = false,
+  rehearsal = null,
   random = Math.random,
   ttsService,
   avatarBridge,
@@ -483,6 +484,7 @@ function createApp({
       ...roundView(health),
       director: {
         ...director.view(), settingsWarning: settings.warning(), studioDisabled, voiceDisabled,
+        ...(rehearsal ? { rehearsal } : {}),
         stage: channel.view(), personalities: ttsModule.PERSONALITIES,
         emotions: ttsModule.EMOTIONS, pack: activeTtsService.getPackStatus?.()
       },
@@ -1363,6 +1365,14 @@ function createApp({
   apiRouter.post("/admin/avatar/control", async (req, res) => {
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
+    if (rehearsal && !rehearsal.enableDevices && (
+      ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera"].includes(command) ||
+      (command === "set-mode" && ["live", "face", "upper", "full"].includes(body.mode)))) {
+      return res.status(409).json({ok:false, error:"隔離綵排未開放裝置，請用 -Rehearsal -EnableDevices 重新啟動"});
+    }
+    if (rehearsal?.demoVoices && body.voiceId === "female_warm") {
+      return res.status(409).json({ok:false, error:"試聽包只提供活潑女聲及男聲，性格與情緒可獨立選擇"});
+    }
     if (voiceDisabled && (["takeover", "sound-check"].includes(command) ||
         (command === "set-mode" && body.mode === "live"))) {
       return res.status(409).json({ ok: false, error: "本場未啟用即時變聲" });

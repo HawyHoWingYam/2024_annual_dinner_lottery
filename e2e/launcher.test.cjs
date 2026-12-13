@@ -86,7 +86,9 @@ async function launch(ports, dir, args, action) {
           redirect: "error", signal: AbortSignal.timeout(3000)
         });
         assert.equal(res.status, 200, route);
-        assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=()");
+        const policy = args.includes("--enable-devices") ? (args.includes("--no-voice") ? "microphone=()" : null) :
+          "camera=(), microphone=()";
+        assert.equal(res.headers.get("permissions-policy"), policy);
         return res.json();
       };
       return await action(info, api);
@@ -112,6 +114,9 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
       "-LotteryPort", String(p[0])], 0, true);
     assert.equal(event.rehearsal, true);
     assert.deepEqual(event.ports, [p[0]]);
+  }
+  for (const flag of ["--demo-voices","--enable-devices"]) {
+    assert.match(invoke([flag, "--check-only", ...offline]).reason, /--rehearsal/);
   }
   assert.match(invoke([...base, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
   assert.match(invoke([...base, "--rebuild", "--no-build"]).reason, /Rebuild/);
@@ -177,6 +182,8 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
     assert.match(duplicate.reason, /cache is already in use/);
     const stage = await api("state");
     const admin = await api("state?view=admin");
+    assert.deepEqual(admin.director.rehearsal, {demoVoices:false, enableDevices:false});
+    assert.equal(stage.director.rehearsal, undefined);
     assert.equal(admin.director.studioDisabled, true);
     assert.equal(admin.director.voiceDisabled, true);
     assert.equal(stage.director.vcPort, null);
@@ -199,6 +206,37 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
     assert.deepEqual(current.winners, old.round.winners);
   });
 });
+
+const demo = process.env.RUN_LAUNCHER_DEMO === "1";
+test("a synthetic Cantonese rehearsal can restart, but cannot become a tone or event library",
+  {skip:!demo}, async t => {
+    const dir = fixture(t);
+    const p = await available();
+    const base = [...offline, "--demo-voices"];
+    for (const devices of [false,true]) {
+      const args = devices ? [...base, "--enable-devices", "--no-build"] : base;
+      await launch(p, dir, args, async (info, api) => {
+        assert.equal(info.demoVoices,true);
+        const a = await api("state?view=admin");
+        assert.deepEqual(a.director.rehearsal,{demoVoices:true,enableDevices:devices});
+        assert.equal((await api("state")).director.rehearsal,undefined);
+        const control = async data => {
+          const req = await fetch(info.stage+"api/admin/avatar/control", {
+            method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)
+          });
+          assert.equal(req.status,409);
+          return (await req.json()).error;
+        };
+        assert.match(await control({action:"set-voice",voiceId:"female_warm"}), /試聽包/);
+        if (!devices) {
+          for (const mode of ["live","face","upper","full"])
+            assert.match(await control({action:"set-mode", mode}), /EnableDevices/);
+        }
+      });
+    }
+    assert.match(invoke(options(p,dir,[...offline,"--check-only"])).reason,/change its voice library/);
+    assert.equal(fs.readFileSync(path.join(dir,"demo-voices"),"utf8"), "demo-speech-v1");
+  });
 
 const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
 test("real local Studio and LLVC combinations, no browser or device", { skip: !integration }, async t => {
@@ -230,6 +268,10 @@ test("real local Studio and LLVC combinations, no browser or device", { skip: !i
       if (voice) {
         assert.equal(info.voice.protocol, "onigiri.llvc.1");
         assert.equal(info.voice.reference, studio);
+        const status = await (await fetch(local(ports[2])+"/health")).json();
+        assert.equal(status.reference,studio);
+        assert.equal(status.blockSize,studio ? 416 : 832);
+        assert.equal(status.blockMs,studio ? 26 : 52);
         assert.deepEqual(info.voice.profiles, studio ? ["female_lively", "female_warm", "male_host"] : ["male_host"]);
       } else await available([ports[2]]);
     });

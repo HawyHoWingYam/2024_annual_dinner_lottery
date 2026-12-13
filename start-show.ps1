@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
     [switch]$Rehearsal,
+    [switch]$DemoVoices,
+    [switch]$EnableDevices,
     [switch]$CheckOnly,
     [switch]$NoStudio,
     [switch]$NoVoice,
@@ -23,6 +25,8 @@ $launcher = Join-Path $PSScriptRoot 'server\scripts\startShow.cjs'
 $node = (Get-Command -Name node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $cli = @('--lottery-port', "$LotteryPort", '--studio-port', "$StudioPort", '--voice-port', "$VoicePort")
 if ($Rehearsal) { $cli += '--rehearsal' }
+if ($DemoVoices) { $cli += '--demo-voices' }
+if ($EnableDevices) { $cli += '--enable-devices' }
 if ($CheckOnly) { $cli += '--check-only' }
 if ($NoStudio) { $cli += '--no-studio' }
 if ($NoVoice) { $cli += '--no-voice' }

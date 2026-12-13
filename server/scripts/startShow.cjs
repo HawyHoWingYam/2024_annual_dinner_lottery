@@ -30,7 +30,7 @@ function check(condition, reason) {
 }
 
 function config(argv) {
-  const flags = ["rehearsal", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
+  const flags = ["rehearsal", "demo-voices", "enable-devices", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
     "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
@@ -43,6 +43,8 @@ function config(argv) {
     check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(opts[key]), "Use local paths only");
   }
   check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"]), "Rehearsal forbids event data or cache paths");
+  check(opts.rehearsal || !(opts["demo-voices"] || opts["enable-devices"]),
+    "Use --rehearsal with --demo-voices or --enable-devices");
   check(opts.rehearsal || !opts["rehearsal-dir"], "Use --rehearsal with --rehearsal-dir");
   check(Boolean(opts["data-dir"]) === Boolean(opts["cache-dir"]), "Provide both --data-dir and --cache-dir");
   check(!opts.rebuild || !(opts["no-build"] || opts["dist-dir"]), "Rebuild needs a new managed output directory");
@@ -61,6 +63,7 @@ function config(argv) {
   check(new Set(ports).size === ports.length, "Active ports must be different");
   return {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
+    demoVoices: !!opts["demo-voices"], enableDevices: !!opts["enable-devices"],
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
     noBuild: !!opts["no-build"], rebuild: !!opts.rebuild,
     rehearsalDir: opts["rehearsal-dir"] && path.resolve(opts["rehearsal-dir"]),
@@ -122,7 +125,7 @@ function checkDist(dir) {
   const stage = fs.readFileSync(path.join(dir, "lottery.js"), "utf8");
   const admin = fs.readFileSync(path.join(dir, "admin.js"), "utf8");
   check(stage.includes("vcPort") && stage.includes("noRig") && stage.includes("stage/presence") &&
-    admin.includes("voiceDisabled") && admin.includes("studioDisabled"), "Incompatible Stage or Admin bundle");
+    admin.includes("voiceDisabled") && admin.includes("studioDisabled") && admin.includes("rehearsalNotice"), "Incompatible Stage or Admin bundle");
   check(fs.readFileSync(path.join(dir, "mc-voice-worker.js"), "utf8").includes("onigiri.llvc.1") &&
     fs.readFileSync(path.join(dir, "mc-voice-worklet.js"), "utf8").includes("onigiri-converter"),
     "Voice worker version mismatch. Rebuild the front-end");
@@ -212,9 +215,22 @@ function voiceInfo(c) {
   const [python, ...installed] = JSON.parse(result.stdout);
   check(versions.every(([, v], i) => v === installed[i]), "Voice dependencies differ from requirements-voice.txt");
   const ids = Object.keys(require("../speechPlan").VOICE_PROFILES);
-  const expected = fs.readFileSync(VOICE, "utf8").match(/^MODEL_SHA = "([a-f0-9]{64})"/m)?.[1];
-  files ??= Object.fromEntries(ids.map(id =>
-    [id, { file: path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx"), sha256: expected }]));
+  // Reference files are pinned by the same table as the offline Python builder.
+  // CheckOnly must not write a derived graph or start a service.
+  let buildReference = false;
+  if (!files) {
+    const table = fs.readFileSync(path.join(__dirname, "llvc_blocks.py"), "utf8");
+    const sourceHash = table.match(/^SOURCE_SHA = "([a-f0-9]{64})"/m)?.[1];
+    const blockHash = table.match(/^\s*416: "([a-f0-9]{64})"/m)?.[1];
+    const dir = path.join(ROOT, "artifacts/llvc");
+    const source = path.join(dir, "KoeAI-LLVC.llvc.onnx");
+    const blockFile = path.join(dir, "KoeAI-LLVC-416.llvc.onnx");
+    check(sourceHash && blockHash && regular(source), "Missing local LLVC reference. No files were downloaded");
+    buildReference = !fs.existsSync(blockFile);
+    if (!buildReference) check(regular(blockFile) && sha(fs.readFileSync(blockFile)) === blockHash,
+      "LLVC 416-sample model checksum mismatch");
+    files = Object.fromEntries(ids.map(id => [id, { file:source, sha256:sourceHash }]));
+  }
   const names = Object.keys(files).sort();
   check(names.length && names.every(id => ids.includes(id)), "Unknown local profile IDs");
   const hashes = new Map();
@@ -228,7 +244,7 @@ function voiceInfo(c) {
     if (!hashes.has(file)) hashes.set(file, sha(fs.readFileSync(file)));
     check(spec.sha256 === hashes.get(file), "LLVC model checksum mismatch");
   }
-  return { python, profiles: names, reference: !c.profiles, protocol: "onigiri.llvc.1" };
+  return { python, profiles: names, reference: !c.profiles, buildReference, protocol: "onigiri.llvc.1" };
 }
 
 function verifyData({ dataDir, cacheDir }) {
@@ -262,7 +278,16 @@ function cacheLocation(dir) {
     path.join(fs.realpathSync.native(path.dirname(dir)), path.basename(dir));
 }
 
-function checkRehearsal(dir) {
+function checkRehearsal(dir, demoVoices) {
+  if (demoVoices) {
+    const { VERSION } = require("../testing/demoSpeech");
+    const folder = path.join(ROOT, "artifacts", VERSION);
+    const file = path.join(folder, "manifest.json");
+    check(directory(folder) && regular(file), "Missing offline demo-speech-v1. See docs/demo-speech.md");
+    const demo = json(file);
+    check(demo.synthetic === true && demo.demoModel === VERSION && demo.version === VERSION &&
+      demo.roles?.length === 70 && demo.channel === "roles", "Wrong offline demo library");
+  }
   if (!dir) return;
   check(/^mc-e2e-[\w-]+$/.test(path.basename(dir)) &&
     fs.realpathSync.native(path.dirname(dir)) === fs.realpathSync.native(os.tmpdir()),
@@ -279,6 +304,10 @@ function checkRehearsal(dir) {
     }
   }
   checkTree(dir);
+  const marker = path.join(dir, "demo-voices");
+  check(fs.existsSync(marker) === demoVoices &&
+    (!demoVoices || (regular(marker) && fs.readFileSync(marker, "utf8") === require("../testing/demoSpeech").VERSION)),
+    "Start a new rehearsal to change its voice library");
   check(regular(path.join(dir, "synthetic.only")) &&
     fs.readFileSync(path.join(dir, "synthetic.only"), "utf8") === "isolated" &&
     regular(path.join(dir, "data/audio_cache/.synthetic-testing")), "Not an isolated rehearsal");
@@ -309,8 +338,8 @@ async function prepareData(c) {
   if (!c.rehearsal) return { dataDir: c.dataDir, cacheDir: c.cacheDir };
   const root = c.rehearsalDir || fs.mkdtempSync(path.join(os.tmpdir(), "mc-e2e-"));
   if (!fs.existsSync(root)) fs.mkdirSync(root);
-  checkRehearsal(root);
-  const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root);
+  checkRehearsal(root, c.demoVoices);
+  const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root, {demoVoices:c.demoVoices});
   check(fixture.dataDir && fixture.cacheDir, "Missing rehearsal paths");
   fs.mkdirSync(fixture.cacheDir, { recursive: true });
   const wav = path.join(fixture.dataDir, "audio_cache", "launcher-tone.wav");
@@ -320,7 +349,7 @@ async function prepareData(c) {
     cacheDir: path.join(fixture.dataDir, "audio_cache"),
     synthesizeSegment: async () => { throw new Error("Offline rehearsal"); }
   });
-  return { ...fixture, ttsService, root };
+  return { ...fixture, ttsService, root, rehearsal:{demoVoices:c.demoVoices, enableDevices:c.enableDevices} };
 }
 
 // The sibling runs in its own process. Use only the Vite frontend plugins
@@ -415,7 +444,7 @@ async function startDependencies(c, details, children, signal) {
     fs.mkdirSync(BUILDS, { recursive: true });
     const cache = fs.mkdtempSync(path.join(BUILDS, "vite-" + details.studio.vite + "-"));
     const ready = await service("Studio", process.execPath, ["--input-type=module", "-e", VITE,
-      String(c.studioPort), c.rehearsal ? POLICY : "", cache], c.studioDir, children);
+      String(c.studioPort), c.rehearsal && !c.enableDevices ? POLICY : "microphone=()", cache], c.studioDir, children);
     check(ready.port === c.studioPort && ready.engine === "Vite" && ready.version === details.studio.vite,
       "Wrong Studio service version or port");
     const agent = await get(c.studioPort, "/api/agent/status");
@@ -431,6 +460,8 @@ async function startDependencies(c, details, children, signal) {
     check(ready.port === c.voicePort && ready.engine === "LLVC", "Incorrect voice service");
     const health = await get(c.voicePort, "/health");
     check(health.id === "onigiri-llvc" && health.ready === true && health.engine === "LLVC" &&
+      health.reference === details.voice.reference && (!health.reference ||
+        (health.blockSize === 416 && health.blockMs === 26 && health.profiles?.every(id => health.blockSizes?.[id] === 416))) &&
       health.protocol === details.voice.protocol && health.sampleRate === 16000 && Array.isArray(health.profiles) &&
       health.profiles.slice().sort().join() === details.voice.profiles.join() &&
       health.profiles.every(id => Number.isInteger(health.blockSizes?.[id]) &&
@@ -453,6 +484,8 @@ async function checkStage(c, dir) {
     admin.director.voiceDisabled === !c.voice && stage.director?.vcPort === (c.voice ? c.voicePort : null),
     "Lottery identity, state or version mismatch");
   if (c.rehearsal) {
+    check(admin.director.rehearsal?.demoVoices === c.demoVoices && admin.director.rehearsal?.enableDevices === c.enableDevices &&
+      !stage.director.rehearsal, "Mismatched rehearsal flags");
     check((await get(c.lotteryPort, "/api/avatar/audio/launcher-tone.wav", "bytes")).equals(tone()),
       "Rehearsal WAV check failed");
   }
@@ -481,9 +514,9 @@ async function main(argv) {
       MC_VOICE_PORT: String(c.voicePort), MC_INFERENCE: "cpu", LIVE2D_STUDIO_URL: url(c.studioPort)
     });
     const { createApp } = require("../server");
-    if (c.rehearsal) checkRehearsal(c.rehearsalDir);
+    if (c.rehearsal) checkRehearsal(c.rehearsalDir, c.demoVoices);
     const info = {
-      rehearsal: c.rehearsal, node: process.version, server: require("../package.json").version,
+      rehearsal: c.rehearsal, demoVoices: c.demoVoices, enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
       eventData: c.rehearsal ? "synthetic" : verifyData(c), build: frontend(c)
     };
@@ -502,7 +535,7 @@ async function main(argv) {
     if (stop.signal.aborted) return;
     app = createApp({ ...dirs, staticDir: info.build.dir, watchFiles: true, live2dStudioUrl: url(c.studioPort) });
     server = http.createServer((req, res) => {
-      if (c.rehearsal) res.setHeader("Permissions-Policy", POLICY);
+      if (c.rehearsal && !c.enableDevices) res.setHeader("Permissions-Policy", POLICY);
       else if (!c.voice) res.setHeader("Permissions-Policy", "microphone=()");
       app(req, res);
     });
@@ -513,7 +546,11 @@ async function main(argv) {
     const health = await checkStage(c, info.build.dir);
     check(children.every(child => child.running()), "A service exited during startup");
     const base = url(c.lotteryPort);
-    if (c.rehearsal) console.log("REHEARSAL ONLY - no physical camera or microphone.");
+    if (c.rehearsal) {
+      console.log(c.enableDevices ? "REHEARSAL ONLY - devices require manual activation."
+        : "REHEARSAL ONLY - no physical camera or microphone.");
+      console.log(c.demoVoices ? "Offline demo - 70 voice combinations. Backup uses test tones." : "Test tones only.");
+    }
     console.log("Stage   " + base + "/");
     console.log("Admin   " + base + "/admin.html");
     console.log("Press Ctrl+C or enter stop to close the services started here.");

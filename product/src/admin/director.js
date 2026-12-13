@@ -42,6 +42,7 @@ function mount(root) {
       <a href="#aimc" class="btn btn-sm btn-secondary">飯糰導播台 ↓</a>
     </div>`;
   $("mc-controls").innerHTML = `
+    <div id="rehearsalNotice" role="note" hidden></div>
     <div class="mc-bus">
       <div class="mc-call">
         <span class="mc-led"></span>
@@ -165,6 +166,13 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     const camera = ["face", "upper", "full"].includes(d.mode);
     const noSound = ["video", "human"].includes(d.mode);
     const disabled = !a.enabled;
+    const devicesBlocked = d.rehearsal && !d.rehearsal.enableDevices;
+    display("rehearsalNotice", !!d.rehearsal);
+    if (d.rehearsal) text("rehearsalNotice", [
+      "隔離綵排",
+      d.rehearsal.demoVoices ? "男女聲 70 組試聽，備援為測試音" : "所有對白為測試音",
+      devicesBlocked ? "咪及鏡頭已鎖定。試用裝置請加 -EnableDevices 重開" : "按需要手動啟用裝置"
+    ].join("　·　"));
     const busy = Boolean(d.active || d.live !== "off");
     const active = Boolean(st.connected && a.enabled && !a.suppressedByVideo);
     const pendingMic = d.pendingLive || d.pendingMode === "live";
@@ -205,7 +213,8 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     display("mc-notice", !!warn.length);
     display("mc-restore", disabled);
     const role = pending || { voiceId: a.voiceId, personality: d.personality };
-    setOptions("aimc-voice-select", a.voices.map(v => [v.id, voice[v.id] || v.label]), role.voiceId);
+    setOptions("aimc-voice-select", a.voices.filter(v => !d.rehearsal?.demoVoices || v.id !== "female_warm")
+      .map(v => [v.id, voice[v.id] || v.label]), role.voiceId);
     setOptions("mc-personality", d.personalities.map(v => [v.id, v.label]), role.personality);
     setOptions("mc-emotion", d.emotions.map(v => [v.id, v.label]), d.emotion);
     for (const id of ["aimc-voice-select", "mc-personality", "mc-emotion"]) $(id).disabled = disabled;
@@ -295,7 +304,9 @@ export function setupDirector({ root, state, request, refresh, error, control, b
     root.querySelectorAll("[data-direct]").forEach(btn => {
       const id = btn.dataset.direct;
       if (id === "set-mode") btn.setAttribute("aria-pressed", String(d.mode === btn.dataset.mode));
-      btn.disabled = !allowed[id] || (id === "set-mode" &&
+      const needsDevice = ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera"].includes(id) ||
+        (id === "set-mode" && ["live", "face", "upper", "full"].includes(btn.dataset.mode));
+      btn.disabled = !allowed[id] || (devicesBlocked && needsDevice) || (id === "set-mode" &&
         ((d.voiceDisabled && btn.dataset.mode === "live") ||
          (d.studioDisabled && ["face", "upper", "full"].includes(btn.dataset.mode))));
     });

@@ -18,6 +18,10 @@ html { scroll-padding-block:80px 150px; }
 .mc-round-id span, .mc-spot small { color:var(--ink-soft); font-size:12px; overflow-wrap:anywhere; }
 .mc-round-id strong { font-size:15px; }
 .mc-actions, #mc-pick, .mc-next, .mc-call { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+#rehearsalNotice {
+  border-left:4px solid #906720; background:#fff4d4; color:#604516; padding:10px 14px;
+  margin-bottom:12px; font-size:14px; line-height:1.6; font-weight:600; border-radius:4px;
+}
 #mc-controls { margin-block:8px 20px; font-size:14px; }
 #mc-controls kbd, #mc-round kbd, .dock-aimc-cluster kbd {
   font:600 11px/1.5 "Segoe UI",system-ui,sans-serif;
