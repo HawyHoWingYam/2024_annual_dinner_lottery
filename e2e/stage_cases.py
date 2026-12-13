@@ -387,3 +387,279 @@ class StageCases:
         self.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
         assert "DRY BYPASS" not in self.get_log("media")
         self.note("A07 VC process loss, restart and simulated unplug, no automatic reactivation")
+
+    def rig(self):
+        return next(f for f in self.stage.frames if str(self.studio_port) in f.url and "stage=1" in f.url)
+
+    def change_mode(self, mode, source=None, wait_image=True):
+        names = ["face","upper","full","live","manual","auto","audio","video","human"]
+        start = time.perf_counter()
+        if source is None:
+            self.control("set-mode", mode=mode)
+        elif source == "stage":
+            self.spin("Shift+"+str(names.index(mode)+1))
+        elif source == "admin":
+            self.spin("Shift+"+str(names.index(mode)+1), self.admin)
+        else:
+            button = self.assistant.locator('[data-direct="set-mode"][data-mode="'+mode+'"]')
+            button.evaluate("el=>el.scrollIntoView({behavior:'instant',block:'center'})")
+            button.click()
+        camera = mode in names[:3]
+        goal = self.wait_mc(lambda d:d["mode"]==mode and not d["pendingMode"] and
+                ((d["live"]=="on") if mode=="live" else (camera or d["live"]=="off")), 12, "mode "+mode)
+        switch = (time.perf_counter()-start)*1000
+        if camera and wait_image:
+            goal = self.wait_mc(lambda d:d["stage"].get("cameraMode")==mode and (d["stage"]["cameraState"]=="camera-error" or
+                                (d["stage"]["cameraActive"] and d["stage"].get("frameAgeMs") is not None)),
+                                25,"camera frames for "+mode)
+            assert goal["stage"]["cameraActive"], (goal["stage"]["cameraWarning"], self.get_log("visuals")[-3:])
+        elif not camera:
+            self.wait_mc(lambda d:not d["stage"]["cameraActive"],6,"camera release")
+        return {"mode":mode,"control":source or "api","ms":round(switch,2),
+                "ready":round((time.perf_counter()-start)*1000,2),"live":goal["live"]}
+
+    def modes_case(self):
+        self.note("A12 A13 A14 A15 six modes, two operators and one camera")
+        self.fake_mic()
+        names = ["face","upper","full","live","manual","auto"]
+        cam = set(names[:3])
+        seq = ["auto"]
+        graph = {a:[b for b in names if a!=b] for a in names}
+        order = []
+        while seq:
+            here=seq[-1]
+            if graph[here]:
+                seq.append(graph[here].pop())
+            else:
+                order.append(seq.pop())
+        order.reverse()
+        assert len(order)==31 and len(set(zip(order,order[1:])))==30
+        assert self.rig().evaluate("window.captureLog.length")==0
+        transitions = self.measurements["switches"] = []
+        for i, (a,b) in enumerate(zip(order,order[1:])):
+            start = self.rig().evaluate("captureLog.length")
+            record = self.change_mode(b, ["admin","stage","second"][i%3])
+            self.stage.wait_for_timeout(350)
+            log = self.rig().evaluate("captureLog")
+            assert len(log)==start+(1 if b in cam and a not in cam else 0), (i,a,b,log)
+            if a in cam and b in cam:
+                assert self.rig().evaluate("cameraTracks.filter(t=>t.readyState==='live').length")==1
+            if b not in cam:
+                self.rig().wait_for_function("cameraTracks.every(t=>t.readyState==='ended')")
+            if b in cam and record["live"]=="on":
+                self.control("return")
+                self.wait_mc(lambda d:d["mode"]==b and d["live"]=="off")
+            state = self.api()
+            assert state["director"]["mode"]==b and state["avatar"]["voiceId"]=="female_lively"
+            assert state["records"]==[] and not state["director"]["active"]
+            transitions.append(dict(source=a,**record))
+            if i%5==4:
+                self.note("mode pairs", n=i+1, last=b, camera_opens=len(log))
+        self.note("A13 ten full/auto round trips")
+        for i in range(10):
+            self.change_mode("full")
+            self.stage.wait_for_timeout(360)
+            self.change_mode("auto")
+            self.rig().wait_for_function("cameraTracks.every(t=>t.readyState==='ended')")
+        self.note("A14 low signal warning, synthetic camera unplug, manual Plan 2")
+        self.change_mode("full")
+        warning = self.wait_mc(lambda d:d["stage"]["cameraWarning"],12,"no tracked person")
+        assert warning["mode"]=="full" and warning["stage"]["cameraActive"]
+        self.admin.locator("#mc-setup summary").click()
+        self.stage.wait_for_timeout(550)
+        self.shot("empty-camera-console",self.admin)
+        self.shot("empty-camera-audience")
+        assert warning["stage"]["cameraWarning"] not in self.stage.locator("body").inner_text()
+        self.rig().evaluate("cameraTracks.at(-1).dispatchEvent(new Event('ended'))")
+        after = self.wait_mc(lambda d:d["stage"]["cameraState"]=="camera-error" and not d["stage"]["cameraActive"])
+        assert after["mode"]=="full" and after["live"]=="off"
+        length = self.rig().evaluate("captureLog.length")
+        await_time = 3700
+        self.stage.wait_for_timeout(await_time)
+        assert self.rig().evaluate("captureLog.length")==length
+        self.change_mode("manual","stage")
+        self.rig().evaluate("navigator.mediaDevices.dispatchEvent(new Event('devicechange'))")
+        self.api("/admin/avatar/speak",{"presetId":"countdown"})
+        self.wait_playing("insert")
+        self.wait_idle()
+        assert self.rig().evaluate("captureLog.length")==length
+        assert self.api()["director"]["mode"]=="manual"
+        assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media",self.preview)
+        self.note("all directions passed, no automatic mode or camera changes",
+                  switch=dist([r["ms"] for r in transitions]),ready=dist([r["ready"] for r in transitions]))
+
+    def sound_faults(self):
+        self.note("A02 response, decode, start, cancellation, late reports")
+        self.control("set-mode",mode="audio")
+        self.present(displayOnly=True)
+        req = "**/api/avatar/audio/**"
+        for fault in ["network","decode","start","suspend","timeout","cancel"]:
+            progress = self.api()["director"]["progress"]
+            delayed = []
+            def fault_handler(route):
+                if fault == "network":
+                    route.abort()
+                elif fault == "decode":
+                    route.fulfill(status=200, content_type="audio/wav", body=b"RIFFbad")
+                else:
+                    delayed.append(route)
+
+            if fault == "start":
+                self.stage.evaluate("""()=>{
+                    const proto=AudioBufferSourceNode.prototype;
+                    const original=proto.start;
+                    proto.start=function(){proto.start=original;throw Error("synthetic start failure")};
+                }""")
+            elif fault != "suspend":
+                self.stage.route(req,fault_handler,times=1)
+            self.control("read-from", revision=progress["revision"],index=0,expectedPosition=0)
+            if fault == "suspend":
+                self.wait_playing("name",next_index=0)
+                self.stage.evaluate("window.masterMonitor.context.suspend()")
+            if fault == "cancel":
+                self.until(lambda s:len(delayed)==1,what="blocked audio request")
+                self.spin("Shift+X", self.assistant)
+                self.wait_mc(lambda d:d["mute"]=="confirmed")
+                self.control("restore")
+            else:
+                failed = self.wait_mc(lambda d:d["failed"] and d["paused"] and not d["active"],11,"failed "+fault)
+                assert failed["progress"]["next"]==0 and failed["message"]
+            if delayed:
+                with contextlib.suppress(Exception):
+                    delayed[0].continue_()
+            if fault == "suspend":
+                self.stage.mouse.click(19,19)
+                self.wait_mc(lambda d:d["stage"]["audioReady"],what="re-unlock")
+            self.stage.wait_for_timeout(270)
+            now = self.api()
+            assert now["avatar"]["activeAwardHighlightIndex"]==-1
+            assert now["director"]["progress"]["next"]==0 and not now["director"]["active"]
+            assert not self.stage.locator("#awardGrid .is-speaking-highlight").count()
+            self.note("no false completion",fault=fault)
+        self.control("resume")
+        self.wait_playing("name",next_index=0)
+        self.api("/admin/avatar/speak", {"presetId":"countdown"})
+        self.wait_playing("insert")
+        self.wait_playing("name",next_index=1)
+        self.control("pause")
+        self.wait_idle()
+        expected=self.api()["director"]["progress"]
+        old = self.stage.evaluate("measurements.events.filter(v=>v.event==='started').at(-1)")
+        assert not self.api("/stage/mc",{**old,"event":"ended"})["accepted"]
+        assert self.api()["director"]["progress"]==expected
+        self.clean_exit()
+        assert not self.get_log("media")
+        self.note("A02 A03 queue advances on completion only, stale end ignored")
+
+    def edit_awards(self):
+        self.note("A03 A16 edit during names, duplicate watcher, wrong version, missing audio")
+        self.control("set-mode",mode="audio")
+        path = self.temp / "data" / "awards.csv"
+        base = path.read_text(encoding="utf-8-sig")
+        self.present()
+        prior = self.wait_playing("name",next_index=0)
+        changed = base.replace("小青,測試1組","小青,新測試部")
+        assert changed != base
+        state = self.api("/admin/csv/apply", {"kind":"awards","csvText":changed})["state"]
+        after = state["director"]
+        assert after["progress"]["needsReview"] and after["paused"] and not after["active"]
+        assert "新測試部" in after["progress"]["titles"][0]
+        assert state["avatar"]["activeAwardHighlightIndex"]==-1
+        self.api("/admin/avatar/control", {"action":"read-from", "index":0,
+                                          "revision":prior["progress"]["revision"]},400)
+        self.control("read-from",revision=after["progress"]["revision"],index=0)
+        failed = self.wait_mc(lambda d:d["paused"] and d["failed"])
+        assert failed["progress"]["next"]==0 and not failed["active"]
+        self.stage.wait_for_timeout(720)
+        assert self.api()["director"]["progress"]["revision"] == after["progress"]["revision"]
+        self.note("no duplicate reread after the atomic CSV write")
+        path.write_text(base,encoding="utf-8-sig")
+        accepted = self.wait_mc(lambda d:d["progress"]["needsReview"] and "新測試部" not in d["progress"]["titles"][0])
+        self.control("read-from",revision=accepted["progress"]["revision"],index=2)
+        self.wait_playing("name",next_index=2)
+        rows = base.splitlines()
+        rows[1], rows[2] = rows[2], rows[1]
+        path.write_text("\n".join(rows)+"\n",encoding="utf-8-sig")
+        reordered = self.wait_mc(lambda d:d["progress"]["revision"]!=accepted["progress"]["revision"])
+        assert reordered["progress"]["needsReview"] and "天天" in reordered["progress"]["titles"][0]
+        assert not reordered["active"]
+        self.control("read-from",revision=reordered["progress"]["revision"],index=0)
+        self.wait_playing("name",next_index=0)
+        path.write_text("section_id,name\nbroken\n",encoding="utf-8-sig")
+        bad = self.until(lambda s:s["awards"]["errors"],what="bad external file")
+        assert bad["director"]["paused"] and not bad["director"]["active"]
+        self.api("/admin/avatar/control",{"action":"read-from","index":0,
+                  "revision":bad["director"]["progress"]["revision"]},409)
+        self.api("/admin/awards/navigate",{"action":"next"},409)
+        self.stage.wait_for_timeout(250)
+        assert "broken" not in self.stage.locator("body").inner_text()
+        path.write_text(base,encoding="utf-8-sig")
+        good = self.until(lambda s:not s["awards"]["errors"],what="repair")
+        assert good["director"]["progress"]["needsReview"]
+        self.control("read-from", revision=good["director"]["progress"]["revision"], index=1)
+        self.wait_playing("name",next_index=1)
+        self.control("pause")
+        self.clean_exit()
+        self.note("A03 A16 external repair, reorder and user confirmation")
+
+    def reload_stage(self):
+        self.stage.reload(wait_until="domcontentloaded", timeout=16000)
+        self.stage.wait_for_function("document.documentElement.dataset.stagePrimary==='true'", timeout=11000)
+        self.stage.mouse.click(18,18)
+        self.wait_mc(lambda d:d["stage"]["audioReady"])
+
+    def recovery(self):
+        self.sound_faults()
+        self.edit_awards()
+        self.note("A19 A21 A22 lost response, primary reload, manual redisplay, process restart")
+        self.control("set-mode",mode="audio")
+        state = self.api()
+        request = {"prizeId":"P3","expectedVersion":state["version"],"expectedShowSeq":state["showSeq"],
+                   "requestId":"rehearsal-ignored-reply","roundId":state["nextRoundId"]}
+        first = self.api("/draw",request)
+        rid = first["roundId"]
+        waiting = self.until(lambda s:s["round"] and s["round"]["status"]=="started")
+        self.wait_playing("opening")
+        self.reload_stage()
+        self.stage.wait_for_timeout(700)
+        loaded = self.api()
+        assert loaded["round"]["status"]=="started" and loaded["round"]["attempt"]==1
+        assert loaded["records"]==waiting["records"] and len(loaded["records"])==10
+        assert not self.stage.locator("#winnerGrid .winner-card").count()
+        assert not [v for v in self.get_log() if v.get("event")=="started"]
+        self.api("/stage/video-telemetry", {"stageId":"preview", "ended":True},409)
+        self.assistant.once("dialog",lambda dialog:dialog.accept())
+        self.assistant.locator("#mc-replay").click()
+        self.until(lambda s:s["round"]["attempt"]==2 and s["round"]["revealedAt"], 18,"redisplay after interruption")
+        self.stage.wait_for_function("document.querySelectorAll('#winnerGrid .winner-card').length===10")
+        assert not [v for v in self.get_log() if v.get("event")=="started"]
+        self.note("saved results reappeared without a repeat draw or audio")
+        self.control("set-mode",mode="human")
+        self.control("panic-hide")
+        self.wait_mc(lambda d:d["mute"]=="confirmed")
+        self.service("show",True)
+        loaded = self.api()
+        assert not loaded["avatar"]["enabled"] and loaded["director"]["mode"]=="human"
+        assert loaded["director"]["live"]=="off" and not loaded["director"]["active"]
+        assert loaded["round"]["status"]=="interrupted"
+        replay = self.api("/draw",request)
+        assert replay["replayed"] and replay["winners"]==first["winners"] and replay["roundId"]==rid
+        self.api("/draw",{**request,"prizeId":"P1"},409)
+        self.wait_mc(lambda d:d["stage"]["connected"], 16,"SSE reconnect")
+        self.stage.wait_for_timeout(850)
+        assert not self.stage.locator("#winnerGrid .winner-card").count()
+        self.api("/admin/rounds/"+rid+"/redisplay",{"expectedVersion":loaded["version"],"attempt":2})
+        final = self.until(lambda s:s["round"]["attempt"]==3 and s["round"]["revealedAt"] and
+                           s["director"]["stage"]["phase"]=="holding",20,"second redisplay under panic")
+        assert final["records"]==loaded["records"]==waiting["records"]
+        self.assistant.locator("#mc-dismiss").click()
+        passed = self.until(lambda s:s["round"]["status"]=="completed",10,"dismiss while MC muted")
+        assert not passed["avatar"]["enabled"] and passed["records"]==waiting["records"]
+        self.reload_stage()
+        self.stage.wait_for_timeout(900)
+        assert not self.stage.locator("#winnerGrid .winner-card").count()
+        assert not self.get_log("levels") and not self.get_log("media")
+        reset = self.control("restore")
+        assert reset["director"]["mode"]=="human" and reset["director"]["paused"]
+        assert len(self.api()["records"])==10
+        self.note("A19 A22 same ten rows after reload and restart, manual restore stayed silent")

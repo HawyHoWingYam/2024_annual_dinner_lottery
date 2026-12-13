@@ -79,6 +79,7 @@ if (window.parent === window) {
       const bins = new Float32Array(256);
       let positive = false;
       const node = this;
+      window.masterMonitor = node;
       const timer=setInterval(() => {
         if(node.context.state==='closed') return clearInterval(timer);
         node.getFloatTimeDomainData(bins);
@@ -94,7 +95,7 @@ if (window.parent === window) {
   window.addEventListener("message",e => {
     const m=e.data;
     if (!m?.type?.startsWith?.("AVATAR_") || ["render","tracking"].includes(m.status)) return;
-    log.visuals.push({ms:Date.now(),type:m.type,status:m.status,mode:m.mode,id:m.cueId,seq:m.seq});
+    log.visuals.push({ms:Date.now(),type:m.type,status:m.status,detail:m.detail,mode:m.mode,id:m.cueId,seq:m.seq});
   });
   const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
   navigator.mediaDevices.getUserMedia = async opts => {
@@ -103,8 +104,39 @@ if (window.parent === window) {
     window.testTracks = stream.getTracks();
     return stream;
   };
+} else if (navigator.mediaDevices) {
+  window.captureLog = [];
+  window.cameraTracks = [];
+  const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async opts => {
+    if (opts.audio || !opts.video) throw Error('Unexpected non-camera request in iframe');
+    const stream = await original(opts);
+    captureLog.push({at:Date.now(),width:stream.getVideoTracks()[0].getSettings().width});
+    cameraTracks.push(...stream.getVideoTracks());
+    stream.getVideoTracks().forEach(t=>t.addEventListener("ended",()=>console.warn("Synthetic track ended",t.readyState)));
+    console.info("Opened synthetic track");
+    return stream;
+  };
 }
 """
+
+
+def camera_pattern(folder):
+    """One looping second of non-human YUV input. Never open a real camera."""
+    path = folder / "moving-bar.y4m"
+    # Both scenarios use the real browser capture stack and driver ended event.
+    # Create the moving card after boot, outside both data and results.
+    with path.open("xb") as f:
+        f.write(b"YUV4MPEG2 W1280 H720 F30:1 Ip A1:1 C420jpeg\n")
+        chroma = bytes([120, 136] * (640 * 180))
+        for i in range(30):
+            x = 40 * i
+            line = bytes([64])*x + bytes([192])*80 + bytes([64])*(1200-x)
+            f.write(b"FRAME\n")
+            f.write(line*720)
+            f.write(chroma)
+            f.write(chroma[::-1])
+    return path.resolve()
 
 
 def free_port():
@@ -252,11 +284,14 @@ class Show(StageCases):
         assert state["health"]["ok"] and state["avatar"]["cacheCoverage"]["allReady"], state["avatar"]["cacheCoverage"]
         angular = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if self.args.gpu == "software" else (
             ["--enable-gpu", "--use-angle=d3d11"] if self.args.gpu == "d3d11" else ["--enable-gpu"])
+        camera = []
+        if self.args.suite in ("modes", "soak") and not self.args.default_camera:
+            camera = ["--use-file-for-fake-video-capture=" + str(camera_pattern(self.temp))]
         self.browser = pw.chromium.launch(headless=True,
             executable_path=str(EDGE) if EDGE.exists() else None,
             args=[*angular, "--mute-audio",
                   *(["--use-file-for-fake-audio-capture=" + str(self.args.mic_wav.resolve())] if self.args.mic_wav else []),
-                  "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
+                  "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", *camera,
                   "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
                   "--disable-backgrounding-occluded-windows", "--autoplay-policy=user-gesture-required"])
         self.ctx = self.browser.new_context(viewport={"width": 1440, "height": 900},
@@ -275,6 +310,9 @@ class Show(StageCases):
         self.stage = self.page("stage", "/", 1440, 810)
         self.wait_mc(lambda d: d["stage"]["connected"])
         if self.args.suite == "stage":
+            until = time.monotonic() + 1.2
+            while not delayed and time.monotonic() < until:
+                self.stage.wait_for_timeout(10)
             assert len(delayed) == 1
             self.stage.mouse.click(18,18)
             assert not self.api()["director"]["stage"]["audioReady"]
@@ -507,7 +545,7 @@ class Show(StageCases):
                 with contextlib.suppress(Exception):
                     log = page.evaluate("window.measurements")
                     (self.out / (name + "-events.json")).write_text(json.dumps(log, ensure_ascii=False), encoding="utf-8")
-                if not success and name in ("stage", "admin"):
+                if not success and name in ("stage", "admin", "second"):
                     with contextlib.suppress(Exception):
                         self.shot("fail-" + name, page)
         with contextlib.suppress(Exception):
@@ -523,20 +561,33 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts/show-check")
     parser.add_argument("--normal", action="store_true")
+    parser.add_argument("--seconds", type=int, default=300, help="Duration per mode for the soak suite")
+    parser.add_argument("--default-camera", action="store_true", help="Use the browser's synthetic device instead of 720p30 Y4M")
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--mic-wav", type=Path, help="Optional synthetic WAV for Chromium fake input")
-    parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video", "safety", "outage"], default="smoke")
+    parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video",
+                        "safety", "outage", "modes", "recovery", "soak", "handoffs"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         success = False
         try:
-            show.launch(pw, with_rig=args.suite not in ("stage", "voice", "video", "outage"), voice=args.suite not in ("stage", "video"))
-            if args.suite in ("show", "stage", "draw", "awards", "video", "safety", "outage"):
+            show.launch(pw, with_rig=args.suite not in ("stage", "voice", "video", "outage", "recovery"), voice=args.suite not in ("stage", "video", "recovery"))
+            if args.suite not in ("smoke", "voice"):
                 show.extra_pages()
             if args.suite == "outage":
                 show.outage()
+            if args.suite == "modes":
+                show.modes_case()
+            if args.suite == "recovery":
+                show.recovery()
+            if args.suite == "soak":
+                from soak import run_soak
+                run_soak(show)
+            if args.suite == "handoffs":
+                from handoffs import run_handoffs
+                run_handoffs(show)
             if args.suite == "safety":
                 show.panic_case()
             if args.suite == "video":

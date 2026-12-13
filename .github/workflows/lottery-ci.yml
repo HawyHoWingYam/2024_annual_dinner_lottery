@@ -84,3 +84,4 @@ jobs:
         run: |
           python e2e/rehearsal.py --suite stage --out artifacts/ci
           python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
+          python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery

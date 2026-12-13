@@ -40,13 +40,11 @@ function writeFixture(dataDir) {
   }
 }
 
-async function boot() {
-  const [folder, dist, port, studioPort, vcPort] = process.argv.slice(2);
+async function prepareFixture(folder) {
   const root = path.resolve(os.tmpdir(), path.basename(folder));
   assert.equal(fs.realpathSync.native(root), fs.realpathSync.native(folder));
   assert.match(path.basename(root), /^mc-e2e-[\w-]+$/);
   assert(!fs.lstatSync(root).isSymbolicLink());
-  assert(fs.existsSync(path.join(dist, "mc-voice-worklet.js")));
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "results");
   if (!fs.existsSync(path.join(root, "synthetic.only"))) {
@@ -69,6 +67,13 @@ async function boot() {
     await buildFixturePack(base);
     await buildFixturePack({...base, roles, edgeOnly:false});
   }
+  return { dataDir, cacheDir };
+}
+
+async function boot() {
+  const [folder, dist, port, studioPort, vcPort] = process.argv.slice(2);
+  assert.equal(fs.existsSync(path.join(dist, "mc-voice-worklet.js")), true);
+  const { dataDir, cacheDir } = await prepareFixture(folder);
   process.env.MC_INFERENCE = "cpu";
   process.env.MC_VOICE_PORT = String(Number(vcPort));
   const app = createApp({ dataDir, cacheDir, staticDir:dist, watchFiles:true,
@@ -80,4 +85,5 @@ async function boot() {
     server.close(() => process.exit(0));
   });
 }
-boot().catch(err => { console.error(err); process.exit(1); });
+module.exports = { prepareFixture };
+if (require.main === module) boot().catch(err => { console.error(err); process.exit(1); });
