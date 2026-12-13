@@ -1,0 +1,237 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const net = require("node:net");
+const { spawn, spawnSync } = require("node:child_process");
+const { createInterface } = require("node:readline");
+const { once } = require("node:events");
+
+const ROOT = path.resolve(__dirname, "..");
+const ENTRY = path.join(ROOT, "server/scripts/startShow.cjs");
+const PS = path.join(ROOT, "start-show.ps1");
+const HOST = "127.0.0.1";
+const local = port => "http://" + HOST + ":" + port;
+const offline = ["--no-studio", "--no-voice"];
+const integration = process.env.RUN_LAUNCHER_SERVICES === "1";
+const cwd = { cwd: ROOT, windowsHide: true };
+function fixture(t) {
+  const parent = fs.realpathSync.native(os.tmpdir());
+  const dir = fs.mkdtempSync(path.join(parent, "mc-e2e-"));
+  t.after(() => {
+    assert.equal(fs.realpathSync.native(dir), dir);
+    assert.equal(path.dirname(dir), parent);
+    assert.match(path.basename(dir), /^mc-e2e-\w+$/);
+    fs.rmSync(dir, { recursive: true, maxRetries: 3 });
+  });
+  return dir;
+}
+
+async function listen(port = 0) {
+  const server = net.createServer(socket => socket.destroy()).listen({ host: HOST, port, exclusive: true });
+  await once(server, "listening");
+  return server;
+}
+async function available(ports = [0, 0, 0]) {
+  const servers = [];
+  try {
+    for (const port of ports) servers.push(await listen(port));
+    return servers.map(s => s.address().port);
+  } finally {
+    await Promise.all(servers.map(s => new Promise(resolve => s.close(resolve))));
+  }
+}
+
+const options = ([lottery, studio, voice], dir, args) => [
+  "--rehearsal", "--lottery-port", String(lottery), "--studio-port", String(studio),
+  "--voice-port", String(voice), "--rehearsal-dir", dir, ...args
+];
+
+function invoke(args, code = 1, ps = false) {
+  const run = ps ? ["powershell.exe", "-NoProfile", "-File", PS] : [process.execPath, ENTRY];
+  const result = spawnSync(run[0], [...run.slice(1), ...args], { ...cwd, timeout: 25000, encoding: "utf8" });
+  assert.equal(result.status, code, result.error?.message || result.stderr || result.stdout);
+  return JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
+}
+
+// Scope all tests to explicitly synthetic data. Never fall back to a default event.
+async function launch(ports, dir, args, action) {
+  const child = spawn(process.execPath, [ENTRY, ...options(ports, dir, args)], {
+    ...cwd, stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, MC_NO_VOICE: "1", MC_NO_STUDIO: "1" }
+  });
+  const done = once(child, "close");
+  const timer = setTimeout(() => child.kill(), 180000);
+  child.stdin.on("error", () => {});
+  child.stderr.resume();
+  const lines = createInterface({ input: child.stdout });
+  const messages = [];
+  lines.on("line", line => { if (line.startsWith("{")) messages.push(JSON.parse(line)); });
+  try {
+    for await (const line of lines) {
+      if (!line.startsWith("{")) continue;
+      const info = JSON.parse(line);
+      if (info.event === "error") assert.fail(info.reason);
+      if (info.event !== "ready") continue;
+      assert.equal(info.rehearsal, true);
+      assert.equal(info.eventData.participants, 32);
+      assert.equal(info.eventData.audioCoverage, true);
+      assert.equal(fs.realpathSync.native(info.rehearsalDir), dir);
+      assert.equal(info.stage, local(ports[0]) + "/");
+      const api = async (route, body) => {
+        const res = await fetch(info.stage + "api/" + route, {
+          ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+          redirect: "error", signal: AbortSignal.timeout(3000)
+        });
+        assert.equal(res.status, 200, route);
+        assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=()");
+        return res.json();
+      };
+      return await action(info, api);
+    }
+    assert.fail("Launcher exited before ready");
+  } finally {
+    child.stdin.end("stop\n");
+    const [exit] = await done;
+    clearTimeout(timer);
+    assert.equal(exit, 0, messages.find(m => m.event === "error")?.reason);
+    assert.equal(messages.at(-1)?.event, "stopped");
+    await available(ports);
+  }
+}
+
+test("CLI and PowerShell check-only use no runtime files and reject conflicting options", async t => {
+  const dir = fixture(t);
+  const p = await available();
+  const base = options(p, dir, offline);
+  assert.equal(invoke([...base, "--check-only"], 0).event, "check");
+  if (process.platform === "win32") {
+    const event = invoke(["-Rehearsal", "-CheckOnly", "-NoVoice", "-NoStudio", "-RehearsalDir", dir,
+      "-LotteryPort", String(p[0])], 0, true);
+    assert.equal(event.rehearsal, true);
+    assert.deepEqual(event.ports, [p[0]]);
+  }
+  assert.match(invoke([...base, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
+  assert.match(invoke([...base, "--rebuild", "--no-build"]).reason, /Rebuild/);
+  assert.match(invoke([...base, "--profiles", dir]).reason, /profiles/);
+  assert.match(invoke([...base, "--dist-dir", dir]).reason, /front-end/);
+  assert.match(invoke(options([p[0], p[0], p[2]], dir, [])).reason, /different/);
+  assert.match(invoke(options([0, p[1], p[2]], dir, offline)).reason, /Invalid/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  fs.writeFileSync(path.join(dir, "owner.txt"), "keep", { flag: "wx" });
+  assert.match(invoke([...base, "--check-only"]).reason, /isolated/);
+  assert.equal(fs.readFileSync(path.join(dir, "owner.txt"), "utf8"), "keep");
+  await available(p);
+});
+
+test("occupied ports are never reused or stopped", async t => {
+  const dir = fixture(t);
+  const other = await listen();
+  t.after(() => other.close());
+  const p = await available();
+  for (const i of [0, 1, 2]) {
+    const selected = [...p];
+    selected[i] = other.address().port;
+    assert.match(invoke(options(selected, dir, [])).reason, /Cannot bind/);
+    assert.ok(other.listening);
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("explicit profile errors stop startup without reverting to the bundled reference", async t => {
+  const dir = fixture(t);
+  const p = await available();
+  const file = path.join(fixture(t), "voice profiles.json");
+  const args = options(p, dir, ["--no-studio", "--profiles", file]);
+  assert.match(invoke(args).reason, /Missing -Profiles JSON/);
+  if (process.platform === "win32") {
+    assert.match(invoke(["-Rehearsal", "-NoStudio", "-LotteryPort", String(p[0]), "-VoicePort", String(p[2]),
+      "-RehearsalDir", dir, "-Profiles", file], 1, true).reason, /Missing -Profiles JSON/);
+  }
+  fs.writeFileSync(file, "[", { flag: "wx" });
+  assert.match(invoke(args).reason, /Cannot parse -Profiles/);
+  if (integration) {
+    for (const [spec, pattern] of [
+      [{ file: "missing.onnx" }, /Missing local LLVC/],
+      [{ file: graph, ratio: 100 }, /pitch ratio/],
+      [{ file: graph, sha256: "0".repeat(64) }, /checksum/]
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ male_host: spec }));
+      assert.match(invoke(args).reason, pattern);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+  await available(p);
+});
+
+test("isolated offline draw survives stop/start, duplicate cache ownership is refused", async t => {
+  const dir = fixture(t);
+  const ports = await available();
+  const old = await launch(ports, dir, offline, async (info, api) => {
+    assert.ok(["built", "reused"].includes(info.build.mode));
+    assert.deepEqual(info.ports, [ports[0]]);
+    const other = await available();
+    const duplicate = invoke(options(other, dir, [...offline, "--dist-dir", info.build.dir]));
+    assert.match(duplicate.reason, /cache is already in use/);
+    const stage = await api("state");
+    const admin = await api("state?view=admin");
+    assert.equal(admin.director.studioDisabled, true);
+    assert.equal(admin.director.voiceDisabled, true);
+    assert.equal(stage.director.vcPort, null);
+    assert.equal(stage.director.noRig, true);
+    const round = await api("draw", {
+      prizeId: stage.selectedPrizeId, roundId: stage.nextRoundId,
+      expectedVersion: stage.version, expectedShowSeq: stage.showSeq, requestId: "restart-test"
+    });
+    assert.equal(round.round.status, "pending");
+    return { epoch: stage.serverEpoch, round: await api("rounds/" + round.roundId), id: round.roundId };
+  });
+  await launch(ports, dir, [...offline, "--no-build"], async (info, api) => {
+    assert.equal(info.build.mode, "reused");
+    const stage = await api("state");
+    assert.ok(stage.serverEpoch > old.epoch);
+    assert.equal(stage.round.status, "interrupted");
+    assert.equal(stage.round.roundId, old.id);
+    const current = await api("rounds/" + old.id);
+    assert.ok(current.winners?.length);
+    assert.deepEqual(current.winners, old.round.winners);
+  });
+});
+
+const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
+test("real local Studio and LLVC combinations, no browser or device", { skip: !integration }, async t => {
+  let dist;
+  const file = path.join(fixture(t), "voice profiles.json");
+  const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(graph)).digest("hex");
+  fs.writeFileSync(file, JSON.stringify({ male_host: { file: graph, sha256, ratio: 0.87 } }), { flag: "wx" });
+  for (const [studio, voice] of [[true, true], [true, false], [false, true]]) {
+    const dir = fixture(t);
+    const ports = await available();
+    const args = dist ? ["--dist-dir", dist] : [];
+    if (!voice) args.push("--no-voice");
+    if (!studio) args.push("--no-studio", "--profiles", file);
+    await launch(ports, dir, args, async (info, api) => {
+      dist = info.build.dir;
+      const stage = await api("state");
+      const admin = await api("state?view=admin");
+      assert.equal(admin.director.studioDisabled, !studio);
+      assert.equal(admin.director.voiceDisabled, !voice);
+      assert.equal(stage.director.noRig, !studio);
+      assert.equal(stage.director.vcPort, voice ? ports[2] : null);
+      assert.equal(!!info.studio, studio);
+      assert.equal(!!info.voice, voice);
+      if (studio) {
+        const res = await fetch(local(ports[1]) + "/", { signal: AbortSignal.timeout(3000) });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=()");
+      } else await available([ports[1]]);
+      if (voice) {
+        assert.equal(info.voice.protocol, "onigiri.llvc.1");
+        assert.equal(info.voice.reference, studio);
+        assert.deepEqual(info.voice.profiles, studio ? ["female_lively", "female_warm", "male_host"] : ["male_host"]);
+      } else await available([ports[2]]);
+    });
+  }
+});
