@@ -65,6 +65,9 @@ jobs:
             /server/testing/
             /server/scripts/listening*.cjs
             /server/scripts/expressive_pilot.py
+            /server/scripts/expressive_compare.py
+            /server/scripts/pilot_mix.py
+            /server/scripts/requirements-audition.txt
             /server/scripts/voice_pack.js
             /e2e/*.py
             /e2e/*.js
@@ -80,7 +83,7 @@ jobs:
         run: |
           npm --prefix server ci --ignore-scripts --no-audit --no-fund
           npm --prefix product ci --ignore-scripts --no-audit --no-fund
-          python -m pip install playwright==1.58.0
+          python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt
           python -m playwright install --with-deps chromium
       - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
       - name: Launch isolated synthetic show without Studio or voice models

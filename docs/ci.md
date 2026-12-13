@@ -61,7 +61,8 @@
   echo "$work"
   git archive --format=tar HEAD product ':(glob)server/*.js' \
     ':(glob)server/package*.json' server/testing \
-    ':(glob)server/scripts/listening*.cjs' server/scripts/expressive_pilot.py server/scripts/voice_pack.js \
+    ':(glob)server/scripts/listening*.cjs' ':(glob)server/scripts/expressive*.py' server/scripts/voice_pack.js \
+    server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
     ':(glob)e2e/*.py' \
     ':(glob)e2e/*.js' e2e/show-server.cjs | tar -x -C "$work"
   cd "$work"
@@ -70,7 +71,7 @@
   python3.12 -m venv .venv
   source .venv/bin/activate
   export PLAYWRIGHT_BROWSERS_PATH="$PWD/.browsers"
-  python -m pip install playwright==1.58.0
+  python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt
   python -m playwright install chromium
   npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
   python -B -m unittest discover -s e2e -p "*_test.py"
