@@ -65,6 +65,7 @@ jobs:
             /server/testing/
             /e2e/rehearsal.py
             /e2e/stage_cases.py
+            /e2e/concurrency.py
             /e2e/show-server.cjs
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -85,3 +86,4 @@ jobs:
           python e2e/rehearsal.py --suite stage --out artifacts/ci
           python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
           python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery
+          python e2e/rehearsal.py --suite concurrency --out artifacts/ci-concurrency

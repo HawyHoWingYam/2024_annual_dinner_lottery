@@ -117,7 +117,8 @@ def run_mode(show, mode, seconds, load):
             out.flush()
 
         save(dict(run=mode, seconds=seconds, browser=show.browser.version, cpuCount=os.cpu_count(),
-                  gpuOption=show.args.gpu, normalMotion=show.args.normal, viewport=show.stage.viewport_size))
+                  gpuOption=show.args.gpu, inference=show.args.inference,
+                  normalMotion=show.args.normal, viewport=show.stage.viewport_size))
         try:
             show.note("soak preparing", mode=mode, seconds=seconds)
             rig = show.rig()

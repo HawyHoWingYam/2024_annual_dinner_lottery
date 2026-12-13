@@ -49,7 +49,7 @@ def pairs(show, index, voice, waiting, since):
                 stopAckMs=quiet["ms"]-off["ms"])
 
 
-def run_handoffs(show):
+def run_handoffs(show, hold_ms=380):
     show.note("20 named handoffs with one and two operators")
     show.fake_mic()
     show.stage.evaluate(OBSERVE)
@@ -81,7 +81,7 @@ def run_handoffs(show):
             show.stage.wait_for_function("!document.querySelector('#awardGrid .is-speaking-highlight')")
             operator.wait_for_function("document.querySelector('#mc-controls .mc-bus').dataset.state==='live'")
             assert show.api()["avatar"]["voiceId"]==voice
-            show.stage.wait_for_timeout(380)
+            show.stage.wait_for_timeout(hold_ms)
             show.spin("Shift+B",operator)
             if index<9:
                 show.wait_playing("name", next_index=index+1)

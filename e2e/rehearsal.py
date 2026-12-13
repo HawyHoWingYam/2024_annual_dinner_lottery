@@ -210,7 +210,8 @@ class Show(StageCases):
                                 self.args.studio, log)
         elif which == "show":
             self.show = start(["node", "e2e/show-server.cjs", str(self.temp), str(self.args.dist.resolve()),
-                               str(self.port), str(self.studio_port), str(self.vc_port)], ROOT, log)
+                               str(self.port), str(self.studio_port), str(self.vc_port), self.args.inference,
+                               self.args.suite], ROOT, log)
         elif which == "vc":
             self.vc = start([str(self.args.voice_python), "-X", "utf8", "server/scripts/live_voice.py",
                              "--port", str(self.vc_port), "--stage-port", str(self.port)], ROOT, log,
@@ -566,14 +567,19 @@ def main():
     parser.add_argument("--samples", type=int, default=20)
     parser.add_argument("--mic-wav", type=Path, help="Optional synthetic WAV for Chromium fake input")
     parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video",
-                        "safety", "outage", "modes", "recovery", "soak", "handoffs"], default="smoke")
+                        "safety", "outage", "modes", "recovery", "soak", "handoffs", "lipsync",
+                        "consistency", "latency", "concurrency"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
+    parser.add_argument("--inference", choices=["cpu", "auto"], default="cpu",
+                        help="CPU projection detectors or Studio's standard WebGL preference")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         success = False
         try:
-            show.launch(pw, with_rig=args.suite not in ("stage", "voice", "video", "outage", "recovery"), voice=args.suite not in ("stage", "video", "recovery"))
+            offline = args.suite in ("stage", "video", "recovery", "concurrency")
+            show.launch(pw, with_rig=not offline and args.suite not in ("voice", "outage", "consistency"),
+                        voice=not offline)
             if args.suite not in ("smoke", "voice"):
                 show.extra_pages()
             if args.suite == "outage":
@@ -588,6 +594,17 @@ def main():
             if args.suite == "handoffs":
                 from handoffs import run_handoffs
                 run_handoffs(show)
+            if args.suite == "lipsync":
+                from lipsync import run_lipsync
+                run_lipsync(show)
+            if args.suite == "latency":
+                from vc_latency import run_latency
+                run_latency(show)
+            if args.suite == "concurrency":
+                from concurrency import run_concurrency
+                run_concurrency(show)
+            if args.suite == "consistency":
+                show.consistency()
             if args.suite == "safety":
                 show.panic_case()
             if args.suite == "video":

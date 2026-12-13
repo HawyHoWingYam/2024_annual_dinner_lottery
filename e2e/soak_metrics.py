@@ -203,6 +203,7 @@ def summarize(rows, mode, errors, review):
         review.add("stage warning")
     workers = [w for r in rows for w in r["stage"]["worker"]]
     result["vcMs"] = dist(s["vcMs"] for s in workers)
+    result["vcPeaksMs"] = dist(s.get("peakMs") for s in workers)
     result["glitches"] = max((s["glitches"] for s in workers), default=None)
     if result["glitches"]:
         review.add("converted audio buffer interruption")

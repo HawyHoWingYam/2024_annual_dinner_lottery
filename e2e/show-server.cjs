@@ -71,10 +71,13 @@ async function prepareFixture(folder) {
 }
 
 async function boot() {
-  const [folder, dist, port, studioPort, vcPort] = process.argv.slice(2);
+  const [folder, dist, port, studioPort, vcPort, inference = "cpu", suite] = process.argv.slice(2);
   assert.equal(fs.existsSync(path.join(dist, "mc-voice-worklet.js")), true);
   const { dataDir, cacheDir } = await prepareFixture(folder);
-  process.env.MC_INFERENCE = "cpu";
+  assert(["auto", "cpu"].includes(inference));
+  process.env.MC_INFERENCE = inference;
+  process.env.MC_NO_STUDIO = suite === "consistency" ? "1" : "0";
+  process.env.MC_NO_VOICE = "0";
   process.env.MC_VOICE_PORT = String(Number(vcPort));
   const app = createApp({ dataDir, cacheDir, staticDir:dist, watchFiles:true,
     live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });

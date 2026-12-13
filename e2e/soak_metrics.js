@@ -64,7 +64,7 @@
       if (msg?.type === "open" && !msg.checkOnly && msg.voiceId) {
         this.addEventListener("message", ({data:m}) => {
           if (m?.type === "metrics")
-            data.worker.push({ms:Date.now(), vcMs:m.vcMs, glitches:m.glitches});
+            data.worker.push({ms:Date.now(), vcMs:m.vcMs, peakMs:m.peakMs, glitches:m.glitches});
         });
       }
       return post.call(this, msg, ...args);

@@ -394,6 +394,9 @@ class StageCases:
     def change_mode(self, mode, source=None, wait_image=True):
         names = ["face","upper","full","live","manual","auto","audio","video","human"]
         start = time.perf_counter()
+        origin = self.stage if source == "stage" else self.admin if source == "admin" else getattr(self, "assistant", None)
+        if source:
+            offset = origin.evaluate("measurements.events.length")
         if source is None:
             self.control("set-mode", mode=mode)
         elif source == "stage":
@@ -408,6 +411,14 @@ class StageCases:
         goal = self.wait_mc(lambda d:d["mode"]==mode and not d["pendingMode"] and
                 ((d["live"]=="on") if mode=="live" else (camera or d["live"]=="off")), 12, "mode "+mode)
         switch = (time.perf_counter()-start)*1000
+        timing = {}
+        if source:
+            # Playwright waits for stable geometry before clicking a background
+            # button. Separate that interval from the operator's actual request.
+            sent = origin.evaluate("""offset => measurements.events.slice(offset).find(
+                e=>e.action==='set-mode' && e.url==='/api/admin/avatar/control')?.ms""", offset)
+            if sent:
+                timing["afterDispatchMs"] = max(0, int(time.time()*1000)-sent)
         if camera and wait_image:
             goal = self.wait_mc(lambda d:d["stage"].get("cameraMode")==mode and (d["stage"]["cameraState"]=="camera-error" or
                                 (d["stage"]["cameraActive"] and d["stage"].get("frameAgeMs") is not None)),
@@ -416,7 +427,7 @@ class StageCases:
         elif not camera:
             self.wait_mc(lambda d:not d["stage"]["cameraActive"],6,"camera release")
         return {"mode":mode,"control":source or "api","ms":round(switch,2),
-                "ready":round((time.perf_counter()-start)*1000,2),"live":goal["live"]}
+                "ready":round((time.perf_counter()-start)*1000,2),"live":goal["live"],**timing}
 
     def modes_case(self):
         self.note("A12 A13 A14 A15 six modes, two operators and one camera")
@@ -486,7 +497,8 @@ class StageCases:
         assert self.api()["director"]["mode"]=="manual"
         assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media",self.preview)
         self.note("all directions passed, no automatic mode or camera changes",
-                  switch=dist([r["ms"] for r in transitions]),ready=dist([r["ready"] for r in transitions]))
+                  switch=dist([r["ms"] for r in transitions]),ready=dist([r["ready"] for r in transitions]),
+                  dispatched=dist([r["afterDispatchMs"] for r in transitions if "afterDispatchMs" in r]))
 
     def sound_faults(self):
         self.note("A02 response, decode, start, cancellation, late reports")
@@ -560,7 +572,8 @@ class StageCases:
         prior = self.wait_playing("name",next_index=0)
         changed = base.replace("小青,測試1組","小青,新測試部")
         assert changed != base
-        state = self.api("/admin/csv/apply", {"kind":"awards","csvText":changed})["state"]
+        revision = self.api("/admin/csv/validate", {"kind":"awards","csvText":changed})["csvRevision"]
+        state = self.api("/admin/csv/apply", {"kind":"awards","csvText":changed,"csvRevision":revision})["state"]
         after = state["director"]
         assert after["progress"]["needsReview"] and after["paused"] and not after["active"]
         assert "新測試部" in after["progress"]["titles"][0]
@@ -663,3 +676,65 @@ class StageCases:
         assert reset["director"]["mode"]=="human" and reset["director"]["paused"]
         assert len(self.api()["records"])==10
         self.note("A19 A22 same ten rows after reload and restart, manual restore stayed silent")
+
+    def consistency(self):
+        self.note("A05 A07 A22 lost ACKs, invalidated device checks and independent emergency keys")
+        assert self.api()["director"]["studioDisabled"]
+        assert self.admin.locator('[data-mode="face"][data-direct]').is_disabled()
+        for key, mode in (("7","audio"), ("8","video"), ("9","human"), ("6","auto")):
+            self.spin("Shift+"+key, self.admin)
+            self.wait_mc(lambda d:d["mode"]==mode)
+        self.fake_mic()
+        self.control("set-role",voiceId="male_host")
+        self.wait_mc(lambda d:not d["stage"]["liveReady"])
+        self.fake_mic()
+        self.control("set-devices",input="")
+        self.wait_mc(lambda d:not d["stage"]["liveReady"] and not d["stage"]["selected"]["input"])
+        self.stage.wait_for_timeout(1350)
+        assert not self.api()["director"]["stage"]["liveReady"]
+        self.fake_mic()
+        self.note("sound check invalidated by changing role, then by changing device")
+        route_pattern = "**/api/stage/mc"
+        lost = []
+        def drop(route):
+            data = route.request.post_data_json
+            event = data.get("event")
+            lost.append(event)
+            if event == "live-started" and lost.count(event) == 1:
+                # The server saw the report. Only the acknowledgement is lost.
+                assert route.fetch().json()["accepted"]
+                route.abort()
+            elif event == "live-error":
+                route.abort()
+            else:
+                route.continue_()
+        self.stage.route(route_pattern, drop)
+        self.control("takeover")
+        self.wait_mc(lambda d:d["live"]=="on")
+        self.until(lambda s:lost.count("live-started")==2)
+        self.stage.wait_for_timeout(1700)
+        assert self.api()["director"]["live"]=="on" and self.stage.evaluate("testTracks[0].readyState==='live'")
+        self.stage.evaluate("testTracks[0].dispatchEvent(new Event('ended'))")
+        stopped = self.wait_mc(lambda d:d["live"]=="off" and d["paused"], 5, "heartbeat after two lost errors")
+        self.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
+        assert "中斷" in stopped["message"] and lost.count("live-error")==2
+        self.admin.wait_for_function("document.querySelector('#mc-controls .mc-bus').dataset.state!=='live'")
+        self.stage.unroute(route_pattern,drop)
+        self.note("recovered live acknowledgement, missing error caught by heartbeat")
+        def lose_started(route):
+            if route.request.post_data_json["event"]=="live-started":
+                route.fetch()
+                route.abort()
+            else:
+                route.continue_()
+        self.stage.route(route_pattern,lose_started)
+        self.control("takeover")
+        self.wait_mc(lambda d:d["paused"] and d["live"]=="off" and d["message"],6,"unacknowledged start closed")
+        self.stage.unroute(route_pattern, lose_started)
+        self.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
+        self.control("takeover")
+        self.wait_mc(lambda d:d["live"]=="on")
+        self.control("return")
+        self.wait_idle()
+        assert "DRY BYPASS" not in self.get_log("media") and not self.api()["records"]
+        self.note("twice-lost live-start response closed route, manual restart successful")
