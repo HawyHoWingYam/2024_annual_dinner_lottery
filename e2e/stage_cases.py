@@ -55,8 +55,36 @@ GEOMETRY = """sel => {
   const cards = Array.from(document.querySelectorAll(sel+' .winner-card'));
   const media = ['#avatarStageSlot','#avatarSpeechPill','#videoStage.is-corner #videoFrame'].map(el).filter(visible);
   const labels = cards.flatMap(c=>Array.from(c.querySelectorAll('.winner-name,.winner-dept,.winner-prize-box')));
-  const names = labels.map(x=>({box:rect(x),parent:rect(x.closest('.winner-card')),
-    px:parseFloat(getComputedStyle(x).fontSize),overflow:x.scrollWidth-x.clientWidth}));
+  const names = labels.map(x=>{
+    const row = {box:rect(x),parent:rect(x.closest('.winner-card')),
+      px:parseFloat(getComputedStyle(x).fontSize),overflow:x.scrollWidth-x.clientWidth};
+    const rice = x.closest('.winner-ball');
+    if (!rice) return row;
+    // Check the rendered lines inside the sloped 120 x 104 SVG, not only
+    // the enclosing rectangular card. Retain dimensions, never names.
+    const b = rice.getBoundingClientRect(), box = x.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(x);
+    const spans = Array.from(range.getClientRects()).filter(r=>r.width);
+    const top = (box.top-b.top)*104/b.height, bottom = (box.bottom-b.top)*104/b.height;
+    const radius = Math.max(...spans.map(r=>Math.max(b.left+b.width/2-r.left, r.right-b.left-b.width/2)))*120/b.width;
+    // Conservative inner boundary of the diagonal and rounded bottom corners.
+    row.clearance = Math.min(top-40, 92-bottom, Math.min(.56*top+5, 41)-radius);
+    row.kind = x.classList.contains('winner-name') ? 'name' : 'dept';
+    if (row.kind==='name' && /^[一-鿿]{2}$/.test(x.textContent))
+      row.shortNameTarget = Math.min(160, rice.offsetWidth*.165);
+    if (row.kind==='dept' && /^[一-鿿]{14}$/.test(x.textContent)) {
+      const lines = new Map();
+      for (let i=0; i<x.textContent.length; i++) {
+        range.setStart(x.firstChild, i);
+        range.setEnd(x.firstChild, i+1);
+        const y = Math.round(range.getBoundingClientRect().top);
+        lines.set(y,(lines.get(y)||0)+1);
+      }
+      row.lineLengths = [...lines.values()];
+    }
+    return row;
+  });
   return {cards:cards.map(rect),labels:names,media:media.map(rect),viewport:[innerWidth,innerHeight],
     subtitle:visible(el('#avatarSpeechPill')) ? parseFloat(getComputedStyle(el('#avatarSpeechPill')).fontSize) : null};
 }"""
@@ -87,8 +115,17 @@ class StageCases:
             a, top, end, bottom = info["parent"]
             assert x >= a-1 and r <= end+1 and y >= top-1 and b <= bottom+1, (label, info)
             assert info["overflow"] <= 1, (label, info)
+            if "clearance" in info:
+                assert info["clearance"] >= 0, (label, info)
+            if "shortNameTarget" in info:
+                assert info["px"] >= info["shortNameTarget"] - .2, (label, info)
+            if "lineLengths" in info:
+                assert info["lineLengths"] == [7, 7], (label, info)
         assert not g["subtitle"] or g["subtitle"] >= 14, g["subtitle"]
         self.measurements.setdefault("layouts", []).append(dict(label=label, n=count, resolution=[w,h],
+            name_px=round(min(row["px"] for row in g["labels"] if row.get("kind")=="name"), 1),
+            rice_clearance=round(min(row["clearance"] for row in g["labels"] if "clearance" in row), 2),
+            long_department=[row["lineLengths"] for row in g["labels"] if "lineLengths" in row],
             min_font=round(min(row["px"] for row in g["labels"]), 1), subtitle=g["subtitle"], obstacles=g["media"]))
         return g
 
@@ -412,13 +449,19 @@ class StageCases:
                 ((d["live"]=="on") if mode=="live" else (camera or d["live"]=="off")), 12, "mode "+mode)
         switch = (time.perf_counter()-start)*1000
         timing = {}
+        pressed = sent = None
         if source:
             # Playwright waits for stable geometry before clicking a background
             # button. Separate that interval from the operator's actual request.
-            sent = origin.evaluate("""offset => measurements.events.slice(offset).find(
-                e=>e.action==='set-mode' && e.url==='/api/admin/avatar/control')?.ms""", offset)
+            pressed, sent = origin.evaluate("""offset => {
+                const log=measurements.events.slice(offset);
+                return [log.find(e=>e.modePress || e.key?.startsWith('Digit'))?.ms,
+                  log.find(e=>e.action==='set-mode' && e.url==='/api/admin/avatar/control')?.ms];
+            }""", offset)
             if sent:
                 timing["afterDispatchMs"] = max(0, int(time.time()*1000)-sent)
+            if pressed and sent:
+                timing["inputToDispatchMs"] = sent-pressed
         if camera and wait_image:
             goal = self.wait_mc(lambda d:d["stage"].get("cameraMode")==mode and (d["stage"]["cameraState"]=="camera-error" or
                                 (d["stage"]["cameraActive"] and d["stage"].get("frameAgeMs") is not None)),
@@ -426,6 +469,10 @@ class StageCases:
             assert goal["stage"]["cameraActive"], (goal["stage"]["cameraWarning"], self.get_log("visuals")[-3:])
         elif not camera:
             self.wait_mc(lambda d:not d["stage"]["cameraActive"],6,"camera release")
+        if pressed:
+            timing["inputToReadyMs"] = max(0, int(time.time()*1000)-pressed)
+        if sent:
+            timing["dispatchToReadyMs"] = max(0, int(time.time()*1000)-sent)
         return {"mode":mode,"control":source or "api","ms":round(switch,2),
                 "ready":round((time.perf_counter()-start)*1000,2),"live":goal["live"],**timing}
 
@@ -496,7 +543,11 @@ class StageCases:
         assert self.rig().evaluate("captureLog.length")==length
         assert self.api()["director"]["mode"]=="manual"
         assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media",self.preview)
+        assert all("inputToReadyMs" in r for r in transitions), "Missing operator input timestamp"
         self.note("all directions passed, no automatic mode or camera changes",
+                  cameraReadyAfterInput=dist([r["inputToReadyMs"] for r in transitions if r["mode"] in cam]),
+                  planTwoReadyAfterInput=dist([r["inputToReadyMs"] for r in transitions if r["mode"] not in cam]),
+                  inputToDispatch=dist([r["inputToDispatchMs"] for r in transitions]),
                   switch=dist([r["ms"] for r in transitions]),ready=dist([r["ready"] for r in transitions]),
                   dispatched=dist([r["afterDispatchMs"] for r in transitions if "afterDispatchMs" in r]))
 

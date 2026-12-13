@@ -663,6 +663,36 @@ function textLengthScale(text, normalMax = 4) {
   return 0.58;
 }
 
+// Fit only on a new page or a geometry change. The actual font, CJK line
+// breaks and mixed scripts determine the height. Batch writes before reads
+// so that ten cards cost the same number of layout passes as a single card.
+function fitWinnerLabels(grid, ball) {
+  const labels = Array.from(grid.querySelectorAll(".winner-name,.winner-dept,.winner-prize-box"));
+  labels.forEach(label => label.style.removeProperty("font-size"));
+  const fits = ({ label, height }) =>
+    parseFloat(getComputedStyle(label).height) <= height + .05 && label.scrollWidth <= label.clientWidth + 1;
+  const pending = labels.map(label => {
+    const parent = label.parentElement;
+    const style = getComputedStyle(parent);
+    const height = label.classList.contains("winner-prize-box")
+      ? ball * .17 + 9 // Note allowance in projectionLayout.
+      : parseFloat(parent.childElementCount === 1 ? style.height : style.gridTemplateRows);
+    return { label, height, low: 0, high: parseFloat(getComputedStyle(label).fontSize) };
+  }).filter(row => row.height > 0 && !fits(row));
+  if (!pending.length) return;
+  for (let pass = 0; pass < 8; pass++) {
+    for (const row of pending) {
+      row.size = (row.low + row.high) / 2;
+      row.label.style.fontSize = row.size + "px";
+    }
+    for (const row of pending) {
+      if (fits(row)) row.low = row.size;
+      else row.high = row.size;
+    }
+  }
+  pending.forEach(row => { row.label.style.fontSize = (row.low || row.high) + "px"; });
+}
+
 function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForCount, boxField = "subItem" } = {}) {
   layoutKey = null;
   const count = winners.length;
@@ -690,7 +720,6 @@ function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForC
     const name = document.createElement("span");
     name.className = "winner-name";
     name.textContent = nameText;
-    name.style.setProperty("--name-scale", String(textLengthScale(nameText, 3.5)));
     text.append(name);
 
     const deptText = String(winner?.department || "").trim();
@@ -698,7 +727,6 @@ function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForC
       const dept = document.createElement("span");
       dept.className = "winner-dept";
       dept.textContent = deptText;
-      dept.style.setProperty("--dept-scale", String(textLengthScale(deptText, 4)));
       text.append(dept);
     }
 
@@ -710,7 +738,6 @@ function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForC
       const prizeBox = document.createElement("div");
       prizeBox.className = "winner-prize-box";
       prizeBox.textContent = boxText;
-      prizeBox.style.setProperty("--sub-scale", String(textLengthScale(boxText, 10.5)));
       card.append(prizeBox);
     }
 
@@ -1124,6 +1151,7 @@ function syncProjectionLayout() {
   Object.entries(l).forEach(([key, value]) => {
     root.style.setProperty("--projection-" + key, ["scale", "columns"].includes(key) ? String(value) : value + "px");
   });
+  if (count) fitWinnerLabels(activeGrid, l.ball);
 }
 window.addEventListener("resize", syncProjectionLayout);
 

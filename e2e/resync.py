@@ -2,6 +2,23 @@
 from lipsync import PROBE
 
 
+# Register before Studio subscribes. Chromium dispatches postMessage directly
+# to Window. An observer added after the app cannot reliably block the feed.
+INTERRUPT_FEED = """(() => {
+  if (window === parent) return;
+  window.blockVisual = false;
+  window.filteredFrames = 0;
+  addEventListener("message", e => {
+    const m = e.data;
+    if (window.blockVisual && e.source === parent &&
+        m?.type === "AVATAR_AUDIO_FRAME" && m.status === "playing") {
+      ++window.filteredFrames;
+      e.stopImmediatePropagation();
+    }
+  }, true);
+})();"""
+
+
 def run_resync(show):
     stage = show.stage
     assert show.args.suite == "resync" and (show.temp / "synthetic.only").is_file()
@@ -11,12 +28,10 @@ def run_resync(show):
     rig.wait_for_function("window.lipDrawCount()>=3")
     rig.evaluate("""() => {
       window.rejoins=[];
-      window.blockVisual = false;
       addEventListener("message", e => {
         const m=e.data;
         if(e.source!==parent || m?.type!=="AVATAR_AUDIO_FRAME") return;
         if(m.status==="started") rejoins.push({seq:m.seq, time:m.timeMs, id:m.cueId, live:m.live});
-        if (window.blockVisual && m.status==="playing") e.stopImmediatePropagation();
       }, true);
     }""")
 
@@ -52,6 +67,7 @@ def run_resync(show):
     assert show.api()["director"]["live"] == "on"
     show.note("A11 miss visual frames for over 1.5 s without blocking audio, heartbeat or camera")
     rig.evaluate("window.blockVisual=true")
+    rig.wait_for_function("window.filteredFrames>3")
     stage.wait_for_function("measurements.visuals.some(e=>e.detail==='audio-frame-timeout')", timeout=4500)
     rig.evaluate("window.blockVisual=false")
     rig.wait_for_function("rejoins.length===3", timeout=5000)
@@ -88,7 +104,8 @@ def run_resync(show):
         assert not show.get_log("media", page) and not show.get_log("levels", page)
     state = show.api()["director"]
     assert not state["stage"]["cameraActive"] and state["stage"]["silent"] and state["live"]=="off"
-    data = dict(contextLosses=2, visualTimeouts=1, joinedAtMs=[round(e["time"]) for e in joins],
+    data = dict(contextLosses=2, visualTimeouts=1, filteredFrames=rig.evaluate("filteredFrames"),
+                joinedAtMs=[round(e["time"]) for e in joins],
                 renderedMouthSamplesMinMax=peaks, voiceStarts=1, reopenedTracks=0)
     show.measurements["resync"] = data
     show.note("A11 A25 actual mouth opacity changed on both recoveries, no duplicate audio", **data)

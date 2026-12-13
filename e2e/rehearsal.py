@@ -42,6 +42,9 @@ PROBE = """
 if (window.parent === window) {
   window.measurements = {events:[], media:[], visuals:[], levels:[], muted:[], frames:[]};
   const log = window.measurements;
+  addEventListener("pointerdown", e=>{
+    if (e.target.closest?.('[data-direct="set-mode"]')) log.events.push({ms:Date.now(), modePress:true});
+  },true);
   addEventListener("keydown", e=>{ if(e.shiftKey) log.events.push({ms:Date.now(),key:e.code}); },true);
   const nativeFetch = window.fetch.bind(window);
   window.fetch = function(url, opts) {
@@ -300,6 +303,9 @@ class Show(StageCases):
         self.ctx = self.browser.new_context(viewport={"width": 1440, "height": 900},
                  reduced_motion="no-preference" if self.args.normal else "reduce", service_workers="block")
         self.ctx.add_init_script(PROBE)
+        if self.args.suite == "resync":
+            from resync import INTERRUPT_FEED
+            self.ctx.add_init_script(INTERRUPT_FEED)
         self.ctx.route("**/*", lambda route:
             route.continue_() if urlsplit(route.request.url).hostname in ("localhost", "127.0.0.1")
             else route.abort())

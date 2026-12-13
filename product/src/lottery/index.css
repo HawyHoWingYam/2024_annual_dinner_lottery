@@ -1029,43 +1029,44 @@ button {
 }
 
 .winner-text {
+  /* The 120 x 104 rice outline narrows above the name and curves back
+     below the department. Each row has its own safe width and height. */
   position: absolute;
-  top: 43%;
-  right: 0;
-  bottom: 11%;
-  left: 0;
-  padding-top: 2.5%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 0.04em;
+  inset: 42% 0 15%;
+  display: grid;
+  grid-template-columns: 100%;
+  grid-template-rows: 48.5% 48.5%;
+  align-content: space-between;
+  place-items: center;
+  contain: layout;
   text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
   pointer-events: none;
 }
 
 .winner-name {
-  width: 72%;
+  width: 46%;
   color: #241b14;
-  font-size: clamp(22px, calc(var(--ball) * 0.165 * var(--name-scale, 1)), 116px);
+  font-size: min(160px, var(--ball) * .165);
   font-weight: 900;
   line-height: 1.08;
   letter-spacing: 0.02em;
   text-shadow: 0 2px 0 #fffdf2;
-  overflow-wrap: anywhere;
-  word-break: keep-all;
+}
+
+.winner-name:only-child {
+  grid-row: 1 / -1;
 }
 
 .winner-dept {
-  width: 84%;
+  width: 62%;
   color: #543e2d;
-  font-size: clamp(16px, calc(var(--ball) * 0.115 * var(--dept-scale, 1)), 76px);
+  font-size: min(108px, var(--ball) * .117);
   font-weight: 800;
   line-height: 1.1;
   letter-spacing: 0.03em;
   text-shadow: 0 1px 0 #fffdf2;
-  overflow-wrap: anywhere;
-  word-break: keep-all;
 }
 
 .winner-dept[hidden] {
@@ -1080,13 +1081,13 @@ button {
   border-radius: 10px;
   background: #fffdf7f2;
   color: #1f473e;
-  font-size: clamp(14px, calc(var(--ball) * 0.088 * var(--sub-scale, 1)), 38px);
+  font-size: min(60px, var(--ball) * .086);
   font-weight: 900;
   line-height: 1.18;
   text-align: center;
   box-shadow: 0 4px 12px #3b2d1814;
   overflow-wrap: anywhere;
-  word-break: keep-all;
+  text-wrap: balance;
 }
 
 .reveal-bottom {
@@ -1275,18 +1276,11 @@ button:focus-visible {
     --ball: min(82vw, 52vh);
     grid-template-columns: minmax(0, var(--ball));
   }
-  .winner-name {
-    font-size: clamp(14px, calc(var(--ball) * 0.16 * var(--name-scale, 1)), 54px);
-  }
-  .winner-dept {
-    font-size: clamp(11px, calc(var(--ball) * 0.11 * var(--dept-scale, 1)), 36px);
-  }
   .winner-prize-box {
     margin-top: 4px;
     padding: 0.3em 0.45em;
     border-width: 2px;
     border-radius: 8px;
-    font-size: clamp(11px, calc(var(--ball) * 0.085 * var(--sub-scale, 1)), 22px);
   }
   .reveal-bottom {
     right: 10px;
@@ -1410,18 +1404,6 @@ button:focus-visible {
 .winner-grid .winner-ball {
   width: 100%;
   max-width: none;
-}
-
-.winner-grid .winner-name {
-  font-size: clamp(10px, calc(var(--ball) * .165 * var(--name-scale, 1)), 160px);
-}
-
-.winner-grid .winner-dept {
-  font-size: clamp(10px, calc(var(--ball) * .117 * var(--dept-scale, 1)), 108px);
-}
-
-.winner-grid .winner-prize-box {
-  font-size: clamp(10px, calc(var(--ball) * .086 * var(--sub-scale, 1)), 60px);
 }
 
 :root[data-presentation-media="corner"] .award-cover-title {
