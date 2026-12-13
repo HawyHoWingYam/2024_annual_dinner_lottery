@@ -1,6 +1,7 @@
 // The inference process listens on loopback, never on the LAN. A returned
 // conversion block carries its request number, so a stale stream cannot play.
 const deviceError = () => new Error("變聲器未連接，請先啟動本機 LLVC 同測試咪高峰");
+let nextSession = 0;
 
 export async function openConvertedInput({
   ctx, cue, input, port, signal, checkOnly, onError, onMetrics
@@ -13,6 +14,7 @@ export async function openConvertedInput({
   const number = Number(port || 19982);
   if (!Number.isInteger(number) || number < 1024 || number > 65535) throw deviceError();
   const worker = new Worker("/mc-voice-worker.js");
+  const sessionId = ++nextSession;
   let track;
   let stream;
   let mic;
@@ -32,6 +34,10 @@ export async function openConvertedInput({
     stream?.getTracks().forEach(t => t.stop());
     mic?.disconnect();
     if (node) {
+      node.onprocessorerror = null;
+      // Leave independent diagnostics listeners on the already started port.
+      // They receive the final counter snapshot after the route is cut, even
+      // if this session's worker has closed. Never wait for that message.
       node.port.onmessage = null;
       node.port.postMessage("stop");
       node.disconnect();
@@ -57,15 +63,17 @@ export async function openConvertedInput({
       timer = setTimeout(() => fault(), 4800);
       worker.onerror = () => fault();
       worker.onmessage = e => {
+        if (done) return;
         const data = e.data;
         if (data.type === "ready") {
+          if (data.sessionId !== sessionId) return fault();
           clearTimeout(timer);
           resolve(data);
         } else if (data.type === "error") fault(new Error(data.detail));
-        else if (data.type === "metrics") onMetrics({ vcMs: data.vcMs, vcPeakMs: data.peakMs,
+        else if (data.type === "metrics" && data.sessionId === sessionId) onMetrics({ vcMs: data.vcMs, vcPeakMs: data.peakMs,
           glitches: data.glitches, maxGapMs: data.maxGapMs, queueDrops: data.queueDrops, reserveMs: data.reserveMs });
       };
-      worker.postMessage({ type: "open", voiceId: cue.voiceId, port: number, checkOnly: !!checkOnly });
+      worker.postMessage({ type: "open", voiceId: cue.voiceId, sessionId, port: number, checkOnly: !!checkOnly });
     });
     if (done) throw deviceError();
     stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: {
@@ -88,7 +96,7 @@ export async function openConvertedInput({
     mic = ctx.createMediaStreamSource(stream);
     node = new AudioWorkletNode(ctx, "onigiri-converter", {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
-      channelCount: 1, channelCountMode: "explicit", processorOptions: { blockSize }
+      channelCount: 1, channelCountMode: "explicit", processorOptions: { blockSize, sessionId }
     });
     node.onprocessorerror = () => fault(new Error("音訊處理停止"));
     const channel = new MessageChannel();

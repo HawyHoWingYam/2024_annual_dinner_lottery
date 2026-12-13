@@ -9,6 +9,7 @@ let watchdog;
 let seq = 0;
 let received = 0;
 let size;
+let sessionId;
 let glitches = 0;
 let playout;
 let lastStats = 0;
@@ -26,10 +27,12 @@ function release(detail) {
   if (link) {
     link.postMessage("stop");
     link.close();
+    link = null;
   }
   if (socket) {
-    socket.onerror = socket.onclose = null;
+    socket.onmessage = socket.onopen = socket.onerror = socket.onclose = null;
     socket.close();
+    socket = null;
   }
   if (detail) postMessage({ type: "error", detail });
   self.close();
@@ -38,13 +41,17 @@ function send({ data }) {
   if (closed) return;
   if (socket.readyState !== WebSocket.OPEN || pending.size >= 12) return release("即時變聲回傳中斷");
   lastInput = performance.now();
-  if (data.buffer.byteLength !== size * 4) return release("聲音區塊長度不符");
+  if (data.sessionId !== sessionId) return release("變聲串流已更換");
+  const { buffer, underruns, ...counters } = data;
+  if (buffer.byteLength !== size * 4) return release("聲音區塊長度不符");
   const bytes = new Uint8Array(4 + size * 4);
   new DataView(bytes.buffer).setUint32(0, ++seq, true);
-  bytes.set(new Uint8Array(data.buffer), 4);
-  pending.set(seq, { at: lastInput, dry: new Float32Array(data.buffer) });
-  glitches = data.underruns;
-  playout = {maxGapMs: data.maxGapMs, queueDrops: data.queueDrops, reserveMs: data.reserveMs};
+  bytes.set(new Uint8Array(buffer), 4);
+  pending.set(seq, { at: lastInput, dry: new Float32Array(buffer) });
+  glitches = underruns;
+  // Do not retain the microphone buffer in the telemetry or forward it to
+  // the page. Only the last snapshot is needed at the normal 1 Hz cadence.
+  playout = counters;
   socket.send(bytes);
 }
 
@@ -75,9 +82,11 @@ function receive({ data }) {
 }
 
 onmessage = ({ data }) => {
+  if (closed) return;
   if (data.type === "stop") return release();
   if (data.type === "open" && !socket) {
     const { port, voiceId, checkOnly } = data;
+    sessionId = data.sessionId;
     if (!Number.isInteger(port) || port < 1024 || port > 65535) return release("本機變聲服務埠無效");
     const fail = () => release("變聲器未連接，請啟動本機 LLVC 並測試咪高峰");
     socket = new WebSocket("ws://127.0.0.1:" + port + "/convert", protocol);
@@ -96,7 +105,7 @@ onmessage = ({ data }) => {
       clearTimeout(deadline);
       size = m.blockSize;
       socket.onmessage = receive;
-      postMessage({ type: "ready", blockSize: size, profile: String(m.profile || "CPU").slice(0, 48) });
+      postMessage({ type: "ready", sessionId, blockSize: size, profile: String(m.profile || "CPU").slice(0, 48) });
     };
   }
   if (data.type === "link" && size) {
