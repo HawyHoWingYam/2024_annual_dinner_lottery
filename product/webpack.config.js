@@ -46,6 +46,8 @@ module.exports = {
     }),
     new CopyWebpackPlugin({
       patterns: [
+        { from: "src/lottery/voiceWorklet.js", to: "mc-voice-worklet.js" },
+        { from: "src/lottery/voiceWorker.js", to: "mc-voice-worker.js" },
         { from: "src/img", to: "img", globOptions: { ignore: ["**/.DS_Store"] } },
         { from: "src/worker", to: "worker", globOptions: { ignore: ["**/.DS_Store"] } },
         { from: "src/lottery/stage-design-prototype.html", to: "lottery/stage-design-prototype.html" },

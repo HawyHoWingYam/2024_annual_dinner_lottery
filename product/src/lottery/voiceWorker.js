@@ -1,0 +1,106 @@
+// Keep PCM and the socket off the rendering thread. This worker receives
+// microphone blocks via a MessagePort from the worklet, not via window.
+const protocol = "onigiri.llvc.1";
+const pending = new Map();
+let socket;
+let link;
+let deadline;
+let watchdog;
+let seq = 0;
+let received = 0;
+let size;
+let glitches = 0;
+let lastStats = 0;
+let lastInput = 0;
+let closed = false;
+
+function release(detail) {
+  if (closed) return;
+  closed = true;
+  clearTimeout(deadline);
+  clearInterval(watchdog);
+  pending.clear();
+  if (link) {
+    link.postMessage("stop");
+    link.close();
+  }
+  if (socket) {
+    socket.onerror = socket.onclose = null;
+    socket.close();
+  }
+  if (detail) postMessage({ type: "error", detail });
+  self.close();
+}
+function send({ data }) {
+  if (closed) return;
+  if (socket.readyState !== WebSocket.OPEN || pending.size >= 12) return release("即時變聲回傳中斷");
+  lastInput = performance.now();
+  if (data.buffer.byteLength !== size * 4) return release("聲音區塊長度不符");
+  const bytes = new Uint8Array(4 + size * 4);
+  new DataView(bytes.buffer).setUint32(0, ++seq, true);
+  bytes.set(new Uint8Array(data.buffer), 4);
+  pending.set(seq, { at: lastInput, dry: new Float32Array(data.buffer) });
+  glitches = data.underruns;
+  socket.send(bytes);
+}
+
+function receive({ data }) {
+  if (closed) return;
+  if (!(data instanceof ArrayBuffer) || data.byteLength !== 4 + size * 4) return release("變聲回傳格式錯誤");
+  const index = new DataView(data).getUint32(0, true);
+  if (++received !== index || !pending.has(index)) return release("變聲回傳次序錯誤");
+  const now = performance.now();
+  const { at, dry } = pending.get(index);
+  const latency = now - at;
+  pending.delete(index);
+  const converted = data.slice(4);
+  const samples = new Float32Array(converted);
+  if (samples.some(x => x !== 0) && samples.every((x, i) => x === dry[i])) {
+    return release("變聲器回傳未經處理訊號，已截斷");
+  }
+  if (latency > 320) return release("變聲回傳超時");
+  if (samples.some(x => !Number.isFinite(x) || Math.abs(x) > 1.01)) return release("變聲音量無效");
+  link.postMessage(converted, [converted]);
+  if (now - lastStats > 1000) {
+    lastStats = now;
+    postMessage({ type: "metrics", vcMs: latency, glitches });
+  }
+}
+
+onmessage = ({ data }) => {
+  if (data.type === "stop") return release();
+  if (data.type === "open" && !socket) {
+    const { port, voiceId, checkOnly } = data;
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return release("本機變聲服務埠無效");
+    const fail = () => release("變聲器未連接，請啟動本機 LLVC 並測試咪高峰");
+    socket = new WebSocket("ws://127.0.0.1:" + port + "/convert", protocol);
+    socket.binaryType = "arraybuffer";
+    socket.onopen = () => socket.send(JSON.stringify({ voiceId, checkOnly }));
+    socket.onclose = socket.onerror = fail;
+    deadline = setTimeout(fail, 4500);
+    socket.onmessage = e => {
+      let m;
+      try { m = JSON.parse(e.data); } catch { return fail(); }
+      if (m.engine !== "LLVC" || m.voiceId !== voiceId || !m.ready ||
+          m.sampleRate !== 16000 || !Number.isInteger(m.blockSize) ||
+          m.blockSize < 80 || m.blockSize > 3200 || socket.protocol !== protocol) {
+        return release("無對應聲線，或模型未通過自檢");
+      }
+      clearTimeout(deadline);
+      size = m.blockSize;
+      socket.onmessage = receive;
+      postMessage({ type: "ready", blockSize: size, profile: String(m.profile || "CPU").slice(0, 48) });
+    };
+  }
+  if (data.type === "link" && size) {
+    link = data.port;
+    link.onmessage = send;
+    lastInput = performance.now();
+    watchdog = setInterval(() => {
+      const now = performance.now();
+      if (now - lastInput > 700 || (pending.size && now - pending.values().next().value.at > 350)) {
+        release("變聲器停止回應，已停聲");
+      }
+    }, 100);
+  }
+};

@@ -1,4 +1,7 @@
 import "./index.css";
+import { createProjection } from "./projection";
+const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
+const { mcShortcut } = require("./mcKeys.cjs");
 import { gsap } from "gsap";
 const { revealLayoutForCount, awardLayoutForCount } = require("./revealLayout.cjs");
 const { SLOT_COUNT } = require("./logisticsModel.cjs");
@@ -12,6 +15,7 @@ const {
   createStageMachine,
   transitionPhase,
   receiveStageState,
+  isOlderStageState,
   canStartDraw,
   canSelectPrize,
   resolveKeyAction,
@@ -65,7 +69,6 @@ const state = {
   avatarFrameReady: false,
   avatarLastPauseSent: null,
   avatarGazeTimer: null,
-  lastFallbackCueSeq: -1,
   rainScene: null
 };
 
@@ -137,10 +140,9 @@ app.innerHTML = `
     <video id="stageVideoPreload" class="stage-video-preload" preload="metadata" muted aria-hidden="true"></video>
   </section>
   <aside id="avatarStageSlot" class="avatar-stage-slot is-hidden" data-slot="hidden" aria-hidden="true">
-    <iframe id="avatarIframe" class="avatar-iframe" allow="autoplay" title="百農社 AI MC"></iframe>
+    <iframe id="avatarIframe" class="avatar-iframe" allow="autoplay; camera" referrerpolicy="origin" title="百農社 AI MC"></iframe>
     <div id="avatarSpeechPill" class="avatar-speech-pill" hidden></div>
   </aside>
-  <audio id="avatarFallbackAudio" preload="none" hidden></audio>
   <div id="toast" class="toast is-hidden" role="status"></div>`;
 
 const dom = {
@@ -176,10 +178,46 @@ const dom = {
   avatarStageSlot: document.querySelector("#avatarStageSlot"),
   avatarIframe: document.querySelector("#avatarIframe"),
   avatarSpeechPill: document.querySelector("#avatarSpeechPill"),
-  avatarFallbackAudio: document.querySelector("#avatarFallbackAudio"),
   lineStatus: document.querySelector("#lineStatus"),
   toast: document.querySelector("#toast")
 };
+
+const projection = createProjection({
+  iframe: dom.avatarIframe,
+  phase: () => state.machine.phase,
+  onOwner(owns) {
+    if (owns) void rounds.sync();
+    else {
+      rounds.cancel();
+      dom.stageVideo.muted = true;
+      state.stageAudioUnlocked = false;
+    }
+    syncAvatarLayer();
+  },
+  onRig(ready) {
+    state.avatarFrameReady = ready;
+    state.avatarLastPauseSent = null;
+    syncAvatarLayer();
+  },
+  onRefresh: pollStageState,
+  onDismiss(roundId, attempt) {
+    const ticket = rounds.activeTicket;
+    if (ticket && ticket.roundId === roundId && ticket.attempt === attempt) dismissReveal();
+  }
+});
+const rounds = createRoundClient({
+  stageId: projection.stageId, isPrimary: projection.owns,
+  canOpen: () => state.machine.phase === STAGE_PHASES.STANDBY,
+  onOpen(prize, winners, ticket) {
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.DRAWING);
+    render();
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.ANIMATING);
+    dom.lineStatus.textContent = "飯糰雨來了！";
+    openReveal(prize, winners, ticket);
+  },
+  onCancel: clearReveal, onState: applyIncomingStageState,
+  onRefresh: pollStageState, onError: message => console.warn("輪次待核對", message)
+});
 
 const WORKER_SPRITE_SETS = Object.freeze({
   female: Object.freeze({
@@ -814,9 +852,11 @@ function syncAwardLayer(stageState) {
 }
 
 function sendVideoTelemetry(extra = {}) {
+  if (!projection.owns()) return;
   const videoEl = dom.stageVideo;
   const activeVideo = state.latestVideoState;
   const payload = {
+    stageId: projection.stageId,
     filename: state.currentVideoFilename || activeVideo?.filename || "",
     status: !state.videoVisible
       ? "stopped"
@@ -1051,11 +1091,7 @@ function syncVideoLayer(videoState) {
 }
 
 function postMessageToAvatar(payload) {
-  try {
-    dom.avatarIframe?.contentWindow?.postMessage(payload, "*");
-  } catch (_) {
-    // Ignore cross-window errors before load
-  }
+  projection.post(payload);
 }
 
 function syncAwardSpeakingHighlight() {
@@ -1081,18 +1117,12 @@ function syncAvatarLayer() {
     revealWinnerCount: state.revealWinnerCount
   });
 
-  if (!vm.shouldMountIframe) {
-    if (state.avatarEmbedMountedUrl) {
-      state.avatarEmbedMountedUrl = "";
-      state.avatarFrameReady = false;
-      state.avatarLastPauseSent = null;
-      dom.avatarIframe.src = "about:blank";
-    }
-  } else if (vm.embedUrl && state.avatarEmbedMountedUrl !== vm.embedUrl) {
-    state.avatarEmbedMountedUrl = vm.embedUrl;
+  const url = projection.owns() && vm.shouldMountIframe ? vm.embedUrl : "";
+  if (state.avatarEmbedMountedUrl !== url) {
+    state.avatarEmbedMountedUrl = url;
     state.avatarFrameReady = false;
     state.avatarLastPauseSent = null;
-    dom.avatarIframe.src = vm.embedUrl;
+    projection.embed(url);
   }
 
   const effectiveVisible = vm.visible && state.avatarFrameReady;
@@ -1165,7 +1195,8 @@ function computeAndSendProceduralGaze() {
 }
 
 function handleAudioUnlockGesture() {
-  postMessageToAvatar({ type: "AVATAR_AUDIO_UNLOCK" });
+  if (!projection.owns()) return;
+  projection.unlock();
   if (state.stageAudioUnlocked && !state.autoplayMuted) return;
   state.stageAudioUnlocked = true;
   const activeVideo = state.latestVideoState;
@@ -1180,8 +1211,10 @@ function handleAudioUnlockGesture() {
 function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
   if (!latest || typeof latest !== "object") return;
 
-  // Video layer always responds immediately regardless of lottery phase
-  syncVideoLayer(latest.video);
+  if (isOlderStageState(state.machine.pendingStageState ?? state.machine.stageState, latest)) return;
+  projection.sync(latest);
+  syncVideoLayer(projection.owns() ? latest.video : { ...latest.video, muted: true });
+  void rounds.sync(latest);
 
   const update = receiveStageState(state.machine, latest);
   state.machine = update.machine;
@@ -1196,7 +1229,7 @@ function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
   syncAvatarLayer();
 }
 
-function openReveal(prize, winners) {
+function openReveal(prize, winners, ticket) {
   clearTimeout(state.lockoutTimer);
   state.lockoutTimer = null;
   state.revealTimeline?.kill();
@@ -1292,14 +1325,42 @@ function openReveal(prize, winners) {
   if (winnerPrizeBoxes.length > 0) {
     timeline.to(winnerPrizeBoxes, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.5)" }, namesStart + subItemOffset);
   }
+  timeline.call(() => { void ticket.visible(); }, [], namesEnd);
   if (!reducedMotion) {
     timeline.to(dom.winnerGrid.children, { scale: 1.035, duration: .3, stagger: .035, yoyo: true, repeat: 1, ease: "sine.inOut" }, namesEnd + .08);
   }
   state.revealTimeline = timeline;
 }
 
+function clearReveal() {
+  clearTimeout(state.lockoutTimer);
+  state.revealTimeline?.kill();
+  gsap.killTweensOf(dom.revealBottom);
+  state.rainScene = null;
+  state.revealTimeline = null;
+  dom.drawMoment.classList.remove("is-active", "is-holding");
+  dom.drawMoment.setAttribute("aria-hidden", "true");
+  dom.rainField.replaceChildren();
+  dom.winnerGrid.replaceChildren();
+  delete dom.winnerGrid.dataset.layout;
+  delete dom.winnerGrid.dataset.hasSubItems;
+  dom.hatch.classList.remove("is-open");
+  state.revealSubStage = "idle";
+  state.revealWinnerCount = 0;
+  state.machine = cancelStageReveal(state.machine);
+  render();
+  syncAwardLayer(state.machine.stageState);
+  syncAvatarLayer();
+  if (!state.awardVisible) {
+    dom.lineStatus.textContent = "店員繼續補貨中";
+    resumeRestockAnimations();
+    if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
+  }
+}
+
 function dismissReveal() {
-  if (state.machine.phase !== STAGE_PHASES.HOLDING) return;
+  if (!projection.owns() || state.machine.phase !== STAGE_PHASES.HOLDING) return;
+  const ticket = rounds.activeTicket;
   clearTimeout(state.lockoutTimer);
   state.lockoutTimer = null;
   state.revealTimeline?.kill();
@@ -1310,26 +1371,8 @@ function dismissReveal() {
   const reducedMotion = isReducedMotion();
   const fadeTimeline = gsap.timeline({
     onComplete: () => {
-      state.rainScene = null;
-      state.revealTimeline = null;
-      dom.drawMoment.classList.remove("is-active", "is-holding");
-      dom.drawMoment.setAttribute("aria-hidden", "true");
-      dom.rainField.replaceChildren();
-      dom.winnerGrid.replaceChildren();
-      delete dom.winnerGrid.dataset.layout;
-      delete dom.winnerGrid.dataset.hasSubItems;
-      dom.hatch.classList.remove("is-open");
-      state.revealSubStage = "idle";
-      state.revealWinnerCount = 0;
-      state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
-      render();
-      syncAwardLayer(state.machine.stageState);
-      syncAvatarLayer();
-      if (!state.awardVisible) {
-        dom.lineStatus.textContent = "店員繼續補貨中";
-        resumeRestockAnimations();
-        if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
-      }
+      clearReveal();
+      if (ticket) void ticket.completed();
     }
   });
   fadeTimeline.to([dom.winnerReveal, dom.drawWash], {
@@ -1350,41 +1393,16 @@ async function runDraw() {
   if (document.activeElement instanceof HTMLElement) {
     document.activeElement.blur();
   }
-  const selectedPrizeId = state.machine.stageState.nextPrize?.prizeId;
-  state.mutationSeq += 1;
-  state.machine = transitionPhase(state.machine, STAGE_PHASES.DRAWING);
-  pauseRestockAnimations();
-  render();
-  dom.lineStatus.textContent = "好運準備起飛";
-
-  try {
-    const result = await postJson("/api/draw", selectedPrizeId ? { prizeId: selectedPrizeId } : {});
-    if (!result?.ok || !Array.isArray(result.winners) || result.winners.length === 0) {
-      throw new Error(result?.error || "沒有可抽出的參加者，請檢查剩餘名單或獎項設定");
-    }
-    state.mutationSeq += 1;
-    if (result.state) {
-      state.machine = receiveStageState(state.machine, result.state).machine;
-    }
-    state.machine = transitionPhase(state.machine, STAGE_PHASES.ANIMATING);
-    dom.lineStatus.textContent = "飯糰雨來了！";
-    openReveal(result.prize, result.winners);
-  } catch (error) {
-    state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
-    dom.lineStatus.textContent = "店員繼續補貨中";
-    render();
-    resumeRestockAnimations();
-    if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
-    showToast(error.message || "抽獎失敗，請重試");
-  }
+  if (!projection.owns() || rounds.busy) return;
+  await rounds.draw(state.machine.stageState);
 }
 
 async function selectPrize(direction) {
-  if (!direction || state.selectingPrize || !canSelectPrize(state.machine.phase, state.machine.stageState)) return;
+  if (!projection.owns() || !direction || state.selectingPrize || !canSelectPrize(state.machine.phase, state.machine.stageState)) return;
   state.selectingPrize = true;
   state.mutationSeq += 1;
   try {
-    const result = await postJson("/api/stage/select-prize", { direction });
+    const result = await postJson("/api/stage/select-prize", { direction, stageId: projection.stageId });
     if (!result?.ok) throw new Error(result?.error || "無法切換獎項");
     state.mutationSeq += 1;
     if (result.state) {
@@ -1400,11 +1418,11 @@ async function selectPrize(direction) {
 }
 
 async function navigateStageAward(action) {
-  if (state.navigatingAward || state.machine.stageState?.stageMode !== "award") return;
+  if (!projection.owns() || state.navigatingAward || state.machine.stageState?.stageMode !== "award") return;
   state.navigatingAward = true;
   state.mutationSeq += 1;
   try {
-    const result = await postJson("/api/stage/awards/navigate", { action });
+    const result = await postJson("/api/stage/awards/navigate", { action, stageId: projection.stageId, expectedShowSeq: state.machine.stageState.showSeq });
     state.mutationSeq += 1;
     if (result?.state) {
       applyIncomingStageState(result.state);
@@ -1451,26 +1469,7 @@ function connectStageEvents() {
   source.addEventListener("connected", () => {
     pollStageState();
   });
-  source.addEventListener("avatar-speech", event => {
-    try {
-      const data = JSON.parse(event.data || "{}");
-      if (!data.audioUrl || data.cueSeq === state.lastFallbackCueSeq) return;
-      state.lastFallbackCueSeq = data.cueSeq;
-      if (dom.avatarFallbackAudio) {
-        dom.avatarFallbackAudio.pause();
-        dom.avatarFallbackAudio.src = data.audioUrl;
-        dom.avatarFallbackAudio.play().catch(() => {});
-      }
-    } catch (_) {
-      // Ignore malformed SSE payload
-    }
-  });
-  source.addEventListener("avatar-interrupt", () => {
-    if (dom.avatarFallbackAudio && !dom.avatarFallbackAudio.paused) {
-      dom.avatarFallbackAudio.pause();
-      dom.avatarFallbackAudio.currentTime = 0;
-    }
-  });
+  projection.connect(source);
   state.eventSource = source;
 }
 
@@ -1503,6 +1502,17 @@ function bindEvents() {
     if (resolveOverlayClickAction(state.machine.phase) === "dismiss") dismissReveal();
   });
   document.addEventListener("keydown", event => {
+    if (!projection.owns() || event.isComposing || event.keyCode === 229) return;
+    const shortcut = mcShortcut(event);
+    if (shortcut) {
+      event.preventDefault();
+      if (shortcut.action === "draw") return void runDraw();
+      if (shortcut.action === "dismiss") return dismissReveal();
+      if (shortcut.action === "panic-hide") projection.panic();
+      void postJson("/api/admin/avatar/control", shortcut).catch(() => {});
+      return;
+    }
+    if (event.shiftKey) return;
     const activeElement = document.activeElement;
     const activeTag = activeElement?.tagName || "";
     const keyInfo = {
@@ -1551,19 +1561,6 @@ async function initialize() {
       runRestockCycle();
     }
     connectStageEvents();
-    window.addEventListener("message", event => {
-      if (event.source !== dom.avatarIframe?.contentWindow) return;
-      if (event.data && event.data.type === "AVATAR_STAGE_READY") {
-        state.avatarFrameReady = true;
-        state.avatarLastPauseSent = null;
-        syncAvatarLayer();
-      }
-    });
-    dom.avatarIframe?.addEventListener("load", () => {
-      if (state.avatarEmbedMountedUrl) {
-        postMessageToAvatar({ type: "AVATAR_STAGE_PING" });
-      }
-    });
     state.avatarGazeTimer = setInterval(computeAndSendProceduralGaze, 55);
     state.pollTimer = setInterval(pollStageState, STAGE_POLL_INTERVAL_MS);
     state.telemetryTimer = setInterval(() => {

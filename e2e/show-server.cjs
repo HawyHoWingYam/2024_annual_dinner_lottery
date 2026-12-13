@@ -1,0 +1,83 @@
+// Standalone fixture. Only a fresh directory directly under os.tmpdir() may
+// become a show. No working-copy names, videos, results or voices are read.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { createApp } = require("../server/server");
+const buildFixturePack = require("../server/testing/buildFixturePack");
+const csv = require("../server/csvData");
+const speech = require("../server/speechPlan");
+
+function writeFixture(dataDir) {
+  fs.mkdirSync(dataDir);
+  fs.mkdirSync(path.join(dataDir, "videos"));
+  const participants = ["ticket_no,participant_id,name,department,group,role,eligible"];
+  const awards = ["section_id,section_title,subtitle,name,department,note,per_page,video_file,winner_id,pronunciation"];
+  const names = ["小青", "天天", "阿星", "樂樂", "天天", "米米", "河馬", "阿月", "可可", "豆豆", "夏天", "Moon"];
+  for (let i = 0; i < 32; i++) {
+    const name = names[i] || "示例" + i;
+    const dept = i === 8 ? "跨區市場營運及品牌體驗測試部" : "測試" + (i + 1) + "組";
+    participants.push(["T" + i, "ID" + i, name, dept, "DEMO", "FT", "Y"].join(","));
+    if (i < 12) awards.push(["A1", "同行十二年", "一齊出發", name, dept, "第" + (i + 1) + "位", 10, "demo.webm",
+      "PRIVATE-" + i, i === 10 ? "夏田" : ""].join(","));
+  }
+  for (const count of [1, 2, 5]) {
+    for (let i = 0; i < count; i++) {
+      awards.push(["B" + count, "Grand Hyatt 限定紀念", "Small World", names[i], "活動策劃部", "同心同行",
+        count, count === 2 ? "absent.mp4" : "", "NAME-" + count + "-" + i, ""].join(","));
+    }
+  }
+  const prizes = [
+    "prize_id,label,item_name,sub_items,tier,count,draw_count",
+    "P1,壓軸,Grand Hyatt 週末體驗,,Grand,1,1",
+    "P2,限定,Small World 系列禮盒,,Small,1,1",
+    "P3,同心,雙人下午茶禮券,Small World,Small,10,10"
+  ];
+  const pool_quotas = ["pool,group,role,winner_quota,allowed_tiers", "Demo,DEMO,FT,12,Small|Grand"];
+  for (const [kind, lines] of Object.entries({ participants, awards, prizes, pool_quotas })) {
+    fs.writeFileSync(path.join(dataDir, kind + ".csv"), "\ufeff" + lines.join("\r\n") + "\r\n", {flag:"wx"});
+  }
+}
+
+async function boot() {
+  const [folder, dist, port, studioPort, vcPort] = process.argv.slice(2);
+  const root = path.resolve(os.tmpdir(), path.basename(folder));
+  assert.equal(fs.realpathSync.native(root), fs.realpathSync.native(folder));
+  assert.match(path.basename(root), /^mc-e2e-[\w-]+$/);
+  assert(!fs.lstatSync(root).isSymbolicLink());
+  assert(fs.existsSync(path.join(dist, "mc-voice-worklet.js")));
+  const dataDir = path.join(root, "data");
+  const cacheDir = path.join(root, "results");
+  if (!fs.existsSync(path.join(root, "synthetic.only"))) {
+    assert.deepEqual(fs.readdirSync(root), []);
+    fs.writeFileSync(path.join(root, "synthetic.only"), "isolated", {flag:"wx"});
+    writeFixture(dataDir);
+    const data = csv.loadDataFiles(dataDir);
+    const award = csv.loadAwardsFile(dataDir);
+    assert.deepEqual(data.allErrors, []);
+    assert.deepEqual(award.errors, []);
+    const base = {
+      cacheDir:path.join(dataDir, "audio_cache"),
+      awardsSections:award.sections, prizes:data.prizes, voiceIds:Object.keys(speech.VOICE_PROFILES)
+    };
+    const roles = base.voiceIds.flatMap(voiceId => [
+      { voiceId }, { voiceId, personality:"warm", emotion:"happy" },
+      { voiceId, personality:"lively", emotion:"happy" },
+      { voiceId, personality:"warm", emotion:"neutral" }
+    ]);
+    await buildFixturePack(base);
+    await buildFixturePack({...base, roles, edgeOnly:false});
+  }
+  process.env.MC_INFERENCE = "cpu";
+  process.env.MC_VOICE_PORT = String(Number(vcPort));
+  const app = createApp({ dataDir, cacheDir, staticDir:dist, watchFiles:true,
+    live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });
+  const server = app.listen(Number(port), "127.0.0.1", () => console.log("READY " + server.address().port));
+  process.stdin.once("data", async () => {
+    await app.closeWatcher();
+    server.closeAllConnections();
+    server.close(() => process.exit(0));
+  });
+}
+boot().catch(err => { console.error(err); process.exit(1); });

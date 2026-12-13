@@ -1,0 +1,292 @@
+"""Offline CPU voice conversion for the projection. Never records microphone audio."""
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import time
+from urllib.request import urlopen
+from uuid import uuid4
+
+import numpy as np
+import onnxruntime as ort
+import soundfile as sf
+from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosed
+
+ROOT = Path(__file__).resolve().parents[2]
+MODEL = ROOT / "artifacts" / "llvc" / "KoeAI-LLVC.llvc.onnx"
+MODEL_URL = ("https://media.githubusercontent.com/media/Kukumba-777/ai_pretrained_models_for_avcrt/"
+             "cf367f6dc96e1d62ce1d7526a9f8b43212717875/llvc_models/KoeAI-LLVC.llvc.onnx")
+MODEL_SHA = "4ae5246f25828e1dd8d2f44d1af690f6273573560bf2df9199f295d27fe6f656"
+PROTOCOL = "onigiri.llvc.1"
+RATE = 16000
+# These are audition profiles over one neural reference timbre. A separate
+# licensed model can be assigned to each voice without changing the UI.
+PITCH = {"female_lively": 1.0, "female_warm": 0.929, "male_host": 0.713}
+
+
+def fetch_reference():
+    if MODEL.exists():
+        if hashlib.sha256(MODEL.read_bytes()).hexdigest() != MODEL_SHA:
+            raise ValueError("Existing reference file differs. Move it before installing.")
+        return
+    MODEL.parent.mkdir(parents=True, exist_ok=True)
+    with urlopen(MODEL_URL, timeout=60) as response:
+        blob = response.read(14_000_000)
+    if hashlib.sha256(blob).hexdigest() != MODEL_SHA:
+        raise ValueError("Reference model hash does not match.")
+    tmp = MODEL.with_suffix("." + uuid4().hex + ".part")
+    tmp.write_bytes(blob)
+    tmp.replace(MODEL)
+
+
+def load_session(model, expected_sha):
+    if not model.is_file() or hashlib.sha256(model.read_bytes()).hexdigest() != expected_sha:
+        raise ValueError("Missing voice model or invalid SHA-256. Use --install for the reference.")
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    session = ort.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
+    meta = session.get_modelmeta().custom_metadata_map
+    if meta.get("avcrt_format") != "llvc-stream-v1" or meta.get("sample_rate") != str(RATE):
+        raise ValueError("Expected a 16 kHz LLVC streaming graph.")
+    if meta.get("left_samples") != "16" or meta.get("right_samples") != "16":
+        raise ValueError("Unexpected model context.")
+    ins = session.get_inputs()
+    outs = session.get_outputs()
+    if [i.name for i in ins] != ["pcm", "encoder", "decoder", "synthesis", "prenet"]:
+        raise ValueError("Unsupported streaming state.")
+    if [i.name for i in outs] != ["audio"] + ["next_" + i.name for i in ins[1:]]:
+        raise ValueError("Unexpected streaming outputs.")
+    n = outs[0].shape[-1]
+    if not isinstance(n, int) or not 160 <= n <= 1600 or ins[0].shape != [1, 1, n + 32]:
+        raise ValueError("Unexpected LLVC frame size.")
+    for i, o in zip(ins[1:], outs[1:]):
+        if i.shape != o.shape or i.type != "tensor(float)":
+            raise ValueError("Unusable neural state.")
+    return session
+
+
+class Pitch:
+    """Pitch only the converted stream with correlation-aligned overlap-add."""
+
+    def __init__(self, ratio, n):
+        self.hop = next((h for h in range(120, 63, -1) if n % h == 0), 0)
+        if not self.hop or not 0.6 <= ratio <= 1.3:
+            raise ValueError("Invalid pitch ratio or incompatible block length.")
+        self.ratio = ratio
+        h = self.hop
+        self.tail = np.zeros(h, np.float32)
+        self.wave = np.zeros(512, np.float32)
+        self.window = np.sin((np.arange(h) + 0.5) * (np.pi / (2 * h))).astype(np.float32) ** 2
+        self.pos = np.arange(2 * h) * ratio
+        self.index = self.pos.astype(np.int32)
+        self.frac = (self.pos - self.index).astype(np.float32)
+        self.look = np.arange(0, 161, 2)[:, None] + self.index[None, :h]
+        self.bias = np.abs(np.arange(-80, 81, 2)) * 0.00065
+
+    def process(self, neural):
+        if self.ratio == 1:
+            return neural
+        h = self.hop
+        buf = np.concatenate((self.wave, neural))
+        out = np.empty_like(neural)
+        for start in range(0, len(neural), h):
+            base = start + 512 + h - 162 - self.index[-1]
+            candidates = buf[base + self.look]
+            energy = np.einsum("ij,ij->i", candidates, candidates)
+            score = np.einsum("ij,j->i", candidates, self.tail) / np.sqrt(
+                np.maximum(energy * np.dot(self.tail, self.tail), 1e-10))
+            best = 2 * np.argmax(score - self.bias)
+            pos = base + best + self.index
+            shifted = buf[pos] * (1 - self.frac) + buf[pos + 1] * self.frac
+            out[start:start + h] = self.tail * (1 - self.window) + shifted[:h] * self.window
+            self.tail = shifted[h:]
+        self.wave[:] = buf[-512:]
+        return out
+
+
+class Stream:
+    """One fresh recurrent state per handover. Only the model output leaves the worker."""
+
+    def __init__(self, session, ratio):
+        self.session = session
+        self.n = session.get_outputs()[0].shape[-1]
+        self.pitch = Pitch(ratio, self.n)
+        self.state = {i.name: np.zeros(i.shape, np.float32) for i in session.get_inputs()[1:]}
+        self.context = np.zeros(32, np.float32)
+
+    def convert(self, pcm):
+        if pcm.shape != (self.n,) or not np.isfinite(pcm).all():
+            raise ValueError("Invalid microphone frame.")
+        # One millisecond of left context plus one millisecond of lookahead.
+        block = np.concatenate((self.context, np.clip(pcm, -1, 1)))
+        self.context[:] = block[-32:]
+        result = self.session.run(None, {"pcm": block[None, None, :], **self.state})
+        for name, value in zip(self.state, result[1:]):
+            self.state[name] = value
+        neural = result[0].reshape(-1)
+        if neural.shape != pcm.shape or not np.isfinite(neural).all():
+            raise ValueError("Neural conversion failed.")
+        for dry in (pcm, block[32:], block[16:-16], block[:-32]):
+            if np.any(dry) and np.allclose(dry, neural, rtol=1e-5, atol=1e-9):
+                raise ValueError("Model bypass detected.")
+        converted = self.pitch.process(neural)
+        return np.clip(converted, -0.97, 0.97).astype("<f4", copy=False)
+
+
+def load_profiles(path):
+    sessions = {}
+    if path:
+        specs = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(specs, dict) or not specs or set(specs) - PITCH.keys():
+            raise ValueError("Invalid voice profile IDs.")
+        directory = path.parent
+    else:
+        specs = {k: {"file": str(MODEL), "sha256": MODEL_SHA, "ratio": v}
+                 for k, v in PITCH.items()}
+        directory = ROOT
+    profiles = {}
+    for voice_id, spec in specs.items():
+        model = (directory / spec["file"]).resolve()
+        key = (model, spec["sha256"])
+        if key not in sessions:
+            sessions[key] = load_session(*key)
+        profiles[voice_id] = (sessions[key], float(spec.get("ratio", 1)))
+        # Fail before any microphone can be requested.
+        probe = Stream(*profiles[voice_id])
+        tone = (0.12 * np.sin(2 * np.pi * np.arange(probe.n) * 181 / RATE)).astype(np.float32)
+        results = [probe.convert(tone) for _ in range(3)]
+        if not any(np.max(np.abs(x)) > 1e-7 for x in results):
+            raise ValueError("No neural output.")
+    return profiles
+
+async def run_service(profiles, port, stage_port, reference):
+    origins = [f"http://{name}:{stage_port}" for name in ("127.0.0.1", "localhost", "[::1]")]
+    active = None
+
+    async def connection(socket):
+        nonlocal active
+        if socket.request.path != "/convert" or socket.subprotocol != PROTOCOL:
+            return await socket.close(1008)
+        try:
+            hello = json.loads(await asyncio.wait_for(socket.recv(), timeout=3))
+            voice_id = hello.get("voiceId")
+            if voice_id not in profiles or active is not None:
+                await socket.send(json.dumps({"ready": False}))
+                return
+            check = hello.get("checkOnly") is True
+            stream = Stream(*profiles[voice_id])
+            if not check:
+                active = socket
+            await socket.send(json.dumps({
+                "ready": True, "engine": "LLVC", "voiceId": voice_id, "sampleRate": RATE,
+                "blockSize": stream.n, "profile": ("CPU 試聲" if reference else "CPU 獨立模型")
+            }))
+            # A check may hold the socket while the OS grants access. No mic
+            # frame is required, recorded, echoed or written to a log.
+            if check:
+                await asyncio.wait_for(socket.wait_closed(), timeout=20)
+                return
+            expected = 1
+            while True:
+                data = await asyncio.wait_for(socket.recv(), timeout=9)
+                if not isinstance(data, bytes) or len(data) != 4 + 4 * stream.n:
+                    return await socket.close(1003)
+                if struct.unpack_from("<I", data)[0] != expected:
+                    return await socket.close(1008)
+                pcm = np.frombuffer(data, dtype="<f4", offset=4)
+                processed = stream.convert(pcm)
+                await socket.send(struct.pack("<I", expected) + processed.tobytes())
+                expected += 1
+        except (ConnectionClosed, TimeoutError):
+            pass
+        except (ValueError, KeyError, TypeError, AttributeError):
+            await socket.close(1008)
+        finally:
+            if active is socket:
+                active = None
+
+    async with serve(connection, "127.0.0.1", port, origins=origins, subprotocols=[PROTOCOL],
+                     compression=None, max_size=8200, max_queue=4, close_timeout=1):
+        print(json.dumps({"ready": True, "port": port, "engine": "LLVC", "voices": list(profiles)}), flush=True)
+        await asyncio.Future()
+
+
+def render(profile, src, dst):
+    if dst.exists():
+        raise FileExistsError("Choose a new output file.")
+    x, rate = sf.read(src, dtype="float32", always_2d=True)
+    x = x.mean(axis=1)
+    if rate != RATE:
+        x = np.interp(np.arange(0, x.size, rate / RATE), np.arange(x.size), x).astype(np.float32)
+    stream = Stream(*profile)
+    n = stream.n
+    padded = np.pad(x, (0, (-len(x)) % n + n))
+    blocks, costs = [], []
+    for i in range(0, len(padded), n):
+        start = time.perf_counter()
+        blocks.append(stream.convert(padded[i:i + n]))
+        costs.append((time.perf_counter() - start) * 1000)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(dst, np.concatenate(blocks), RATE, subtype="PCM_16")
+    return timings(costs, n)
+
+
+def timings(costs, n):
+    return dict(frames=len(costs), frame_ms=1000 * n / RATE,
+                **{f"p{q}_ms": round(float(np.percentile(costs, q)), 3) for q in [50, 95, 100]})
+
+
+def benchmark(profile):
+    stream = Stream(*profile)
+    n = stream.n
+    signal = (0.13 * np.sin(2 * np.pi * np.arange(n) * 223 / RATE)).astype(np.float32)
+    costs = []
+    for i in range(110):
+        start = time.perf_counter()
+        audio = stream.convert(signal)
+        elapsed = (time.perf_counter() - start) * 1000
+        if not np.isfinite(audio).all() or np.array_equal(audio, signal):
+            raise ValueError("Failed conversion self-test")
+        if i >= 10:
+            costs.append(elapsed)
+    return timings(costs, n)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profiles", type=Path, help="local JSON with licensed per-voice graphs")
+    parser.add_argument("--install", action="store_true", help="download and verify reference model only")
+    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--port", type=int, default=int(os.getenv("MC_VOICE_PORT", "19982")))
+    parser.add_argument("--stage-port", type=int, default=18888)
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--voice", choices=PITCH, default="female_lively")
+    args = parser.parse_args()
+    if args.install:
+        fetch_reference()
+        print("Reference model verified.")
+        return
+    profiles = load_profiles(args.profiles)
+    if args.benchmark:
+        print(json.dumps({k: benchmark(v) for k, v in profiles.items()}))
+    elif args.input or args.output:
+        if not args.input or not args.output or args.voice not in profiles:
+            parser.error("Specify --input, --output and an available voice.")
+        print(json.dumps(render(profiles[args.voice], args.input, args.output)))
+    else:
+        asyncio.run(run_service(profiles, args.port, args.stage_port, not args.profiles))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(0)

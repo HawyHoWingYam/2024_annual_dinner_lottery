@@ -1,4 +1,7 @@
 import "./index.css";
+import { setupDirector } from "./director";
+const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
+let director;
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -474,6 +477,7 @@ function mountShell() {
       <div id="admin-sections" hidden>
         <!-- Top Live Stage Overview Strip -->
         <section id="live-stage-banner" class="live-stage-banner" aria-label="大螢幕即時狀態總覽"></section>
+        <section id="mc-round" aria-label="開抽與揭曉"></section>
 
         <!-- Section 1: Live Dashboard -->
         <section id="dashboard" class="panel">
@@ -567,10 +571,10 @@ function mountShell() {
         <section id="aimc" class="panel">
           <div class="panel-head">
             <div>
-              <div class="panel-kicker">3D ONIGIRI AI MC · LIVE2D &amp; MULTILINGUAL TTS</div>
-              <h2 class="panel-title">AI MC 虛擬主持導播台（粵・英・日雙聲道）</h2>
+              <div class="panel-kicker">ONIGIRI MC　 /　 LIVE CONTROL</div>
+              <h2 class="panel-title">飯糰導播台</h2>
               <p class="panel-subtitle">
-                預設自動跟隨抽獎與頒獎狀態（頒獎逐人唸出部門與姓名並高亮飯糰、抽獎僅播無分級氣氛短句）；任何影片播放時自動靜音避讓，亦支援一鍵緊急隱藏。
+                按住 Shift 配合下列鍵位。接手會等當句讀完，見到「可以講嘢」先開口。急停只會停止主持聲畫。
               </p>
             </div>
             <div class="panel-head-actions">
@@ -580,18 +584,17 @@ function mountShell() {
               <button type="button" class="btn btn-secondary btn-sm" data-action="avatar-prebake" data-all-voices="false">
                 補齊當前聲線快取
               </button>
-              <button type="button" id="btn-aimc-panic-top" class="btn btn-danger btn-sm" data-action="avatar-cmd" data-cmd="panic-hide">
-                🚨 PANIC MUTE &amp; HIDE
-              </button>
+
             </div>
           </div>
 
+          <div id="mc-controls"></div>
           <div id="aimc-director-body"></div>
 
           <form id="aimc-adhoc-form" class="aimc-adhoc-bar">
             <div class="aimc-adhoc-label">
-              <strong>老闆臨時加碼 ／ 即興播報（支援粵語、英文、或以 [JA]...[/JA] 夾日文）</strong>
-              <span>自動過濾分級字眼並寫入本地快取，即時驅動 AI MC 30fps 口型播報</span>
+              <strong>本機短句插播</strong>
+              <span>輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。</span>
             </div>
             <div class="aimc-adhoc-controls">
               <input
@@ -599,11 +602,11 @@ function mountShell() {
                 class="inline-input aimc-adhoc-input"
                 type="text"
                 maxlength="220"
-                placeholder="例如：嘩！多謝西田社長特別加碼現金禮券！[JA]ありがとうございます！[/JA]"
+                placeholder="輸入完整本機稿件，可包含 [JA]…[/JA]"
                 autocomplete="off"
               />
               <button type="submit" id="aimc-adhoc-submit" class="btn btn-primary btn-sm">
-                即時合成並播報
+                安排插播
               </button>
             </div>
           </form>
@@ -821,6 +824,12 @@ function bindEvents() {
   const root = document.getElementById("admin-app");
   if (!root) return;
 
+  director = setupDirector({
+    root, state: () => ui.state, request: apiRequest,
+    refresh: () => fetchAdminState({ forceRender: true }),
+    error: message => showToast(message, "error"),
+    control: handleAvatarControl, blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.connectionError)
+  });
   root.addEventListener("click", event => {
     const prizeFilterBtn = event.target.closest("[data-prize-filter]");
     if (prizeFilterBtn) {
@@ -855,7 +864,7 @@ function bindEvents() {
     } else if (action === "award-present") {
       const sectionId = actionEl.dataset.sectionId;
       const skipCover = actionEl.dataset.skipCover === "true";
-      if (sectionId) handlePresentAward({ sectionId, skipCover, playLinkedVideo: false });
+      if (sectionId) handlePresentAward({ sectionId, skipCover, displayOnly: actionEl.dataset.displayOnly === "true" });
     } else if (action === "award-present-video") {
       const sectionId = actionEl.dataset.sectionId;
       if (sectionId) {
@@ -2298,7 +2307,8 @@ function renderAwardsSection() {
           <td>
             <div class="row-action-group">
               <button type="button" class="btn btn-secondary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="false">顯示封面</button>
-              <button type="button" class="btn btn-primary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="true">直接顯名單</button>
+              <button type="button" class="btn btn-primary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="true">按預設揭曉</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="true" data-display-only="true">只顯示名單</button>
               ${linkedBtn}
             </div>
           </td>
@@ -2523,31 +2533,12 @@ function renderAimcSection() {
 
   const av = ui.state.avatar || {};
   const health = av.live2dHealth || {};
-  const voices = Array.isArray(av.voices) ? av.voices : [];
   const soundboard = Array.isArray(av.soundboard) ? av.soundboard : [];
   const cov = av.cacheCoverage || {};
   const enabled = Boolean(av.enabled);
   const currentSlot = av.mode === "manual" && av.slotOverride ? av.slotOverride : "auto";
 
-  const panicTopBtn = document.getElementById("btn-aimc-panic-top");
-  if (panicTopBtn) {
-    if (enabled) {
-      panicTopBtn.textContent = "🚨 PANIC MUTE & HIDE";
-      panicTopBtn.className = "btn btn-danger btn-sm";
-      panicTopBtn.dataset.cmd = "panic-hide";
-    } else {
-      panicTopBtn.textContent = "🍙 恢復顯示 AI MC";
-      panicTopBtn.className = "btn btn-primary btn-sm";
-      panicTopBtn.dataset.cmd = "restore";
-    }
-  }
 
-  const voiceOptionsHtml = voices
-    .map(
-      v =>
-        `<option value="${escapeHtml(v.id)}" ${v.id === av.voiceId ? "selected" : ""}>${escapeHtml(v.label)}</option>`
-    )
-    .join("");
 
   const slotButtons = [
     { key: "auto", label: "AUTO 自動跟隨" },
@@ -2576,6 +2567,12 @@ function renderAimcSection() {
       .join("");
 
   const poseButtons = renderHotkeyList([
+    { label: "聆聽", expr: "focused", motion: "listening" },
+    { label: "期待揭曉", expr: "starry", motion: "anticipation" },
+    { label: "引導名單", expr: "happy", motion: "introduce" },
+    { label: "點頭", expr: "focused", motion: "name_nod" },
+    { label: "祝賀收勢", expr: "happy", motion: "congrats_bow" },
+    { label: "合照", expr: "happy", props: "arm_L_finger_heart,arm_R", motion: "photo" },
     { label: "🎤 主持標配", expr: "happy", props: "arm_R,arm_L,headdress_top_hat" },
     { label: "😌 雙手待機", expr: "default", props: "arm_R_idle,arm_L_idle,headdress_top_hat" },
     { label: "🙌 雙手歡呼", expr: "starry", props: "arm_R_cheer,arm_L_cheer", motion: "double_cheer" },
@@ -2640,7 +2637,7 @@ function renderAimcSection() {
         <div class="video-now-playing">
           <div class="video-now-title">
             <span class="badge ${!enabled ? "badge-warn" : health.online ? "badge-ok" : "badge-neutral"}">
-              ${!enabled ? "已手動隱藏 (PANIC HIDE)" : health.online ? `Live2D 引擎在線 (${escapeHtml(studioEndpointLabel)})` : "Live2D 未連線 · 舞台純語音備援就緒"}
+              ${!enabled ? "已手動隱藏 (PANIC HIDE)" : health.online ? `Live2D 引擎在線 (${escapeHtml(studioEndpointLabel)})` : "Studio 未連線，請核對備援模式"}
             </span>
             ${av.suppressedByVideo ? `<span class="badge badge-teal">🎬 目前正自動避讓影片播放</span>` : ""}
             <span class="badge ${cov.allReady ? "badge-ok" : "badge-warn"}">
@@ -2666,10 +2663,7 @@ function renderAimcSection() {
       </div>
 
       <div class="video-deck-controls">
-        <div class="deck-group">
-          <label class="deck-group-label" for="aimc-voice-select">主持聲線選擇（男女雙聲道 · 粵/英/日）</label>
-          <select id="aimc-voice-select" class="inline-select">${voiceOptionsHtml}</select>
-        </div>
+
         <div class="deck-group">
           <span class="deck-group-label">舞台站位調度</span>
           <div class="seg-group">${slotButtons}</div>
@@ -2690,7 +2684,7 @@ function renderAimcSection() {
           <div class="row-action-group">${propButtons}</div>
         </div>
         <div class="deck-group">
-          <span class="deck-group-label">六鍵零延遲預錄快捷聲卡</span>
+          <span class="deck-group-label">本機快捷聲卡</span>
           <div class="row-action-group">${soundboardHtml}</div>
         </div>
       </div>
@@ -2734,18 +2728,9 @@ function renderLiveDock() {
       </div>
 
       <div class="dock-cluster dock-aimc-cluster">
-        <span class="live-chip ${state.avatar?.enabled && !state.avatar?.suppressedByVideo ? "is-lottery" : "is-idle"}">
-          ${!state.avatar?.enabled ? "AI MC 隱藏" : state.avatar?.suppressedByVideo ? "AI MC 避讓" : "AI MC"}
-        </span>
-        <button
-          type="button"
-          class="btn btn-xs ${state.avatar?.enabled ? "btn-danger" : "btn-primary"}"
-          data-action="avatar-cmd"
-          data-cmd="${state.avatar?.enabled ? "panic-hide" : "restore"}"
-          title="一鍵靜音並隱藏／恢復 AI MC"
-        >
-          ${state.avatar?.enabled ? "🚨 緊急隱藏 MC" : "🍙 恢復 MC"}
-        </button>
+        <a class="live-chip is-lottery" href="#aimc">飯糰</a>
+        <span id="mc-dock-status"></span>
+        ${director.transport()}
       </div>
 
       <div class="dock-cluster dock-video-cluster">
@@ -2821,6 +2806,7 @@ function renderAll() {
   renderRecordsSection();
   renderCsvSectionMeta();
   renderLiveDock();
+  director.render();
   if (ui.csvPreview) {
     renderCsvValidationPanel();
   }
@@ -2842,6 +2828,7 @@ async function fetchAdminState({ forceRender = false, showToastOnSuccess = false
     return false;
   }
 
+  if (isOlderStageState(ui.state, data)) return false;
   ui.connectionError = null;
   ui.lastSyncAt = new Date();
   const prevVersion = ui.lastRenderedVersion;
@@ -2859,6 +2846,7 @@ async function fetchAdminState({ forceRender = false, showToastOnSuccess = false
   } else {
     updateSyncPill();
     patchVideoTelemetryUi();
+    director.render();
   }
 
   if (showToastOnSuccess) {
@@ -3228,10 +3216,10 @@ async function handleApplyCsv() {
   }
 }
 
-async function handlePresentAward({ sectionId, skipCover = false, playLinkedVideo = false, videoMode = "corner" }) {
+async function handlePresentAward({ sectionId, skipCover = false, playLinkedVideo, displayOnly = false, videoMode = "corner" }) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/present", {
     method: "POST",
-    body: JSON.stringify({ sectionId, skipCover, playLinkedVideo, videoMode })
+    body: JSON.stringify({ sectionId, skipCover, displayOnly, playLinkedVideo: displayOnly ? false : playLinkedVideo, videoMode, expectedShowSeq: ui.state?.showSeq })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "切換頒獎畫面失敗", "error");
@@ -3244,7 +3232,7 @@ async function handlePresentAward({ sectionId, skipCover = false, playLinkedVide
   }
   const title = data.state?.awards?.active?.title || sectionId;
   showToast(
-    playLinkedVideo
+    data.state?.videos?.active?.active && !displayOnly
       ? `已切入頒獎「${title}」並同步於小角落播放關聯影片`
       : `已將大螢幕切至頒獎「${title}」（${skipCover ? "名單頁" : "標題封面"}）`,
     "success",
@@ -3255,7 +3243,7 @@ async function handlePresentAward({ sectionId, skipCover = false, playLinkedVide
 async function handleNavigateAward(action) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/navigate", {
     method: "POST",
-    body: JSON.stringify({ action })
+    body: JSON.stringify({ action, expectedShowSeq: ui.state?.showSeq })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "頒獎翻頁失敗", "error");
@@ -3336,7 +3324,7 @@ async function handleAvatarControl(payload) {
     renderAll();
   }
   if (payload.action === "panic-hide") {
-    showToast("已立即靜音並隱藏舞台 AI MC", "info", 2200);
+    showToast("已發出急停，請核對投影確認", "info", 2000);
   }
 }
 
@@ -3355,7 +3343,7 @@ async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null
     ui.lastSyncAt = new Date();
     renderAll();
   }
-  showToast(`AI MC 播報中：「${data.spokenText || text}」`, "success", 2600);
+  showToast(data.waiting ? "已排入下一句" : "已送至主投影，等候起播", "info", 1800);
 }
 
 async function handleAvatarPrebake({ allVoices = false } = {}) {
@@ -3394,8 +3382,8 @@ async function handleAvatarCheckHealth() {
   }
   showToast(
     data.live2dHealth?.online
-      ? "Live2D 引擎 (:5173) 連線正常！"
-      : "目前未偵測到 :5173 Live2D 引擎，舞台將自動使用本地語音備援",
+      ? `Studio 回應正常 · ${data.live2dHealth.studioUrl}，請另核對角色首幀`
+      : "未能連接 Studio，請手動核對演出模式",
     data.live2dHealth?.online ? "success" : "info",
     2800
   );

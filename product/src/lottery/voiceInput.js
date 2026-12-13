@@ -1,0 +1,106 @@
+// The inference process listens on loopback, never on the LAN. A returned
+// conversion block carries its request number, so a stale stream cannot play.
+const deviceError = () => new Error("變聲器未連接，請先啟動本機 LLVC 同測試咪高峰");
+
+export async function openConvertedInput({
+  ctx, cue, input, port, signal, checkOnly, onError, onMetrics
+}) {
+  if (ctx.sampleRate !== 48000 || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error("需要本機瀏覽器同 48 kHz 音訊");
+  }
+  if (!input) throw new Error("請先喺後台選擇咪高峰");
+  const number = Number(port || 19982);
+  if (!Number.isInteger(number) || number < 1024 || number > 65535) throw deviceError();
+  const worker = new Worker("/mc-voice-worker.js");
+  let track;
+  let stream;
+  let mic;
+  let node;
+  let timer;
+  let done = false;
+  let failOpen;
+  let settled = false;
+  let firstOutput;
+  const primed = new Promise(resolve => { firstOutput = resolve; });
+  function close() {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    signal.removeEventListener("abort", close);
+    if (track) track.onended = track.onmute = null;
+    stream?.getTracks().forEach(t => t.stop());
+    mic?.disconnect();
+    if (node) {
+      node.port.onmessage = null;
+      node.port.postMessage("stop");
+      node.disconnect();
+    }
+    firstOutput(false);
+    worker.onmessage = worker.onerror = null;
+    worker.postMessage({ type: "stop" });
+    setTimeout(() => worker.terminate(), 250);
+    if (!settled && failOpen) failOpen(new DOMException("取消接手", "AbortError"));
+  }
+  function fault(err = deviceError()) {
+    if (done) return;
+    if (!settled && failOpen) failOpen(err);
+    else onError(err);
+    close();
+  }
+  if (signal.aborted) { close(); throw deviceError(); }
+  signal.addEventListener("abort", close, { once: true });
+  let meta;
+  try {
+    meta = await new Promise((resolve, reject) => {
+      failOpen = reject;
+      timer = setTimeout(() => fault(), 4800);
+      worker.onerror = () => fault();
+      worker.onmessage = e => {
+        const data = e.data;
+        if (data.type === "ready") {
+          clearTimeout(timer);
+          resolve(data);
+        } else if (data.type === "error") fault(new Error(data.detail));
+        else if (data.type === "metrics") onMetrics({ vcMs: data.vcMs, glitches: data.glitches });
+      };
+      worker.postMessage({ type: "open", voiceId: cue.voiceId, port: number, checkOnly: !!checkOnly });
+    });
+    if (done) throw deviceError();
+    stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: {
+      ...(input === "default" ? {} : { deviceId: { exact: input } }),
+      channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false
+    } });
+    track = stream.getAudioTracks()[0];
+    if (done || signal.aborted || !track || track.readyState !== "live" || track.muted) {
+      stream.getTracks().forEach(t => t.stop());
+      throw new Error("咪高峰未就緒");
+    }
+    const engine = "LLVC · " + String(meta.profile || "CPU").slice(0, 48);
+    if (checkOnly) {
+      settled = true;
+      close();
+      return { engine, close };
+    }
+    track.onended = track.onmute = () => fault(new Error("咪高峰失聯，已切斷變聲"));
+    const { blockSize } = meta;
+    mic = ctx.createMediaStreamSource(stream);
+    node = new AudioWorkletNode(ctx, "onigiri-converter", {
+      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+      channelCount: 1, channelCountMode: "explicit", processorOptions: { blockSize }
+    });
+    node.onprocessorerror = () => fault(new Error("音訊處理停止"));
+    const channel = new MessageChannel();
+    node.port.onmessage = e => {
+      if (e.data === "primed") firstOutput(true);
+      if (e.data === "starved") fault(new Error("即時變聲緩衝中斷，請核對服務"));
+    };
+    worker.postMessage({ type: "link", port: channel.port1 }, [channel.port1]);
+    node.port.postMessage({ port: channel.port2 }, [channel.port2]);
+    mic.connect(node);
+    settled = true;
+    return { engine, converted: node, primed, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}

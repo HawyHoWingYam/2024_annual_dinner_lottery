@@ -1,0 +1,338 @@
+"""Two consoles, one projection and one view-only page on isolated loopback ports.
+
+Only synthetic data and Chromium's fake microphone/camera are used. Microsoft
+Edge is used on Windows when present. No user profile or physical device opens.
+"""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
+# Load the actual Studio bridge on a distinct port. Do not start unrelated
+# presence, device or tray plugins for a performance test.
+STUDIO = """
+import {createServer, loadConfigFromFile} from 'vite';
+const loaded = await loadConfigFromFile({command:'serve',mode:'development'},'config/vite.config.ts');
+const plugins = loaded.config.plugins.filter(p => Array.isArray(p) ||
+ ['favicon-no-content','langcore-agent-driver-bridge'].includes(p?.name));
+const server=await createServer({configFile:false,base:'./',plugins,logLevel:'error',
+ server:{host:'127.0.0.1',port:Number(process.argv[1]),strictPort:true,open:false}});
+await server.listen();
+console.log('READY '+server.httpServer.address().port);
+process.stdin.once('data',async()=>{await server.close();process.exit(0)});
+"""
+PROBE = """
+if (window.parent === window) {
+  window.measurements = {events:[], media:[], visuals:[], levels:[], muted:[], frames:[]};
+  const log = window.measurements;
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = function(url, opts) {
+    if (url==='/api/stage/mc' || url==='/api/admin/avatar/control' || url==='/api/draw' ||
+        (String(url).includes('/rounds/') && String(url).endsWith('/ack'))) {
+      log.events.push({ms:Date.now(),url,...JSON.parse(opts.body)});
+    }
+    return nativeFetch(url, opts);
+  };
+  const events = EventSource.prototype.addEventListener;
+  EventSource.prototype.addEventListener = function(type, fn, opts) {
+    if (type !== 'mc') return events.call(this,type,fn,opts);
+    return events.call(this,type,function(event) {
+      const d=JSON.parse(event.data);
+      log.events.push({ms:Date.now(),sse:true,type:d.type,seq:d.seq,stageId:d.stageId,cueId:d.cueId,
+        text:d.text,panic:d.panic,voiceId:d.voiceId,live:d.live,name:d.nameReading});
+      if(log.events.length>15000) log.events.splice(0,3000);
+      return fn.call(this,event);
+    },opts);
+  };
+  const connect = AudioNode.prototype.connect;
+  AudioNode.prototype.connect = function(dest, ...more) {
+    if(this instanceof MediaStreamAudioSourceNode && !(dest instanceof AudioWorkletNode)) {
+      log.media.push("DRY BYPASS");
+      throw Error("Raw microphone connected to an unconverted output");
+    }
+    if (this instanceof AnalyserNode && dest instanceof AudioDestinationNode) {
+      const bins = new Float32Array(256);
+      let positive = false;
+      const node = this;
+      const timer=setInterval(() => {
+        if(node.context.state==='closed') return clearInterval(timer);
+        node.getFloatTimeDomainData(bins);
+        const audible=bins.some(x=>Math.abs(x)>0.001);
+        if(audible !== positive) {log.levels.push({ms:Date.now(),audible});positive=audible;}
+        if(log.levels.length>5000) log.levels.splice(0,500);
+      },8);
+    }
+    return connect.call(this,dest,...more);
+  };
+  window.addEventListener("message",e => {
+    const m=e.data;
+    if (!m?.type?.startsWith?.("AVATAR_") || ["render","tracking"].includes(m.status)) return;
+    log.visuals.push({ms:Date.now(),type:m.type,status:m.status,mode:m.mode,id:m.cueId,seq:m.seq});
+  });
+  const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+  navigator.mediaDevices.getUserMedia = async opts => {
+    const stream=await original(opts);
+    log.media.push(opts.audio ? 'audio' : 'video');
+    window.testTracks = stream.getTracks();
+    return stream;
+  };
+}
+"""
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def start(cmd, cwd, log, ready="READY ", timeout=50):
+    proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    started = queue.Queue()
+
+    def read():
+        with open(log, "a", encoding="utf-8") as fd:
+            for line in proc.stdout:
+                fd.write(line)
+                fd.flush()
+                if ready in line:
+                    started.put(True)
+        started.put(False)
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        if started.get(timeout=timeout):
+            return proc
+    except queue.Empty:
+        pass
+    if proc.poll() is None:
+        proc.terminate()
+    raise RuntimeError(Path(log).read_text(encoding="utf-8")[-1800:])
+
+
+def stop(proc, graceful=True):
+    if not proc or proc.poll() is not None:
+        return
+    if graceful:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.stdin.write("stop\n")
+            proc.stdin.flush()
+            proc.wait(5)
+    if proc.poll() is None:
+        proc.terminate()
+        proc.wait(8)
+
+
+class Show:
+    def __init__(self, args, temp):
+        self.args = args
+        self.temp = Path(temp)
+        self.out = Path(args.out).resolve()
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.port, self.studio_port, self.vc_port = free_port(), free_port(), free_port()
+        self.url = "http://127.0.0.1:" + str(self.port)
+        self.studio = self.vc = self.show = None
+        self.step = "init"
+        self.events = []
+        self.errors = []
+        self.pages = {}
+        self.base = time.monotonic()
+        self.measurements = {}
+
+    def service(self, which, enabled):
+        stop(getattr(self, which), which != "vc")
+        setattr(self, which, None)
+        if not enabled:
+            return
+        log = self.out / (which + ".log")
+        if which == "studio":
+            self.studio = start(["node", "--input-type=module", "-e", STUDIO, str(self.studio_port)],
+                                self.args.studio, log)
+        elif which == "show":
+            self.show = start(["node", "e2e/show-server.cjs", str(self.temp), str(self.args.dist.resolve()),
+                               str(self.port), str(self.studio_port), str(self.vc_port)], ROOT, log)
+        elif which == "vc":
+            self.vc = start([str(self.args.voice_python), "-X", "utf8", "server/scripts/live_voice.py",
+                             "--port", str(self.vc_port), "--stage-port", str(self.port)], ROOT, log,
+                            ready='"ready": true')
+
+    def close(self):
+        for name in ["show", "studio", "vc"]:
+            self.service(name, False)
+
+    def api(self, path="/state?view=admin", body=None, expected=200):
+        req = Request(self.url + "/api" + path, data=None if body is None else json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"})
+        try:
+            with urlopen(req, timeout=8) as r:
+                status = r.getcode()
+                data = json.load(r)
+        except HTTPError as e:
+            status = e.getcode()
+            data = json.load(e)
+        assert status == expected, (path, status, data.get("error"))
+        return data
+
+    def control(self, action, **props):
+        return self.api("/admin/avatar/control", {"action": action, **props})["state"]
+
+    def note(self, step, **data):
+        self.step = step
+        event = dict(t=round(time.monotonic() - self.base, 2), step=step, **data)
+        print(json.dumps(event, ensure_ascii=False), flush=True)
+        self.events.append(event)
+
+    def until(self, pred, timeout=8, what="state"):
+        deadline = time.monotonic() + timeout
+        while True:
+            state = self.api()
+            if pred(state):
+                return state
+            if time.monotonic() > deadline:
+                raise AssertionError((self.step, "Timeout", what, str(state["director"])[:1500], state["round"]))
+            self.stage.wait_for_timeout(60)
+
+    def wait_mc(self, pred, timeout=8, what="MC"):
+        return self.until(lambda s: pred(s["director"]), timeout, what)["director"]
+
+    def shot(self, label, page=None, full=False):
+        (page or self.stage).screenshot(path=self.out / (label + ".png"), full_page=full, timeout=15000)
+
+    def get_log(self, key="events", page=None):
+        return (page or self.stage).evaluate("key=>measurements[key]", key)
+
+    def page(self, name, path, width=1440, height=940):
+        p = self.ctx.new_page()
+        self.pages[name] = p
+        p.set_default_timeout(6500)
+        p.on("pageerror", lambda e: self.errors.append([name, str(e)[:320]]))
+        p.on("console", lambda m: self.browser_log(name, m))
+        p.goto(self.url + path, wait_until="domcontentloaded", timeout=18000)
+        p.set_viewport_size({"width": width, "height": height})
+        return p
+
+    def browser_log(self, name, msg):
+        if msg.type in ("error", "warning"):
+            with (self.out / "browser.log").open("a", encoding="utf-8") as log:
+                log.write(name + " " + msg.type + " " + msg.text[:400] + "\n")
+
+    def launch(self, pw, with_rig=True, voice=True):
+        self.service("studio", with_rig)
+        self.service("vc", voice)
+        self.service("show", True)
+        state = self.api()
+        assert state["health"]["ok"] and state["avatar"]["cacheCoverage"]["allReady"], state["avatar"]["cacheCoverage"]
+        angular = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if self.args.gpu == "software" else (
+            ["--enable-gpu", "--use-angle=d3d11"] if self.args.gpu == "d3d11" else ["--enable-gpu"])
+        self.browser = pw.chromium.launch(headless=True,
+            executable_path=str(EDGE) if EDGE.exists() else None,
+            args=[*angular, "--mute-audio",
+                  "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
+                  "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                  "--disable-backgrounding-occluded-windows", "--autoplay-policy=user-gesture-required"])
+        self.ctx = self.browser.new_context(viewport={"width": 1440, "height": 900},
+                 reduced_motion="no-preference" if self.args.normal else "reduce", service_workers="block")
+        self.ctx.add_init_script(PROBE)
+        self.ctx.route("**/*", lambda route:
+            route.continue_() if urlsplit(route.request.url).hostname in ("localhost", "127.0.0.1")
+            else route.abort())
+        self.stage = self.page("stage", "/", 1440, 810)
+        self.wait_mc(lambda d: d["stage"]["connected"])
+        self.stage.mouse.click(18, 18)
+        self.wait_mc(lambda d: d["stage"]["audioReady"], what="projection unlock")
+        self.admin = self.page("admin", "/admin.html#aimc")
+        self.admin.locator("#mc-controls").wait_for(state="visible")
+        self.admin.evaluate("document.querySelector('#aimc').scrollIntoView({behavior:'instant'})")
+        if with_rig:
+            self.wait_mc(lambda d: d["stage"]["rigReady"], 22, "first rendered character")
+        self.stage.bring_to_front()
+        self.admin.wait_for_timeout(900)
+        self.shot("console", self.admin)
+        self.shot("projection")
+        self.note("paired", browser=self.browser.version, with_rig=with_rig, voice=voice,
+                  hidden=self.stage.evaluate("document.hidden"), fps=self.api()["director"]["stage"].get("stageFps"))
+
+    def smoke(self):
+        self.note("synthetic microphone and CPU conversion")
+        self.admin.locator("#mc-setup summary").click()
+        self.admin.locator('[data-direct="refresh-devices"]').click()
+        self.wait_mc(lambda d: any(k["kind"] == "audioinput" for k in d["stage"].get("devices", [])))
+        self.admin.select_option("#mc-input", "default")
+        self.admin.locator('[data-direct="set-devices"]').click()
+        self.wait_mc(lambda d: d["stage"]["selected"]["input"] == "default")
+        self.admin.locator('[data-direct="sound-check"]').click()
+        self.wait_mc(lambda d: d["stage"]["liveReady"], 7, "check")
+        self.admin.locator('#mc-controls [data-direct="takeover"]').click()
+        self.wait_mc(lambda d: d["live"] == "on", 10, "converted audio")
+        self.stage.bring_to_front()
+        self.stage.wait_for_timeout(1850)
+        assert self.api()["director"]["live"] == "on", self.api()["director"]["stage"].get("warning")
+        assert "DRY BYPASS" not in self.get_log("media")
+        self.admin.locator('#mc-controls [data-direct="return"]').click()
+        self.wait_mc(lambda d: d["live"] == "off")
+        self.note("converted mic handback")
+
+    def report(self, success):
+        self.out.mkdir(parents=True, exist_ok=True)
+        for name, page in self.pages.items():
+            if not page.is_closed():
+                with contextlib.suppress(Exception):
+                    log = page.evaluate("window.measurements")
+                    (self.out / (name + "-events.json")).write_text(json.dumps(log, ensure_ascii=False), encoding="utf-8")
+                if not success and name in ("stage", "admin"):
+                    with contextlib.suppress(Exception):
+                        self.shot("fail-" + name, page)
+        with contextlib.suppress(Exception):
+            self.measurements["final"] = self.api()["director"]["stage"]
+        data = dict(success=success, events=self.events, errors=self.errors, metrics=self.measurements)
+        (self.out / "summary.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--studio", type=Path, default=ROOT.parent / "langcore-live2d-studio")
+    parser.add_argument("--voice-python", type=Path, default=ROOT / "artifacts/mc-onnx/Scripts/python.exe")
+    parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
+    parser.add_argument("--out", type=Path, default=ROOT / "artifacts/show-check")
+    parser.add_argument("--normal", action="store_true")
+    parser.add_argument("--suite", choices=["smoke", "stage", "voice"], default="smoke")
+    parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
+        show = Show(args, temp)
+        success = False
+        try:
+            show.launch(pw, with_rig=args.suite not in ("stage", "voice"), voice=args.suite != "stage")
+            if args.suite in ("smoke", "voice"):
+                show.smoke()
+            assert not show.errors, show.errors[:4]
+            success = True
+            show.note("ok")
+        finally:
+            try:
+                show.report(success)
+                if hasattr(show, "browser"):
+                    show.browser.close()
+            finally:
+                show.close()
+
+
+if __name__ == "__main__":
+    main()

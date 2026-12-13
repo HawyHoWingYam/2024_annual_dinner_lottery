@@ -1,0 +1,356 @@
+import "./director.css";
+const { MODES, mcShortcut } = require("../lottery/mcKeys.cjs");
+const { createRoundClient } = require("../lottery/roundClient.cjs");
+
+const $ = id => document.getElementById(id);
+const text = (id, label) => {
+  const elem = $(id);
+  if (elem && elem.textContent !== label) elem.textContent = label;
+};
+const display = (id, visible) => { if ($(id)) $(id).hidden = !visible; };
+const format = n => Number.isFinite(n) ? String(Math.round(n * 10) / 10) : "—";
+const micStates = { starting: "準備變聲中", on: "可以講嘢", returning: "交回中" };
+const muteStates = { pending: "已發急停，等候確認", confirmed: "投影已確認靜音", unknown: "未能確認靜音，請核對輸出" };
+const voice = { male_host: "男聲 · 雲龍", female_warm: "女聲 · 曉曼", female_lively: "女聲 · 曉佳" };
+const mood = (list, key) => list?.find(m => m.id === key)?.label || "—";
+const modeName = key => MODES.find(([id]) => id === key)?.[1] || "—";
+const modeGroup = (from, title) => `
+  <div class="mc-modes">
+    <h3>${title}</h3>
+    ${MODES.slice(from, from + 3).map(([id, label, info], idx) => `
+      <button class="mc-mode" type="button" data-direct="set-mode" data-mode="${id}" aria-pressed="false">
+        <kbd>⇧ ${idx + from + 1}</kbd><span>${label}</span><small>${info}</small>
+      </button>`).join("")}
+  </div>`;
+const key = label => `<kbd>⇧ ${label}</kbd>`;
+const action = (id, label, extra = "", variant = "secondary") => `
+  <button type="button" class="btn btn-${variant} btn-sm" data-direct="${id}" ${extra}>${label}</button>`;
+const transport = () => `
+  ${action("takeover", "接手 " + key("M"), "", "accent")}
+  ${action("return", "交回 " + key("B"))}
+  ${action("panic-hide", "急停 " + key("X"), "", "danger")}`;
+
+function mount(root) {
+  $("mc-round").innerHTML = `
+    <div class="mc-round-id"><strong id="mc-round-text"></strong><span id="mc-round-detail"></span></div>
+    <div class="mc-actions">
+      ${action("draw", "開抽 " + key("D"), 'id="mc-draw"', "primary")}
+      ${action("dismiss", "結果退場 " + key("G"), 'id="mc-dismiss"')}
+      ${action("redisplay", "重顯本輪", 'id="mc-replay"')}
+      ${action("repair", "重建稽核檔", 'id="mc-repair"')}
+      <a href="#aimc" class="btn btn-sm btn-secondary">飯糰導播台 ↓</a>
+    </div>`;
+  $("mc-controls").innerHTML = `
+    <div class="mc-bus">
+      <div class="mc-call">
+        <span class="mc-led"></span>
+        <div>
+          <strong id="mc-callout" role="status">連接主投影中</strong>
+          <span id="mc-voice-now"></span>
+        </div>
+      </div>
+      <div class="mc-actions">
+        ${transport()}
+        ${action("restore", "恢復至待命", 'id="mc-restore"')}
+      </div>
+    </div>
+    <div class="mc-summary" aria-label="舞台狀態">
+      <span id="mc-owner"></span><span id="mc-engine"></span><span id="mc-rig"></span>
+      <span id="mc-unlock"></span><span id="mc-vc"></span>
+    </div>
+    <p class="mc-notice" id="mc-notice" role="status" hidden></p>
+    <div class="mc-performance">
+      <div class="mc-mode-grid">
+        ${modeGroup(0, "鏡頭追蹤")}
+        ${modeGroup(3, "Plan 2　無鏡頭")}
+        ${modeGroup(6, "Plan 3　無角色")}
+      </div>
+      <div class="mc-roles">
+        <label>聲線<select id="aimc-voice-select" class="inline-select"></select></label>
+        <label>性格<select id="mc-personality" class="inline-select"></select></label>
+        <label>情緒<select id="mc-emotion" class="inline-select"></select></label>
+        <div class="mc-next" id="mc-next">
+          <span id="mc-role-next"></span>${action("cancel-role", "取消待切", 'id="mc-cancel-role"')}
+        </div>
+      </div>
+      <div class="mc-reading">
+        <div class="mc-spot">
+          <span class="mc-label" id="mc-step">播報</span><strong id="mc-speech"></strong>
+          <small id="mc-last"></small>
+        </div>
+        <div class="mc-actions">
+          ${action("pause", "停聲 " + key("P"))}
+          ${action("resume", "繼續 " + key("R"), "", "primary")}
+          ${action("retry", "重試", 'id="mc-retry"')}
+          ${action("skip", "跳過", 'id="mc-skip"')}
+          <span id="mc-pick">
+            <select id="mc-position" aria-label="指定繼續位置" class="inline-select"></select>
+            ${action("read-from", "由此讀起")}
+          </span>
+        </div>
+      </div>
+    </div>
+    <details class="mc-setup" id="mc-setup">
+      <summary>咪高峰、鏡頭與演出監測 <span id="mc-perf"></span></summary>
+      <div class="mc-setup-body">
+        <div class="mc-routes">
+          <label>咪高峰輸入<select id="mc-input" class="inline-select"></select></label>
+          <label>MC 聲音輸出<select id="mc-output" class="inline-select"></select></label>
+          <label>Studio 鏡頭<select id="mc-camera" class="inline-select"></select></label>
+        </div>
+        <div class="mc-actions">
+          ${action("refresh-devices", "授權咪高峰並列出裝置")}
+          ${action("set-devices", "套用裝置", "", "primary")}
+          ${action("sound-check", "變聲自檢")}
+          ${action("calibrate", "校正姿勢")}
+          ${action("reconnect-camera", "重連鏡頭")}
+          ${action("stop-camera", "關閉鏡頭")}
+          ${action("retry-rig", "重試角色")}
+        </div>
+        <p id="mc-device-report" class="cell-sub"></p>
+        <div class="mc-telemetry">
+          <div><b>投影畫面</b><span id="mc-stage-fps"></span></div>
+          <div><b>角色畫面</b><span id="mc-actor-fps"></span></div>
+          <div><b>鏡頭追蹤</b><span id="mc-tracking"></span></div>
+          <div><b>變聲回傳</b><span id="mc-voice-ms"></span></div>
+        </div>
+        <p class="cell-sub">投影上按一下啟用聲音。變聲自檢只確認模型及輸入裝置可用，請先在綵排接手試聲。鏡頭需手動啟動，追蹤異常只會警告。數據為軟件量測。</p>
+        <div class="mc-packs">
+          <span id="mc-pack-info"></span>
+          ${action("refresh-pack", "重新核對音庫")}
+        </div>
+        <p id="mc-missing" class="cell-sub"></p>
+      </div>
+    </details>`;
+}
+
+function setOptions(id, rows, selected, key) {
+  const el = $(id);
+  const hash = key || JSON.stringify(rows);
+  if (el._key !== hash) {
+    el.replaceChildren(...rows.map(([value, label]) => new Option(label, value)));
+    el._key = hash;
+    el.value = selected;
+  } else if (selected !== undefined && document.activeElement !== el && el.value !== selected) el.value = selected;
+}
+function phaseLabel(s) {
+  const d = s.director;
+  if (!s.avatar.enabled) return muteStates[d.mute] || "急停維持中";
+  if (s.videos?.active?.active) return "影片播放期間停聲";
+  if (!d.stage.connected) return "未有主投影";
+  if (d.pendingLive) return "讀完當前一句就接手";
+  if (d.live !== "off") return micStates[d.live];
+  if (d.active) return ({ loading: "準備音檔", sent: "等候起播", playing: "播報中" })[d.active.status];
+  if (d.mode === "human") return "真人獨立主持";
+  if (d.mode === "video") return "影片待選";
+  if (d.paused) return "已停聲";
+  return "待命";
+}
+
+export function setupDirector({ root, state, request, refresh, error, control, blocked }) {
+  mount(root);
+  $("mc-setup").addEventListener("toggle", event => {
+    if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: "instant" });
+  });
+  const rounds = createRoundClient({ onError: error, onRefresh: refresh });
+  let lastRevision = "";
+  let deviceSignature = "";
+  let previousDevices = "";
+  let lastPress = 0;
+  function render(s = state()) {
+    if (!s?.director) return;
+    const { director: d, avatar: a } = s;
+    const { stage: st, pack = {}, progress: p, pendingRole: pending } = d;
+    const camera = ["face", "upper", "full"].includes(d.mode);
+    const noSound = ["video", "human"].includes(d.mode);
+    const disabled = !a.enabled;
+    const busy = Boolean(d.active || d.live !== "off");
+    const active = Boolean(st.connected && a.enabled && !a.suppressedByVideo);
+    const pendingMic = d.pendingLive || d.pendingMode === "live";
+    const isLive = d.live === "on";
+    const held = !!p?.needsReview;
+    const progress = p && p.next < p.total;
+    const status = phaseLabel(s);
+    const live = $("mc-controls").querySelector(".mc-bus");
+    live.dataset.state = disabled ? "panic" : isLive ? "live" : "ready";
+    text("mc-callout", status);
+    text("mc-dock-status", status);
+    text("mc-voice-now", [modeName(d.mode), voice[a.voiceId], mood(d.personalities, d.personality),
+      mood(d.emotions, d.emotion)].join("　/　"));
+    const flags = [
+      ["mc-owner", "主投影", st.connected, "未連接"],
+      ["mc-engine", "Studio", a.live2dHealth?.online, "離線"],
+      ["mc-rig", "飯糰", st.rigReady, d.noRig ? "已停用" : "未有首幀"],
+      ["mc-unlock", "音訊", st.audioReady, "待解鎖"],
+      ["mc-vc", "變聲", st.liveReady, "未測試"]
+    ];
+    for (const [id, label, good, reason] of flags) {
+      $(id).classList.toggle("mc-good", !!good);
+      text(id, label + " · " + (good ? "就緒" : reason));
+    }
+    const slow = st.connected && st.stageP95 > 24;
+    const warn = [
+      d.message, !st.connected && "請先開啟正式主投影",
+      st.connected && !st.audioReady && !noSound && "請在主投影空白位置按一下啟用聲音",
+      st.warning, camera && (st.cameraWarning || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
+      d.pendingMode && "當句結束後切到" + modeName(d.pendingMode),
+      st.rigReady && !st.cameraActive && d.mode === "live" && d.live === "off" && "請設定變聲後按接手",
+      pack.error, pack.pendingRefresh && "待環節完成後核對新音庫",
+      d.mode === "audio" && !a.cacheCoverage?.verified && "核音備援未齊，缺檔時會停聲",
+      slow && "主投影幀時間偏高，請核對現場流暢度"
+    ].filter(Boolean);
+    text("mc-notice", [...new Set(warn)].join("　·　"));
+    display("mc-notice", !!warn.length);
+    display("mc-restore", disabled);
+    const role = pending || { voiceId: a.voiceId, personality: d.personality };
+    setOptions("aimc-voice-select", a.voices.map(v => [v.id, voice[v.id] || v.label]), role.voiceId);
+    setOptions("mc-personality", d.personalities.map(v => [v.id, v.label]), role.personality);
+    setOptions("mc-emotion", d.emotions.map(v => [v.id, v.label]), d.emotion);
+    for (const id of ["aimc-voice-select", "mc-personality", "mc-emotion"]) $(id).disabled = disabled;
+    text("mc-role-next", pending ? "待切換　" + voice[role.voiceId] + " · " + mood(d.personalities, role.personality)
+      : "聲線、性格在整輪結束後切換。姓名維持清晰穩定。");
+    display("mc-cancel-role", !!pending);
+    text("mc-step", p ? `本頁已讀 ${p.next} / ${p.total}` : d.segment === "draw" ? "抽獎氣氛" : "播報");
+    text("mc-speech", d.active?.text || (isLive ? "真人接手中" : d.failed?.text ||
+      (progress ? "下一句　" + p.titles[p.next] : p ? "本頁完結" : "等候下一句")));
+    text("mc-last", d.queued ? "等候插播　" + d.queued : d.lastEnded ? "最後播畢　" + d.lastEnded : "");
+    display("mc-pick", !!p?.total);
+    display("mc-retry", !!d.failed);
+    display("mc-skip", progress);
+    if (p && lastRevision !== p.revision) {
+      setOptions("mc-position", p.titles.map((t, i) => [i, (i + 1) + " · " + t]), p.next, p.revision);
+      lastRevision = p.revision;
+    }
+    const byKind = kind => (st.devices || []).filter(x => x.kind === kind && !["default", "communications"].includes(x.id));
+    const selected = st.selected || {};
+    const devices = JSON.stringify(st.devices);
+    const fingerprint = JSON.stringify(selected);
+    if (devices !== previousDevices || deviceSignature !== fingerprint) {
+      for (const [id, kind, first] of [
+        ["input", "audioinput", ["", "未選擇咪高峰"]],
+        ["output", "audiooutput", ["", "系統預設輸出"]],
+        ["camera", "videoinput", ["", "預設鏡頭"]]
+      ]) {
+        const el = "mc-" + id;
+        const rows = [first, ...(id === "input" ? [["default", "系統預設咪高峰"]] : []),
+          ...byKind(kind).map((v, i) => [v.id, v.label || "裝置 " + (i + 1)])];
+        const old = deviceSignature === fingerprint ? $(el).value : selected[id];
+        setOptions(el, rows, rows.some(([key]) => key === old) ? old : "");
+      }
+      deviceSignature = fingerprint;
+      previousDevices = devices;
+    }
+    const fps = (f, pct, peak) => `${format(f)} fps · P95 ${format(pct)} ms · 最長 ${format(peak)} ms`;
+    text("mc-stage-fps", fps(st.stageFps, st.stageP95, st.stageMax));
+    text("mc-actor-fps", fps(st.fps, st.p95, st.maxFrame));
+    text("mc-perf", st.connected ? `主投影 ${format(st.stageFps)} fps　·　角色 ${format(st.fps)} fps` : "未連接投影");
+    text("mc-tracking", camera ? `${format(st.cameraFps)} fps　·　距上次有效樣本　臉 ${format(st.faceAgeMs)}　左手 ${format(st.leftHandAgeMs)}　右手 ${format(st.rightHandAgeMs)}　身體 ${format(st.poseAgeMs)} ms` : "鏡頭停用");
+    text("mc-voice-ms", `${st.engine || "LLVC"} · ${format(st.vcMs)} ms · 緩衝中斷 ${format(st.glitches)} 次`);
+    text("mc-device-report", `輸入　${st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇")}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
+    text("mc-pack-info", `角色音庫　${pack.activeVersion || "原有快取"}　　已核音 Edge　${pack.edgeVersion || "未匯入"}　　上一版　${pack.previousVersion || "—"}`);
+    const cov = a.cacheCoverage || {};
+    text("mc-missing", `本機音檔 ${cov.readyTotal || 0} / ${cov.totalExpected || 0}　${cov.verified ? "版本已核對" : "未有完整核音標記"}` +
+      (cov.missingKeys?.length ? "　缺少 " + cov.missingKeys.slice(0, 5).join("、") : ""));
+
+    void rounds.sync(s);
+    const r = s.round;
+    const opened = r && r.status !== "completed";
+    const prize = s.stats?.prizes?.find(q => q.prizeId === s.selectedPrizeId);
+    const title = { pending: "已保存，等待主投影", started: r?.revealedAt ? "已揭曉" : "揭曉中",
+      interrupted: "揭曉中斷，請核對後重顯", completed: "上一輪已完成" };
+    text("mc-round-text", s.storageError ? "主檔待核對，已停止抽獎" :
+      opened ? title[r.status] : s.stageMode === "award" ? "頒獎中" : prize ? "準備抽出　" + prize.itemName : "沒有待抽獎項");
+    text("mc-round-detail", s.storageError || (s.auditPending ? "稽核檔待重建" : r ?
+      "輪次 " + r.roundId.slice(0, 8) + " · 第 " + r.attempt + " 次顯示 · " + title[r.status] :
+      st.connected ? "主投影已連接" : "等待主投影連接"));
+    display("mc-repair", !!s.auditPending);
+    display("mc-dismiss", !!opened);
+    display("mc-replay", !!r && r.status !== "completed");
+    display("mc-draw", !opened && s.stageMode === "lottery");
+    const allowed = {
+      "panic-hide": true, restore: disabled, "cancel-role": true,
+      draw: st.connected && !s.drawBlocked && !!prize && !rounds.busy && !blocked(),
+      dismiss: r?.status === "started" && !!r.revealedAt && st.phase === "holding",
+      redisplay: !!opened && !rounds.busy && !!st.connected, repair: !!s.auditPending,
+      "set-mode": !disabled, "stop-camera": !!st.connected && camera,
+      calibrate: !!st.cameraActive && camera, "reconnect-camera": camera && active,
+      "refresh-pack": !busy && !d.segment, "retry-rig": active && !d.noRig,
+      "refresh-devices": active && !busy, "set-devices": active && !busy, "sound-check": active && !busy && !!selected.input,
+      takeover: active && !d.noRig && d.live === "off" && !pendingMic,
+      return: active && (pendingMic || ["on", "starting"].includes(d.live)),
+      pause: active && !noSound, resume: active && !busy && !noSound && !held && (progress || d.paused),
+      "read-from": active && !busy && !noSound && !!p,
+      skip: active && !busy && !noSound && !held && progress,
+      retry: active && !busy && !noSound && !held && !!d.failed
+    };
+    root.querySelectorAll("[data-direct]").forEach(btn => {
+      const id = btn.dataset.direct;
+      if (id === "set-mode") btn.setAttribute("aria-pressed", String(d.mode === btn.dataset.mode));
+      btn.disabled = !allowed[id];
+    });
+  }
+
+  async function apply(cmd) {
+    const s = state();
+    if (!s) return;
+    const r = s.round;
+    const p = s.director.progress;
+    const { action } = cmd;
+    if (action === "draw") {
+      if (!s.director.stage.connected || blocked() || rounds.busy || Date.now() - lastPress < 600) return;
+      lastPress = Date.now();
+      const job = rounds.draw(s);
+      render();
+      await job;
+      return refresh();
+    }
+    if (action === "redisplay") {
+      if (!r || !window.confirm("只重顯已保存結果，不會重抽或重播主持。確定重顯本輪？")) return;
+      await rounds.redisplay(s, true);
+      return refresh();
+    }
+    if (action === "repair") {
+      const result = await request("/api/admin/audit/repair", { method: "POST", body: "{}" });
+      if (!result.data?.ok) error(result.data?.error || "未能重建稽核檔");
+      return refresh();
+    }
+    if (action === "dismiss") {
+      if (!r || !r.revealedAt) return;
+      cmd.roundId = r.roundId;
+      cmd.attempt = r.attempt;
+    }
+    if (action === "read-from") {
+      cmd.revision = lastRevision;
+      cmd.index = Number($("mc-position").value);
+    }
+    if (["skip", "resume", "retry", "read-from"].includes(action) && p) {
+      cmd.expectedPosition = p.next;
+      cmd.revision = cmd.revision || p.revision;
+    }
+    if (action === "set-devices") {
+      for (const id of ["input", "output", "camera"]) cmd[id] = $("mc-" + id).value;
+    }
+    return control(cmd);
+  }
+
+  root.addEventListener("click", event => {
+    const btn = event.target.closest("[data-direct]");
+    if (!btn || btn.disabled) return;
+    const cmd = { action: btn.dataset.direct };
+    if (btn.dataset.mode) cmd.mode = btn.dataset.mode;
+    void apply(cmd);
+  });
+  root.addEventListener("change", event => {
+    const { id, value } = event.target;
+    if (id === "mc-personality") void apply({ action: "set-role", personality: value });
+    if (id === "mc-emotion") void apply({ action: "set-emotion", emotion: value });
+  });
+  document.addEventListener("keydown", event => {
+    const cmd = mcShortcut(event);
+    if (!cmd || (blocked() && cmd.action !== "panic-hide")) return;
+    event.preventDefault();
+    const btn = root.querySelector(`[data-direct="${cmd.action}"]`);
+    if (!btn?.disabled) void apply(cmd);
+  });
+  return { render, transport };
+}
