@@ -1,0 +1,431 @@
+const crypto = require("node:crypto");
+const { publicText } = require("./edgeScripts");
+
+const VOICE_PROFILES = Object.freeze({
+  female_lively: Object.freeze({
+    id: "female_lively",
+    label: "女聲 MC：曉佳（元氣親切 · 粵/英/日）",
+    gender: "female",
+    cantoneseVoice: "zh-HK-HiuGaaiNeural",
+    cantoneseLang: "zh-HK",
+    japaneseVoice: "ja-JP-NanamiNeural",
+    japaneseLang: "ja-JP",
+    rate: "+4%",
+    pitch: "default"
+  }),
+  female_warm: Object.freeze({
+    id: "female_warm",
+    label: "女聲 MC：曉曼（大方穩重 · 粵/英/日）",
+    gender: "female",
+    cantoneseVoice: "zh-HK-HiuMaanNeural",
+    cantoneseLang: "zh-HK",
+    japaneseVoice: "ja-JP-NanamiNeural",
+    japaneseLang: "ja-JP",
+    rate: "+2%",
+    pitch: "default"
+  }),
+  male_host: Object.freeze({
+    id: "male_host",
+    label: "男聲 MC：雲龍（精神司儀 · 粵/英/日）",
+    gender: "male",
+    cantoneseVoice: "zh-HK-WanLungNeural",
+    cantoneseLang: "zh-HK",
+    japaneseVoice: "ja-JP-KeitaNeural",
+    japaneseLang: "ja-JP",
+    rate: "+4%",
+    pitch: "default"
+  })
+});
+
+const DEFAULT_VOICE_ID = "female_lively";
+
+const PERSONALITIES = Object.freeze([
+  { id: "lively", label: "元氣", direction: "精神爽朗，有彈性，帶動全場" },
+  { id: "playful", label: "鬼馬", direction: "帶笑意，輕巧幽默，尾音俏皮" },
+  { id: "warm", label: "親切", direction: "溫暖親切，似同朋友傾偈" },
+  { id: "calm", label: "沉穩", direction: "沉着放鬆，語速從容" },
+  { id: "formal", label: "大方", direction: "正式得體，分句俐落，咬字清楚" }
+]);
+const EMOTIONS = Object.freeze([
+  { id: "neutral", label: "自然", direction: "自然有起伏" },
+  { id: "happy", label: "開心", direction: "帶住笑意，語氣輕快" },
+  { id: "excited", label: "興奮", direction: "熱烈興奮，重音逐步加強，避免叫喊" },
+  { id: "surprised", label: "驚喜", direction: "先驚喜再笑住講，重點突出" },
+  { id: "tense", label: "緊張", direction: "屏息期待，揭曉前收慢" },
+  { id: "touched", label: "感動", direction: "感動又真誠，柔和收尾" },
+  { id: "playful", label: "俏皮", direction: "說話輕盈，尾音微揚" }
+]);
+const DEFAULT_PERSONALITY = PERSONALITIES[0].id;
+const DEFAULT_EMOTION = EMOTIONS[0].id;
+
+function digest(content) {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+
+function selectRole({voiceId = DEFAULT_VOICE_ID, personality = DEFAULT_PERSONALITY, emotion = DEFAULT_EMOTION} = {}) {
+  if (!Object.hasOwn(VOICE_PROFILES, voiceId) || typeof voiceId !== "string" ||
+      !PERSONALITIES.some(p => p.id === personality) || !EMOTIONS.some(e => e.id === emotion)) {
+    throw new Error("未知聲線、性格或情緒，請重新選擇。");
+  }
+  return { voiceId, personality, emotion };
+}
+
+const SOUNDBOARD_PRESETS = Object.freeze([
+  Object.freeze({
+    id: "welcome",
+    label: "開場歡迎（粵/日）",
+    expression: "happy",
+    text: "哈囉各位百農社同華御結嘅同事、嘉賓朋友，晚上好！[JA]皆様、こんばんは！[/JA]祝大家今晚食得開心、滿載而歸！"
+  }),
+  Object.freeze({
+    id: "countdown",
+    label: "三二一開獎",
+    expression: "starry",
+    text: "大家準備好未？三、二、一，開獎！"
+  }),
+  Object.freeze({
+    id: "congrats",
+    label: "恭喜得獎",
+    expression: "happy",
+    text: "恭喜晒！掌聲鼓勵一下各位得獎同事！"
+  }),
+  Object.freeze({
+    id: "claim_remind",
+    label: "催促上台合照",
+    expression: "wink",
+    text: "請得獎嘅同事上台領獎，同我哋一齊影張靚相留念啦！"
+  }),
+  Object.freeze({
+    id: "void_redraw",
+    label: "不在場補抽",
+    expression: "pout",
+    text: "哎呀，得獎同事暫時唔喺現場？機會留俾下一位好運同事，準備補抽！"
+  }),
+  Object.freeze({
+    id: "bonus_hype",
+    label: "感謝加碼歡呼",
+    expression: "starry",
+    text: "嘩！多謝特別加碼！全場掌聲同歡呼聲喺邊度呀？"
+  })
+]);
+
+function normalizeVoiceId(voiceId) {
+  const key = String(voiceId || "").trim();
+  return Object.hasOwn(VOICE_PROFILES, key) ? key : DEFAULT_VOICE_ID;
+}
+
+function listVoiceProfiles() {
+  return Object.values(VOICE_PROFILES);
+}
+
+// Only call this on stage copy. A person's original name is a separate display field.
+function sanitizeNonTieredText(rawText) {
+  const tier = "精選禮品";
+  return String(rawText ?? "").trim()
+    .replace(/(?:\bticket\b|票券|券號|票號|抽獎券)\s*[#＃]\s*[\w./-]+/gi, "")
+    .replace(/(?:\b(?:ticket[\s_-]*(?:no|id|number)|participant[\s_-]*id|winner[\s_-]*quota|allowed[\s_-]*tiers?|pool[\s_-]*id)\b|票(?:號|号)|抽獎券編號|抽獎券號碼|抽獎券號)\s*[:：=#-]?\s*[\w./-]+/gi, "")
+    .replace(/\b(?:group|role|tier|pool)\s*[:：=#]\s*[a-z0-9_|./-]+/gi, "")
+    .replace(/(?:\b(?:FT|PT|Guest|grand|small|medium|large)[_-])+(?:FT|PT|Guest|grand|small|medium|large|pool|tier)\b/gi, "")
+    .replace(/(?:特\s*別\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等)\s*[獎奖]/gi, tier)
+    .replace(/\b(?:grand|first|second|third|fourth|fifth|small|medium|large)\s*(?:prize|pool|tier)\b/gi, tier)
+    .replace(/\b(?:grand|small|medium|large)(?:\s*[/|、]\s*(?:grand|small|medium|large))+\b/gi, tier)
+    .replace(/\b(?:grand|small|medium|large)\b(?![ \t]+[A-Za-z])/gi, tier)
+    .replace(/\b(?:FT|PT|Guest|tier|pool|ticket[_ -]?no|participant[_ -]?id)\b/gi, "")
+    .replace(/\s+([，。！？、,.!?])/g, "$1")
+    .replace(/^[\s|/、,，]+|[\s|/、,，]+$/g, "").trim();
+}
+
+function publicCaption(text) {
+  return String(text || "").replace(/\[\/?(?:ja|en|yue)\]/gi, "");
+}
+
+function sanitizeDepartment(raw) {
+  const text = String(raw ?? "").trim();
+  if (/^(?:FT|PT|Guest|Small|Medium|Large|Grand|[A-E]等獎)$/i.test(text)) return "";
+  return sanitizeNonTieredText(text).replace(/精選禮品/g, "").trim();
+}
+
+function hasKana(str) {
+  return /[\u3040-\u309F\u30A0-\u30FF]/.test(str);
+}
+
+/**
+ * Splits a script into ordered segments of { lang: "yue" | "ja" | "en", text }.
+ * Supports explicit [JA]...[/JA] tags AND automatic detection of Hiragana/Katakana clauses.
+ */
+function splitMultilingualSegments(rawText) {
+  const input = String(rawText || "").trim();
+  if (!input) return [];
+
+  const explicitBlocks = [];
+  const tagRegex = /\[(JA|EN|YUE)\]([\s\S]*?)\[\/\1\]/gi;
+  let lastIdx = 0;
+  let match;
+  while ((match = tagRegex.exec(input)) !== null) {
+    if (match.index > lastIdx) {
+      explicitBlocks.push({ explicit: false, text: input.slice(lastIdx, match.index) });
+    }
+    if (match[2].trim()) {
+      explicitBlocks.push({ explicit: true, lang: match[1].toLowerCase(), text: match[2].trim() });
+    }
+    lastIdx = tagRegex.lastIndex;
+  }
+  if (lastIdx < input.length) {
+    explicitBlocks.push({ explicit: false, text: input.slice(lastIdx) });
+  }
+
+  const rawSegments = [];
+  for (const block of explicitBlocks) {
+    if (block.explicit) {
+      rawSegments.push({ lang: block.lang, text: block.text });
+      continue;
+    }
+    if (!hasKana(block.text)) {
+      if (block.text.trim()) {
+        rawSegments.push({ lang: "yue", text: block.text.trim() });
+      }
+      continue;
+    }
+    // Split on sentence/clause boundaries when auto-detecting Kana spans
+    const clauses = block.text.split(/([。！？!?；;\n]+)/);
+    let buf = "";
+    for (let i = 0; i < clauses.length; i++) {
+      const part = clauses[i];
+      if (!part) continue;
+      if (/^[。！？!?；;\n]+$/.test(part)) {
+        buf += part;
+        if (buf.trim()) {
+          rawSegments.push({ lang: hasKana(buf) ? "ja" : "yue", text: buf.trim() });
+        }
+        buf = "";
+      } else {
+        buf += part;
+      }
+    }
+    if (buf.trim()) {
+      rawSegments.push({ lang: hasKana(buf) ? "ja" : "yue", text: buf.trim() });
+    }
+  }
+
+  // Merge adjacent segments sharing the same language
+  const merged = [];
+  for (const seg of rawSegments) {
+    if (!seg.text) continue;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.lang === seg.lang) {
+      prev.text = `${prev.text} ${seg.text}`.trim();
+    } else {
+      merged.push({ lang: seg.lang, text: seg.text });
+    }
+  }
+  return merged;
+}
+
+function computeClipHash(voiceId, text) {
+  const normalizedVoice = normalizeVoiceId(voiceId);
+  const normalizedText = String(text || "").trim().replace(/\s+/g, " ");
+  return crypto
+    .createHash("sha1")
+    .update(`${normalizedVoice}::${normalizedText}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function buildAwardCoverKey(sectionId) {
+  return `award_cover_${String(sectionId || "").trim()}`;
+}
+
+// A sequence number is a position and must never identify a recording. Explicit IDs
+// distinguish two winners who happen to have exactly the same public name and team.
+function buildAwardWinnerKey(sectionId, _index, winner) {
+  const identity = winner?.winnerId
+    ? ["id", String(winner.winnerId).trim()]
+    : ["legacy", sanitizeDepartment(winner?.department), String(winner?.name || "").trim()];
+  return "award_winner_" + digest(JSON.stringify([String(sectionId).trim(), ...identity])).slice(0, 32);
+}
+
+function buildAwardCoverScript(section) {
+  const title = sanitizeNonTieredText(section?.title);
+  const subtitle = sanitizeNonTieredText(section?.subtitle);
+  return "接下來係頒獎環節，" + title + (subtitle ? "！" + subtitle + "，請大家掌聲鼓勵！" : "！恭喜晒各位得獎同事！");
+}
+
+function buildAwardWinnerScript(winner) {
+  const name = String(winner?.name || "").trim();
+  const dept = sanitizeDepartment(winner?.department);
+  if (dept && name) return dept + "，" + name + "！";
+  return "恭喜，" + (name || "得獎同事") + "！";
+}
+
+function getPronunciation(winner) {
+  const original = String(winner?.name || "").trim();
+  const alias = String(winner?.pronunciation || "").trim();
+  return alias && alias !== original ? alias : "";
+}
+
+function scriptHash(text, pronunciation = "") {
+  return digest(JSON.stringify([String(text).trim(), pronunciation]));
+}
+
+function buildLotteryOpenScript(prize) {
+  const itemName = sanitizeNonTieredText(prize?.itemName || "幸運禮品");
+  if (prize?.isRedraw) {
+    return `補抽開始喇！睇下今次 ${itemName} 花落誰家！`;
+  }
+  return `屋頂打開喇！一齊睇下邊位好運同事帶走 ${itemName}！`;
+}
+
+function buildLotteryCongratsScript(prize, winnerCount = 1) {
+  const itemName = sanitizeNonTieredText(prize?.itemName || "幸運禮品");
+  if (winnerCount === 1) {
+    return `結果出爐喇！恭喜晒抽中 ${itemName} 嘅好運同事！`;
+  }
+  return `恭喜晒以上各位抽中 ${itemName} 嘅好運同事！`;
+}
+
+function buildExpectedClipPlan({ awardsSections = [], prizes = [] } = {}) {
+  const clips = [];
+
+  for (const preset of SOUNDBOARD_PRESETS) {
+    clips.push({
+      key: `soundboard_${preset.id}`,
+      category: "soundboard",
+      text: preset.text,
+      expression: preset.expression
+    });
+  }
+
+  for (const section of awardsSections) {
+    clips.push({
+      key: buildAwardCoverKey(section.sectionId),
+      category: "award-cover",
+      sectionId: section.sectionId,
+      text: buildAwardCoverScript(section),
+      expression: "happy"
+    });
+    const winners = Array.isArray(section.winners) ? section.winners : [];
+    winners.forEach((winner, idx) => {
+      clips.push({
+        key: buildAwardWinnerKey(section.sectionId, idx, winner),
+        category: "award-winner",
+        sectionId: section.sectionId,
+        winnerIndex: idx,
+        pronunciation: getPronunciation(winner),
+        spokenText: buildAwardWinnerScript({ ...winner, name: getPronunciation(winner) || winner.name }),
+        text: buildAwardWinnerScript(winner),
+        expression: "happy"
+      });
+    });
+  }
+
+  for (const prize of prizes) {
+    const prizeId = String(prize.prizeId || prize.prize_id || "").trim();
+    const itemName = String(prize.itemName || prize.item_name || "").trim();
+    if (!prizeId || !itemName) continue;
+    clips.push({
+      key: `lottery_open_${prizeId}`,
+      category: "lottery-open",
+      prizeId,
+      text: buildLotteryOpenScript({ itemName, isRedraw: false }),
+      expression: "starry"
+    });
+    clips.push({
+      key: `lottery_redraw_${prizeId}`,
+      category: "lottery-redraw",
+      prizeId,
+      text: buildLotteryOpenScript({ itemName, isRedraw: true }),
+      expression: "starry"
+    });
+    clips.push({
+      key: `lottery_congrats_single_${prizeId}`,
+      category: "lottery-congrats",
+      prizeId,
+      text: buildLotteryCongratsScript({ itemName }, 1),
+      expression: "happy"
+    });
+    clips.push({
+      key: `lottery_congrats_multi_${prizeId}`,
+      category: "lottery-congrats",
+      prizeId,
+      text: buildLotteryCongratsScript({ itemName }, 10),
+      expression: "happy"
+    });
+  }
+
+  return clips;
+}
+
+
+function planSignature(plan) {
+  const rows = plan.map(c => JSON.stringify([c.key, scriptHash(c.text, c.pronunciation)]));
+  return digest(rows.sort().join("\n"));
+}
+
+// Short, complete utterances for the role packs. Edge stays compatible with the
+// original public script. Numbers, winner names and product names are never guessed.
+function performance(item, options, mode = "roles", style = "expressive") {
+  const name = item.category === "award-winner";
+  const role = selectRole(options);
+  const edge = mode === "edge";
+  if (name || edge) {
+    role.personality = DEFAULT_PERSONALITY;
+    role.emotion = DEFAULT_EMOTION;
+  }
+  let spokenText = item.spokenText || item.text;
+  let direction = "自然連貫，收尾清晰";
+  let motionPreset = "greet_wave";
+  const revision = !edge && style === "expressive";
+  switch (item.category) {
+    case "award-winner":
+      direction = "清楚平穩宣讀，部門之後稍停，姓名連貫，唔好加字";
+      motionPreset = "award_announce";
+      break;
+    case "award-cover":
+      direction = "講出獎項後稍停，再真誠邀請觀眾鼓掌";
+      break;
+    case "lottery-open":
+      if (revision) spokenText = "開獎喇！邊位咁好彩呢？";
+      direction = "先帶動氣氛，問完留位，等揭曉";
+      motionPreset = "roof_open_hype";
+      break;
+    case "lottery-redraw":
+      if (revision) spokenText = "補抽喇！今次會係邊位呢？";
+      direction = "輕快起句，再帶期待，唔好責怪缺席者";
+      motionPreset = "roof_open_hype";
+      break;
+    case "lottery-congrats":
+      if (revision) spokenText = item.text
+        .replace(/^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u, "恭喜晒！$1 係你㗎喇！")
+        .replace(/^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u, "恭喜晒各位！一齊攞走 $1！");
+      direction = "有笑意，重音落獎品名，真誠送上祝賀";
+      motionPreset = "congrats_bow";
+      break;
+    case "soundboard":
+      if (item.key === "soundboard_countdown") {
+        direction = "先問台下，留一拍等回應，三二一逐拍加強，開獎時釋放";
+        motionPreset = "roof_open_hype";
+      }
+      if (item.key === "soundboard_bonus_hype") {
+        direction = "嘩字有驚喜，笑住多謝，強調加碼，歡呼聲拖長半拍，尾句邀請台下回應";
+        motionPreset = "roof_open_hype";
+      }
+      if (item.key === "soundboard_congrats") direction = "真心恭喜，笑住邀請大家拍掌，尾音自然收住";
+      if (item.key === "soundboard_void_redraw") motionPreset = "void_shrug";
+      break;
+  }
+  if (!name && style === "edge-beats") spokenText = publicText(item);
+  const personality = PERSONALITIES.find(p => p.id === role.personality);
+  const emotion = EMOTIONS.find(e => e.id === role.emotion);
+  const gender = VOICE_PROFILES[role.voiceId].gender === "male" ? "男聲" : "女聲";
+  const voice = role.voiceId === "female_warm" ? "溫潤中音" : "明亮清晰";
+  const instruction = ["香港粵語", gender, voice, ...(name ? [] : [personality.direction, emotion.direction]), direction].join("，");
+  return { ...role, spokenText, instruction, motionPreset };
+}
+
+module.exports = {
+  VOICE_PROFILES, SOUNDBOARD_PRESETS, DEFAULT_VOICE_ID, DEFAULT_PERSONALITY, DEFAULT_EMOTION,
+  PERSONALITIES, EMOTIONS, normalizeVoiceId, selectRole, listVoiceProfiles, digest, computeClipHash,
+  sanitizeNonTieredText, sanitizeDepartment, publicCaption, splitMultilingualSegments, scriptHash, getPronunciation,
+  buildAwardCoverKey, buildAwardWinnerKey, buildAwardCoverScript, buildAwardWinnerScript,
+  buildLotteryOpenScript, buildLotteryCongratsScript, buildExpectedClipPlan, planSignature, performance
+};
