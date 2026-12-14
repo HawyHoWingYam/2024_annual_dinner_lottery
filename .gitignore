@@ -7,6 +7,9 @@ error.json
 # runtime server cache & uploaded videos
 server/cache/
 server/data/audio_cache/
+*.mp3
+*.tar.gz
+.DS_Store
 **/__pycache__/
 *.pyc
 .env.local
