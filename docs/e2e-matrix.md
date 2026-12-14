@@ -134,6 +134,8 @@ python -B -X utf8 e2e/programme.py --local-show --dist artifacts/e2e-static --ro
 
 ## 如何讀取結果
 
+要比較另一部演出電腦，請用[離線綵排比較報告](machine-report.md)。按同一負載和門檻重跑，只需帶走匿名數值檔。
+
 先看 `programme.json` 的 `cases` 和 `notRun`。每完成一項，該項目錄即有 `status.json` 和 `run.log`。投影測試另保留原有 `summary.json`、截圖和量度紀錄。兩個獨立頁面只保留執行記錄，不保留測試票或核准檔。根目錄的 `plan.json` 有完整參數及本機路徑，請留在受控環境。缺檔或某項失敗不會阻止其他獨立測試，可修正後用 `--case` 選跑。
 
 | 退碼 | 含義 |

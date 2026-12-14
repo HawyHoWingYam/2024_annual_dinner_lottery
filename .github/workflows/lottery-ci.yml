@@ -86,6 +86,7 @@ jobs:
             /server/scripts/requirements-audition.txt
             /server/scripts/voice_pack.js
             /e2e/*.py
+            /e2e/machine_report.html
             /e2e/*.js
             /e2e/show-server.cjs
             /e2e/console_load_server.cjs
@@ -112,6 +113,7 @@ jobs:
           python -B scripts/test_pa_latency.py
           python -B scripts/test_pose_panel.py
           python -B e2e/listening_test.py
+          python -B -X utf8 e2e/machine_report_browser.py
           python -B -X utf8 e2e/review_browser.py
           python e2e/rehearsal.py --suite stage --out artifacts/ci
           python e2e/rehearsal.py --suite stage --normal --out artifacts/ci-normal
