@@ -10,6 +10,7 @@ const { createHash } = require("node:crypto");
 const { parseArgs } = require("node:util");
 const { spawn, spawnSync } = require("node:child_process");
 const { createInterface } = require("node:readline");
+const { SYNTHETIC, checkEventPaths } = require("./eventPaths.cjs");
 
 const ROOT = path.resolve(__dirname, "../..");
 const PRODUCT = path.join(ROOT, "product");
@@ -310,9 +311,7 @@ function verifyData({ dataDir, cacheDir }, isolated = false) {
   const dataPath = fs.realpathSync.native(dataDir);
   const cachePath = cacheLocation(cacheDir);
   if (!isolated) {
-    check(!fs.existsSync(path.join(dataPath, "audio_cache", ".synthetic-testing")) &&
-      ![dataPath, cachePath].some(folder => fs.existsSync(path.join(path.dirname(folder), "synthetic.only"))),
-      "Rehearsal files are not event data. Use --rehearsal with a dedicated folder");
+    checkEventPaths({ data: dataPath, cache: cachePath });
     checkPracticeVideo(dataPath, false);
   }
   const separate = (base, dir) => {
@@ -390,7 +389,7 @@ function checkRehearsal(dir, c) {
   catch { check(false, "Start a new rehearsal to change its voice library"); }
   check(regular(path.join(dir, "synthetic.only")) &&
     fs.readFileSync(path.join(dir, "synthetic.only"), "utf8") === "isolated" &&
-    regular(path.join(dir, "data/audio_cache/.synthetic-testing")), "Not an isolated rehearsal");
+    regular(path.join(dir, "data/audio_cache", SYNTHETIC)), "Not an isolated rehearsal");
   checkPracticeVideo(path.join(dir, "data"), c.demoVideo);
   verifyData({ dataDir: path.join(dir, "data"), cacheDir: path.join(dir, "results") }, true);
 }
@@ -651,6 +650,14 @@ async function main(argv) {
       lock.once("error", err => reject(Object.assign(err, { reason: "The event cache is already in use or unavailable" })));
       lock.listen(pipe, resolve);
     });
+    // Carry the boundary with either directory if an operator moves it on
+    // its own. Upgrade older rehearsals only after claiming their cache.
+    if (c.rehearsal) {
+      for (const folder of [dirs.dataDir, dirs.cacheDir]) {
+        const marker = path.join(folder, SYNTHETIC);
+        if (!fs.existsSync(marker)) fs.writeFileSync(marker, "synthetic", { flag: "wx", flush: true });
+      }
+    }
     // A second process must not inject a video into a running rehearsal.
     if (c.rehearsal && c.demoVideo && !checkPracticeVideo(dirs.dataDir, true)) {
       fs.writeFileSync(path.join(dirs.dataDir, "videos", DEMO_VIDEO), practiceVideo, { flag: "wx", flush: true });

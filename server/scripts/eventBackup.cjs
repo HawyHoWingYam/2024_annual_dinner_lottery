@@ -12,10 +12,8 @@ const settings = require("../mcPreferences");
 const help = require("../help");
 const { digest } = require("../lotteryState");
 const recovery = require("./recover-lottery");
+const { FORMAT, MANIFEST, CHECKSUM, RESTORED, rejectRehearsal, checkEventPaths } = require("./eventPaths.cjs");
 
-const FORMAT = "lottery-event-v1";
-const MANIFEST = "manifest.json";
-const CHECKSUM = "manifest.sha256";
 const DATA = ["participants.csv", "pool_quotas.csv", "prizes.csv", "awards.csv"];
 const CACHE = [help.STATE_FILENAME, help.BACKUP_FILENAME, help.AUDIT_CSV_FILENAME, MEDIA_CONFIG_FILENAME, settings.FILE];
 const HEX = /^[0-9a-f]{64}$/;
@@ -200,16 +198,30 @@ function describe(roots) {
 
 function status(options) {
   const roots = sources(options);
+  checkEventPaths(roots);
   inventory(roots, {});
   return describe(roots);
 }
 
-function writeNew(dir, filename, text) {
-  fs.writeFileSync(path.join(dir, filename), text, { flag: "wx", mode: 0o600, flush: true });
+// Reserve the completion file before creating data/cache. A stopped or failed
+// transfer leaves an empty marker, never a launchable pair of partial folders.
+function seal(dir, filename, copy) {
+  const fd = fs.openSync(path.join(dir, filename), "wx", 0o600);
+  try {
+    const report = copy();
+    const value = filename === CHECKSUM ? report.sha256 : JSON.stringify(report, null, 2);
+    fs.writeFileSync(fd, value + "\n");
+    fs.fsyncSync(fd);
+    return report;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function payload(root) {
-  return sources({ data: path.join(root, "data"), cache: path.join(root, "cache") });
+  const dirs = sources({ data: path.join(root, "data"), cache: path.join(root, "cache") });
+  rejectRehearsal(dirs);
+  return dirs;
 }
 
 function summarize(manifest, sha256) {
@@ -225,25 +237,27 @@ function summarize(manifest, sha256) {
 function create(options) {
   requireSafe(options.stopped === true, "STOP_SERVICE_FIRST");
   const roots = sources(options);
+  checkEventPaths(roots);
   const scope = { audio: options.audio === true, videos: options.videos === true };
   const entries = inventory(roots, scope);
   const event = describe(roots);
   requireSafe(event.initial === (options.initial === true), "CHECK_INITIAL_STATE");
   const out = destination(options.out, Object.values(roots));
-  const files = transfer(entries, out);
-  requireSafe(isDeepStrictEqual(entries, inventory(roots, scope)), "SOURCE_CHANGED");
-  const copy = payload(out);
-  requireSafe(isDeepStrictEqual(files, transfer(inventory(copy, scope, true))) &&
-    isDeepStrictEqual(event, describe(copy)), "COPY_MISMATCH");
-  const manifest = {
-    format: FORMAT, snapshot: randomUUID(), createdAt: new Date().toISOString(), node: process.version,
-    dataCode: compatibility(), scope, event, files
-  };
-  const text = JSON.stringify(manifest, null, 2) + "\n";
-  const sha256 = digest(text);
-  writeNew(out, MANIFEST, text);
-  writeNew(out, CHECKSUM, sha256 + "\n");
-  return summarize(manifest, sha256);
+  return seal(out, CHECKSUM, () => {
+    const files = transfer(entries, out);
+    checkEventPaths(roots);
+    requireSafe(isDeepStrictEqual(entries, inventory(roots, scope)), "SOURCE_CHANGED");
+    const copy = payload(out);
+    requireSafe(isDeepStrictEqual(files, transfer(inventory(copy, scope, true))) &&
+      isDeepStrictEqual(event, describe(copy)), "COPY_MISMATCH");
+    const manifest = {
+      format: FORMAT, snapshot: randomUUID(), createdAt: new Date().toISOString(), node: process.version,
+      dataCode: compatibility(), scope, event, files
+    };
+    const text = JSON.stringify(manifest, null, 2) + "\n";
+    fs.writeFileSync(path.join(out, MANIFEST), text, { flag: "wx", mode: 0o600, flush: true });
+    return summarize(manifest, digest(text));
+  });
 }
 
 function check({ from, sha256 }, restoring) {
@@ -278,12 +292,13 @@ function verify(options) {
 function restore(options) {
   const { folder, manifest, entries, report } = check(options, true);
   const out = destination(options.out, [folder]);
-  requireSafe(isDeepStrictEqual(transfer(entries, out), manifest.files), "SOURCE_CHANGED");
-  const copy = payload(out);
-  requireSafe(isDeepStrictEqual(transfer(inventory(copy, manifest.scope, true)), manifest.files) &&
-    isDeepStrictEqual(describe(copy), manifest.event), "COPY_MISMATCH");
-  writeNew(out, "restore-complete.json", JSON.stringify(report, null, 2) + "\n");
-  return report;
+  return seal(out, RESTORED, () => {
+    requireSafe(isDeepStrictEqual(transfer(entries, out), manifest.files), "SOURCE_CHANGED");
+    const copy = payload(out);
+    requireSafe(isDeepStrictEqual(transfer(inventory(copy, manifest.scope, true)), manifest.files) &&
+      isDeepStrictEqual(describe(copy), manifest.event), "COPY_MISMATCH");
+    return report;
+  });
 }
 
 function main(argv) {

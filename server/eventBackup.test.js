@@ -126,6 +126,13 @@ test("A26 restore an interrupted draw, retrieve the same round after restart and
   assert.deepEqual(fs.readFileSync(primary), original);
   assert.equal(backup.status(f.restored).audit, "matched");
   assert.equal(backup.status(f).audit, "missing");
+  const another = path.join(f.root, "working-copy");
+  assert.equal(backup.create({ ...f.options, ...f.restored, initial: false, out: another }).event.audit, "matched");
+  // Losing a previously populated restored cache must never become an empty
+  // event, even when there is neither a mirror nor an audit left.
+  fs.renameSync(f.restored.cache, path.join(f.target, "previous-cache"));
+  fs.mkdirSync(f.restored.cache);
+  assert.throws(() => backup.status(f.restored), /INCOMPLETE_RESTORE/);
   assert.deepEqual(backup.verify(trusted), saved);
 });
 
@@ -185,6 +192,89 @@ test("A26 refuses unstopped, ambiguous, linked and overwritten inputs and output
   fs.writeFileSync(path.join(f.cache, "state.json"), "{");
   assert.throws(() => backup.create({ ...f.options, out: f.target }), /INVALID_PRIMARY/);
   assert.equal(fs.existsSync(f.target), false);
+});
+
+test("A26 excludes rehearsal roots, moved directories and audio markers even without --audio", t => {
+  const f = sample(t);
+  for (const marker of ["synthetic.only", "data/.synthetic-testing", "cache/.synthetic-testing",
+    "data/audio_cache/.synthetic-testing"]) {
+    const file = path.join(f.root, marker);
+    fs.writeFileSync(file, "synthetic", { flag: "wx" });
+    assert.throws(() => backup.status(f), /REHEARSAL_SOURCE/);
+    for (const audio of [false, true]) {
+      assert.throws(() => backup.create({ ...f.options, audio }), /REHEARSAL_SOURCE/);
+    }
+    assert.equal(fs.existsSync(f.out), false);
+    fs.unlinkSync(file);
+  }
+
+  // Reproduce a pre-guard archive which included the audio marker and
+  // whose recorded checksums still match every byte.
+  backup.create({ ...f.options, audio: true });
+  const manifest = path.join(f.out, "manifest.json");
+  const parsed = JSON.parse(fs.readFileSync(manifest));
+  const key = "data/audio_cache/.synthetic-testing";
+  fs.writeFileSync(path.join(f.out, key), "synthetic", { flag: "wx" });
+  const pos = parsed.files.findIndex(entry => entry.path === "data/audio_cache");
+  assert.ok(pos >= 0);
+  parsed.files.splice(pos + 1, 0, { path: key, size: 9, sha256: sha("synthetic") });
+  const text = JSON.stringify(parsed);
+  fs.writeFileSync(manifest, text);
+  fs.writeFileSync(path.join(f.out, "manifest.sha256"), sha(text) + "\n");
+  const trusted = { from: f.out, sha256: sha(text) };
+  assert.throws(() => backup.verify(trusted), /REHEARSAL_SOURCE/);
+  assert.throws(() => backup.restore({ ...trusted, out: f.target }), /REHEARSAL_SOURCE/);
+  assert.equal(fs.existsSync(f.target), false);
+});
+
+test("A26 readable v1 backups still restore, and only the matching working pair can be backed up again", t => {
+  const f = sample(t);
+  const basic = backup.create(f.options);
+  const manifest = path.join(f.out, "manifest.json");
+  const earlier = { ...JSON.parse(fs.readFileSync(manifest)), dataCode: "a".repeat(64) };
+  const text = JSON.stringify(earlier);
+  fs.writeFileSync(manifest, text);
+  fs.writeFileSync(path.join(f.out, "manifest.sha256"), sha(text) + "\n");
+  const trusted = { from: f.out, sha256: sha(text) };
+  assert.equal(backup.verify(trusted).sameDataCode, false);
+  assert.equal(backup.restore({ ...trusted, out: f.target }).sameDataCode, false);
+  const second = path.join(f.root, "recovery-2");
+  backup.restore({ ...trusted, out: second });
+  const out = path.join(f.root, "next");
+  const next = { ...f.options, ...f.restored, out };
+  assert.throws(() => backup.create({ ...next, cache: path.join(second, "cache") }), /RESTORE_PAIR_REQUIRED/);
+  assert.throws(() => backup.create({ ...next, data: f.data }), /RESTORE_PAIR_REQUIRED/);
+  assert.throws(() => backup.create({ ...next, cache: f.cache }), /RESTORE_PAIR_REQUIRED/);
+  assert.throws(() => backup.create({ ...next, data: path.join(f.out, "data"),
+    cache: path.join(f.out, "cache") }), /BACKUP_SOURCE/);
+  assert.equal(fs.existsSync(out), false);
+  assert.deepEqual(backup.status(f.restored), basic.event);
+  assert.deepEqual(backup.create(next).event, basic.event);
+  assert.equal(backup.verify(trusted).snapshot, basic.snapshot);
+});
+
+test("A26 interrupted writes leave a non-runnable snapshot or restore, with no valid receipt", t => {
+  const f = sample(t);
+  const trusted = { from: f.out, sha256: backup.create(f.options).sha256 };
+  for (const action of ["create", "restore"]) {
+    const out = path.join(f.root, "partial-" + action);
+    const data = path.join(out, "data");
+    const cache = path.join(out, "cache");
+    const open = fs.openSync;
+    const fault = t.mock.method(fs, "openSync", (file, flags, ...rest) => {
+      if (file === path.join(data, "participants.csv") && flags === "wx") throw Error("test interruption");
+      return open(file, flags, ...rest);
+    });
+    try {
+      const args = action === "create" ? f.options : trusted;
+      assert.throws(() => backup[action]({ ...args, out }), /test interruption/);
+    } finally { fault.mock.restore(); }
+    const snapshot = action === "create";
+    assert.equal(fs.statSync(path.join(out, snapshot ? "manifest.sha256" : "restore-complete.json")).size, 0);
+    assert.throws(() => backup.status({ data, cache }), snapshot ? /BACKUP_SOURCE/ : /INCOMPLETE_RESTORE/);
+    assert.throws(() => backup.restore({ ...trusted, out }), /OUTPUT_NOT_EMPTY/);
+  }
+  assert.equal(backup.verify(trusted).sha256, trusted.sha256);
 });
 
 test("A26 rejects corrupted media metadata and does not mistake an orphaned audit for an empty event", t => {

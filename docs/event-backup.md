@@ -4,6 +4,10 @@
 
 **先停抽獎服務和所有匯入、核音、剪片及同步程序。** 記錄場次、最後輪次、有效及作廢筆數、程式提交版本、音庫版本和操作時間。`--stopped` 是操作員確認，工具無法鎖住其他程序。只在可控本機磁碟操作，不要用同步資料夾、網絡磁碟、映射磁碟、專案目錄或網站可讀位置。
 
+**換機時保留備份原件。** 用 `verify` 核對後，先 `restore` 至新目錄，再用該副本的 `data` 及 `cache` 啟動。直接以備份原件開場，切換主持設定、重建稽核或開抽都可能令備份失效。啟動器及備份工具會拒絕把帶有備份清單的目錄當作工作場次。
+
+**綵排另行建立。** 在新電腦用 [`-Rehearsal`](start-show.md) 建立隔離場次。備份工具在篩選音庫或影片前會查驗 `synthetic.only` 和 `.synthetic-testing` 標記。新啟動器在第一次啟動或重開綵排時會在資料與結果目錄各加一個標記。`-CheckOnly` 不會補寫。遇到 `REHEARSAL_SOURCE` 時請重新選取正式場次，切勿刪除標記。舊版精簡備份或零散複製的 CSV 可能已失去全部標記，單靠校驗無法判斷來源，必須另對場次、輪次與筆數。
+
 ## 1. 確定範圍
 
 | 資料 | 備份方式 |
@@ -52,6 +56,8 @@ node $tool status --data "$restored\data" --cache "$restored\cache"
 
 核對 `event.version`、`roundId`、`attempt`、`status` 及 `records`。總筆數包含作廢。舊版主檔可能沒有輪次識別碼。還原成功後新目錄須有可讀的 `restore-complete.json`，其中摘要與另存值一致。若失敗，保留未完成副本，另建新空目錄重試。工具不會覆寫、清理或自動修補任何現有檔案。符號連結、Windows junction、硬連結和不兼容 Windows 的檔名會被拒絕。
 
+寫入前會先預留空白的 `manifest.sha256` 或 `restore-complete.json`。檔案空白或不完整表示尚未完成核對，請保留現場並改用新的空目錄重試。
+
 ## 4. 隔離重啟及稽核
 
 先用虛構資料執行 `node --test server/eventBackup.test.js`。測試會模擬主投影已開始揭曉但稽核被佔用，在新目錄啟動服務，取回原輪次及重建稽核。測試不會讀取正式名單。
@@ -97,3 +103,28 @@ $repair.state | Select-Object auditPending,storageError
 ```
 
 第一個視窗按 Ctrl+C 停止隔離服務，重跑 `status`。確認稽核為 `matched`。若 `mirror` 不是 `matched`，另行核對主檔和副本版本，不可自動選用舊副本。尚未抽獎的空場次可以沒有副本或稽核。確認影音檔、角色和 Edge 備援版本、影片連結、實機輸出及人工交接後，才由負責人決定是否採用該副本。切勿把預設指向正式目錄的 `recover-lottery.js --restore` 用於隔離演練。
+
+## 5. 用同一份還原副本做開場預檢
+
+在新電腦的抽獎專案根目錄使用上文的 `$restored` 和 `$expected`。保留整個還原目錄結構。兩次還原即使來自同一備份，也要分開使用。請先停止上一節的隔離服務。
+
+```powershell
+$receipt = Get-Content -LiteralPath (Join-Path $restored 'restore-complete.json') -Raw | ConvertFrom-Json
+if (!$receipt.ok -or $receipt.sha256 -cne $expected -or !$receipt.sameDataCode) {
+    throw '請核對還原狀態、摘要及程式版本'
+}
+$show = @{
+    DataDir = Join-Path $restored 'data'
+    CacheDir = Join-Path $restored 'cache'
+}
+.\start-show.ps1 @show -Offline -CheckOnly
+if ($LASTEXITCODE -ne 0) { throw '預檢失敗，請先核對資料及演出服務' }
+```
+
+確認現場採用這份副本後，才在同一視窗執行 `.\start-show.ps1 @show -Offline`。不要漏掉 `@show`。核對後台目前的輪次、得獎筆數及應急聲畫。日後再做備份，請用這一對目錄作來源並指定新的備份目的地。
+
+| 錯誤 | 處理 |
+| --- | --- |
+| `BACKUP_SOURCE` | 選到備份原件，請先還原至新目錄。 |
+| `RESTORE_PAIR_REQUIRED` | 兩個路徑未指向同一次還原的 `data` 和 `cache`，請核對路徑。 |
+| `INCOMPLETE_RESTORE` | 還原完成標記無效、結果目錄遺失，或曾有抽獎主檔而現已遺失。保留原件和所有副本，核對最近一次實際抽獎紀錄後才決定如何復原。 |

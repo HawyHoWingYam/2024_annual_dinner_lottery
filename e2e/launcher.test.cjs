@@ -142,6 +142,57 @@ test("3B rejects event paths and missing rehearsal opt-in before service checks"
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
+test("event launcher protects the original backup and accepts only a completed, matching restore pair", async t => {
+  const backup = require("../server/scripts/eventBackup.cjs");
+  const root = fixture(t);
+  const data = path.join(root, "data"), cache = path.join(root, "cache");
+  fs.mkdirSync(data);
+  fs.mkdirSync(cache);
+  const rows = {
+    participants: ["ticket_no,participant_id,name,department,group,role,eligible",
+      "T1,TEST1,TEST-ALPHA,TEST,TEST,FT,Y", "T2,TEST2,TEST-BETA,TEST,TEST,FT,Y"],
+    pool_quotas: ["pool,group,role,winner_quota,allowed_tiers", "Demo,TEST,FT,2,Small|Grand"],
+    prizes: ["prize_id,label,item_name,sub_items,tier,count,draw_count",
+      "P1,SECOND,BOX,,Grand,1,1", "P2,FIRST,VOUCHER,,Small,1,1"]
+  };
+  for (const [name, lines] of Object.entries(rows)) {
+    fs.writeFileSync(path.join(data, name + ".csv"), lines.join("\r\n") + "\r\n", { flag: "wx" });
+  }
+  const kit = path.join(root, "backup");
+  const saved = backup.create({ data, cache, stopped: true, initial: true, out: kit });
+  const trusted = { from: kit, sha256: saved.sha256 };
+  const first = path.join(root, "first"), second = path.join(root, "second");
+  backup.restore({ ...trusted, out: first });
+  backup.restore({ ...trusted, out: second });
+  const [port] = await available();
+  const dirs = (folder, results = path.join(folder, "cache")) => [
+    ...offline, "--offline", "--lottery-port", String(port),
+    "--data-dir", path.join(folder, "data"), "--cache-dir", results
+  ];
+  const check = (...args) => invoke([...args, "--check-only"]).reason;
+  assert.match(check(...dirs(kit)), /backup itself/);
+  // Even without --check-only, a forbidden data path must fail before
+  // loading a front-end or a service. An invalid dist keeps this test bounded.
+  assert.match(invoke([...dirs(kit), "--dist-dir", root]).reason, /backup itself/);
+  assert.match(check(...dirs(root, kit)), /backup itself/);
+  assert.match(check(...dirs(first, path.join(second, "cache"))), /same completed restore/);
+  assert.match(check(...dirs(first, path.join(first, "cahce"))), /same completed restore/);
+  assert.equal(fs.existsSync(path.join(first, "cahce")), false);
+  const verified = invoke([...dirs(first), "--check-only"], 0);
+  assert.equal(verified.rehearsal, false);
+  assert.equal(verified.eventData.participants, 2);
+  assert.deepEqual(fs.readdirSync(path.join(first, "cache")), []);
+  fs.writeFileSync(path.join(second, "restore-complete.json"), "");
+  assert.match(check(...dirs(second)), /Incomplete event restore/);
+  for (const folder of [data, cache]) {
+    const marker = path.join(folder, ".synthetic-testing");
+    fs.writeFileSync(marker, "synthetic", { flag: "wx" });
+    assert.match(check(...dirs(root)), /not event data/);
+    fs.unlinkSync(marker);
+  }
+  assert.deepEqual(backup.verify(trusted), saved);
+});
+
 test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a service", async t => {
   for (const extra of [[], ["--demo-voices"], ["--demo-voices", "--demo-backup"]]) {
     assert.match(invoke([...offline, "--check-only", "--demo-whole", ...extra]).reason, /--rehearsal/);
@@ -245,6 +296,14 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
     const data = path.join(dir, "data");
     const cache = path.join(dir, "results");
     assert.match(invoke([...formal, "--data-dir", data, "--cache-dir", cache]).reason, /not event data/);
+    for (const folder of [data, cache]) {
+      assert.equal(fs.readFileSync(path.join(folder, ".synthetic-testing"), "utf8"), "synthetic");
+    }
+    const out = path.join(dir, "forbidden");
+    assert.throws(() => require("../server/scripts/eventBackup.cjs").create({
+      data, cache, out, stopped: true, initial: true
+    }), /REHEARSAL_SOURCE/);
+    assert.equal(fs.existsSync(out), false);
     // Exercise the event check path with a clean set of fictional CSVs only.
     const empty = fixture(t);
     const clonedData = path.join(empty, "csv");
