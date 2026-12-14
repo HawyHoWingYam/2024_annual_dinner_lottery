@@ -230,6 +230,11 @@ def check_versions(scene, clips):
 
 def match_group(key, text, clips, media):
     check_versions(key[1], clips)
+    return match_audio(key, text, clips, media)
+
+
+def match_audio(key, text, clips, media):
+    """Apply equal loudness and a shared peak margin to verified recordings of one line."""
     decoded = [decode(c) for c in clips]
     peak = max(mix.true_peak(y) for y, _ in decoded)
     # Same attenuation for every take, with a small PCM rounding margin.

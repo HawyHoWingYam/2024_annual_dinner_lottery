@@ -117,10 +117,13 @@ def exercise(page, out, report):
     page.locator("[data-role=male_host]").click()
     assert page.locator("#stop").is_disabled()
     page.locator("#trio").click()
-    page.locator("#status").filter(has_text="下一段").wait_for()
+    # Playwright locator retries may back off past the 350 ms pause.
+    # Observe the first transition, not a later occurrence of the same label.
+    wait_local(page, "() => document.getElementById('status').textContent.startsWith('下一段')")
+    assert page.evaluate("checkAudio.requests") == 4, page.evaluate("checkAudio.events")
     page.locator("#stop").click()
     page.wait_for_timeout(480)
-    assert page.evaluate("checkAudio.requests") == 4
+    assert page.evaluate("checkAudio.requests") == 4, page.evaluate("checkAudio.events")
     assert not page.locator(".on").count()
     seen, completed = set(), 0
     for role in VOICES:
