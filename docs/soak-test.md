@@ -35,6 +35,10 @@ python -B e2e/rehearsal.py --suite soak --normal --seconds 300 --out "artifacts/
 | `manual` | 不開鏡頭或咪，按次觸發倒數預製音及角色動作 | 約每六秒播一次，在兩段之間翻頁 |
 | `auto` | 按真實播音確認逐個高亮及讀名，播出合成測試音 | 十人頁讀完才轉兩人頁，讀完再返回，循環至計時結束 |
 
+## 先核對量度干擾
+
+同步 Playwright 需要持續處理隔離場次的本機請求。Windows 的系統效能計數器有機會等候數秒。測量時改用獨立執行緒讀取計數器，主執行緒在等候期間繼續處理請求，保留原有的 5.2 秒輸出租約。每行的 `load.counterReadMs` 記錄等候時間。若遺失角色畫面，會保留主投影可讀到的最後樣本，再嘗試關閉當前音路。量度中斷仍會判定失敗。用[心跳對照](e2e-matrix.md#心跳快捷鍵及第二個後台)核對這條路徑。
+
 ## 判讀結果
 
 先看輸出目錄的 `soak.json`。每種模式完成後即更新。`summary.json` 也會保留 `metrics.soak`。每個 `soak-模式.jsonl` 約每兩秒寫入一筆，保留到當時收集的所有逐幀間隔、角色和聲音遙測、負荷、操作時間和錯誤，便於對照翻頁前後的停格。另有 `browser.log` 及各頁事件記錄。
@@ -50,7 +54,8 @@ python -B e2e/rehearsal.py --suite soak --normal --seconds 300 --out "artifacts/
 | `camera` | 畫面、臉、身體、左右手和左右腳最後有效樣本距今毫秒數，另記錄超過 250 毫秒、缺樣及略過影格、臉部、姿勢和手部推理頻率。畫面逾期或中位低於 24 fps 會提示覆核。合成鏡頭可能只有測試圖案。未認到人時會顯示 null 或 n=0，臉部推理頻率無法代表成功追蹤率。 |
 | `audio` | 核對指令、開始及結束確認、限幅器連接及解除次數。maxInputs 應為 1。commandToSignalMs 從投影收到指令計至總增益後首次量得訊號，包括測試音本身開頭的靜音。clipEndDriftMs 為兩次播放確認的間隔減去解碼長度。 |
 | `vcMs`、`glitches`、`playoutDelta` | 用當次變聲工作執行緒約每秒一次的回傳時間樣本和累積緩衝中斷計數，目標為零次中斷。預製音沒有 LLVC 數據。瀏覽器若提供播放補幀統計，會另列首尾差額。空物件表示該介面沒有數據。health.audioLatencyMs 為瀏覽器估計的輸出延遲。 |
-| `load`、`first`、`last`、`delta` | 僅取本次綵排程序樹。對比首尾各約 30 秒，短測各取半段。正數代表尾段增加。rssMiB 為常駐記憶體之和，可能重複計算共用頁。cpuPercent 已除以邏輯處理器數，vcCpu 等分組數值以單個邏輯處理器滿載為 100%。 |
+| `load`、`first`、`last`、`delta` | CPU、RSS、GPU 僅取本次綵排程序樹。對比首尾各約 30 秒，短測各取半段。正數代表尾段增加。rssMiB 為常駐記憶體之和，可能重複計算共用頁。cpuPercent 已除以邏輯處理器數，vcCpu 等分組數值以單個邏輯處理器滿載為 100%。 |
+| `load.hostAvailableMiB`、`load.hostTotalMiB` | 由 psutil 另取整部電腦的可用及實體記憶體。可用記憶體的 `min` 和 `atSeconds` 記錄最低值及距離測試起點的秒數。缺少取樣時省略。只記容量，不記其他應用程式的名稱。 |
 | `load.gpuPeakEnginePercent` | Windows PDH 的 GPU Engine 計數器。先把本次不同程序對同一實體引擎的負荷相加，每次輪詢取最忙引擎，另列 3D、Copy 等類別。不同引擎可並行工作。若缺少 psutil、Windows 計數器或可歸屬此測試的樣本，請看 gpuErrors、gpuMissingSamples 及 loadError。缺測不當作零負荷。 |
 
 每條開咪路徑另有 `stream`，核對同一 `sessionId` 的首尾、音訊處理執行緒最慢往返、首段逾時、缺樣和佇列丟失。純檔案不建變聲工作。詳見[交接測試](dress.md)。瀏覽器不支援播放補幀統計時標示 `unsupported`，不能用內部數字代替實體聲道量度。

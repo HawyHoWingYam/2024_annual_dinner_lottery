@@ -2,9 +2,51 @@
 import unittest
 from types import SimpleNamespace
 
-from soak import check
+from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+
+from soak import check, read_counters
 from soak_gpu import usage
 from soak_metrics import dist, frames, playback, summarize, process_group
+
+
+class CounterTest(unittest.TestCase):
+    def test_slow_counters_keep_browser_routing_on_the_test_thread(self):
+        parked = threading.Event()
+        released = threading.Event()
+        caller = threading.get_ident()
+
+        def probe(now):
+            self.assertNotEqual(caller, threading.get_ident())
+            parked.set()
+            self.assertTrue(released.wait(3))
+            return {"processes": 17}
+
+        def pump(ms):
+            self.assertEqual(caller, threading.get_ident())
+            self.assertTrue(parked.wait(2))
+            released.set()
+
+        page = SimpleNamespace(wait_for_timeout=pump)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = read_counters(page, pool, SimpleNamespace(sample=probe), time.perf_counter())
+            self.assertEqual(result["processes"], 17)
+            self.assertGreaterEqual(result["counterReadMs"], 0)
+            with self.assertRaisesRegex(RuntimeError, "missing counter"):
+                def fail(_):
+                    raise RuntimeError("missing counter")
+                read_counters(page, pool, SimpleNamespace(sample=fail), time.perf_counter())
+
+    def test_arrival_interval_does_not_hide_an_incomplete_heartbeat(self):
+        rows = [row(t) for t in (0,2,4,6)]
+        rows[1]["stage"]["presence"] = [dict(ms=700, durationMs=8, status=200)]
+        rows[2]["stage"]["presence"] = [dict(ms=1850, durationMs=1800, status=0)]
+        rows[3]["stage"]["presence"] = [dict(ms=3900, durationMs=18, status=200)]
+        result = summarize(rows, "face", set(), set())["presence"]
+        self.assertEqual(result["requestMs"]["max"], 1800)
+        self.assertEqual(result["intervalMs"]["max"], 2050)
+        self.assertEqual(result["incomplete"], 1)
 
 
 class ProcessGrouping(unittest.TestCase):
@@ -60,6 +102,16 @@ class Metrics(unittest.TestCase):
         self.assertIn("GPU sampling unavailable", review)
         self.assertNotIn("gpuPeakEnginePercent", result["load"])
         self.assertEqual(result["gpuMissingSamples"], 1)
+
+    def test_available_memory_is_separate_from_process_load_and_not_invented(self):
+        rows = [row(t) for t in (0, 2, 4, 6)]
+        self.assertNotIn("hostAvailableMiB", summarize(rows, "face", set(), set())["load"])
+        for r, value in zip(rows, [1428.2, 209.5, 321.1]):
+            r["load"]["hostAvailableMiB"] = value
+        result = summarize(rows, "face", set(), set())
+        sample = result["load"]["hostAvailableMiB"]
+        self.assertEqual((sample["n"], sample["min"], sample["atSeconds"]), (3, 209.5, 2))
+        self.assertEqual(result["delta"]["load_rssMiB"], 3)
 
     def test_intervals_not_window_averages(self):
         metric = frames([{"frames":[10]*99}, {"frames":[110]}])

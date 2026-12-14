@@ -42,6 +42,9 @@ CAPTURE = """() => {
   const frame=document.querySelector('#avatarIframe');
   const expected=new URL(frame.src).origin;
   window.trackSeries=[];
+  window.requiredTracking=(row,fields)=>fields.every(k=>row[k]) && (!row.rearm.length ||
+    (!fields.includes('face') && !row.face && row.rearm.length===1 && row.rearm[0]==='face' &&
+     (row.warning || '').split(',').includes('rearm:face')));
   addEventListener("message",e=>{
     const d=e.data;
     if (e.source!==frame.contentWindow || e.origin!==expected || d?.type!=='AVATAR_STAGE_STATUS' ||
@@ -160,6 +163,19 @@ def summarize_face(frames, first_seen, continuous_end):
                 steadyTimeP95Ms=pct([f["ms"] for f in steady]))
 
 
+def region_sample(row, required):
+    """A body-only fixture cannot demonstrate face tracking.
+
+    A stale face can stay locked independently of the shoulder/arm and leg
+    controls. Never count a latched frame, required region or silent warning.
+    """
+    if not all(row[k] for k in required):
+        return False
+    return (not row["rearm"] or
+            ("face" not in required and not row["face"] and row["rearm"] == ["face"] and
+             "rearm:face" in (row.get("warning") or "").split(",")))
+
+
 def probe(show,mode):
     required=STANDING_TARGETS[mode] if show.args.standing else CASES[mode][1]
     latch="face" if mode=="face" else "pose"
@@ -170,7 +186,7 @@ def probe(show,mode):
     show.change_mode(mode,"admin")
     stage=show.stage
     # Detection, dropout and reappearance are independent observations.
-    stage.wait_for_function("""fields=>trackSeries.some(s=>fields.every(f=>s[f]) && !s.rearm.length)""",
+    stage.wait_for_function("""fields=>trackSeries.some(s=>requiredTracking(s,fields))""",
                             arg=list(required),timeout=20000)
     show.shot("tracked-"+mode)
     settings=rig.evaluate("() => {const {width,height,frameRate}=cameraTracks[0].getSettings(); return {width,height,frameRate}}")
@@ -200,8 +216,8 @@ def probe(show,mode):
     assert show.api()["director"]["mode"]==mode
     mark=stage.evaluate("trackSeries.length")
     show.click("reconnect-camera")
-    stage.wait_for_function("""([n,fields])=>trackSeries.slice(n).some(s=>fields.every(f=>s[f]) &&
-        !s.rearm.length)""",arg=[mark,list(required)],timeout=7000)
+    stage.wait_for_function("""([n,fields])=>trackSeries.slice(n).some(s=>requiredTracking(s,fields))""",
+                            arg=[mark,list(required)],timeout=7000)
     assert rig.evaluate("captureLog.length===1")
     if stage.evaluate("trackSeries.at(-1).face"):
         show.click("calibrate")
@@ -213,7 +229,9 @@ def probe(show,mode):
     if mode=="face":
         assert all(not r[k] for r in details for k in CHANNELS[1:])
         assert not any(r["pose"] or r["L"] or r["R"] for r in frames)
-    accepted=[r for r in details if all(r[k] for k in required) and not r["rearm"]]
+    accepted=[r for r in details if region_sample(r,required)]
+    assert any(region_sample(r,required) for r in details[mark:]), "No usable sample after manual recovery"
+    assert any(not r["rearm"] for r in details[mark:]), "Manual rearm never cleared the previous lock"
     assert len(accepted)>=3,len(accepted)
     if show.args.standing:
         assert "calibrate" in commands, "The same person's face must be usable after manual recovery"
@@ -230,6 +248,9 @@ def probe(show,mode):
     summary=show.measurements["detector"]=dict(mode=mode,settings=settings,
         source="standing" if show.args.standing else "mediapipe", required=required,
         ticks=len(details),together=len(accepted),regions={k:sum(1 for r in details if r[k]) for k in CHANNELS},
+        unlatchedTogether=sum(not r["rearm"] for r in accepted),
+        faceLockedBodySamples=sum(r["rearm"]==["face"] for r in accepted),
+        requiredBeforeLoss=len(before_loss),requiredAfterRearm=sum(region_sample(r,required) for r in details[mark:]),
         firstLostMs=hidden-details[0]["at"],rearmed=True,calibrated="calibrate" in commands,facePass=face_summary,
         workerCompletions=len(times),workerP95Ms=times[int((len(times)-1)*.95)],workerMaxMs=max(times))
     show.change_mode("manual","admin")

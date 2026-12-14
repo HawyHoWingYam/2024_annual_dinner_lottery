@@ -308,15 +308,18 @@ class Show(StageCases):
             camera = ["--use-file-for-fake-video-capture=" + str(sample)]
         elif self.args.suite in ("modes", "soak", "dress", "crew") and not self.args.default_camera:
             camera = ["--use-file-for-fake-video-capture=" + str(camera_pattern(self.temp))]
-        self.browser = pw.chromium.launch(headless=True,
+        visible = self.args.suite == "console-load" and getattr(self.args, "headed", False)
+        background = ["--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                      "--disable-backgrounding-occluded-windows"]
+        self.browser = pw.chromium.launch(headless=not visible,
+            ignore_default_args=background if visible else None,
             executable_path=str(EDGE) if EDGE.exists() else None,
             # The window comparison needs Chromium's real window manager.
             channel="chromium" if not EDGE.exists() and self.args.suite == "console-load" else None,
             args=[*angular, "--mute-audio",
                   *(["--use-file-for-fake-audio-capture=" + str(self.args.mic_wav.resolve())] if self.args.mic_wav else []),
                   "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", *camera,
-                  "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
-                  "--disable-backgrounding-occluded-windows", "--autoplay-policy=user-gesture-required"])
+                  *([] if visible else background), "--autoplay-policy=user-gesture-required"])
         self.ctx = self.browser.new_context(viewport={"width": 1440, "height": 900},
                  reduced_motion="no-preference" if self.args.normal else "reduce", service_workers="block")
         self.ctx.add_init_script(PROBE)

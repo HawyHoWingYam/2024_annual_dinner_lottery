@@ -46,6 +46,14 @@ python -B -X utf8 e2e/console_load.py --stage-only --dist artifacts/e2e-static -
 
 焦點切換使用 Playwright 的 `bring_to_front()`。程式另外觀察 `focus`、`blur`、`visibilitychange` 和 `document.hasFocus()`。無頭瀏覽器可能讓多頁同時擁有焦點。程式關閉強制焦點模擬，仍有可能看不到跨視窗的真正失焦。此時把 B 視為切換要求下的負荷測試。即使瀏覽器回報 `minimized`，實體桌面、投影機、會場擴音和現場急停仍須另驗。
 
+程式會在每個切換操作前後讀取所有視窗。先要主投影獨佔焦點並可見，再要指定控台獨佔焦點並可見，同時收到新一次投影 `blur` 和該控台 `focus`。單、雙控台分別要求 `focusAttempts` 和 `focusVerified` 均為 12，並且 `unconfirmed` 為空。缺項或舊報告未能逐次核實的情況均要覆核。後台欄位的輸入和快捷鍵互斥另由 `control_focus.py` 檢查。
+
+需要核實作業系統切換時，在專用綵排桌面執行下列命令。`--headed` 會開啟可見視窗並多次切換、縮細視窗。一般測試不會執行這個選項。
+
+~~~powershell
+python -B -X utf8 e2e/console_load.py --headed --dist artifacts/e2e-static --studio ../langcore-live2d-studio --out "artifacts/console-visible-$run"
+~~~
+
 ## 看結果
 
 先看 `summary.json` 的 `metrics.consoleLoad.rows`，按 `phase` 對照 `consoles` 為 1 和 2 的兩行。`success` 表示執行及功能斷言完成。`review` 列出缺測、長幀或需要查核的讀取。全部原始時間點、焦點紀錄、檔案操作、各階段時間範圍及伺服器請求保存在 `console-load.json`。

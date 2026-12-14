@@ -45,7 +45,7 @@ def process_group(pid, parents, services, root):
 
 
 class Load:
-    """Our process tree only. The test runner, Playwright, browser and services."""
+    """Our process tree, plus system-wide memory totals without process names."""
     def __init__(self, show):
         self.error = None
         self.previous = {}
@@ -96,6 +96,14 @@ class Load:
             return {}
         self.previous = current
         result = {"processes": len(current), "rssMiB": round(sum(rss.values())/2**20, 2)}
+        # RSS of the rehearsal tree can fall when the host starts paging.
+        # Keep the independent system value, not a sum of other apps' RSS.
+        try:
+            memory = self.ps.virtual_memory()
+            result["hostAvailableMiB"] = round(memory.available/2**20, 2)
+            result["hostTotalMiB"] = round(memory.total/2**20, 2)
+        except (OSError, self.ps.Error, NotImplementedError):
+            pass
         result.update(self.gpu.sample({pid for pid,_ in current}))
         result.update({k+"MiB": round(v/2**20, 2) for k, v in rss.items()})
         if cpu:
@@ -209,6 +217,10 @@ def summarize(rows, mode, errors, review):
         errors.add("Studio rendered in a different mode")
     loads = [r["load"] for r in rows]
     result["load"] = measures(loads, sorted(set().union(*(s.keys() for s in loads))))
+    available = [(s["hostAvailableMiB"], r["t"]) for s, r in zip(loads, rows) if "hostAvailableMiB" in s]
+    if available:
+        low, when = min(available)
+        result["load"]["hostAvailableMiB"].update(min=low, atSeconds=when)
     if not result["load"].get("cpuPercent", {}).get("n"):
         review.add("CPU sampling unavailable")
     gpu_n = result["load"].get("gpuPeakEnginePercent", {}).get("n", 0)
@@ -219,6 +231,10 @@ def summarize(rows, mode, errors, review):
         review.add("partial GPU sampling")
     stats = [r["health"] for r in rows]
     result["health"] = measures(stats, ["stageFps","fps","audioLatencyMs","heartbeatAgeMs"])
+    beats = sorted((p for row in rows for p in row["stage"].get("presence", [])), key=lambda p:p["ms"])
+    result["presence"] = {"requestMs":dist(p["durationMs"] for p in beats),
+                          "intervalMs":dist(b["ms"]-a["ms"] for a,b in zip(beats, beats[1:])),
+                          "incomplete":sum(p["status"] == 0 for p in beats)}
     result["warnings"] = sorted(set(s["warning"] for s in stats if s.get("warning")))
     if result["warnings"]:
         review.add("stage warning")

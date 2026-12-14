@@ -5,7 +5,7 @@
   const topPage = window.parent === window;
   const routes = new Set();
   let running = false, request, firstMs, last, lastWall, started, data;
-  const empty = () => ({frames:[], tracking:[], renders:[], changes:[], worker:[], routes:[], worklet:[]});
+  const empty = () => ({frames:[], presence:[], tracking:[], renders:[], changes:[], worker:[], routes:[], worklet:[]});
   data = empty();
   function tick(t) {
     if (!running) return;
@@ -39,6 +39,20 @@
       data.changes.push({ms:Date.now(), fault:m.status || m.type});
   });
   if (topPage) {
+    // A lease can expire while rAF and audio look normal. Record timestamps,
+    // not request/response bodies, even on an interrupted measurement.
+    document.querySelector("#avatarIframe")?.addEventListener("load", () => {
+      if (running) data.changes.push({ms:Date.now(), fault:"character frame reloaded"});
+    });
+    new PerformanceObserver(entries => {
+      if (!running) return;
+      for (const e of entries.getEntries()) {
+        if (e.initiatorType !== "fetch" || new URL(e.name).pathname !== "/api/stage/presence") continue;
+        const at = performance.timeOrigin + e.startTime;
+        data.presence.push({ms:Math.round(at), end:Math.round(at + e.duration),
+          durationMs:Math.round(e.duration), status:e.responseStatus ?? null});
+      }
+    }).observe({type:"resource"});
     // The production MC graph connects both converted input and file playback
     // to one limiter. Observe actual connections in addition to the SSE acks.
     const {connect, disconnect} = AudioNode.prototype;

@@ -1,4 +1,5 @@
 """Six continuous projection runs. Reuse Show's isolated fixture and fake devices."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,11 @@ PROBE = Path(__file__).with_name("soak_metrics.js").read_text(encoding="utf-8")
 HEALTH = """connected audioReady rigReady liveReady cameraActive cameraState cameraWarning
     stageFps stageP95 stageP99 stageMax stageStalls fps p95 p99 maxFrame stalls
     warning silent phase audioLatencyMs vcMs glitches engine""".split()
-READ = "action=>window.soak(action)"
+READ = """action=>{
+  if(typeof window.soak!=="function")throw Error(window===parent
+    ? "projection document replaced during measurement" : "character frame replaced during measurement");
+  return window.soak(action);
+}"""
 LOG = """since => ({
     events:measurements.events.filter(e=>e.ms>=since && (e.sse || e.event)),
     levels:measurements.levels.filter(e=>e.ms>=since),
@@ -50,7 +55,17 @@ def check(row, mode, camera_opens, errors):
         errors.add("unexpected award grid")
 
 
-def sample(show, rig, action, start, load):
+def read_counters(page, pool, load, now):
+    # The sync Playwright driver routes every local request on this thread,
+    # including output leases. Slow system counters must not hold those requests.
+    work = pool.submit(load.sample, now)
+    while not work.done():
+        page.wait_for_timeout(35)
+    values = work.result()
+    return {**values, "counterReadMs": round(1000 * (time.perf_counter() - now), 2)}
+
+
+def sample(show, rig, action, start, load, pool):
     state = show.api()
     d = state["director"]
     health = {k:d["stage"].get(k) for k in HEALTH}
@@ -59,12 +74,13 @@ def sample(show, rig, action, start, load):
     if d["stage"].get("lastSeen"):
         health["heartbeatAgeMs"] = stage["ms"]-d["stage"]["lastSeen"]
     now = time.perf_counter()
-    return dict(t=round(now-start,3), stage=stage, rig=image, health=health, load=load.sample(now),
+    return dict(t=round(now-start,3), stage=stage, rig=image, health=health,
+                load=read_counters(show.stage, pool, load, now),
                 gpuError=load.gpu.error, loadError=load.error,
                 mode=d["mode"], pendingMode=d["pendingMode"], live=d["live"], failed=bool(d["failed"]),
                 active=(d["active"] or {}).get("kind"), stageMode=state["stageMode"], ok=state["health"]["ok"],
                 video=state["videos"]["active"]["active"], message=d["message"],
-                **{k:(d["progress"] or {}).get(k) for k in ("page","next","total","revision")})
+                **{k:(d["progress"] or {}).get(k) for k in ("page","next","total","revision")}), now
 
 
 def command(show, row, mode, schedule):
@@ -112,7 +128,8 @@ def run_mode(show, mode, seconds, load):
     errors, review = set(), set()
     rows, actions = [], []
     result = {"mode":mode, "seconds":seconds, "raw":"soak-"+mode+".jsonl"}
-    with (show.out / result["raw"]).open("w", encoding="utf-8") as out:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="soak-counters") as pool, \
+            (show.out / result["raw"]).open("w", encoding="utf-8") as out:
         def save(data):
             out.write(json.dumps(data, ensure_ascii=False, separators=(",",":"))+"\n")
             out.flush()
@@ -120,6 +137,7 @@ def run_mode(show, mode, seconds, load):
         save(dict(run=mode, seconds=seconds, browser=show.browser.version, cpuCount=os.cpu_count(),
                   gpuOption=show.args.gpu, inference=show.args.inference,
                   normalMotion=show.args.normal, viewport=show.stage.viewport_size))
+        rig = None
         try:
             show.note("soak preparing", mode=mode, seconds=seconds)
             rig = show.rig()
@@ -145,11 +163,12 @@ def run_mode(show, mode, seconds, load):
             while True:
                 elapsed = time.perf_counter()-started
                 action = "begin" if not rows else ("end" if elapsed >= seconds else "sample")
-                row = sample(show, rig, action, started, load)
+                row, sampled = sample(show, rig, action, started, load, pool)
                 if action == "begin":
                     # Start after both rAF meters are armed, including when a
                     # busy renderer delays the Playwright call into the iframe.
-                    started = time.perf_counter()
+                    # The counter read also takes place during playback.
+                    started = sampled
                     row["t"] = 0
                 rows.append(row)
                 check(row, mode, rows[0]["rig"]["cameraOpens"], errors)
@@ -195,16 +214,28 @@ def run_mode(show, mode, seconds, load):
             if not any(e.get("mode")==mode for r in rows for e in r["rig"]["changes"]):
                 errors.add("Studio mode not observed")
         except Exception as exc:
-            errors.add(type(exc).__name__+": "+str(exc)[:500])
+            if isinstance(exc, StopIteration) and rig is None:
+                errors.add("Studio frame unavailable at start of mode")
+            else:
+                errors.add(type(exc).__name__+": "+str(exc)[:500])
             save({"failure":sorted(errors)})
             # Do not resume a failed stream. Explicitly release it before the
             # next independent exercise and retain any evidence already read.
             try:
-                show.stage.evaluate(READ, "end")
-                rig.evaluate(READ, "end")
+                gap = show.stage.evaluate(READ, "end")
+                save({"interrupted": {k: gap[k] for k in ("ms", "changes", "output", "presence")}})
+            except Exception as cleanup:
+                errors.add("projection cleanup: "+str(cleanup)[:300])
+            try:
+                if rig is not None:
+                    rig.evaluate(READ, "end")
+            except Exception as cleanup:
+                errors.add("character cleanup: "+str(cleanup)[:300])
+            try:
+                # A lost character document must not skip returning the live route.
                 finish(show)
             except Exception as cleanup:
-                errors.add("cleanup: "+str(cleanup)[:300])
+                errors.add("show cleanup: "+str(cleanup)[:300])
         result.update(summarize(rows, mode, errors, review))
         if "stream" in result:
             for key, field in (("glitches","maxReportedGlitches"), ("queueDrops","queueDrops"),

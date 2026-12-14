@@ -72,7 +72,9 @@ def arguments(argv, root):
     parser.add_argument("--whole-page", type=Path, default=root / "artifacts/onigiri-whole.html")
     parser.add_argument("--handoff-page", type=Path, default=root / "artifacts/whole-handoff-02/review.html")
     parser.add_argument("--standing-sha", help="SHA-256 of a replacement synthetic standing.png")
-    parser.add_argument("--dry-run", action="store_true", help="Print commands only. No file or model checks.")
+    preview = parser.add_mutually_exclusive_group()
+    preview.add_argument("--dry-run", action="store_true", help="Print commands only. No file or model checks.")
+    preview.add_argument("--check-only", action="store_true", help="Check prerequisites without launching cases or writing results.")
     parser.add_argument("--out", type=Path, help="New run directory under artifacts/")
     parser.add_argument("--dist", type=Path, default=root / "artifacts/e2e-static")
     parser.add_argument("--studio", type=Path, default=root.parent / "langcore-live2d-studio")
@@ -363,6 +365,10 @@ def assess_console(data):
         phase, io = r["phase"], r["io"]
         if phase in ("panic", "assets") and io["syncAudioReads"] < (6 if phase == "panic" else 2):
             return "failed", ["未能觀察到單句讀取"]
+        if phase == "switch" and (r.get("focusAttempts") != 12 or r.get("focusVerified") != 12
+                                  or r.get("unconfirmed") != []):
+            if not any(str(note).startswith(f'{r["consoles"]}/switch confirmed ') for note in notes):
+                notes.append(f'{r["consoles"]}/switch · 未逐次確認 12 次投影與控台焦點')
         if phase == "panic":
             timing = r["panicMs"]["observed"]
             if timing["n"] != 6:
@@ -743,6 +749,27 @@ def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA)
     return result
 
 
+def check_only(root, args, mic, common):
+    """List every missing input once, grouped by all affected cases."""
+    blocked = []
+    requirements = {}
+    if args.out.exists():
+        common = [*common, "測試輸出目錄已存在，請另選新目錄"]
+    for case in args.cases:
+        try:
+            issues = [*common, *prerequisites(root, args, case, mic)]
+        except (OSError, ValueError) as exc:
+            issues = [*common, f"無法核對測試材料 {exc}"]
+        if issues:
+            blocked.append(case)
+            for message in dict.fromkeys(issues):
+                requirements.setdefault(message, []).append(case)
+    print(json.dumps(dict(checkOnly=True, ready=not blocked, cases=args.cases, blocked=blocked,
+                          missing=[dict(issue=k, cases=v) for k, v in requirements.items()]),
+                     ensure_ascii=False, indent=2))
+    return 1 if blocked else 0
+
+
 def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_issues):
     args = arguments(argv, root)
     mic = args.mic_wav.absolute() if args.mic_wav else None
@@ -756,6 +783,8 @@ def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_i
     if args.out.resolve() != args.out or root / "artifacts" not in args.out.parents:
         print("--out 請選用專案 artifacts/ 之下的全新目錄", file=sys.stderr)
         return 2
+    if args.check_only:
+        return check_only(root, args, mic, check_runtime())
     try:
         args.out.mkdir(parents=True, exist_ok=False)
     except OSError as exc:

@@ -222,6 +222,54 @@ def change_assets(show, cache, files, asset):
                 restored=True, completed=1)
 
 
+FOCUS = """() => {
+  const active = document.activeElement;
+  const events = window.consoleLoad.focus;
+  return {focused:document.hasFocus(), hidden:document.hidden,
+    active:active?.id || active?.tagName || "", seen:events.length,
+    focusCount:events.filter(e=>e.event==="focus").length,
+    blurCount:events.filter(e=>e.event==="blur").length};
+}"""
+
+
+def snapshot_focus(show, target):
+    # Observe actual activation after bring_to_front. Neither focus() nor
+    # a keyboard event sent to a specific page can prove a window changed.
+    pages = show.pages
+    for retry in range(4):
+        snapshot = {name:p.evaluate(FOCUS) for name,p in pages.items()}
+        ready = [k for k,v in snapshot.items() if v["focused"]] == [target]
+        if ready and not snapshot[target]["hidden"]:
+            break
+        if retry < 3:
+            pages[target].wait_for_timeout(40)
+    return snapshot
+
+
+def focus_checks(attempts, consoles):
+    verified, failures = [], []
+    names = {"stage", "admin"} | ({"second"} if consoles == 2 else set())
+    for index, item in enumerate(attempts, 1):
+        operator = "admin" if item["operator"] == 1 else "second"
+        before, after = item["before"], item["after"]
+        problems = []
+        if set(before) != names or set(after) != names or operator not in names:
+            problems.append("incomplete page observations")
+        else:
+            for sample, wanted in ((before,"stage"), (after,operator)):
+                if {k for k,v in sample.items() if v["focused"]} != {wanted} or sample[wanted]["hidden"]:
+                    problems.append(wanted+" not exclusively focused and visible")
+            if after["stage"]["blurCount"] <= before["stage"]["blurCount"]:
+                problems.append("no projection blur")
+            if after[operator]["focusCount"] <= before[operator]["focusCount"]:
+                problems.append("no console focus")
+        if problems:
+            failures.append(dict(attempt=index, page=operator, reasons=problems))
+        else:
+            verified.append(index)
+    return {"focusAttempts":len(attempts), "focusVerified":len(verified), "unconfirmed":failures}
+
+
 def compare(show, windows, cache, files):
     stage = show.stage
     consoles = [show.admin]
@@ -275,10 +323,11 @@ def compare(show, windows, cache, files):
                     if switch:
                         stage.bring_to_front()
                         stage.wait_for_timeout(160)
-                        before = stage.evaluate("[document.hasFocus(), document.hidden]")
+                        target = "admin" if number == 0 else "second"
+                        before = snapshot_focus(show, "stage")
                         operator.bring_to_front()
                         sample["switches"].append(dict(operator=number + 1, before=before,
-                            after=stage.evaluate("[document.hasFocus(), document.hidden]")))
+                                                       after=snapshot_focus(show, target)))
                     emotion = "neutral" if i % 2 else "happy"
                     body, reply = posted(operator, CONTROL, lambda: operator.select_option("#mc-emotion", emotion))
                     assert body["action"] == "set-emotion" and reply["state"]["director"]["emotion"] == emotion
@@ -381,11 +430,12 @@ def summarize(raw):
             if len(responses) != 12 or len(received) != 12:
                 review.append(label + " incomplete control timing")
             if w["phase"] == "switch":
-                focus = row["focus"]["stage"]
-                row["focusAttempts"] = len(w["switches"])
-                row["observedStageFocusLosses"] = sum(t["before"][0] and not t["after"][0] for t in w["switches"])
-                if not focus.get("blur") and not row["observedStageFocusLosses"]:
-                    review.append(label + " headless focus changes not confirmed")
+                row["observedStageFocusLosses"] = sum(
+                    t["before"]["stage"]["focused"] and not t["after"]["stage"]["focused"]
+                    for t in w["switches"])
+                row.update(focus_checks(w["switches"], w["consoles"]))
+                if row["focusVerified"] != 12 or row["focusAttempts"] != 12:
+                    review.append(f"{label} confirmed {row['focusVerified']}/12 focus changes")
         if w["phase"] == "panic":
             stops = w["stops"]
             row["panicMs"] = {key: dist(s[key] for s in stops) for key in ("receive", "gain", "ackSent", "observed")}
@@ -400,7 +450,8 @@ def summarize(raw):
 def collect(show, windows, files):
     raw = dict(files=files, windows=windows, pages={}, browser=show.browser.version,
                withStudio=not show.args.stage_only, server=show.api("/_console-load"),
-               layout="tabs" if show.args.tabs else "windows", windowsByPage=show.window_ids)
+               layout="tabs" if show.args.tabs else "windows", windowsByPage=show.window_ids,
+               headed=show.args.headed)
     for name, page in show.pages.items():
         raw["pages"][name] = page.evaluate("window.consoleLoad")
     raw["configs"] = [e["ms"] for e in show.get_log() if e.get("type") == "config"]
@@ -415,6 +466,7 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--studio", type=Path, default=ROOT.parent / "langcore-live2d-studio")
     parser.add_argument("--stage-only", action="store_true")
+    parser.add_argument("--headed", action="store_true", help="Open visible rehearsal windows on a dedicated display")
     parser.add_argument("--tabs", action="store_true", help="Compare only within one tabbed browser window")
     parser.add_argument("--gpu", choices=["default", "d3d11", "software"], default="default")
     args = parser.parse_args()
@@ -435,7 +487,8 @@ def main():
             raw = collect(show, windows, files)
             result = summarize(raw)
             show.measurements["consoleLoad"] = dict(**result, withStudio=raw["withStudio"], browser=raw["browser"])
-            show.measurements["consoleLoad"].update(layout=raw["layout"], windowsByPage=raw["windowsByPage"])
+            show.measurements["consoleLoad"].update(layout=raw["layout"], windowsByPage=raw["windowsByPage"],
+                                                    headed=raw["headed"])
             assert len(result["rows"]) == (10 if args.tabs else 12)
             for row in result["rows"]:
                 if row["phase"] in ("panic", "assets"):

@@ -559,6 +559,7 @@ class ProgrammeTests(unittest.TestCase):
                 rows.append(dict(consoles=n, phase=phase,
                     io=dict(syncAudioReads={"panic":6,"assets":2}.get(phase,0),
                             fullEdgeSetInWindow=False,otherSyncAudioReads=0),
+                    focusAttempts=12, focusVerified=12, unconfirmed=[],
                     consoleBounds={str(i):"minimized" for i in range(n)},
                     panicMs=dict(observed=dict(n=6,max=27)), assetChecks=dict(restored=True,completed=1)))
         report = dict(review=[], rows=rows, layout="windows", withStudio=True,
@@ -566,6 +567,13 @@ class ProgrammeTests(unittest.TestCase):
         def status():
             return matrix.assess_console(dict(success=True, metrics=dict(consoleLoad=report)))[0]
         self.assertEqual(status(), "passed")
+        del rows[2]["focusAttempts"]
+        self.assertEqual(status(), "review")
+        rows[2].update(focusAttempts=12, focusVerified=11)
+        self.assertEqual(status(), "review")
+        rows[2].update(focusVerified=12, unconfirmed=[{"attempt":2}])
+        self.assertEqual(status(), "review")
+        rows[2]["unconfirmed"] = []
         report["review"] = ["focus unconfirmed"]
         self.assertEqual(status(), "review")
         report["review"] = []
@@ -619,6 +627,46 @@ class ProgrammeTests(unittest.TestCase):
         verify("offline_preview","passed","result.json",demo)
         demo["playback"]["overlap"] = True
         verify("offline_preview","failed","result.json",demo)
+
+    def test_check_only_reports_all_affected_cases_once_without_starting_anything(self):
+        self.quick()
+        self.assertEqual(self.invoke("--check-only"), 0)
+        self.assertEqual(json.loads(self.text), dict(checkOnly=True, ready=True, cases=list(matrix.QUICK),
+                                                     blocked=[], missing=[]))
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.calls, [])
+        (self.artifacts / "e2e-static/admin.html").unlink()
+        self.assertEqual(self.invoke("--check-only", "--case", "stage", "stage", "video", "review_browser"), 1)
+        report = json.loads(self.text)
+        self.assertEqual(report["blocked"], ["stage", "video"])
+        self.assertFalse(report["ready"])
+        self.assertEqual(len(report["missing"]), 1)
+        self.assertIn("admin.html", report["missing"][0]["issue"])
+        self.assertEqual(report["missing"][0]["cases"], report["blocked"])
+        self.assertEqual(self.invoke("--check-only", runtime=lambda: ["no playwright"]), 1)
+        self.assertEqual(json.loads(self.text)["blocked"], list(matrix.QUICK))
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.calls, [])
+
+    def test_check_only_preserves_outputs_and_enforces_same_mic_and_picture_rules(self):
+        self.local_inputs()
+        wav = self.synthetic()
+        self.assertEqual(self.invoke("--check-only", "--case", "latency", "tracked_soak", "--mic-wav", wav), 1)
+        report = json.loads(self.text)
+        self.assertEqual(report["blocked"], ["tracked_soak"])
+        self.assertTrue(any("standing.png" in row["issue"] for row in report["missing"]))
+        self.assertTrue(any("voice-pilot" in row["issue"] for row in report["missing"]))
+        self.assertFalse(self.out.exists())
+        self.out.mkdir()
+        payload = self.out / "programme.json"
+        payload.write_bytes(b"ORIGINAL")
+        self.assertEqual(self.invoke("--check-only", "--case", "latency", "--mic-wav", wav), 1)
+        self.assertIn("已存在", self.text)
+        self.assertEqual(payload.read_bytes(), b"ORIGINAL")
+        self.assertEqual(self.invoke("--check-only", out=self.root / "other"), 2)
+        with self.assertRaises(SystemExit):
+            self.invoke("--check-only", "--dry-run")
+        self.assertEqual(self.calls, [])
 
     def test_dry_run_has_no_dependencies_or_side_effects_and_tracks_actual_suites(self):
         with patch.object(matrix, "mic_sample", side_effect=AssertionError):
