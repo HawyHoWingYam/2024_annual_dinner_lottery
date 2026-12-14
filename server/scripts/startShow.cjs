@@ -225,7 +225,12 @@ function voiceInfo(c) {
   // Reference files are pinned by the same table as the offline Python builder.
   // CheckOnly must not write a derived graph or start a service.
   let buildReference = false;
+  const rewrite = path.join(__dirname, "llvc_state.py");
+  check(regular(rewrite), "Missing local LLVC state helper");
+  let referenceGraphSha256 = null;
   if (!files) {
+    referenceGraphSha256 = fs.readFileSync(rewrite, "utf8").match(/^STATE_SHA = "([a-f0-9]{64})"/m)?.[1];
+    check(referenceGraphSha256, "Invalid LLVC reference graph checksum");
     const table = fs.readFileSync(path.join(__dirname, "llvc_blocks.py"), "utf8");
     const sourceHash = table.match(/^SOURCE_SHA = "([a-f0-9]{64})"/m)?.[1];
     const blockHash = table.match(/^\s*416: "([a-f0-9]{64})"/m)?.[1];
@@ -251,7 +256,7 @@ function voiceInfo(c) {
     if (!hashes.has(file)) hashes.set(file, sha(fs.readFileSync(file)));
     check(spec.sha256 === hashes.get(file), "LLVC model checksum mismatch");
   }
-  return { python, profiles: names, reference: !c.profiles, buildReference, protocol: "onigiri.llvc.1" };
+  return { python, profiles: names, reference: !c.profiles, buildReference, referenceGraphSha256, protocol: "onigiri.llvc.1" };
 }
 
 function verifyData({ dataDir, cacheDir }, isolated = false) {
@@ -490,7 +495,8 @@ async function startDependencies(c, details, children, signal) {
     check(ready.port === c.voicePort && ready.engine === "LLVC", "Incorrect voice service");
     const health = await get(c.voicePort, "/health");
     check(health.id === "onigiri-llvc" && health.ready === true && health.engine === "LLVC" &&
-      health.reference === details.voice.reference && (!health.reference ||
+      health.reference === details.voice.reference && health.referenceGraphSha256 === details.voice.referenceGraphSha256 &&
+      (!health.reference ||
         (health.blockSize === 416 && health.blockMs === 26 && health.profiles?.every(id => health.blockSizes?.[id] === 416))) &&
       health.protocol === details.voice.protocol && health.sampleRate === 16000 && Array.isArray(health.profiles) &&
       health.profiles.slice().sort().join() === details.voice.profiles.join() &&

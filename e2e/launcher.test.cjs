@@ -386,6 +386,9 @@ test("real local Studio and LLVC combinations, no browser or device", { skip: !i
         const status = await (await fetch(local(ports[2])+"/health")).json();
         assert.equal(status.reference,studio);
         assert.equal(status.blockSize,studio ? 416 : 832);
+        if (studio) assert.match(status.referenceGraphSha256, /^[0-9a-f]{64}$/);
+        else assert.equal(status.referenceGraphSha256, null);
+        assert.equal(status.referenceGraphSha256,info.voice.referenceGraphSha256);
         assert.equal(status.blockMs,studio ? 26 : 52);
         assert.deepEqual(info.voice.profiles, studio ? ["female_lively", "female_warm", "male_host"] : ["male_host"]);
       } else await available([ports[2]]);

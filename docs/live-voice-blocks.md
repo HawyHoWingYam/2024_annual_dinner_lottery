@@ -66,6 +66,27 @@ $out = "artifacts/llvc-block-lab/comparison-" + (Get-Date -Format "yyyyMMdd-HHmm
 
 最後一項需要 `artifacts/voice-pilot-v1/matched/` 內原來六份公開試音檔及相同雜湊。報告分開列出純推理、完整轉換、狀態和聲音差異。可加 `--loops 3` 連續重複三輪。若要量度虛擬咪輸入至瀏覽器後級訊號，可另跑 `e2e/rehearsal.py --suite latency` 並提供合成粵語 `--mic-wav`。實體咪到會場喇叭的延遲仍須現場量度。
 
+## 保持聲音不變，減少即時處理時間
+
+在另一輪多工測試中，單面捕時出現變聲回覆積壓。兩次往返峰值約 289 和 307 毫秒，系統切斷變聲，沒有自行開咪。另一次在全身開鏡時直接量到模型及後處理總耗時連續超過每段 26 毫秒。沒有調高佇列或關閉逾時保護。
+
+內置 416 點參考模型的八段編碼器狀態各自更新不同範圍。[狀態合併工具](../server/scripts/llvc_state.py)在記憶體中把這八段合併一次，省去重複寫入。只接受已鎖定雜湊和結構的輸入，輸出亦必須對應 `2d65878cc7d31ff99edfc71aa5d5f7192fcf392597f63ab08eaaef7f235bca85`。啟動器比對 `/health` 的 `referenceGraphSha256`。原檔、416 點磁碟副本、自訂模型及音色設定均不變，亦毋須安裝新套件。
+
+本機交替測量原版和合併版 120 段，另有一段非零狀態與八段預熱。129 段的聲音及四組下一段狀態在 float32 上逐位元相同。再測男女聲經過音高和等化後的取樣。僅計模型運算，以下結果不包括收音、網頁排程、傳輸或音響。不同電腦請重新量度。
+
+| 416 點版本 | 平均 ms | 中位 ms | P95 ms | 最長 ms | 超出 26 ms |
+| --- | --- | --- | --- | --- | --- |
+| 原版 | 14.49 | 11.07 | 23.23 | 26.60 | 1 / 120 |
+| 狀態合併 | 7.44 | 5.58 | 13.06 | 15.29 | 0 / 120 |
+
+下列指令只用於對照。第一行在 `artifacts/llvc-state-lab/` 產生實驗檔，已有時直接跑第二行。正式主程式不會讀取這個實驗目錄。[離線接咪頁](whole-handoff.md)使用未合併的已核對副本，保留對照的處理數據。接咪時仍須按實際咪及輸出校準音量。
+
+~~~powershell
+python -B server/scripts/llvc_state.py
+artifacts/mc-onnx/Scripts/python.exe -B -X utf8 server/scripts/llvc_state.py --benchmark --blocks 120
+artifacts/mc-onnx/Scripts/python.exe -B -X utf8 e2e/test_live_voice.py
+~~~
+
 ## Windows 音訊排程與延遲口徑
 
 即時變聲連線在實際轉換時，以 [Windows 多媒體排程](https://learn.microsoft.com/en-us/windows/win32/procthread/multimedia-class-scheduler-service) 登記目前的 Audio 執行緒，交回或斷線時[解除登記](https://learn.microsoft.com/en-us/windows/win32/api/avrt/nf-avrt-avrevertmmthreadcharacteristics)。不改機器或其他程序的設定。系統不提供該服務時仍按預設排程執行。離線運算和試咪握手不佔用即時登記。

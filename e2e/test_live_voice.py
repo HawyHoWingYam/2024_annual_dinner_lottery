@@ -208,6 +208,7 @@ class StreamTests(unittest.TestCase):
         profiles = reference()
         health = voice.health_status(profiles,True)
         self.assertTrue(health["reference"])
+        self.assertEqual(health["referenceGraphSha256"], voice.llvc_state.STATE_SHA)
         self.assertEqual(health["blockSize"],416)
         self.assertEqual(health["blockMs"],26)
         self.assertEqual(health["blockSizes"],dict.fromkeys(voice.PITCH,416))
@@ -261,6 +262,22 @@ class StreamTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     voice.load_profiles(None)
                 self.assertEqual(copy.read_bytes(),b"bad derivative")
+
+    @unittest.skipUnless(voice.MODEL.is_file(), "No local LLVC model installed")
+    def test_merged_reference_matches_original_voice_and_each_state_after_dsp(self):
+        profiles = reference()
+        base = voice.load_session(voice.REFERENCE_MODEL, voice.REFERENCE_SHA)
+        for role in [ROLE, MALE]:
+            actual = voice.Stream(*profiles[role])
+            original = voice.Stream(base, profiles[role][1], role)
+            for i in range(18):
+                pcm = tone(actual.n, hz=90+i*14) if i % 5 else np.zeros(actual.n, np.float32)
+                self.assertEqual(actual.convert(pcm).tobytes(), original.convert(pcm).tobytes())
+                for name in actual.state:
+                    self.assertEqual(actual.state[name].tobytes(), original.state[name].tobytes(), name)
+        with patch.object(voice.llvc_state, "STATE_SHA", "0"*64):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                voice.load_profiles(None)
 
     def test_offline_reference_keeps_old_audition_tail(self):
         with tempfile.TemporaryDirectory() as temp:

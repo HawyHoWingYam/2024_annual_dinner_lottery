@@ -18,9 +18,9 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 if __package__:
-    from . import llvc_blocks
+    from . import llvc_blocks, llvc_state
 else:
-    import llvc_blocks
+    import llvc_blocks, llvc_state
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = llvc_blocks.SOURCE
@@ -56,14 +56,19 @@ def prepare_reference():
     return llvc_blocks.build(REFERENCE_BLOCK, MODEL.parent, source=MODEL)
 
 
-def load_session(model, expected_sha):
-    if not model.is_file() or hashlib.sha256(model.read_bytes()).hexdigest() != expected_sha:
+def load_session(model, expected_sha, *, merge_state=False):
+    raw = model.read_bytes() if model.is_file() else None
+    if not raw or hashlib.sha256(raw).hexdigest() != expected_sha:
         raise ValueError("Missing voice model or invalid SHA-256. Use --install for the reference.")
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-    session = ort.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
+    # Only the bundled, verified 416 graph has disjoint encoder updates.
+    # Keep the disk and custom profiles unchanged. The derived in-memory
+    # graph is pinned too, and failure to verify aborts before mic access.
+    graph = llvc_state.derive(raw) if merge_state else raw
+    session = ort.InferenceSession(graph, options, providers=["CPUExecutionProvider"])
     meta = session.get_modelmeta().custom_metadata_map
     if meta.get("avcrt_format") != "llvc-stream-v1" or meta.get("sample_rate") != str(RATE):
         raise ValueError("Expected a 16 kHz LLVC streaming graph.")
@@ -284,7 +289,7 @@ def load_profiles(path):
         model = (directory / spec["file"]).resolve()
         key = (model, spec["sha256"])
         if key not in sessions:
-            sessions[key] = load_session(*key)
+            sessions[key] = load_session(*key, merge_state=not path)
             if not path and sessions[key].get_outputs()[0].shape != [1,1,REFERENCE_BLOCK]:
                 raise ValueError("Unexpected reference frame size")
         # Custom licensed graphs keep their existing per-model ratio and EQ.
@@ -307,6 +312,7 @@ def health_status(profiles, reference):
         "id": "onigiri-llvc", "ready": True, "profiles": list(profiles),
         "engine": "LLVC", "sampleRate": RATE, "protocol": PROTOCOL,
         "blockSize": common, "blockSizes": lengths, "reference": reference,
+        "referenceGraphSha256": llvc_state.STATE_SHA if reference and common == REFERENCE_BLOCK else None,
         "blockMs": 1000*common/RATE if common else None,
     }
 
