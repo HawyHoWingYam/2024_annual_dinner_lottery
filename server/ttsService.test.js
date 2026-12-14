@@ -143,3 +143,24 @@ test("buildExpectedClipPlan and inspectCacheCoverage track award winner readines
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("offline playback accepts a present cue but never synthesizes a missing or forced cue", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mc-offline-speech-"));
+  t.after(() => fs.rmSync(dir, {recursive:true}));
+  let calls = 0;
+  const synthesizeSegment = async () => {calls++; return Buffer.alloc(6000,0x55);};
+  const options = {cacheDir:dir, synthesizeSegment};
+  const {id, text} = require("./ttsService").SOUNDBOARD_PRESETS.find(p => p.id === "countdown");
+  const cue = {voiceId:"male_host", text, clipKey:"soundboard_"+id};
+  const tts = createTtsService({...options, offline:true});
+  await assert.rejects(tts.synthesizeToCache(cue), /離線播放/);
+  await assert.rejects(tts.synthesizeToCache({...cue, force:true}), /離線播放/);
+  assert.equal(calls,0);
+  const stored = await createTtsService(options).synthesizeToCache(cue);
+  assert.equal(calls,1);
+  const hit = await tts.synthesizeToCache(cue);
+  assert.equal(hit.filePath,stored.filePath);
+  assert.deepEqual(hit.buffer,stored.buffer);
+  await assert.rejects(tts.synthesizeToCache({...cue, force:true}), /離線播放/);
+  assert.equal(calls,1);
+});

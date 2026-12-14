@@ -1,0 +1,515 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'none'; object-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src data: blob:">
+  <title>開獎試音室 · 飯糰司儀</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f4f5ef;
+      --ink: #182f31;
+      --muted: #506568;
+      --line: #d4ded8;
+      --sea: #006654;
+      --mint: #e2f4eb;
+      --sun: #ffcd76;
+      --card: #fff;
+      font-family: "PingFang HK","Microsoft JhengHei UI","Microsoft JhengHei",system-ui,sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+      -webkit-text-size-adjust: 100%;
+    }
+    * { box-sizing: border-box }
+    [hidden] { display: none !important }
+    body { width: min(960px, 100% - 40px); margin: 0 auto; line-height: 1.55 }
+    h1,h2,p { margin: 0 }
+    button {
+      display: inline-flex; align-items: center; justify-content: center; gap: .5em;
+      color: inherit; background: var(--card); font: inherit; font-weight: 650;
+      border: 1px solid var(--line); border-radius: 12px; min-height: 46px;
+      padding: 9px 18px; cursor: pointer; touch-action: manipulation;
+    }
+    button:focus-visible { outline: 3px solid #cf6100; outline-offset: 3px }
+    button:disabled { cursor: default; color: #64736e; background: #f1f3ef; border-color: transparent }
+    button[aria-pressed=true] { background: var(--mint); color: #004a3b; border-color: var(--sea) }
+    button.primary { background: var(--sea); border-color: var(--sea); color: white }
+    button.reveal:not(:disabled) { background: var(--sun); border-color: #e1a44e; color: #392609 }
+    button.primary:disabled { color: #64736e; background: #f1f3ef; border-color: transparent }
+    @media (hover:hover) {
+      button:enabled:hover { outline: 2px solid var(--sea); outline-offset: 1px }
+    }
+    .mast,.brand,.controls,.transport,.hint,.hero { display: flex; align-items: center }
+    .mast { justify-content: space-between; gap: 12px; margin: 20px 0 }
+    .brand { gap: 10px; font-weight: 850; font-size: 1.18rem; letter-spacing: .04em }
+    .brand svg { width: 46px; height: 44px }
+    .badge { font-size: .88rem; font-weight: 700; color: var(--sea); white-space: nowrap }
+    .badge::before { content: ""; display:inline-block; width: 8px; height: 8px; background: currentColor; border-radius: 50%; margin: 0 .55em 1px 0 }
+    .hero {
+      justify-content: space-between; color: #fff; background: #153c3b;
+      border-radius: 22px; padding: 22px clamp(18px,4vw,38px); gap: 18px;
+    }
+    .hero p { color: #cde3dc; font-size: .91rem; margin-bottom: 5px }
+    h1 { font-size: clamp(1.75rem,4.4vw,2.55rem); line-height: 1.35; font-weight: 850; letter-spacing: .015em; text-wrap: balance }
+    .wave { color: var(--sun); width: 144px; height: 62px; flex: none }
+    .panel { background: var(--card); border: 1px solid var(--line); border-radius: 22px; margin-top: 16px; padding: 24px 28px }
+    .label,h2 { font-size: 1rem; font-weight: 750 }
+    .label { display: block; margin-bottom: 9px }
+    .common { display: grid; grid-template-columns: 2fr 5fr; gap: 28px }
+    .choices,.tabs,.cards { display: grid; gap: 8px; grid-template-columns: repeat(var(--columns), minmax(0,1fr)) }
+    .choices button,.tabs button { padding-inline: 6px }
+    .choices { --columns: 7 }
+    #voice { --columns: 2 }
+    #personality { --columns: 5 }
+    .tabs { --columns: 3; margin: 24px 0 20px; background: #eef2ef; padding: 5px; border-radius: 15px; gap: 4px }
+    .tabs button { color: var(--muted); border: 0; background: transparent }
+    .tabs [aria-pressed=true] { background: white; color: var(--sea); box-shadow: 0 1px 5px #192f3021 }
+    .cards { --columns: 2; gap: 14px; margin-top: 20px }
+    .take { padding: 16px; border: 1px solid var(--line); border-radius: 17px; background: #f9faf7 }
+    .listen { justify-content: flex-start; width: 100%; text-align: left; padding: 0; gap: 14px; background: none; border: 0; min-height: 60px }
+    .listen strong { display: block; font-size: 1.3rem; letter-spacing: .02em }
+    .disc { width: 54px; height: 54px; display: grid; place-items: center; background: var(--ink); border-radius: 50%; flex: none }
+    .disc::before,.play::before { content: ""; display: inline-block; border: .46em solid transparent; border-right: 0; border-left: .7em solid currentColor }
+    .disc::before { color: #fff; font-size: 20px; margin-left: 4px }
+    .listen[aria-current=true] .disc { background: var(--sea); box-shadow: 0 0 0 5px #c2e8da }
+    .choices [aria-current=true] { background: var(--sea); border-color: var(--sea); color: white }
+    .detail { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px }
+    .detail strong { display: block; color: var(--sea); font-size: 1.11rem }
+    .small { color: var(--muted); font-size: .9rem; font-weight: 500 }
+    .controls { gap: 10px; flex-wrap: wrap; margin-top: 18px }
+    .controls button:last-child:not(.primary) { margin-left: auto }
+    .hint { margin-top: 12px; gap: 6px; flex-wrap: wrap }
+    #sequenceEmotion { margin-top: 16px }
+    #sequenceOrder { font-size: 1rem; font-weight: 650; padding-block: 16px 0 }
+    #guess { text-align: center; padding: 6px 0 }
+    #guess .controls { justify-content: center }
+    #guess .controls button { margin-left: 0 }
+    #guess h2 { font-size: 1.3rem; margin-bottom: 6px }
+    #guessResult strong { font-size: 1.38rem }
+    .transport {
+      position: sticky; z-index: 2; bottom: 10px; bottom: max(10px, env(safe-area-inset-bottom));
+      background: var(--ink); color: white; border-radius: 17px; margin: 14px 0; padding: 14px 21px;
+      gap: 20px; box-shadow: 0 5px 18px #142b3121;
+    }
+    .track { flex: 1; min-width: 0 }
+    #status { font-weight: 650; font-size: .96rem }
+    progress { display: block; height: 5px; width: 100%; border: 0; background: #51706e; border-radius: 5px; overflow: hidden; margin-top: 8px; accent-color: var(--sun) }
+    progress::-webkit-progress-bar { background: #51706e }
+    progress::-webkit-progress-value { background: var(--sun) }
+    progress::-moz-progress-bar { background: var(--sun) }
+    #stop { flex: none; background: transparent; color: white; border-color: #8fa7a3; min-height: 41px; padding: 6px 14px }
+    #stop:disabled { color: #bcd0cc; border-color: #597573 }
+    #stop::before { content: ""; width: 10px; height: 10px; background: currentColor; border-radius: 2px }
+    #stop:focus-visible,#stop:enabled:hover { outline-color: var(--sun) }
+    kbd { font: inherit; opacity: .85; font-size: .82rem }
+    footer { text-align: center; margin: 14px 0 24px; text-wrap: balance }
+    #problem { margin: 24px 0; color: #8b351f; padding: 18px; background: white; border-radius: 14px }
+    @media (max-width: 740px) {
+      body { width: min(100% - 24px, 620px) }
+      .mast { margin: 12px 2px }
+      .brand { font-size: 1.06rem; gap: 6px }
+      .brand svg { width: 38px; height: 36px }
+      .hero { padding: 16px; border-radius: 16px }
+      .hero p { font-size: .84rem }
+      h1 { font-size: clamp(1.27rem,6vw,1.95rem) }
+      .wave { display: none }
+      .panel { margin-top: 12px; padding: 16px 12px; border-radius: 16px }
+      .common { grid-template-columns: 1fr; gap: 12px }
+      .choices { --columns: 4; gap: 6px }
+      .choices button,.tabs button { padding: 7px 3px; min-height: 44px }
+      .label { margin-bottom: 6px }
+      .tabs { margin: 16px 0 12px; gap: 2px; padding: 4px }
+      .tabs button { font-size: .94rem }
+      .cards { gap: 8px; margin-top: 14px }
+      .take { padding: 12px 9px; border-radius: 14px }
+      .listen { justify-content: center; gap: 10px; min-height: 50px }
+      .listen strong { font-size: 1.05rem }
+      .disc { width: 38px; height: 38px }
+      .disc::before { font-size: 16px }
+      .small { font-size: .84rem }
+      .detail { text-align: center }
+      .detail strong { font-size: 1rem }
+      .controls { gap: 6px; margin-top: 14px }
+      .controls button { padding: 8px 9px; flex: 1 1 auto; font-size: .94rem }
+      #sequence .controls button { flex: 1 1 45% }
+      .transport { gap: 10px; padding: 12px 14px; border-radius: 14px }
+      #stop { padding: 6px 10px }
+      kbd { display: none }
+    }
+    @media (max-width: 370px) {
+      .choices button,.tabs button,.controls button { font-size: .88rem }
+      .listen { flex-direction: column; text-align: center; gap: 5px }
+      .panel { padding-inline: 9px }
+    }
+  </style>
+</head>
+<body>
+  <header class="mast">
+    <div class="brand">
+      <svg viewBox="0 0 56 52" fill="none" aria-hidden="true">
+        <path d="M6 32V24a22 22 0 0 1 44 0v8" stroke="#153c3b" stroke-width="4"/>
+        <path d="M16 17Q28-2 40 17l10 18q5 13-10 13H16Q1 48 6 35Z" fill="#fff" stroke="#153c3b" stroke-width="3"/>
+        <rect x="1" y="25" width="10" height="17" rx="4" fill="#006654"/>
+        <rect x="45" y="25" width="10" height="17" rx="4" fill="#006654"/>
+        <circle cx="20" cy="26" r="2.1" fill="#153c3b"/><circle cx="36" cy="26" r="2.1" fill="#153c3b"/>
+        <path d="M25 29q3 4 6 0" stroke="#153c3b" stroke-width="2.4" stroke-linecap="round"/>
+        <path d="M20 48V38q0-2 2-2h12q2 0 2 2v10" fill="#153c3b"/>
+      </svg>
+      飯糰開獎試音室
+    </div>
+    <span class="badge">本機離線</span>
+  </header>
+  <div class="hero">
+    <div>
+      <p>合成試音，未核准，不改演出設定</p>
+      <h1 id="line">開獎喇！邊位咁好彩呢？</h1>
+    </div>
+    <svg class="wave" viewBox="0 0 144 62" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" aria-hidden="true">
+      <path d="M4 27v8m9-17v26M22 9v44m9-30v16m9-23v30m9-16v2m9-4v6m9-14v22M76 5v52m9-42v32m9-20v8m9-11v14m9-20v26m9-31v36m9-26v16m9-10v4"/>
+    </svg>
+  </div>
+  <p id="problem" role="alert" hidden>試音資料唔完整。請重新製作試音頁，再用本機瀏覽器開啟。</p>
+  <main id="app" hidden>
+    <section class="panel" aria-label="揀一把聲試聽">
+      <div class="common">
+        <div>
+          <span id="voiceLabel" class="label">聲線</span>
+          <div id="voice" class="choices" role="group" aria-labelledby="voiceLabel"></div>
+        </div>
+        <div>
+          <span id="personalityLabel" class="label">性格</span>
+          <div id="personality" class="choices" role="group" aria-labelledby="personalityLabel"></div>
+        </div>
+      </div>
+      <div class="tabs" role="group" aria-label="試聽方式">
+        <button id="mode-compare" aria-controls="compare" aria-pressed="true">同稿盲聽</button>
+        <button id="mode-sequence" aria-controls="sequence" aria-pressed="false">情緒連聽</button>
+        <button id="mode-guess" aria-controls="guess" aria-pressed="false">估情緒</button>
+      </div>
+      <section id="compare" aria-label="同稿盲聽">
+        <span id="emotionLabel" class="label">情緒</span>
+        <div id="emotion" class="choices" role="group" aria-labelledby="emotionLabel"></div>
+        <div class="cards">
+          <div class="take">
+            <button id="playA" class="listen">
+              <span class="disc" aria-hidden="true"></span>
+              <span><strong>試音 A</strong><span id="stateA" class="small">未聽</span></span>
+            </button>
+            <div id="resultA" class="detail" hidden></div>
+          </div>
+          <div class="take">
+            <button id="playB" class="listen">
+              <span class="disc" aria-hidden="true"></span>
+              <span><strong>試音 B</strong><span id="stateB" class="small">未聽</span></span>
+            </button>
+            <div id="resultB" class="detail" hidden></div>
+          </div>
+        </div>
+        <div class="controls">
+          <button class="primary play" id="playAB">連聽 A、B</button>
+          <button class="reveal" id="reveal" disabled>揭曉</button>
+          <button id="shuffle">重新洗牌</button>
+        </div>
+        <p class="hint small" id="compareHint">原節奏版同 AI 全句版隨機排列。兩段都聽完，就可以揭曉。</p>
+      </section>
+      <section id="sequence" aria-label="情緒連聽" hidden>
+        <h2>揀兩至三種情緒，聽吓把聲點變</h2>
+        <p class="small">保持同一把聲、同一種性格，順住你揀嘅次序播 AI 全句版。</p>
+        <div id="sequenceEmotion" class="choices" role="group" aria-label="揀兩至三種情緒"></div>
+        <p id="sequenceOrder" aria-live="polite"></p>
+        <div class="controls">
+          <button id="playSelected" class="primary play">連聽所選</button>
+          <button id="playSeven" class="play">聽齊七種</button>
+        </div>
+        <p class="hint small">再撳已揀嘅情緒可以取消。「聽齊七種」會由左至右播一次。</p>
+      </section>
+      <section id="guess" aria-label="估情緒" hidden>
+        <h2>今次飯糰係咩心情？</h2>
+        <p class="small">隨機抽一段 AI 全句版。聽晒先揭曉，唔使填答案。</p>
+        <div class="controls">
+          <button id="playGuess" class="primary play">聽一段</button>
+          <button id="revealGuess" class="reveal" disabled>揭曉情緒</button>
+          <button id="newGuess">換一段</button>
+        </div>
+        <div id="guessResult" class="detail" hidden></div>
+      </section>
+    </section>
+    <div class="transport">
+      <div class="track">
+        <p id="status" role="status" aria-atomic="true">撳試音 A 或 B 開始聽</p>
+        <progress id="progress" max="1" value="0" aria-label="播放進度"></progress>
+      </div>
+      <button id="stop" aria-keyshortcuts="Escape" disabled>停止 <kbd>Esc</kbd></button>
+    </div>
+    <footer class="small">兩版都係 AI 合成，已配平音量。試聽唔會錄音、投票或儲存選擇。</footer>
+  </main>
+  <audio id="player" preload="none" hidden></audio>
+  <script type="application/json" id="payload">__OPENING_DATA__</script>
+  <script>
+  (() => {
+    "use strict";
+    const el = id => document.getElementById(id);
+    let player = el("player");
+    const rows = new Map();
+    const key = (voice, personality, emotion) => JSON.stringify([voice, personality, emotion]);
+    let data;
+    try {
+      data = JSON.parse(el("payload").textContent);
+      if (data.schema !== 1 || data.synthetic !== true || data.line !== el("line").textContent ||
+          !Array.isArray(data.rows) || data.rows.length !== 70) throw Error();
+      for (const [axis, count] of [[data.voices, 2], [data.personalities, 5], [data.emotions, 7]]) {
+        if (axis.length !== count || new Set(axis.map(x => x.id)).size !== count ||
+            axis.some(x => !x.id || typeof x.label !== "string" || !x.label)) throw Error();
+      }
+      for (const row of data.rows) {
+        const id = key(row.voiceId, row.personality, row.emotion);
+        if (rows.has(id) || row.baseline.sha256 === row.whole.sha256) throw Error();
+        const edit = row.whole.adjustment;
+        if (edit !== null && !Number.isSafeInteger(edit?.adjustmentMs)) throw Error();
+        for (const take of [row.baseline, row.whole]) {
+          if (!/^[a-f0-9]{64}$/.test(take.sha256) || typeof data.media[take.sha256] !== "string" ||
+              !data.media[take.sha256] || !Number.isFinite(take.durationMs) || take.durationMs <= 0 ||
+              !Number.isFinite(take.lufs)) throw Error();
+        }
+        rows.set(id, row);
+      }
+      for (const v of data.voices) for (const p of data.personalities) for (const e of data.emotions) {
+        if (!rows.has(key(v.id, p.id, e.id))) throw Error();
+      }
+    } catch {
+      el("problem").hidden = false;
+      return;
+    }
+
+    const emotions = data.emotions.map(e => e.id);
+    const names = new Map(data.emotions.map(e => [e.id, e.label]));
+    const choice = { voice: data.voices[0].id, personality: data.personalities[0].id,
+      emotion: names.has("excited") ? "excited" : emotions[0] };
+    let mode = "compare";
+    let selected = [emotions[0], emotions[2]];
+    let pair, guess, guessHeard, guessRevealed, shown;
+    const heard = new Set();
+    const current = emotion => rows.get(key(choice.voice, choice.personality, emotion));
+    const random = values => values[Math.floor(Math.random() * values.length)];
+    const status = text => { el("status").textContent = text; };
+    const modes = {
+      compare: "撳試音 A 或 B 開始聽",
+      sequence: "揀好情緒，撳連聽開始",
+      guess: "撳「聽一段」開始估"
+    };
+
+    // Only one media element owns the queue. A new selection invalidates pending play promises.
+    let generation = 0;
+    let active = null;
+    function stop(message, finished = false) {
+      generation++;
+      active = null;
+      player.onended = player.onseeking = player.onerror = player.ontimeupdate = null;
+      player.pause();
+      if (player.hasAttribute("src")) {
+        player.removeAttribute("src");
+        player.load();
+        // Events already queued for a cancelled clip must never reach the new
+        // playback handlers. Keep one element for normal uninterrupted queues.
+        if (!finished) {
+          const retired = player;
+          player = retired.cloneNode(false);
+          player.muted = retired.muted;
+          player.volume = retired.volume;
+          retired.replaceWith(player);
+        }
+      }
+      el("stop").disabled = true;
+      el("progress").value = finished ? 1 : 0;
+      if (message) status(message);
+      refresh();
+    }
+    function play(items) {
+      stop();
+      if (document.hidden || !items.length) return;
+      const run = generation;
+      function next(index) {
+        if (run !== generation) return;
+        if (document.hidden) return stop("已停止播放");
+        if (index === items.length) {
+          const tail = mode === "compare" && heard.size === 2 && !shown ? "，可以揭曉" :
+            mode === "guess" && !guessRevealed ? "，可以揭曉情緒" : "";
+          stop("已聽完" + tail, true);
+          return;
+        }
+        const item = items[index];
+        active = item;
+        const live = () => run === generation && active === item;
+        const fail = () => {
+          if (live()) stop("播唔到呢段，請再試或檢查試音頁。");
+        };
+        const count = items.length > 1 ? (index + 1) + " / " + items.length + "　" : "";
+        status(count + item.label);
+        el("stop").disabled = false;
+        el("progress").value = index / items.length;
+        refresh();
+        player.ontimeupdate = () => {
+          if (live() && Number.isFinite(player.duration) && player.duration > 0) {
+            el("progress").value = (index + player.currentTime / player.duration) / items.length;
+          }
+        };
+        player.onerror = () => { if (player.error) fail(); };
+        const incomplete = () => {
+          if (live()) stop("請由頭聽完整段試音。");
+        };
+        // A short local seek can finish before its seeking event is handled.
+        player.onseeking = incomplete;
+        player.onended = () => {
+          if (!live() || !player.ended) return;
+          if (document.hidden) return stop("已停止播放");
+          const played = player.played;
+          if (!Number.isFinite(player.duration) || played.length !== 1 ||
+              played.start(0) > .02 || played.end(0) < player.duration - .02) return incomplete();
+          if (item.side) heard.add(item.side);
+          if (item.mystery) guessHeard = true;
+          next(index + 1);
+        };
+        player.src = "data:audio/wav;base64," + data.media[item.clip.sha256];
+        player.play().catch(fail);
+      }
+      next(0);
+    }
+
+    function result(id, title, clip, whole = false) {
+      const box = el(id);
+      box.replaceChildren();
+      box.hidden = !clip;
+      if (!clip) return;
+      const label = document.createElement("strong");
+      label.textContent = title;
+      box.append(label);
+      const add = (text, className = "") => {
+        const p = document.createElement("p");
+        p.className = ("small " + className).trim();
+        p.textContent = text;
+        box.append(p);
+      };
+      add((clip.durationMs / 1000).toFixed(2) + " 秒 · " + clip.lufs.toFixed(1) + " LUFS");
+      let note = "已配平音量";
+      if (whole) {
+        if (clip.adjustment === null) note += "，重音同停頓未修整";
+        else {
+          const ms = clip.adjustment.adjustmentMs;
+          note += "，已修整重音，停頓調整 " + (ms > 0 ? "+" : "") + ms + " 毫秒";
+        }
+      }
+      add(note, "treatment");
+      if (Number.isFinite(clip.breathMs) && Number.isFinite(clip.answerMs) && clip.answerMs > clip.breathMs) {
+        add("兩句間估計停頓 " + Math.round(clip.answerMs - clip.breathMs) + " 毫秒");
+      }
+    }
+    function refresh() {
+      for (const side of ["A","B"]) {
+        const playing = active?.side === side;
+        el("play" + side).setAttribute("aria-current", String(playing));
+        el("state" + side).textContent = playing ? "播放中" : heard.has(side) ? "已聽 · 重播" : "未聽";
+      }
+      el("reveal").disabled = !!active || shown || heard.size !== 2;
+      el("revealGuess").disabled = !!active || guessRevealed || !guessHeard;
+      el("playGuess").textContent = guessHeard ? "重播" : "聽一段";
+      for (const b of el("sequenceEmotion").children) {
+        b.setAttribute("aria-pressed", String(selected.includes(b.dataset.id)));
+        b.setAttribute("aria-current", String(active?.emotion === b.dataset.id));
+      }
+      el("sequenceOrder").textContent = selected.length ? selected.map(id => names.get(id)).join(" → ") : "未揀情緒";
+      el("playSelected").disabled = selected.length < 2;
+    }
+    function reset() {
+      stop(modes[mode]);
+      heard.clear();
+      shown = guessHeard = guessRevealed = false;
+      pair = random([{ A: "whole", B: "baseline" }, { A: "baseline", B: "whole" }]);
+      guess = random(emotions.filter(id => id !== guess));
+      for (const id of ["resultA", "resultB", "guessResult"]) result(id);
+      el("compareHint").textContent = "原節奏版同 AI 全句版隨機排列。兩段都聽完，就可以揭曉。";
+      for (const id of ["voice", "personality", "emotion"]) {
+        for (const button of el(id).children) button.setAttribute("aria-pressed", String(choice[id] === button.dataset.id));
+      }
+      refresh();
+    }
+    function choices(id, axis) {
+      for (const {id: value, label} of axis) {
+        const button = document.createElement("button");
+        button.dataset.id = value;
+        button.textContent = label;
+        button.onclick = () => {
+          if (id === "sequenceEmotion") {
+            stop();
+            if (selected.includes(value)) selected = selected.filter(v => v !== value);
+            else if (selected.length < 3) selected.push(value);
+            else return status("已揀三種，先取消一種再加。");
+            refresh();
+            status(selected.length < 2 ? "請揀最少兩種情緒" : modes.sequence);
+          } else if (choice[id] !== value) {
+            choice[id] = value;
+            reset();
+          }
+        };
+        el(id).append(button);
+      }
+    }
+    choices("voice", data.voices);
+    choices("personality", data.personalities);
+    choices("emotion", data.emotions);
+    choices("sequenceEmotion", data.emotions);
+    for (const name of Object.keys(modes)) {
+      el("mode-" + name).onclick = () => {
+        if (mode === name) return;
+        mode = name;
+        for (const id of Object.keys(modes)) {
+          el(id).hidden = mode !== id;
+          el("mode-" + id).setAttribute("aria-pressed", String(id === mode));
+        }
+        reset();
+      };
+    }
+    function audition(sides) {
+      play(sides.map(side => ({ side, label: "試音 " + side, clip: current(choice.emotion)[pair[side]] })));
+    }
+    el("playA").onclick = () => audition(["A"]);
+    el("playB").onclick = () => audition(["B"]);
+    el("playAB").onclick = () => audition(["A", "B"]);
+    el("shuffle").onclick = reset;
+    el("reveal").onclick = () => {
+      if (active || mode !== "compare" || heard.size !== 2 || shown) return;
+      shown = true;
+      for (const side of ["A","B"]) {
+        const kind = pair[side];
+        result("result" + side, kind === "whole" ? "AI 全句版" : "原節奏版", current(choice.emotion)[kind], kind === "whole");
+      }
+      el("compareHint").textContent = "可以再聽同一組，或者洗牌再試。";
+      status("已揭曉，AI 全句版係 " + (pair.A === "whole" ? "A" : "B"));
+      refresh();
+    };
+    function sequence(ids) {
+      play(ids.map(emotion => ({ emotion, label: names.get(emotion) + " · AI 全句版", clip: current(emotion).whole })));
+    }
+    el("playSelected").onclick = () => sequence(selected);
+    el("playSeven").onclick = () => sequence(emotions);
+    el("playGuess").onclick = () => play([{ mystery: true, label: "估吓今次嘅情緒", clip: current(guess).whole }]);
+    el("newGuess").onclick = reset;
+    el("revealGuess").onclick = () => {
+      if (active || mode !== "guess" || !guessHeard || guessRevealed) return;
+      guessRevealed = true;
+      result("guessResult", names.get(guess), current(guess).whole, true);
+      status("今次係" + names.get(guess));
+      refresh();
+    };
+    const interrupt = () => { if (active) stop("已停止播放"); };
+    el("stop").onclick = interrupt;
+    document.addEventListener("keydown", e => { if (e.key === "Escape") interrupt(); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) interrupt(); });
+    window.addEventListener("pagehide", interrupt);
+    reset();
+    el("app").hidden = false;
+  })();
+  </script>
+</body>
+</html>

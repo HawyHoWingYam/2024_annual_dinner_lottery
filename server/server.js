@@ -5,9 +5,16 @@ const fs = require("fs");
 const os = require("os");
 const chokidar = require("chokidar");
 const opn = require("opn");
+const { createStageChannel } = require("./stageChannel");
+const { createDirector } = require("./mcDirector");
+const { preferences } = require("./mcPreferences");
+const { isDeepStrictEqual } = require("node:util");
 
 const csvData = require("./csvData");
 const help = require("./help");
+const { LotteryStore } = require("./lotteryStore");
+const { digest, datasetDigest } = require("./lotteryState");
+const lotteryRounds = require("./lotteryRounds");
 const mediaStore = require("./mediaStore");
 const showController = require("./showController");
 const ttsModule = require("./ttsService");
@@ -17,7 +24,6 @@ const {
   computeQuotaStats,
   findNextPrizeId,
   selectAdjacentPrizeId,
-  drawForPrize,
   voidWinnerRecord
 } = require("../product/src/lottery/lotteryEngine.cjs");
 
@@ -114,8 +120,11 @@ function formatRowsAsBomCsv(kind, rows) {
     );
   }
   if (kind === "awards") {
+    const privateHeaders = ["winner_id", "pronunciation"].filter(key =>
+      rows.some(r => key === "winner_id" ? r.winnerId : r.pronunciation)
+    );
     return csvData.formatCsv(
-      csvData.CSV_HEADERS.awards,
+      [...csvData.CSV_HEADERS.awards, ...privateHeaders],
       rows.map(r => [
         r.sectionId,
         r.sectionTitle,
@@ -124,7 +133,8 @@ function formatRowsAsBomCsv(kind, rows) {
         r.department || "",
         r.note || "",
         r.perPage !== null && r.perPage !== undefined ? r.perPage : "",
-        r.videoFile || ""
+        r.videoFile || "",
+        ...privateHeaders.map(key => (key === "winner_id" ? r.winnerId : r.pronunciation) || "")
       ]),
       { bom: true }
     );
@@ -140,26 +150,73 @@ function datasetFingerprint(ds) {
   });
 }
 
+function resolveCanonicalDir(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const realpath =
+    typeof fs.realpathSync.native === "function" ? fs.realpathSync.native : fs.realpathSync;
+  try {
+    return realpath(resolved);
+  } catch (_) {
+    try {
+      const parent = path.dirname(resolved);
+      if (parent && parent !== resolved) {
+        return path.join(realpath(parent), path.basename(resolved));
+      }
+    } catch (_) {
+      // Fall back to path.resolve
+    }
+    return resolved;
+  }
+}
+
 function createApp({
   dataDir = path.join(__dirname, "data"),
   cacheDir = path.join(__dirname, "cache"),
   staticDir,
   watchFiles = false,
+  rehearsal = null,
+  offline = false,
   random = Math.random,
   ttsService,
   avatarBridge,
   live2dStudioUrl = avatarBridgeModule.DEFAULT_STUDIO_URL,
-  awardInterWinnerPauseMs = 420,
-  lotteryCongratsDelayMs = 4700
+  awardInterWinnerPauseMs = 420
 } = {}) {
-  const resolvedDataDir = path.resolve(dataDir);
-  const resolvedCacheDir = path.resolve(cacheDir);
+  const resolvedDataDir = resolveCanonicalDir(dataDir);
+  const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
+  if (rehearsal?.demoAuto && rehearsal.demoExtra !== true) {
+    throw new Error("Automatic playback needs its extended rehearsal");
+  }
+  if (rehearsal?.demoExtra && rehearsal.demoWhole !== true) {
+    throw new Error("The extended demo needs its whole-phrase rehearsal");
+  }
+  if (rehearsal?.demoWhole) {
+    // Only the temporary, versioned fixture may advertise the whole-phrase
+    // trial, including when a caller starts createApp without the launcher.
+    const root = require("./testing/demoSpeech").checkCache(resolvedAudioCacheDir);
+    const marker = path.join(root, "demo-voices");
+    const packs = require("./testing/demoWhole");
+    const expected = rehearsal.demoAuto ? packs.AUTO_VERSION : rehearsal.demoExtra ? packs.EXTRA_VERSION : packs.VERSION;
+    if (rehearsal.demoVoices !== true || resolvedCacheDir !== path.join(root, "results") ||
+        !fs.lstatSync(marker, {throwIfNoEntry:false})?.isFile() ||
+        fs.readFileSync(marker, "utf8") !== expected) {
+      throw new Error("Whole-phrase playback requires its isolated demo rehearsal");
+    }
+  }
+  const offlinePlayback = Boolean(rehearsal || offline);
   const activeTtsService =
-    ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir });
-  const activeAvatarBridge =
-    avatarBridge || avatarBridgeModule.createAvatarBridge({ studioUrl: live2dStudioUrl });
+    ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir, offline: offlinePlayback });
+  const studioDisabled = process.env.MC_NO_STUDIO === "1";
+  const voiceDisabled = process.env.MC_NO_VOICE === "1";
+  const disabledHealth = () => ({
+    online: false, studioUrl: null, characterId: null, expressions: [], props: [],
+    checkedAt: Date.now(), lastError: "本場未啟用 Studio"
+  });
+  const activeAvatarBridge = studioDisabled
+    ? { studioUrl: null, getCachedStatus: disabledHealth, checkStatus: disabledHealth }
+    : avatarBridge || avatarBridgeModule.createAvatarBridge({ studioUrl: live2dStudioUrl, autoSelect: false });
   const hasExplicitStaticDir = Boolean(staticDir);
   const resolvedStaticDir = hasExplicitStaticDir ? path.resolve(staticDir) : process.cwd();
   const fallbackDistDir = path.resolve(__dirname, "..", "product", "dist");
@@ -169,9 +226,12 @@ function createApp({
   let dataset = csvData.loadDataFiles(resolvedDataDir);
   let awardsDataset = csvData.loadAwardsFile(resolvedDataDir);
   let mediaConfig = mediaStore.loadMediaConfig(resolvedCacheDir);
-  let state = help.loadState(resolvedCacheDir);
+  const lotteryStore = new LotteryStore(resolvedCacheDir, dataset);
+  const serverEpoch = Date.now();
+  let state = lotteryStore.state;
   let showState = showController.createDefaultShowState();
-  state.selectedPrizeId = findNextPrizeId(dataset.prizes, state.records, state.selectedPrizeId);
+  const settings = preferences(resolvedCacheDir);
+  Object.assign(showState.avatar, settings.initial?.avatar);
 
   const sseClients = new Set();
   const sseHeartbeat = setInterval(() => {
@@ -202,53 +262,59 @@ function createApp({
   function broadcastStateChange(reason = "update") {
     broadcastSse("update", {
       reason,
+      roundId: lotteryStore.latest()?.roundId || null,
       version: state.version,
       showSeq: showState.showSeq
     });
   }
 
-  let speechSequenceToken = 0;
-  let speechTimer = null;
-  let lotteryRevealTimer = null;
-  let speechCueSeq = 0;
-
-  function clearSpeechTimers() {
-    if (speechTimer) {
-      clearTimeout(speechTimer);
-      speechTimer = null;
+  const channel = createStageChannel({
+    emit: broadcastSse, changed: broadcastStateChange, onLost: reason => director.lost(reason)
+  });
+  let presenterSteps = 0;
+  const director = createDirector({
+    channel, service: activeTtsService, getShow: () => showState,
+    setShow: next => {
+      presenterSteps += next.showSeq - showState.showSeq;
+      showState = next;
+    },
+    getAwards: () => awardsDataset.sections,
+    interruptedRoundId: lotteryStore.active() ? lotteryStore.latest().roundId : null,
+    initial: settings.initial, pauseMs: awardInterWinnerPauseMs,
+    changed(reason) {
+      settings.remember(showState.avatar, director.view());
+      broadcastStateChange(reason);
     }
-    if (lotteryRevealTimer) {
-      clearTimeout(lotteryRevealTimer);
-      lotteryRevealTimer = null;
-    }
+  });
+  settings.remember(showState.avatar, director.view());
+  activeTtsService.setPackRefreshGuard?.(() => {
+    const d = director.view();
+    return !d.active && d.live === "off" && !d.segment;
+  });
+  function isPrimaryStage(req) {
+    return channel.owns(req.body?.stageId);
+  }
+  function handleLotteryRoundEvent(event, roundResult) {
+    director.round(event, roundResult);
   }
 
-  function cancelActiveSpeech({ interruptAvatar = true, clearHighlight = true } = {}) {
-    speechSequenceToken += 1;
-    clearSpeechTimers();
-    if (clearHighlight && (showState.avatar.activeAwardHighlightIndex !== -1 || showState.avatar.speakingText)) {
-      const updated = showController.applyAvatarControl(showState, {
-        action: "set-award-highlight",
-        index: -1,
-        text: ""
-      });
-      if (updated.ok) {
-        showState = updated.showState;
-      }
+  function cacheCoverage() {
+    // On a bad hot reload the old page stays visible. Its cached speech
+    // must never serve as evidence of coverage for a different roster.
+    if (awardsDataset.errors.length) {
+      return { invalidAwards: true, verified: false, allReady: false,
+        allAwardsReady: false, missingKeys: [] };
     }
-    if (interruptAvatar) {
-      activeAvatarBridge.interrupt().catch(() => {});
-      broadcastSse("avatar-interrupt", { showSeq: showState.showSeq });
-    }
+    return activeTtsService.inspectCacheCoverage({
+      ...director.role(), edgeOnly: director.view().mode === "audio",
+      awardsSections: awardsDataset.sections, prizes: dataset.prizes
+    });
   }
-
-  function buildPropsMap(activeProps = []) {
-    const set = new Set(Array.isArray(activeProps) ? activeProps : []);
-    return {
-      prop_golden_onigiri: set.has("prop_golden_onigiri"),
-      prop_matsuri_fan: set.has("prop_matsuri_fan"),
-      prop_void_sweat: set.has("prop_void_sweat")
-    };
+  function refreshAwardSpeech() {
+    activeTtsService.invalidateIndex?.();
+    if (showState.stageMode === "award" || director.view().segment === "award") {
+      director.page({ edited: true });
+    }
   }
 
   let live2dHealthProbeInFlight = false;
@@ -259,7 +325,7 @@ function createApp({
   }
 
   function refreshLive2dHealthInBackground() {
-    if (live2dHealthProbeInFlight) return;
+    if (studioDisabled || live2dHealthProbeInFlight) return;
     const cached = activeAvatarBridge.getCachedStatus();
     if (cached && cached.checkedAt > 0 && Date.now() - cached.checkedAt < 3500) return;
     const prevOnline = resolveLive2dOnlineFlag();
@@ -277,207 +343,6 @@ function createApp({
       });
   }
 
-  async function dispatchAvatarCue({
-    clipKey = "",
-    text = "",
-    expression = "happy",
-    props = [],
-    motionPreset = "award_announce",
-    silent = false,
-    synthesizeIfMissing = false
-  } = {}) {
-    const manuallyHidden =
-      showState.avatar.mode === "manual" && showState.avatar.slotOverride === "hidden";
-    if (!showState.avatar.enabled || manuallyHidden || showState.video.active) {
-      return { ok: false, suppressed: true, durationMs: 0 };
-    }
-
-    const voiceId = showState.avatar.voiceId;
-    let clip = null;
-    if (!silent && text) {
-      clip = activeTtsService.resolveCachedClip({ voiceId, clipKey, text });
-      if (!clip && synthesizeIfMissing) {
-        try {
-          clip = await activeTtsService.synthesizeToCache({
-            voiceId,
-            clipKey,
-            text,
-            timeoutMs: 4500
-          });
-        } catch (err) {
-          console.warn("[avatar-tts] On-demand synthesis fallback:", err.message || err);
-        }
-      }
-    }
-
-    const perfRes = await activeAvatarBridge.perform({
-      mode: "interrupt",
-      expression,
-      props: buildPropsMap(props),
-      text: silent ? "" : text,
-      audioBuffer: clip ? clip.buffer : null,
-      audioMime: clip ? clip.audioMime : "audio/mpeg",
-      motionPreset
-    });
-
-    const durationMs = clip ? clip.durationMs : (text && !silent ? 1400 : 600);
-
-    // If Live2D (:5173) is offline, send fallback audio URL over SSE so Stage HTML5 audio still reads the line!
-    if (!silent && clip && !perfRes.ok) {
-      speechCueSeq += 1;
-      const relPath = path.relative(activeTtsService.cacheDir, clip.filePath).split(path.sep).join("/");
-      if (!relPath.startsWith("..")) {
-        broadcastSse("avatar-speech", {
-          cueSeq: speechCueSeq,
-          text,
-          audioUrl: `/api/avatar/audio/${encodeURI(relPath)}`,
-          durationMs
-        });
-      }
-    }
-
-    return { ok: true, durationMs, live2dOnline: Boolean(perfRes.ok), hasAudio: Boolean(clip) };
-  }
-
-  function startAwardSpeechForCurrentState() {
-    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
-    if (
-      showState.stageMode !== "award" ||
-      !showState.avatar.enabled ||
-      showState.avatar.awardPresenterMode !== "aimc" ||
-      showState.video.active
-    ) {
-      return;
-    }
-
-    const activeView = showController.buildAwardStageView(awardsDataset.sections, showState.award);
-    if (!activeView) return;
-
-    const myToken = speechSequenceToken;
-
-    if (activeView.step === "cover") {
-      const coverText = ttsModule.buildAwardCoverScript(activeView);
-      const coverKey = ttsModule.buildAwardCoverKey(activeView.sectionId);
-      void dispatchAvatarCue({
-        clipKey: coverKey,
-        text: coverText,
-        expression: "happy",
-        props: ["prop_matsuri_fan"],
-        motionPreset: "greet_wave",
-        synthesizeIfMissing: false
-      });
-      return;
-    }
-
-    const winners = Array.isArray(activeView.winners) ? activeView.winners : [];
-    if (winners.length === 0) return;
-
-    const runWinnerStep = async idx => {
-      if (myToken !== speechSequenceToken) return;
-      if (
-        showState.stageMode !== "award" ||
-        !showState.avatar.enabled ||
-        showState.avatar.awardPresenterMode !== "aimc" ||
-        showState.video.active
-      ) {
-        return;
-      }
-
-      if (idx >= winners.length) {
-        const cleared = showController.applyAvatarControl(showState, {
-          action: "set-award-highlight",
-          index: -1,
-          text: ""
-        });
-        if (cleared.ok && cleared.showState !== showState) {
-          showState = cleared.showState;
-          broadcastStateChange("award-page-speech-done");
-        }
-        return;
-      }
-
-      const winner = winners[idx];
-      const globalIdx = (activeView.globalStartIndex || 0) + idx;
-      const line = ttsModule.buildAwardWinnerScript(winner);
-      const clipKey = ttsModule.buildAwardWinnerKey(activeView.sectionId, globalIdx, winner);
-
-      const hl = showController.applyAvatarControl(showState, {
-        action: "set-award-highlight",
-        index: idx,
-        text: line
-      });
-      if (hl.ok) {
-        showState = hl.showState;
-        broadcastStateChange("award-highlight");
-      }
-
-      const cueRes = await dispatchAvatarCue({
-        clipKey,
-        text: line,
-        expression: "happy",
-        props: activeView.perPage === 1 ? ["prop_golden_onigiri"] : [],
-        motionPreset: "award_announce",
-        synthesizeIfMissing: false
-      });
-
-      if (myToken !== speechSequenceToken) return;
-      const waitMs = Math.max(200, (cueRes.durationMs || 1200) + awardInterWinnerPauseMs);
-      speechTimer = setTimeout(() => {
-        speechTimer = null;
-        void runWinnerStep(idx + 1);
-      }, waitMs);
-      if (typeof speechTimer.unref === "function") {
-        speechTimer.unref();
-      }
-    };
-
-    void runWinnerStep(0);
-  }
-
-  function triggerLotteryDrawAvatarCues(prizeInfo, winnerCount) {
-    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
-    if (!showState.avatar.enabled || showState.video.active) return;
-
-    const myToken = speechSequenceToken;
-    const silent = Boolean(showState.avatar.lotteryVoiceMuted);
-    const openKey = prizeInfo.isRedraw
-      ? `lottery_redraw_${prizeInfo.prizeId}`
-      : `lottery_open_${prizeInfo.prizeId}`;
-    const openText = ttsModule.buildLotteryOpenScript(prizeInfo);
-
-    void dispatchAvatarCue({
-      clipKey: openKey,
-      text: openText,
-      expression: "starry",
-      props: ["prop_matsuri_fan"],
-      motionPreset: "roof_open_hype",
-      silent
-    });
-
-    if (lotteryCongratsDelayMs <= 0) return;
-    lotteryRevealTimer = setTimeout(() => {
-      lotteryRevealTimer = null;
-      if (myToken !== speechSequenceToken) return;
-      if (!showState.avatar.enabled || showState.video.active || showState.stageMode !== "lottery") return;
-      const congratsKey =
-        winnerCount === 1
-          ? `lottery_congrats_single_${prizeInfo.prizeId}`
-          : `lottery_congrats_multi_${prizeInfo.prizeId}`;
-      const congratsText = ttsModule.buildLotteryCongratsScript(prizeInfo, winnerCount);
-      void dispatchAvatarCue({
-        clipKey: congratsKey,
-        text: congratsText,
-        expression: "happy",
-        props: winnerCount === 1 ? ["prop_golden_onigiri"] : [],
-        motionPreset: "congrats_bow",
-        silent: Boolean(showState.avatar.lotteryVoiceMuted)
-      });
-    }, lotteryCongratsDelayMs);
-    if (typeof lotteryRevealTimer.unref === "function") {
-      lotteryRevealTimer.unref();
-    }
-  }
-
   function getCurrentPlaylist() {
     const playlist = mediaStore.buildVideoPlaylist(resolvedVideosDir, mediaConfig);
     showState = showController.reconcileVideoStateWithPlaylist(showState, playlist);
@@ -492,6 +357,7 @@ function createApp({
       existingRecords: state.records
     });
 
+    if (lotteryStore.error) loadErrors = [lotteryStore.error, ...loadErrors];
     if (Array.isArray(loadErrors) && loadErrors.length > 0) {
       return {
         ...validation,
@@ -514,6 +380,20 @@ function createApp({
     return validation;
   }
 
+  function roundView(health) {
+    const voidPrompt = director.voidPrompt();
+    const unavailable = !health.ok || lotteryStore.active() || lotteryRounds.blockedByShow(showState) ||
+      director.handoffPending();
+    return {
+      serverEpoch,
+      nextRoundId: state.nextRoundId,
+      round: lotteryRounds.summary(lotteryStore.latest()),
+      voidPrompt,
+      drawBlocked: unavailable || voidPrompt !== null,
+      selectPrizeBlocked: unavailable || voidPrompt === "auto"
+    };
+  }
+
   function buildStageState() {
     const health = computeCurrentHealth();
     const stats = computeQuotaStats({
@@ -528,7 +408,6 @@ function createApp({
       state.records,
       state.selectedPrizeId
     );
-    state.selectedPrizeId = effectiveSelectedId;
 
     const undrawnCount = stats.prizes.filter(p => p.remaining > 0).length;
     const allCompleted = dataset.prizes.length > 0 && undrawnCount === 0;
@@ -538,14 +417,11 @@ function createApp({
 
     const nextPrize = selectedPrizeStat
       ? {
-          prizeId: selectedPrizeStat.prizeId,
-          displayLabel: selectedPrizeStat.label || "",
-          itemName: selectedPrizeStat.itemName,
+          ...lotteryRounds.publicPrize(selectedPrizeStat),
           count: selectedPrizeStat.count,
           validCount: selectedPrizeStat.validWinners,
           remaining: selectedPrizeStat.remaining,
-          nextDrawCount: selectedPrizeStat.nextDrawCount,
-          isRedraw: Boolean(selectedPrizeStat.isRedraw)
+          nextDrawCount: selectedPrizeStat.nextDrawCount
         }
       : null;
 
@@ -555,8 +431,12 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
+    const { mode, noRig, personality, emotion, revision, progress, active, failed, live, liveRevision } = director.view();
 
     return {
+      director: { mode, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
+        live, liveRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
+        vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
       version: state.version,
       showSeq: showState.showSeq,
       stageMode: effectiveStageMode,
@@ -565,7 +445,9 @@ function createApp({
       undrawnCount,
       allCompleted,
       healthOk: Boolean(health.ok),
-      award: activeAward,
+      ...roundView(health),
+      awardRevision: progress?.revision || null,
+      award: lotteryRounds.publicAward(activeAward),
       video: showController.buildStageVideoView(showState, playlist),
       avatar: showController.buildStageAvatarView(showState, {
         studioUrl: activeAvatarBridge.studioUrl,
@@ -588,7 +470,6 @@ function createApp({
       state.records,
       state.selectedPrizeId
     );
-    state.selectedPrizeId = effectiveSelectedId;
 
     const playlist = getCurrentPlaylist();
     const availableVideos = new Set(playlist.map(item => item.filename));
@@ -631,6 +512,22 @@ function createApp({
       stageMode: effectiveStageMode,
       selectedPrizeId: effectiveSelectedId,
       hasHistory: state.records.length > 0,
+      // A highlight or microphone change must not rebuild every table in both
+      // consoles. Keep showSeq intact for command ordering and optimistic edits.
+      contentSeq: showState.showSeq - presenterSteps,
+      ...roundView(health),
+      // Only the operator needs the prize associated with the unclosed
+      // presentation. selectedPrizeId can already point to a future draw.
+      currentRoundPrizeId: lotteryStore.active() ? lotteryStore.latest().prizeId : null,
+      director: {
+        ...director.view(), settingsWarning: settings.warning(), studioDisabled, voiceDisabled,
+        offline: offlinePlayback, ...(rehearsal ? { rehearsal } : {}),
+        stage: channel.view(), personalities: ttsModule.PERSONALITIES,
+        emotions: ttsModule.EMOTIONS, pack: activeTtsService.getPackStatus?.()
+      },
+      auditPending: lotteryStore.auditPending,
+      backupAvailable: lotteryStore.backupAvailable,
+      storageError: lotteryStore.error,
       health,
       stats,
       records: sortRecordsNewestFirst(state.records),
@@ -662,11 +559,7 @@ function createApp({
         live2dHealth: activeAvatarBridge.getCachedStatus(),
         voices: ttsModule.listVoiceProfiles(),
         soundboard: ttsModule.SOUNDBOARD_PRESETS,
-        cacheCoverage: activeTtsService.inspectCacheCoverage({
-          voiceId: showState.avatar.voiceId,
-          awardsSections: awardsDataset.sections,
-          prizes: dataset.prizes
-        })
+        cacheCoverage: cacheCoverage()
       }
     };
   }
@@ -746,8 +639,8 @@ function createApp({
         : [])
     ];
 
-    const health = computeCurrentHealth(candidate, otherLoadErrors);
     const parseErrors = parsed.errors || [];
+    const health = computeCurrentHealth(candidate, [...otherLoadErrors, ...parseErrors]);
     const ok = !blockedByHistory && parseErrors.length === 0 && health.ok;
 
     return {
@@ -763,11 +656,79 @@ function createApp({
     };
   }
 
-  function persistState({ writeAudit = false } = {}) {
-    help.saveStateAtomic(resolvedCacheDir, state);
-    if (writeAudit) {
-      help.writeAuditCsv(resolvedCacheDir, state.records);
+  function persistState(res, patch, options = {}, candidate = dataset) {
+    try {
+      state = lotteryStore.commit(patch, candidate, options);
+      dataset = candidate;
+      if (options.presentation) showState.showSeq += 1;
+      return true;
+    } catch (err) {
+      console.error("[lottery] 未能保存變更", err.code || err.message);
+      if (res) res.status(503).json({
+        ok: false, code: "COMMIT_FAILED", error: "未能確認保存，請停止操作並聯絡控制台。", state: buildStageState()
+      });
+      return false;
     }
+  }
+
+  function staleEdit(body, required = "optional") {
+    // Bind destructive confirmations to the snapshot the operator saw,
+    // including a freshly restored server that happens to have the same version.
+    return ((required !== "optional" || body.expectedVersion !== undefined) &&
+        body.expectedVersion !== state.version) ||
+      ((required === "reset" || body.expectedServerEpoch !== undefined) &&
+        body.expectedServerEpoch !== serverEpoch) ||
+      ((required === "reset" || body.expectedNextRoundId !== undefined) &&
+        body.expectedNextRoundId !== state.nextRoundId);
+  }
+
+  function lotteryFilesMatch(replacing) {
+    const disk = csvData.loadDataFiles(resolvedDataDir);
+    if (Object.entries(disk.errors).some(([kind, errors]) => kind !== replacing && errors.length)) return false;
+    // A CSV edit can repair its target. Its other inputs still have to agree
+    // with the in-memory lottery used by the validator and the saved results.
+    if (replacing) {
+      const key = replacing === "pool_quotas" ? "poolQuotas" : replacing;
+      disk[key] = dataset[key];
+    }
+    return datasetDigest(disk) === datasetDigest(dataset);
+  }
+
+  function canEditLottery(req, res, { required, replacing } = {}) {
+    if (lotteryStore.error) {
+      res.status(503).json({ ok: false, code: "STORAGE_LOCKED", error: "請先核對抽獎主檔。" });
+      return false;
+    }
+    if (lotteryStore.active() || staleEdit(req.body || {}, required)) {
+      res.status(409).json({
+        ok: false, code: lotteryStore.active() ? "ROUND_ACTIVE" : "STALE_REQUEST",
+        error: lotteryStore.active() ? "請先完成本輪揭曉，再操作抽獎資料。" :
+          "資料版本已改變或未能確認。請核對最新紀錄，再重新選擇或確認。", state: buildStageState()
+      });
+      return false;
+    }
+    if (!lotteryFilesMatch(replacing)) {
+      res.status(409).json({ ok: false, code: "DATA_CHANGED", error: "抽獎資料檔案已變更，請先核對現有檔案。" });
+      return false;
+    }
+    return true;
+  }
+
+  // Include the file being replaced and the lottery files on which validation
+  // depended. Reading the bytes catches edits before the file watcher fires.
+  function csvRevision(kind, csvText) {
+    const files = kind === "awards" ? [kind] : ["participants", "pool_quotas", "prizes"];
+    const hashes = files.map(name => {
+      const bytes = help.readOptional(path.join(resolvedDataDir, name + ".csv"));
+      return bytes === null ? null : digest(bytes);
+    });
+    return digest(JSON.stringify([serverEpoch, state.version, state.nextRoundId, kind, digest(csvText), hashes]));
+  }
+
+  function rejectCsv(res) {
+    return res.status(409).json({
+      ok: false, code: "STALE_CSV", error: "未能核對本次檢核。請確認最新設定及檔案，再重新上傳檢核。"
+    });
   }
 
   // Body parsers (5MB limit for CSV uploads)
@@ -816,8 +777,22 @@ function createApp({
     });
   });
 
+  apiRouter.post("/stage/presence", (req, res) => {
+    const result = channel.presence(req.body || {});
+    if (result.primary && result.instanceId === req.body.instanceId && Object.hasOwn(req.body, "activeLive")) {
+      director.observeOutput(req.body);
+    }
+    res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  apiRouter.post("/stage/mc", (req, res) => {
+    if (!isPrimaryStage(req)) return res.status(409).json({ ok: false, error: "只接受正式主投影回報" });
+    return res.json({ ok: true, accepted: director.report(req.body) });
+  });
+
   // 1. GET /api/state?view=stage|admin
   apiRouter.get("/state", (req, res) => {
+    res.set("Cache-Control", "no-store");
     refreshLive2dHealthInBackground();
     const view = String(req.query.view || "stage").trim().toLowerCase();
     if (view === "admin") {
@@ -826,89 +801,41 @@ function createApp({
     return res.json(buildStageState());
   });
 
-  // 2. POST /api/draw
-  apiRouter.post("/draw", (req, res) => {
-    const health = computeCurrentHealth();
-    if (!health.ok) {
-      return res.status(400).json({
-        ok: false,
-        error: `設定檔健康檢查未通過：${health.errors.join("；")}`,
-        health
-      });
-    }
-
-    const requestedPrizeId =
-      req.body && typeof req.body.prizeId === "string" && req.body.prizeId.trim()
-        ? req.body.prizeId.trim()
-        : null;
-
-    const targetPrizeId =
-      requestedPrizeId || findNextPrizeId(dataset.prizes, state.records, state.selectedPrizeId);
-
-    if (!targetPrizeId) {
-      return res.status(400).json({ ok: false, error: "所有獎項均已抽完" });
-    }
-
-    const statsBefore = computeQuotaStats({
-      participants: dataset.participants,
-      prizes: dataset.prizes,
-      poolQuotas: dataset.poolQuotas,
-      records: state.records
-    });
-    const prizeBefore = statsBefore.prizes.find(p => p.prizeId === targetPrizeId);
-    if (!prizeBefore) {
-      return res.status(400).json({ ok: false, error: `找不到獎項：${targetPrizeId}` });
-    }
-    if (prizeBefore.remaining <= 0) {
-      return res.status(400).json({ ok: false, error: `獎項「${prizeBefore.itemName}」已抽完` });
-    }
-
-    const drawResult = drawForPrize({
-      participants: dataset.participants,
-      prizes: dataset.prizes,
-      poolQuotas: dataset.poolQuotas,
-      records: state.records,
-      prizeId: targetPrizeId,
-      random
-    });
-
-    if (!drawResult.ok || drawResult.drawnRecords.length === 0) {
-      return res.status(400).json({
-        ok: false,
-        error: drawResult.error || "無法抽出符合資格的得獎者"
-      });
-    }
-
-    state.records = drawResult.records;
-    state.selectedPrizeId = findNextPrizeId(dataset.prizes, state.records, null);
-    state.version += 1;
-    persistState({ writeAudit: true });
-    const drawnPrizeMeta = {
-      prizeId: prizeBefore.prizeId,
-      displayLabel: prizeBefore.label || "",
-      itemName: prizeBefore.itemName,
-      isRedraw: Boolean(prizeBefore.isRedraw)
-    };
-    triggerLotteryDrawAvatarCues(drawnPrizeMeta, drawResult.drawnRecords.length);
-    broadcastStateChange("draw");
-
-    return res.json({
-      ok: true,
-      version: state.version,
-      prize: drawnPrizeMeta,
-      winners: drawResult.drawnRecords.map(rec => ({
-        recordId: rec.recordId,
-        name: rec.name,
-        department: rec.department,
-        subItem: rec.subItem || ""
-      })),
-      state: buildStageState()
-    });
+  lotteryRounds.attachLotteryRounds(apiRouter, {
+    store: lotteryStore,
+    getDataset: () => dataset,
+    readDataset: () => csvData.loadDataFiles(resolvedDataDir),
+    getShow: () => showState,
+    handoffPending: director.handoffPending,
+    voidPromptPending: director.voidPromptPending,
+    buildStageState,
+    buildAdminState,
+    computeCurrentHealth,
+    persist: persistState,
+    broadcast: broadcastStateChange,
+    isPrimaryStage: req => isPrimaryStage(req),
+    onRoundEvent: (event, round) => handleLotteryRoundEvent(event, round),
+    random
   });
+  function canSelectNextPrize(res, prizeId) {
+    // The scheduled announcement follows a committed selection. A
+    // standalone soundboard card does not own the prize selector.
+    if (prizeId === state.selectedPrizeId || director.voidPrompt() !== "auto") return true;
+    res.status(409).json({ ok: false, code: "VOID_PROMPT_ACTIVE",
+      error: "已安排補抽提示，請待播完或停聲後再切換獎項。" });
+    return false;
+  }
 
   // 3. POST /api/stage/select-prize
   apiRouter.post("/stage/select-prize", (req, res) => {
+    if (!canEditLottery(req, res)) return;
     const body = req.body || {};
+    if ((body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+      return res.status(409).json({ ok: false, code: "NOT_PRIMARY", error: "只接受主投影切換獎項。" });
+    }
+    if (lotteryRounds.blockedByShow(showState)) {
+      return res.status(409).json({ ok: false, code: "STAGE_BLOCKED", error: "請先返回抽獎畫面。" });
+    }
     const stats = computeQuotaStats({
       participants: dataset.participants,
       prizes: dataset.prizes,
@@ -922,12 +849,12 @@ function createApp({
       const targetId = body.prizeId.trim();
       const targetStat = stats.prizes.find(p => p.prizeId === targetId);
       if (!targetStat) {
-        return res.status(400).json({ ok: false, error: `找不到獎項：${targetId}` });
+        return res.status(400).json({ ok: false, error: "找不到指定獎項。" });
       }
       if (targetStat.remaining <= 0) {
         return res.status(400).json({
           ok: false,
-          error: `獎項「${targetStat.itemName}」已抽完`
+          error: "該獎項已抽完。"
         });
       }
       nextPrizeId = targetId;
@@ -945,9 +872,8 @@ function createApp({
       return res.status(400).json({ ok: false, error: "請提供 direction 或 prizeId" });
     }
 
-    state.selectedPrizeId = nextPrizeId;
-    state.version += 1;
-    persistState({ writeAudit: false });
+    if (!canSelectNextPrize(res, nextPrizeId)) return;
+    if (!persistState(res, { selectedPrizeId: nextPrizeId })) return;
     broadcastStateChange("select-prize");
 
     return res.json({
@@ -958,6 +884,7 @@ function createApp({
 
   // 4. POST /api/admin/select-prize
   apiRouter.post("/admin/select-prize", (req, res) => {
+    if (!canEditLottery(req, res)) return;
     const prizeId =
       req.body && typeof req.body.prizeId === "string" ? req.body.prizeId.trim() : "";
     if (!prizeId) {
@@ -981,9 +908,8 @@ function createApp({
       });
     }
 
-    state.selectedPrizeId = prizeId;
-    state.version += 1;
-    persistState({ writeAudit: false });
+    if (!canSelectNextPrize(res, prizeId)) return;
+    if (!persistState(res, { selectedPrizeId: prizeId })) return;
     broadcastStateChange("admin-select-prize");
 
     return res.json({
@@ -994,6 +920,7 @@ function createApp({
 
   // 5. POST /api/admin/void
   apiRouter.post("/admin/void", (req, res) => {
+    if (!canEditLottery(req, res, { required: "void" })) return;
     const recordId =
       req.body && typeof req.body.recordId === "string" ? req.body.recordId.trim() : "";
     const selectForRedraw = Boolean(req.body && req.body.selectForRedraw);
@@ -1011,22 +938,20 @@ function createApp({
       return res.status(400).json({ ok: false, error: result.error });
     }
 
-    state.records = result.records;
-    if (selectForRedraw || state.selectedPrizeId === null) {
-      state.selectedPrizeId = result.prizeId;
-    } else {
-      state.selectedPrizeId = findNextPrizeId(
-        dataset.prizes,
-        state.records,
-        state.selectedPrizeId
-      );
-    }
-    state.version += 1;
-    persistState({ writeAudit: true });
-    if (showState.avatar.enabled && !showState.video.active && showState.stageMode === "lottery") {
+    const selectedPrizeId = selectForRedraw || state.selectedPrizeId === null
+      ? result.prizeId
+      : findNextPrizeId(dataset.prizes, result.records, state.selectedPrizeId);
+    // The checkbox controls selection, not what the next draw will be.
+    // Keeping the same prize can still mean a redraw. Keeping a different
+    // prize must never trigger a spoken promise to redraw this one.
+    const announceRedraw = selectedPrizeId === result.prizeId &&
+      computeQuotaStats({ ...dataset, records: result.records }).prizes.some(
+        prize => prize.prizeId === selectedPrizeId && prize.isRedraw);
+    if (!persistState(res, { records: result.records, selectedPrizeId }, { audit: true })) return;
+    if (announceRedraw && showState.avatar.enabled && !showState.video.active && showState.stageMode === "lottery") {
       const voidPreset = ttsModule.SOUNDBOARD_PRESETS.find(p => p.id === "void_redraw");
-      void dispatchAvatarCue({
-        clipKey: "soundboard_void_redraw",
+      void director.onVoid({
+        kind: "void", clipKey: "soundboard_void_redraw",
         text: voidPreset ? voidPreset.text : "",
         expression: "pout",
         props: ["prop_void_sweat"],
@@ -1045,10 +970,12 @@ function createApp({
 
   // 6. POST /api/admin/reset
   apiRouter.post("/admin/reset", (req, res) => {
-    state.records = [];
-    state.selectedPrizeId = findNextPrizeId(dataset.prizes, [], null);
-    state.version += 1;
-    persistState({ writeAudit: true });
+    if (!canEditLottery(req, res, { required: "reset" })) return;
+    if (!persistState(res, {
+      records: [], rounds: [], legacyRecords: 0,
+      retiredRequestHashes: [...state.retiredRequestHashes, ...state.rounds.map(round => digest(round.requestId))],
+      selectedPrizeId: findNextPrizeId(dataset.prizes, [], null)
+    }, { audit: true })) return;
     broadcastStateChange("reset");
 
     return res.json({
@@ -1080,8 +1007,15 @@ function createApp({
     }
 
     const result = validateCsvCandidate(kind, csvText);
+    let revision;
+    if (result.ok) {
+      if (kind !== "awards" && !lotteryFilesMatch(kind)) return rejectCsv(res);
+      try { revision = csvRevision(kind, csvText); }
+      catch { return rejectCsv(res); }
+    }
     return res.json({
       ok: result.ok,
+      csvRevision: revision,
       kind: result.kind,
       blockedByHistory: result.blockedByHistory,
       parseErrors: result.parseErrors,
@@ -1096,10 +1030,10 @@ function createApp({
   apiRouter.post("/admin/csv/apply", (req, res) => {
     const kind = req.body && typeof req.body.kind === "string" ? req.body.kind.trim() : "";
     const csvText = req.body && typeof req.body.csvText === "string" ? req.body.csvText : "";
-
     if (!CSV_KINDS.has(kind)) {
       return res.status(400).json({ ok: false, error: `不支援的 CSV 類型：${kind}` });
     }
+    if (kind !== "awards" && !canEditLottery(req, res, { replacing: kind })) return;
 
     const result = validateCsvCandidate(kind, csvText);
     if (!result.ok) {
@@ -1121,11 +1055,19 @@ function createApp({
       });
     }
 
+    try {
+      if (staleEdit(req.body || {}) || req.body?.csvRevision !== csvRevision(kind, csvText)) {
+        return rejectCsv(res);
+      }
+    } catch { return rejectCsv(res); }
     const targetFilePath = path.join(resolvedDataDir, `${kind}.csv`);
     const formattedCsv = formatRowsAsBomCsv(kind, result.parsedRows);
-    help.writeFileAtomic(targetFilePath, formattedCsv);
-
     if (kind === "awards") {
+      try {
+        help.writeFileAtomic(targetFilePath, formattedCsv);
+      } catch {
+        return res.status(503).json({ ok: false, error: "未能保存頒獎名單。" });
+      }
       awardsDataset = {
         exists: true,
         rows: result.parsedRows,
@@ -1134,6 +1076,7 @@ function createApp({
       };
       showState = showController.reconcileAwardStateWithSections(showState, awardsDataset.sections);
       showState.showSeq += 1;
+      refreshAwardSpeech();
       broadcastStateChange("awards-csv-apply");
       return res.json({
         ok: true,
@@ -1141,28 +1084,19 @@ function createApp({
       });
     }
 
-    if (kind === "participants") {
-      dataset.participants = result.parsedRows;
-    } else if (kind === "prizes") {
-      dataset.prizes = result.parsedRows;
-    } else if (kind === "pool_quotas") {
-      dataset.poolQuotas = result.parsedRows;
-    }
-    dataset.errors = {
-      ...(dataset.errors || { participants: [], prizes: [], pool_quotas: [] }),
-      [kind]: []
+    const candidate = {
+      ...dataset,
+      [kind === "pool_quotas" ? "poolQuotas" : kind]: result.parsedRows,
+      errors: { ...dataset.errors, [kind]: [] },
+      allErrors: [],
+      ok: true
     };
-    dataset.allErrors = [
-      ...(dataset.errors.participants || []).map(msg => `[participants.csv] ${msg}`),
-      ...(dataset.errors.prizes || []).map(msg => `[prizes.csv] ${msg}`),
-      ...(dataset.errors.pool_quotas || []).map(msg => `[pool_quotas.csv] ${msg}`)
-    ];
-    dataset.ok = dataset.allErrors.length === 0;
-
-    const preferredId = state.records.length > 0 ? state.selectedPrizeId : null;
-    state.selectedPrizeId = findNextPrizeId(dataset.prizes, state.records, preferredId);
-    state.version += 1;
-    persistState({ writeAudit: false });
+    const selectedPrizeId = findNextPrizeId(
+      candidate.prizes, state.records, state.records.length > 0 ? state.selectedPrizeId : null
+    );
+    const csv = { path: targetFilePath, content: formattedCsv };
+    if (!persistState(res, { selectedPrizeId }, { csv }, candidate)) return;
+    activeTtsService.invalidateIndex?.();
     broadcastStateChange("csv-apply");
 
     return res.json({
@@ -1173,6 +1107,7 @@ function createApp({
 
   // 10. GET /api/admin/export/csv
   apiRouter.get("/admin/export/csv", (req, res) => {
+    if (lotteryStore.error) return res.status(503).json({ ok: false, error: lotteryStore.error });
     const csvContent = help.buildAuditCsv(state.records);
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", 'attachment; filename="lottery_audit_results.csv"');
@@ -1181,6 +1116,7 @@ function createApp({
 
   // 11. GET /api/admin/export/xlsx
   apiRouter.get("/admin/export/xlsx", (req, res) => {
+    if (lotteryStore.error) return res.status(503).json({ ok: false, error: lotteryStore.error });
     const buffer = help.buildAuditXlsxBuffer(state.records);
     res.setHeader(
       "Content-Type",
@@ -1190,14 +1126,49 @@ function createApp({
     return res.send(buffer);
   });
 
+  // Page changes have a separate revision from per-name highlights. A late
+  // button press must not skip another page or exit the following section.
+  function currentAwardRequest(req, res, fromStage = false) {
+    const body = req.body || {};
+    const { progress, pendingLive, pendingMode } = director.view();
+    const revision = progress?.revision;
+    const stale = body.expectedAwardRevision != null
+      ? !revision || revision !== body.expectedAwardRevision
+      : body.expectedShowSeq != null && body.expectedShowSeq !== showState.showSeq;
+    if (fromStage && (body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+      res.status(409).json({ ok: false, error: "只接受正式主投影翻頁" });
+      return false;
+    }
+    if (awardsDataset.errors.length && req.path.endsWith("/navigate")) {
+      res.status(409).json({ok:false,error:"頒獎名單待核對"});
+      return false;
+    }
+    // A page change interrupts the speaking cue and drops its continuation.
+    // Let the handoff finish or be explicitly cancelled before changing pages.
+    if (pendingLive || pendingMode === "live") {
+      res.status(409).json({ ok: false, error: "正在等候接手，請先完成或取消接手再切換頒獎頁面" });
+      return false;
+    }
+    if (pendingMode) {
+      const target = pendingMode === "manual" ? "手動聲卡" : "演出模式";
+      res.status(409).json({ ok: false, error: "正在切換" + target + "，請待當句結束或交還咪後再切換頒獎頁面" });
+      return false;
+    }
+    if (!stale) return true;
+    res.status(409).json({ ok: false, error: "舞台已改變，請核對最新一頁", state: fromStage ? buildStageState() : buildAdminState() });
+    return false;
+  }
+
   // 12. Award Presentation Endpoints
   apiRouter.post("/admin/awards/present", (req, res) => {
+    if (!currentAwardRequest(req, res)) return;
+    if (awardsDataset.errors.length) return res.status(409).json({ok:false,error:"頒獎名單待核對，請先修正或重新匯入"});
     const body = req.body || {};
     const playlist = getCurrentPlaylist();
-    const shouldPlayLinkedVideo =
-      body.playLinkedVideo !== undefined
-        ? Boolean(body.playLinkedVideo)
-        : showState.avatar.awardPresenterMode === "video";
+    if (lotteryStore.active()) return res.status(409).json({ ok: false, error: "請先確認本輪揭曉完成" });
+    const shouldPlayLinkedVideo = !body.displayOnly && (body.playLinkedVideo !== undefined
+      ? Boolean(body.playLinkedVideo)
+      : director.view().mode === "video" || showState.avatar.awardPresenterMode === "video");
     const result = showController.presentAwardWithLinkedVideo(
       showState,
       awardsDataset.sections,
@@ -1213,12 +1184,13 @@ function createApp({
       return res.status(400).json({ ok: false, error: result.error });
     }
     showState = result.showState;
+    director.page({ displayOnly: Boolean(body.displayOnly || body.playLinkedVideo === false || shouldPlayLinkedVideo) });
     broadcastStateChange("award-present");
-    startAwardSpeechForCurrentState();
     return res.json({ ok: true, state: buildAdminState() });
   });
 
   apiRouter.post("/admin/awards/navigate", (req, res) => {
+    if (!currentAwardRequest(req, res)) return;
     const body = req.body || {};
     const result = showController.navigateAward(showState, awardsDataset.sections, {
       action: body.action,
@@ -1229,13 +1201,14 @@ function createApp({
     }
     showState = result.showState;
     if (result.changed) {
+      director.page({ displayOnly: body.displayOnly });
       broadcastStateChange("award-navigate");
-      startAwardSpeechForCurrentState();
     }
     return res.json({ ok: true, changed: Boolean(result.changed), state: buildAdminState() });
   });
 
   apiRouter.post("/stage/awards/navigate", (req, res) => {
+    if (!currentAwardRequest(req, res, true)) return;
     const body = req.body || {};
     const action =
       body.action ||
@@ -1249,17 +1222,18 @@ function createApp({
     }
     showState = result.showState;
     if (result.changed) {
+      director.page({ displayOnly: body.displayOnly });
       broadcastStateChange("stage-award-navigate");
-      startAwardSpeechForCurrentState();
     }
     return res.json({ ok: true, changed: Boolean(result.changed), state: buildStageState() });
   });
 
   apiRouter.post("/admin/awards/exit", (req, res) => {
+    if (!currentAwardRequest(req, res)) return;
     const stopVideo = Boolean(req.body && req.body.stopVideo);
-    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: false });
     const result = showController.exitAward(showState);
     showState = result.showState;
+    if (result.changed) director.exitAward();
     let changed = Boolean(result.changed);
     if (stopVideo && showState.video.active) {
       const stopped = showController.applyVideoControl(showState, getCurrentPlaylist(), { action: "stop" });
@@ -1287,10 +1261,15 @@ function createApp({
     if (!result.ok) {
       return res.status(400).json({ ok: false, error: result.error });
     }
+    // Check the resolved mode, including playlist defaults and next/prev.
+    if (lotteryStore.active() && result.showState.video.active && result.showState.video.mode === "fullscreen") {
+      return res.status(409).json({
+        ok: false, code: "ROUND_ACTIVE", error: "請先完成本輪揭曉，再切換至全屏影片。"
+      });
+    }
     showState = result.showState;
     if (showState.video.active) {
-      // Mutual exclusion: playing any backup/fullscreen video immediately mutes & suppresses AI MC
-      cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
+      director.stop("影片播放中，結束後請手動繼續");
     }
     broadcastStateChange("video-control");
     return res.json({ ok: true, state: buildAdminState() });
@@ -1429,6 +1408,9 @@ function createApp({
   });
 
   apiRouter.post("/stage/video-telemetry", (req, res) => {
+    if ((req.body?.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+      return res.status(409).json({ok:false, error:"只接受正式主投影回報"});
+    }
     const result = showController.applyVideoTelemetry(showState, req.body || {});
     showState = result.showState;
     broadcastSse("telemetry", showState.telemetry);
@@ -1444,43 +1426,66 @@ function createApp({
     return res.json({
       ok: true,
       live2dHealth: health,
-      cacheCoverage: activeTtsService.inspectCacheCoverage({
-        voiceId: showState.avatar.voiceId,
-        awardsSections: awardsDataset.sections,
-        prizes: dataset.prizes
-      })
+      cacheCoverage: cacheCoverage()
     });
   });
 
   apiRouter.post("/admin/avatar/control", async (req, res) => {
     const body = req.body || {};
-    const result = showController.applyAvatarControl(showState, body);
-    if (!result.ok) {
-      return res.status(400).json({ ok: false, error: result.error });
+    const command = String(body.action || "").trim().toLowerCase();
+    if (rehearsal && !rehearsal.enableDevices && (
+      ["takeover", "sound-check", "refresh-devices", "set-devices", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
+      (command === "set-mode" && ["live", "face", "upper", "full"].includes(body.mode)))) {
+      return res.status(409).json({ok:false, error:"隔離綵排未開放裝置，請用 -Rehearsal -EnableDevices 重新啟動"});
     }
-    showState = result.showState;
-    if (result.interruptRequired) {
-      cancelActiveSpeech({ interruptAvatar: true, clearHighlight: true });
-    } else if (String(body.action || "").toLowerCase() === "set-expression") {
-      await activeAvatarBridge.setState({
-        expression: showState.avatar.expression,
-        props: buildPropsMap(showState.avatar.props)
-      });
+    if (rehearsal?.demoVoices && body.voiceId === "female_warm") {
+      return res.status(409).json({ok:false, error:"試聽包只提供活潑女聲及男聲，性格與情緒可獨立選擇"});
     }
-    broadcastStateChange("avatar-control");
+    if (voiceDisabled && (["takeover", "sound-check", "set-live-trim"].includes(command) ||
+        (command === "set-mode" && body.mode === "live"))) {
+      return res.status(409).json({ ok: false, error: "本場未啟用即時變聲" });
+    }
+    if (studioDisabled && (["calibrate", "reconnect-camera", "retry-rig", "preload-tracking"].includes(command) ||
+        (command === "set-mode" && ["face", "upper", "full"].includes(body.mode)))) {
+      return res.status(409).json({ ok: false, error: "本場未啟用 Studio" });
+    }
+    if (awardsDataset.errors.length && director.view().segment === "award" &&
+        ["read-from","resume","retry","skip"].includes(command)) {
+      return res.status(409).json({ok:false, error:"頒獎名單已變更，請先修正或重新匯入"});
+    }
+    if (body.action === "refresh-pack") {
+      const d = director.view();
+      if (d.segment || d.active || d.live !== "off") return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
+      activeTtsService.refreshPacks?.();
+      broadcastStateChange("mc-pack");
+    } else {
+      const result = director.control(body);
+      if (!result.ok) return res.status(400).json(result);
+    }
     return res.json({ ok: true, state: buildAdminState() });
   });
 
   apiRouter.post("/admin/avatar/speak", async (req, res) => {
     const body = req.body || {};
-    if (!showState.avatar.enabled) {
-      const restored = showController.applyAvatarControl(showState, { action: "restore" });
-      if (restored.ok) showState = restored.showState;
-    }
     if (showState.video.active) {
       return res.status(400).json({ ok: false, error: "目前正在播放影片，請先暫停或關閉影片後再使用 AI MC 播報" });
     }
+    if (showState.avatar.mode === "manual" && showState.avatar.slotOverride === "hidden") {
+      return res.status(400).json({
+        ok: false,
+        error: "目前 AI MC 站位為「暫時隱藏」，請先切回 AUTO 或其他顯示站位再進行播報"
+      });
+    }
+    if (!showState.avatar.enabled) {
+      return res.status(409).json({ ok: false, error: "緊急停止中，請先按獨立恢復鍵" });
+    }
 
+    // New consoles send the live session seen at key-down. Panic and
+    // restore each change it, even when the mic remained closed.
+    if (Object.hasOwn(body, "expectedLiveRevision") &&
+        body.expectedLiveRevision !== director.view().liveRevision) {
+      return res.status(409).json({ ok: false, code: "STALE_SPEECH", error: "播音狀態已改變，請核對後再播" });
+    }
     const presetId = typeof body.presetId === "string" ? body.presetId.trim() : "";
     let clipKey = "";
     let text = "";
@@ -1515,27 +1520,25 @@ function createApp({
       motionPreset = "congrats_bow";
     }
 
-    cancelActiveSpeech({ interruptAvatar: true, clearHighlight: false });
-    const cueRes = await dispatchAvatarCue({
+    const cueRes = await director.speak({
+      kind: "insert",
       clipKey,
       text,
       expression,
       props,
       motionPreset,
       silent: false,
-      synthesizeIfMissing: true
+      synthesizeIfMissing: !offlinePlayback
     });
-    broadcastStateChange("avatar-speak");
+    if (!cueRes.ok) return res.status(409).json(cueRes);
     return res.json({
-      ok: true,
-      spokenText: text,
-      durationMs: cueRes.durationMs,
-      live2dOnline: cueRes.live2dOnline,
+      ...cueRes, spokenText: text,
       state: buildAdminState()
     });
   });
 
   apiRouter.post("/admin/avatar/prebake", async (req, res) => {
+    if (offlinePlayback) return res.status(409).json({ok:false, error:"離線播放中。請用「重新核對音庫」檢查本機檔案。"});
     const body = req.body || {};
     const targetVoices = body.allVoices
       ? Object.keys(ttsModule.VOICE_PROFILES)
@@ -1584,6 +1587,11 @@ function createApp({
   // Admin shortcut redirect
   app.get("/admin", (req, res) => {
     res.redirect(302, "/admin.html");
+  });
+
+  // Avoid noisy /favicon.ico 404s in Stage/Admin browser consoles
+  app.get("/favicon.ico", (req, res) => {
+    res.status(204).end();
   });
 
   // Serve root index.html cleanly
@@ -1645,13 +1653,24 @@ function createApp({
         const baseName = path.basename(filePath).toLowerCase();
         if (baseName === "awards.csv") {
           const reloadedAwards = csvData.loadAwardsFile(resolvedDataDir);
-          if (reloadedAwards.errors.length > 0) {
-            console.warn(`忽略無效外部 awards.csv 變更：${reloadedAwards.errors.join("；")}`);
+          if (reloadedAwards.errors.length > 0 || !reloadedAwards.exists) {
+            // A bad external edit must not let an obsolete queue read names.
+            // Keep the last valid picture until the operator exits or repairs it.
+            awardsDataset = { ...awardsDataset, errors: reloadedAwards.errors.length
+              ? reloadedAwards.errors : ["頒獎名單檔案已移除，請重新匯入"] };
+            showState.showSeq += 1;
+            refreshAwardSpeech();
+            broadcastStateChange("awards-review");
             return;
           }
+          // The atomic write from /apply also triggers the watcher. Replaying
+          // the same revision would cancel a freshly confirmed read-from cue.
+          if (awardsDataset.exists && !awardsDataset.errors.length &&
+              isDeepStrictEqual(awardsDataset.rows, reloadedAwards.rows)) return;
           awardsDataset = reloadedAwards;
           showState = showController.reconcileAwardStateWithSections(showState, awardsDataset.sections);
           showState.showSeq += 1;
+          refreshAwardSpeech();
           broadcastStateChange("awards-fs-change");
           console.log(`已熱重載外部 awards.csv（${awardsDataset.sections.length} 個部分）`);
           return;
@@ -1684,14 +1703,19 @@ function createApp({
         if (datasetFingerprint(reloaded) === datasetFingerprint(dataset)) {
           return;
         }
-        dataset = reloaded;
-        state.selectedPrizeId = findNextPrizeId(
-          dataset.prizes,
-          state.records,
-          state.selectedPrizeId
-        );
-        state.version += 1;
-        persistState({ writeAudit: false });
+        if (lotteryStore.active() || lotteryStore.error) {
+          console.warn("揭曉進行中或主檔待核對，未套用外部變更");
+          return;
+        }
+        if (state.records.length > 0 &&
+            (JSON.stringify(dataset.participants) !== JSON.stringify(reloaded.participants) ||
+             JSON.stringify(dataset.poolQuotas) !== JSON.stringify(reloaded.poolQuotas))) {
+          console.warn("已有開獎紀錄，未套用外部名單或配額變更");
+          return;
+        }
+        const selectedPrizeId = findNextPrizeId(reloaded.prizes, state.records, state.selectedPrizeId);
+        if (!persistState(null, { selectedPrizeId }, {}, reloaded)) return;
+        activeTtsService.invalidateIndex?.();
         broadcastStateChange("csv-fs-change");
         console.log(`已熱重載外部 CSV 變更 (${filePath})，狀態版本更新至 v${state.version}`);
       } catch (err) {
@@ -1703,6 +1727,7 @@ function createApp({
     watcher.on("add", handleExternalChange);
     watcher.on("unlink", filePath => {
       const resolvedPath = path.resolve(filePath);
+      if (resolvedPath === path.join(resolvedDataDir, "awards.csv")) return handleExternalChange(filePath);
       if (resolvedPath.startsWith(resolvedVideosDir + path.sep)) {
         if (mediaStore.isAllowedVideoFilename(path.basename(resolvedPath))) {
           getCurrentPlaylist();
@@ -1714,7 +1739,9 @@ function createApp({
   }
 
   app.closeWatcher = async () => {
-    cancelActiveSpeech({ interruptAvatar: false, clearHighlight: false });
+    director.close();
+    channel.close();
+    activeTtsService.close?.();
     clearInterval(sseHeartbeat);
     for (const res of sseClients) {
       try {

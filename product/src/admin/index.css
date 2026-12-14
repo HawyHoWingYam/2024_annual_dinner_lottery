@@ -45,7 +45,7 @@
 }
 
 html {
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
 }
 
 body {
@@ -165,6 +165,30 @@ summary:focus-visible,
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+#show-context {
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-weight: 900;
+  font-size: 13px;
+  letter-spacing: .05em;
+  line-height: 1.5;
+  color: #6c4022;
+  background: #fce6be;
+  border: 1px solid #dfbe8b;
+}
+
+#show-context[data-kind="rehearsal"] {
+  color: #164d43;
+  background: #e6f3ec;
+  border-color: #96c9b6;
+}
+
+#show-context[data-kind="event"] {
+  color: #fffdf5;
+  background: #94362f;
+  border-color: #7c251f;
 }
 
 .sync-pill {
@@ -1887,6 +1911,35 @@ summary:focus-visible,
   gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+/* Reserve the note's space. Moving the panic button on focusout would
+   otherwise put the pointer over a different control before mouseup. */
+.mc-dock-readout {
+  display: grid;
+  gap: 2px;
+  line-height: 1.3;
+}
+
+#mc-keyboard-note {
+  color: #ffda87;
+  font-size: 12px;
+  font-weight: 750;
+  white-space: nowrap;
+}
+
+#mc-keyboard-note[aria-hidden="true"] {
+  visibility: hidden;
+}
+
+.mc-roles select[aria-busy="true"] {
+  box-shadow: inset 0 -3px 0 var(--gold);
+}
+
+@media (max-width: 760px) {
+  .dock-aimc-cluster { order: -1; width: 100%; }
+  .dock-aimc-cluster .mc-dock-readout { order: -2; margin-right: auto; }
+  .dock-aimc-cluster [data-direct="panic-hide"] { order: -1; }
 }
 
 .dock-label {

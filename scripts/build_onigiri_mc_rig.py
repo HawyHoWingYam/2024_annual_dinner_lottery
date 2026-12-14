@@ -1,128 +1,387 @@
+"""Rebuild the private, numbered source layers into a *new* rehearsal directory."""
+import argparse
+import hashlib
 import json
 import math
-import os
 import pathlib
+import platform
+import shutil
+import sys
 from collections import deque
 import numpy as np
+import PIL
 from PIL import Image, ImageDraw, ImageFilter
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-LIVE2D_ROOT = REPO_ROOT.parent / "langcore-live2d-studio"
-SRC_SHEET = REPO_ROOT / "assets-src" / "onigiri_mc" / "parts_chroma_sheet.png"
-QA_OUT_ENV = os.environ.get("QA_OUT_DIR", "").strip()
-QA_OUT_DIR = pathlib.Path(QA_OUT_ENV) if QA_OUT_ENV else None
-
-PACK_PUBLIC_DIR = LIVE2D_ROOT / "public" / "characters" / "onigiri_mc"
-PARTS_OUT_DIR = PACK_PUBLIC_DIR / "parts"
-PACK_JSON_PATH = LIVE2D_ROOT / "src" / "characters" / "onigiri_mc" / "pack.json"
+SOURCE_PROFILE = pathlib.Path(__file__).with_name("onigiri_mc_manifest.json")
+PACK_REL = pathlib.Path("public/characters/onigiri_mc")
+DESCRIPTOR_REL = pathlib.Path("src/characters/onigiri_mc/pack.json")
 
 CANVAS_W = 864
 CANVAS_H = 1152
 
+# Canonical 16:9 master geometry (2720x1530) -> 864x1152 stage mapping
+# Keeps generous margins on all 4 sides for ±55 deg dance arms, +42px jump, +68px hat pop, and held props.
+SRC_W = 2720
+SRC_H = 1530
+SRC_CENTER_X = 1350.5
+SRC_HAT_TOP_Y = 123.0
+STAGE_SCALE = 0.44
+DST_CENTER_X = 432.0
+DST_HAT_TOP_Y = 264.0
 
-def chroma_key_rgba(img_rgb: Image.Image) -> Image.Image:
-    arr = np.array(img_rgb.convert("RGB"), dtype=np.float32)
+
+def read_layer(p: pathlib.Path) -> Image.Image:
+    with p.open("rb") as source:
+        raw = source.read(8)
+    if raw != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{p} is not a real PNG file (bad signature: {raw!r})")
+    im = Image.open(p)
+    if im.mode != "RGBA":
+        raise ValueError(f"{p} has mode {im.mode}, expected true-alpha RGBA PNG")
+    arr = np.array(im)
+    zero_ratio = float((arr[:, :, 3] == 0).mean())
+    if zero_ratio < 0.05:
+        raise ValueError(f"{p} appears opaque (alpha==0 ratio {zero_ratio:.3f}); check for fake checkerboard")
+    if im.size != (SRC_W, SRC_H):
+        im = im.resize((SRC_W, SRC_H), Image.Resampling.LANCZOS)
+    return im
+
+
+def src_to_dst(sx: float, sy: float) -> tuple[float, float]:
+    dx = DST_CENTER_X + (sx - SRC_CENTER_X) * STAGE_SCALE
+    dy = DST_HAT_TOP_Y + (sy - SRC_HAT_TOP_Y) * STAGE_SCALE
+    return dx, dy
+
+
+def tight_bbox(im: Image.Image, thresh: int = 12) -> tuple[int, int, int, int] | None:
+    a = np.array(im.getchannel("A"))
+    ys, xs = np.where(a > thresh)
+    if len(xs) == 0:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def crop_and_scale_canvas_layer(
+    im: Image.Image,
+    extra_scale: float = 1.0,
+    anchor_src: tuple[float, float] | None = None,
+    target_src: tuple[float, float] | None = None,
+    alpha_thresh: int = 12,
+) -> tuple[Image.Image, int, int]:
+    """Crop tight alpha bbox from 2720x1530 canvas-locked layer and map to 864x1152 stage coords."""
+    bb = tight_bbox(im, alpha_thresh)
+    if bb is None:
+        raise ValueError("Empty alpha layer encountered")
+    x0, y0, x1, y1 = bb
+    crop = im.crop((x0, y0, x1, y1))
+    bw, bh = x1 - x0, y1 - y0
+    eff_scale = STAGE_SCALE * extra_scale
+    tw = max(1, int(round(bw * eff_scale)))
+    th = max(1, int(round(bh * eff_scale)))
+    resized = crop.resize((tw, th), Image.Resampling.LANCZOS)
+
+    if anchor_src is not None and target_src is not None:
+        ax, ay = anchor_src
+        tx, ty = target_src
+        dst_tx, dst_ty = src_to_dst(tx, ty)
+        rel_ax = (ax - x0) * eff_scale
+        rel_ay = (ay - y0) * eff_scale
+        dx = int(round(dst_tx - rel_ax))
+        dy = int(round(dst_ty - rel_ay))
+    elif anchor_src is not None:
+        ax, ay = anchor_src
+        dst_ax, dst_ay = src_to_dst(ax, ay)
+        rel_ax = (ax - x0) * eff_scale
+        rel_ay = (ay - y0) * eff_scale
+        dx = int(round(dst_ax - rel_ax))
+        dy = int(round(dst_ay - rel_ay))
+    else:
+        dx_f, dy_f = src_to_dst(x0, y0)
+        dx, dy = int(round(dx_f)), int(round(dy_f))
+    return resized, dx, dy
+
+
+def split_horizontal_clusters(im: Image.Image, expected_count: int, merge_gap: int = 58, thresh: int = 16) -> list[Image.Image]:
+    """Split a horizontal multi-prop RGBA sheet cleanly into left-to-right cropped prop images."""
+    a = np.array(im.getchannel("A")) > thresh
+    col_has = a.any(axis=0)
+    runs = []
+    start = None
+    for x, val in enumerate(col_has):
+        if val and start is None:
+            start = x
+        elif not val and start is not None:
+            runs.append((start, x))
+            start = None
+    if start is not None:
+        runs.append((start, len(col_has)))
+
+    merged: list[tuple[int, int]] = []
+    for r0, r1 in runs:
+        if merged and r0 <= merged[-1][1] + merge_gap:
+            merged[-1] = (merged[-1][0], r1)
+        else:
+            merged.append((r0, r1))
+
+    # Filter out tiny stray noise columns (< 30px wide)
+    merged = [(x0, x1) for x0, x1 in merged if (x1 - x0) >= 30]
+    if len(merged) != expected_count:
+        raise RuntimeError(f"Expected {expected_count} props on sheet, found {len(merged)}: {merged}")
+
+    out = []
+    for x0, x1 in merged:
+        sub = im.crop((x0, 0, x1, im.height))
+        bb = tight_bbox(sub, thresh=10)
+        if bb is None:
+            raise RuntimeError(f"Empty prop cluster in x={x0}..{x1}")
+        out.append(sub.crop(bb))
+    return out
+
+
+def extract_face06_micro_parts(im06: Image.Image):
+    """
+    Separate 06_face_eyes_brows_blush.png into:
+    - brow_R, brow_L
+    - blush_R, blush_L
+    - eye_R_sclera (3D glossy dark button eye base, ZERO white outline!), eye_L_sclera
+    - eye_R_iris, eye_L_iris (subtle warm amber bounce sheen for stencil gaze movement)
+    - eye_R_highlight_main/sub, eye_L_highlight_main/sub (real extracted 3D catchlights!)
+    """
+    arr = np.array(im06, dtype=np.uint8)
     h, w, _ = arr.shape
-    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    mid_x = w // 2  # 1360
 
-    border_pixels = np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]], axis=0)
-    bg_med = np.median(border_pixels, axis=0)
-    dist_bg = np.sqrt((r - bg_med[0]) ** 2 + (g - bg_med[1]) ** 2 + (b - bg_med[2]) ** 2)
-    green_excess = g - np.maximum(r, b)
-    is_green_candidate = (dist_bg < 118.0) | ((g > 115.0) & (green_excess > 34.0))
+    # 1. Eyebrows live cleanly above y=505
+    brow_r_crop = im06.crop((1020, 410, mid_x, 505))
+    brow_l_crop = im06.crop((mid_x, 410, 1700, 505))
+    br_bb = tight_bbox(brow_r_crop, 14)
+    bl_bb = tight_bbox(brow_l_crop, 14)
+    if br_bb is None or bl_bb is None:
+        raise ValueError("06_face_eyes_brows_blush.png is missing expected eyebrow pixels")
+    brow_r_box = (1020 + br_bb[0], 410 + br_bb[1], 1020 + br_bb[2], 410 + br_bb[3])
+    brow_l_box = (mid_x + bl_bb[0], 410 + bl_bb[1], mid_x + bl_bb[2], 410 + bl_bb[3])
 
-    bg_mask = np.zeros((h, w), dtype=bool)
-    q = deque()
-    for x in range(w):
-        if is_green_candidate[0, x]:
-            bg_mask[0, x] = True
-            q.append((x, 0))
-        if is_green_candidate[h - 1, x]:
-            bg_mask[h - 1, x] = True
-            q.append((x, h - 1))
-    for y in range(h):
-        if is_green_candidate[y, 0] and not bg_mask[y, 0]:
-            bg_mask[y, 0] = True
-            q.append((0, y))
-        if is_green_candidate[y, w - 1] and not bg_mask[y, w - 1]:
-            bg_mask[y, w - 1] = True
-            q.append((w - 1, y))
+    def extract_side_eye_and_blush(x_start: int, x_end: int):
+        roi = arr[505:790, x_start:x_end].copy()
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        a = roi[:, :, 3]
 
-    while q:
-        cx, cy = q.popleft()
-        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
-            if 0 <= nx < w and 0 <= ny < h and not bg_mask[ny, nx] and is_green_candidate[ny, nx]:
-                bg_mask[ny, nx] = True
-                q.append((nx, ny))
+        # Dark glossy eye core
+        dark = (a > 120) & (r < 145) & (g < 130) & (b < 120)
+        ys, xs = np.where(dark)
+        ex0, ex1 = int(xs.min()), int(xs.max())
+        ey0, ey1 = int(ys.min()), int(ys.max())
+        ecx = (ex0 + ex1) * 0.5
+        ecy = (ey0 + ey1) * 0.5
+        erx = (ex1 - ex0) * 0.5 + 3.5
+        ery = (ey1 - ey0) * 0.5 + 3.5
 
-    enclosed_green = (g > 135.0) & (green_excess > 52.0)
-    bg_mask = bg_mask | enclosed_green
-    alpha = np.where(bg_mask, 0.0, 255.0).astype(np.float32)
+        yy, xx = np.mgrid[0:roi.shape[0], 0:roi.shape[1]]
+        ell_d = ((xx - ecx) / erx) ** 2 + ((yy - ecy) / ery) ** 2
 
-    edge_ramp = np.clip((48.0 - green_excess) / 36.0, 0.0, 1.0)
-    fg_edge = (~bg_mask) & (green_excess > 12.0)
-    alpha = np.where(fg_edge, alpha * edge_ramp, alpha)
+        # Soft elliptical mask separating eye from touching blush halo
+        eye_weight = np.clip((1.06 - ell_d) / 0.14, 0.0, 1.0)
+        blush_weight = 1.0 - eye_weight
 
-    spill = np.maximum(0.0, g - np.maximum(r, b))
-    spill_mask = (~bg_mask) & (spill > 6.0)
-    g_clean = np.where(spill_mask, np.maximum(r, b) + spill * 0.15, g)
-    r_clean = np.where(spill_mask, np.clip(r + spill * 0.08, 0, 255), r)
-    b_clean = np.where(spill_mask, np.clip(b + spill * 0.08, 0, 255), b)
+        # Blush image (everything outside the eye ellipse)
+        blush_arr = roi.copy()
+        blush_arr[:, :, 3] = np.round(blush_arr[:, :, 3].astype(np.float32) * blush_weight).astype(np.uint8)
+        blush_img_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        blush_img_full.paste(Image.fromarray(blush_arr, "RGBA"), (x_start, 505))
 
-    out = np.stack([r_clean, g_clean, b_clean, alpha], axis=-1).clip(0, 255).astype(np.uint8)
-    rgba = Image.fromarray(out, mode="RGBA")
-    rgba.putalpha(rgba.getchannel("A").filter(ImageFilter.MedianFilter(size=3)))
-    return rgba
+        # Raw eye image (exact 3D glossy dark-espresso button eye from NB3)
+        eye_arr = roi.copy()
+        eye_arr[:, :, 3] = np.round(eye_arr[:, :, 3].astype(np.float32) * eye_weight).astype(np.uint8)
+
+        # Extract bright specular catchlights inside the eye for independent jelly/gaze motion
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+
+        def find_hl_components(lum_thresh: float, min_pts: int):
+            hl_mask = (ell_d < 0.88) & (eye_arr[:, :, 3] > 180) & (lum > lum_thresh) & ((r - b) < 42)
+            hh, hw = hl_mask.shape
+            vis = np.zeros_like(hl_mask, dtype=bool)
+            comps = []
+            for y in range(hh):
+                for x in range(hw):
+                    if hl_mask[y, x] and not vis[y, x]:
+                        q = deque([(x, y)])
+                        vis[y, x] = True
+                        pts = []
+                        while q:
+                            cx, cy = q.popleft()
+                            pts.append((cx, cy))
+                            for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+                                if 0 <= nx < hw and 0 <= ny < hh and hl_mask[ny, nx] and not vis[ny, nx]:
+                                    vis[ny, nx] = True
+                                    q.append((nx, ny))
+                        if len(pts) >= min_pts:
+                            comps.append(pts)
+            comps.sort(key=len, reverse=True)
+            return comps, hh, hw
+
+        hl_comps, hh, hw = find_hl_components(185.0, 12)
+        if len(hl_comps) < 2:
+            soft_comps, hh, hw = find_hl_components(148.0, 5)
+            if len(soft_comps) >= 2:
+                hl_comps = soft_comps
+
+        hl_main_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        hl_sub_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        sclera_arr = eye_arr.copy()
+
+        def paint_hl_and_clean(pts, target_full: Image.Image):
+            ys_p = [p[1] for p in pts]
+            xs_p = [p[0] for p in pts]
+            hx0, hx1 = max(0, min(xs_p) - 2), min(hw, max(xs_p) + 3)
+            hy0, hy1 = max(0, min(ys_p) - 2), min(hh, max(ys_p) + 3)
+            # Soft radial catchlight patch preserving authentic NB3 anti-aliased specular glow
+            patch = np.zeros((hy1 - hy0, hx1 - hx0, 4), dtype=np.uint8)
+            hcx = (min(xs_p) + max(xs_p)) * 0.5
+            hcy = (min(ys_p) + max(ys_p)) * 0.5
+            hrad = max(2.0, math.sqrt(len(pts) / math.pi) + 2.0)
+            pyy, pxx = np.mgrid[hy0:hy1, hx0:hx1]
+            pd = np.sqrt((pxx - hcx) ** 2 + (pyy - hcy) ** 2) / hrad
+            w_hl = np.clip(1.0 - np.maximum(0.0, pd - 0.55) / 0.45, 0.0, 1.0)
+            patch[:, :, 0] = 255
+            patch[:, :, 1] = 253
+            patch[:, :, 2] = 248
+            patch[:, :, 3] = np.round(w_hl * 248).astype(np.uint8)
+            target_full.paste(Image.fromarray(patch, "RGBA"), (x_start + hx0, 505 + hy0))
+            # Clean catchlight area on sclera base with matching glossy dark espresso tone
+            clean_mask = pd < 1.05
+            blend = np.clip(1.0 - np.maximum(0.0, pd - 0.65) / 0.4, 0.0, 1.0)
+            sub_s = sclera_arr[hy0:hy1, hx0:hx1].astype(np.float32)
+            base_col = np.array([34.0, 22.0, 17.0], dtype=np.float32)
+            for c_i in range(3):
+                sub_s[:, :, c_i] = np.where(
+                    clean_mask,
+                    sub_s[:, :, c_i] * (1.0 - blend) + base_col[c_i] * blend,
+                    sub_s[:, :, c_i],
+                )
+            sclera_arr[hy0:hy1, hx0:hx1] = np.clip(sub_s, 0, 255).astype(np.uint8)
+
+        if len(hl_comps) >= 1:
+            paint_hl_and_clean(hl_comps[0], hl_main_full)
+        if len(hl_comps) >= 2:
+            paint_hl_and_clean(hl_comps[1], hl_sub_full)
+        else:
+            # Synthesize subtle secondary specular pinpoint symmetrically in lower-right eye quadrant
+            sub_cx = ecx + erx * 0.28
+            sub_cy = ecy + ery * 0.24
+            sub_rad = max(4.0, min(erx, ery) * 0.14)
+            sx0, sx1 = max(0, int(sub_cx - sub_rad - 2)), min(hw, int(sub_cx + sub_rad + 3))
+            sy0, sy1 = max(0, int(sub_cy - sub_rad - 2)), min(hh, int(sub_cy + sub_rad + 3))
+            if sx1 > sx0 and sy1 > sy0:
+                pyy, pxx = np.mgrid[sy0:sy1, sx0:sx1]
+                pd = np.sqrt((pxx - sub_cx) ** 2 + (pyy - sub_cy) ** 2) / sub_rad
+                w_sub = np.clip(1.0 - np.maximum(0.0, pd - 0.45) / 0.55, 0.0, 1.0)
+                patch = np.zeros((sy1 - sy0, sx1 - sx0, 4), dtype=np.uint8)
+                patch[:, :, 0] = 255
+                patch[:, :, 1] = 252
+                patch[:, :, 2] = 245
+                patch[:, :, 3] = np.round(w_sub * 225).astype(np.uint8)
+                hl_sub_full.paste(Image.fromarray(patch, "RGBA"), (x_start + sx0, 505 + sy0))
+
+        sclera_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        sclera_full.paste(Image.fromarray(sclera_arr, "RGBA"), (x_start, 505))
+
+        # Subtle glossy iris core (shifts slightly with gaze inside sclera stencil!)
+        iris_w = int(round(erx * 1.55))
+        iris_h = int(round(ery * 1.55))
+        iyy, ixx = np.mgrid[0:iris_h, 0:iris_w]
+        inx = (ixx - iris_w * 0.5) / (iris_w * 0.48)
+        iny = (iyy - iris_h * 0.5) / (iris_h * 0.48)
+        idist = np.sqrt(inx * inx + iny * iny)
+        iris_arr = np.zeros((iris_h, iris_w, 4), dtype=np.float32)
+        # Soft dark pupil center + subtle warm amber lower bounce
+        pupil_w = np.clip(1.0 - idist / 0.68, 0.0, 1.0) ** 1.4
+        amber_w = np.clip(1.0 - np.sqrt((inx * 0.95) ** 2 + ((iny - 0.42) * 1.25) ** 2) / 0.72, 0.0, 1.0) ** 1.6
+        iris_arr[:, :, 0] = 20.0 * pupil_w + 132.0 * amber_w
+        iris_arr[:, :, 1] = 13.0 * pupil_w + 76.0 * amber_w
+        iris_arr[:, :, 2] = 10.0 * pupil_w + 42.0 * amber_w
+        iris_arr[:, :, 3] = np.clip(pupil_w * 115.0 + amber_w * 105.0, 0, 165)
+        iris_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        iris_full.paste(
+            Image.fromarray(iris_arr.astype(np.uint8), "RGBA"),
+            (int(round(x_start + ecx - iris_w * 0.5)), int(round(505 + ecy - iris_h * 0.5))),
+        )
+
+        return {
+            "center_src": (x_start + ecx, 505 + ecy),
+            "size_src": (erx * 2.0, ery * 2.0),
+            "sclera": sclera_full,
+            "iris": iris_full,
+            "hl_main": hl_main_full,
+            "hl_sub": hl_sub_full,
+            "blush": blush_img_full,
+        }
+
+    eye_r = extract_side_eye_and_blush(1000, mid_x)
+    eye_l = extract_side_eye_and_blush(mid_x, 1720)
+
+    brow_r_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    brow_r_full.paste(im06.crop(brow_r_box), (brow_r_box[0], brow_r_box[1]))
+    brow_l_full = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    brow_l_full.paste(im06.crop(brow_l_box), (brow_l_box[0], brow_l_box[1]))
+
+    return brow_r_full, brow_l_full, eye_r, eye_l
 
 
-def find_components(rgba: Image.Image, min_area: int = 200):
-    alpha = np.array(rgba.getchannel("A")) > 24
-    h, w = alpha.shape
-    vis = np.zeros_like(alpha, dtype=bool)
-    comps = []
-    for y in range(0, h, 2):
-        for x in range(0, w, 2):
-            if alpha[y, x] and not vis[y, x]:
-                q = deque([(x, y)])
-                vis[y, x] = True
-                minx = maxx = x
-                miny = maxy = y
-                area = 0
-                while q:
-                    cx, cy = q.popleft()
-                    area += 1
-                    minx = min(minx, cx)
-                    maxx = max(maxx, cx)
-                    miny = min(miny, cy)
-                    maxy = max(maxy, cy)
-                    for nx, ny in ((cx - 2, cy), (cx + 2, cy), (cx, cy - 2), (cx, cy + 2)):
-                        if 0 <= nx < w and 0 <= ny < h and alpha[ny, nx] and not vis[ny, nx]:
-                            vis[ny, nx] = True
-                            q.append((nx, ny))
-                if area * 4 >= min_area:
-                    bx0 = max(0, minx - 4)
-                    by0 = max(0, miny - 4)
-                    bx1 = min(w, maxx + 6)
-                    by1 = min(h, maxy + 6)
-                    crop = rgba.crop((bx0, by0, bx1, by1))
-                    # Tighten bbox to exact alpha > 16
-                    ca = np.array(crop.getchannel("A"))
-                    ys, xs = np.where(ca > 16)
-                    if len(xs) > 0:
-                        tx0, tx1 = int(xs.min()), int(xs.max()) + 1
-                        ty0, ty1 = int(ys.min()), int(ys.max()) + 1
-                        comps.append({
-                            "area": area * 4,
-                            "bbox": (bx0 + tx0, by0 + ty0, bx0 + tx1, by0 + ty1),
-                            "cx": (bx0 + (tx0 + tx1) / 2.0) / w,
-                            "cy": (by0 + (ty0 + ty1) / 2.0) / h,
-                            "img": crop.crop((tx0, ty0, tx1, ty1)),
-                        })
-    comps.sort(key=lambda c: c["area"], reverse=True)
-    return comps
+def split_mouth_open_cavity_and_tongue(im_open: Image.Image) -> tuple[Image.Image, Image.Image]:
+    """Separate 3D open mouth into shaded dark-red cavity and independent glossy pink tongue."""
+    bb = tight_bbox(im_open, 14)
+    if bb is None:
+        raise ValueError("08a_mouth_open.png has no visible mouth pixels")
+    crop = im_open.crop(bb)
+    arr = np.array(crop, dtype=np.uint8)
+    r = arr[:, :, 0].astype(np.int16)
+    g = arr[:, :, 1].astype(np.int16)
+    b = arr[:, :, 2].astype(np.int16)
+    a = arr[:, :, 3]
+    h, w, _ = arr.shape
+
+    # Tongue sits in lower 55% with brighter pink/coral luminance (r > 165, g > 78, b > 75)
+    yy, _ = np.mgrid[0:h, 0:w]
+    pink_score = np.clip(((r - 145) / 55.0), 0.0, 1.0) * np.clip(((g - 68) / 38.0), 0.0, 1.0)
+    y_gate = np.clip((yy - h * 0.34) / (h * 0.14), 0.0, 1.0)
+    tongue_w = pink_score * y_gate * (a > 40).astype(np.float32)
+    tongue_mask_img = Image.fromarray(np.round(tongue_w * 255).astype(np.uint8), "L").filter(ImageFilter.GaussianBlur(1.4))
+    tongue_w = np.array(tongue_mask_img, dtype=np.float32) / 255.0
+
+    tongue_arr = arr.copy()
+    tongue_arr[:, :, 3] = np.round(arr[:, :, 3].astype(np.float32) * tongue_w).astype(np.uint8)
+
+    # Cavity: fill tongue pixels smoothly with deep shaded dark-red mouth interior so tongue motion leaves no ghost
+    cav_arr = arr.copy().astype(np.float32)
+    # Vertical interior gradient (darker at top, slightly warmer burgundy at bottom)
+    grad = np.clip(yy / max(1.0, float(h)), 0.0, 1.0)
+    fill_r = 105.0 + grad * 38.0
+    fill_g = 28.0 + grad * 16.0
+    fill_b = 26.0 + grad * 14.0
+    cav_arr[:, :, 0] = cav_arr[:, :, 0] * (1.0 - tongue_w) + fill_r * tongue_w
+    cav_arr[:, :, 1] = cav_arr[:, :, 1] * (1.0 - tongue_w) + fill_g * tongue_w
+    cav_arr[:, :, 2] = cav_arr[:, :, 2] * (1.0 - tongue_w) + fill_b * tongue_w
+    cav_img = Image.fromarray(np.clip(cav_arr, 0, 255).astype(np.uint8), "RGBA")
+    tongue_img = Image.fromarray(tongue_arr, "RGBA")
+    return cav_img, tongue_img
+
+
+def measure_master_mouth_box(im_master: Image.Image) -> tuple[int, int, int, int]:
+    arr = np.array(im_master)
+    roi = arr[580:745, 1250:1470]
+    r, g, b = roi[:, :, 0].astype(np.int16), roi[:, :, 1].astype(np.int16), roi[:, :, 2].astype(np.int16)
+    mask = (r > 110) & ((r - g) > 35) & ((r - b) > 35)
+    ys, xs = np.where(mask)
+    if len(xs) == 0:
+        return (1290, 596, 1429, 719)
+    return (int(xs.min()) + 1250, int(ys.min()) + 580, int(xs.max()) + 1251, int(ys.max()) + 581)
 
 
 def save_padded_part(
+    parts_dir: pathlib.Path,
     part_img: Image.Image,
     part_id: str,
     name: str,
@@ -137,15 +396,16 @@ def save_padded_part(
     visible: bool = True,
     opacity: float = 1.0,
     clip_by: str | None = None,
-    pad: int = 3,
+    pose_tag: str | None = None,
+    pad: int = 6,
 ):
     w, h = part_img.size
     padded = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
     padded.paste(part_img, (pad, pad), part_img)
-    out_file = PARTS_OUT_DIR / f"{part_id}.png"
+    out_file = parts_dir / f"{part_id}.png"
     padded.save(out_file, "PNG")
 
-    entry = {
+    entry: dict = {
         "id": part_id,
         "name": name,
         "nameZh": name_zh,
@@ -166,372 +426,548 @@ def save_padded_part(
     }
     if clip_by:
         entry["clipBy"] = clip_by
+    if pose_tag:
+        entry["poseTag"] = pose_tag
     return entry, padded, (int(dest_x - pad), int(dest_y - pad))
 
 
-def ss_canvas(w: int, h: int, scale: int = 4):
-    im = Image.new("RGBA", (w * scale, h * scale), (0, 0, 0, 0))
-    return im, ImageDraw.Draw(im), scale
+def fit_prop_to_max(im: Image.Image, max_w: int, max_h: int) -> Image.Image:
+    w, h = im.size
+    scale = min(max_w / max(1, w), max_h / max(1, h))
+    return im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
 
 
-def ss_finish(im: Image.Image, w: int, h: int) -> Image.Image:
-    return im.resize((w, h), Image.Resampling.LANCZOS)
+def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: bool) -> dict:
+    public_dir = output / PACK_REL
+    parts_dir = public_dir / "parts"
+    descriptor = output / DESCRIPTOR_REL
+    parts_dir.mkdir(parents=True)
+    descriptor.parent.mkdir(parents=True)
 
+    def load_rgba_png(filename: str, required: bool = True) -> Image.Image | None:
+        # Historical optional variants are all required for a complete v2 copy.
+        if filename not in sources:
+            raise ValueError(f"Unlisted layer {filename}")
+        return read_layer(sources[filename])
 
-def make_blush(w: int = 92, h: int = 52) -> Image.Image:
-    arr = np.zeros((h, w, 4), dtype=np.float32)
-    yy, xx = np.mgrid[0:h, 0:w]
-    nx = (xx - w * 0.5) / (w * 0.46)
-    ny = (yy - h * 0.5) / (h * 0.44)
-    d = np.sqrt(nx * nx + ny * ny)
-    soft = np.clip(1.0 - d, 0.0, 1.0) ** 1.65
-    arr[:, :, 0] = 255.0
-    arr[:, :, 1] = 126.0
-    arr[:, :, 2] = 132.0
-    arr[:, :, 3] = soft * 150.0
-    base = Image.fromarray(arr.astype(np.uint8), "RGBA")
+    im_master = load_rgba_png("00_master_front.png", required=True)
+    im_body = load_rgba_png("01_body_clean.png", required=True)
+    im_hat = load_rgba_png("02_hat.png", required=True)
+    im_arm_r_mic = load_rgba_png("03_arm_R_mic.png", required=True)
+    im_arm_l_wave = load_rgba_png("04_arm_L_wave.png", required=True)
+    im_shoes = load_rgba_png("05_shoes.png", required=True)
+    im_face06 = load_rgba_png("06_face_eyes_brows_blush.png", required=True)
+    im_closed07 = load_rgba_png("07_face_closed_smile.png", required=True)
+    im_mouth_open08a = load_rgba_png("08a_mouth_open.png", required=True)
+    im_mouth_pout08b = load_rgba_png("08b_mouth_pout.png", required=True)
 
-    ov, dr, s = ss_canvas(w, h)
-    for idx in (-1, 0, 1):
-        cx = w * 0.5 + idx * 14
-        dr.line(
-            [(int((cx - 4) * s), int((h * 0.64) * s)), (int((cx + 5) * s), int((h * 0.36) * s))],
-            fill=(238, 95, 106, 145),
-            width=int(2.6 * s),
+    # Measure key anatomical anchors in 2720x1530 source coords
+    body_bb = tight_bbox(im_body)  # ~ (844, 244, 1858, 1271)
+    if body_bb is None:
+        raise ValueError("01_body_clean.png has empty alpha channel")
+
+    body_cx_src = (body_bb[0] + body_bb[2]) * 0.5  # 1351
+    shoulder_r_src = (882.0, 822.0)  # right tuxedo shoulder (viewer left)
+    shoulder_l_src = (1822.0, 822.0)  # left tuxedo shoulder (viewer right)
+    collar_y_src = 755.0
+
+    brow_r_full, brow_l_full, eye_r_data, eye_l_data = extract_face06_micro_parts(im_face06)
+    eye_r_src = eye_r_data["center_src"]
+    eye_l_src = eye_l_data["center_src"]
+    eye_r_w_src, eye_r_h_src = eye_r_data["size_src"]
+    eye_l_w_src, eye_l_h_src = eye_l_data["size_src"]
+
+    master_mouth_bb = measure_master_mouth_box(im_master)
+    mouth_cx_src = (master_mouth_bb[0] + master_mouth_bb[2]) * 0.5
+    mouth_cy_src = (master_mouth_bb[1] + master_mouth_bb[3]) * 0.5
+    mouth_w_src = master_mouth_bb[2] - master_mouth_bb[0]
+    mouth_h_src = master_mouth_bb[3] - master_mouth_bb[1]
+
+    # Destination stage landmarks (864x1152)
+    dst_center_x, dst_collar_y = src_to_dst(body_cx_src, collar_y_src)
+    dst_eye_r = src_to_dst(*eye_r_src)
+    dst_eye_l = src_to_dst(*eye_l_src)
+    dst_mouth = src_to_dst(mouth_cx_src, mouth_cy_src)
+    dst_sh_r = src_to_dst(*shoulder_r_src)
+    dst_sh_l = src_to_dst(*shoulder_l_src)
+
+    parts_manifest: list[dict] = []
+    part_images: dict[str, tuple[int, Image.Image, tuple[int, int]]] = {}
+
+    def add_part(
+        part_img: Image.Image,
+        part_id: str,
+        name: str,
+        name_zh: str,
+        group: str,
+        z_index: int,
+        dest_x: int,
+        dest_y: int,
+        pivot: tuple[float, float],
+        mesh_cols: int,
+        mesh_rows: int,
+        visible: bool = True,
+        opacity: float = 1.0,
+        clip_by: str | None = None,
+        pose_tag: str | None = None,
+    ):
+        entry, padded, pos = save_padded_part(
+            parts_dir, part_img, part_id, name, name_zh, group, z_index,
+            dest_x, dest_y, pivot, mesh_cols, mesh_rows,
+            visible=visible, opacity=opacity, clip_by=clip_by, pose_tag=pose_tag,
         )
-    ov_sm = ss_finish(ov, w, h)
-    return Image.alpha_composite(base, ov_sm)
-
-
-def make_eye_sclera(w: int = 82, h: int = 90) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    # Subtle soft outer rim + pure crisp eye mask area matching 3D mascot eyes
-    dr.rounded_rectangle(
-        [int(4 * s), int(4 * s), int((w - 4) * s), int((h - 4) * s)],
-        radius=int(37 * s),
-        fill=(252, 249, 246, 255),
-        outline=(54, 38, 28, 235),
-        width=int(2.4 * s),
-    )
-    return ss_finish(im, w, h)
-
-
-def make_eye_iris(w: int = 76, h: int = 84) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    # Rich dark espresso 3D glossy iris
-    dr.ellipse(
-        [int(2 * s), int(2 * s), int((w - 2) * s), int((h - 2) * s)],
-        fill=(44, 28, 22, 255),
-    )
-    # Warm golden-amber lower bounce light crescent
-    dr.ellipse(
-        [int(11 * s), int(26 * s), int((w - 11) * s), int((h - 5) * s)],
-        fill=(96, 58, 36, 235),
-    )
-    # Deep pupil center
-    dr.ellipse(
-        [int(13 * s), int(12 * s), int((w - 13) * s), int((h - 18) * s)],
-        fill=(26, 17, 14, 255),
-    )
-    return ss_finish(im, w, h)
-
-
-def make_highlight(diam: int, alpha: int = 255) -> Image.Image:
-    im, dr, s = ss_canvas(diam, diam)
-    dr.ellipse([int(1 * s), int(1 * s), int((diam - 1) * s), int((diam - 1) * s)], fill=(255, 255, 255, alpha))
-    return ss_finish(im, diam, diam)
-
-
-def make_starry(size: int = 44) -> Image.Image:
-    im, dr, s = ss_canvas(size, size)
-    cx = cy = size * 0.5 * s
-    outer = size * 0.44 * s
-    inner = size * 0.14 * s
-    pts = []
-    for i in range(8):
-        ang = i * math.pi / 4.0 - math.pi / 2.0
-        rad = outer if i % 2 == 0 else inner
-        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
-    dr.polygon(pts, fill=(255, 234, 138, 250))
-    dr.ellipse([cx - inner * 0.7, cy - inner * 0.7, cx + inner * 0.7, cy + inner * 0.7], fill=(255, 255, 255, 255))
-    return ss_finish(im, size, size)
-
-
-def make_closed_eye_arc(w: int = 88, h: int = 46, is_left: bool = True) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    # Cheerful thick 3D mascot happy/wink arc (^ shape)
-    bbox = [int(8 * s), int(8 * s), int((w - 8) * s), int((h * 1.55) * s)]
-    dr.arc(bbox, start=198, end=342, fill=(44, 29, 22, 255), width=int(9.5 * s))
-    return ss_finish(im, w, h)
-
-
-def make_brow(w: int = 58, h: int = 28, is_left: bool = True) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    bbox = [int(5 * s), int(5 * s), int((w - 5) * s), int((h * 1.7) * s)]
-    start_a, end_a = (202, 336) if is_left else (204, 338)
-    dr.arc(bbox, start=start_a, end=end_a, fill=(42, 30, 24, 255), width=int(9.0 * s))
-    return ss_finish(im, w, h)
-
-
-def make_mouth_cavity(w: int = 98, h: int = 80) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    # Happy rounded D-shape open mouth matching aimc_參考02.jpg
-    pts = [
-        (10 * s, 16 * s),
-        ((w - 10) * s, 16 * s),
-        ((w - 8) * s, 38 * s),
-        ((w * 0.78) * s, (h - 8) * s),
-        ((w * 0.50) * s, (h - 4) * s),
-        ((w * 0.22) * s, (h - 8) * s),
-        (8 * s, 38 * s),
-    ]
-    dr.polygon(pts, fill=(134, 48, 44, 255))
-    dr.pieslice([8 * s, 6 * s, (w - 8) * s, (h - 4) * s], start=0, end=180, fill=(134, 48, 44, 255))
-    dr.rounded_rectangle([9 * s, 12 * s, (w - 9) * s, 40 * s], radius=int(12 * s), fill=(134, 48, 44, 255))
-    return ss_finish(im, w, h)
-
-
-def make_mouth_tongue(w: int = 82, h: int = 54) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    dr.ellipse([4 * s, 6 * s, (w - 4) * s, (h + 18) * s], fill=(242, 134, 122, 255))
-    return ss_finish(im, w, h)
-
-
-def make_mouth_teeth(w: int = 64, h: int = 18) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    dr.rounded_rectangle([4 * s, 2 * s, (w - 4) * s, (h - 3) * s], radius=int(6 * s), fill=(255, 252, 247, 245))
-    return ss_finish(im, w, h)
-
-
-def make_mouth_pout(w: int = 48, h: int = 58) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    dr.ellipse([6 * s, 5 * s, (w - 6) * s, (h - 5) * s], fill=(136, 50, 46, 255), outline=(78, 28, 25, 240), width=int(2.5 * s))
-    dr.ellipse([12 * s, 24 * s, (w - 12) * s, (h - 8) * s], fill=(235, 126, 116, 235))
-    return ss_finish(im, w, h)
-
-
-def make_mouth_closed(w: int = 68, h: int = 30) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    dr.arc([6 * s, -8 * s, (w - 6) * s, (h - 5) * s], start=18, end=162, fill=(58, 36, 28, 255), width=int(6.5 * s))
-    return ss_finish(im, w, h)
-
-
-def make_sweat_prop(w: int = 88, h: int = 116) -> Image.Image:
-    im, dr, s = ss_canvas(w, h)
-    cx = w * 0.5 * s
-    top_y = 8 * s
-    bot_cy = h * 0.65 * s
-    r = w * 0.32 * s
-    dr.polygon([(cx, top_y), (cx - r * 0.94, bot_cy - r * 0.25), (cx + r * 0.94, bot_cy - r * 0.25)], fill=(96, 195, 255, 242))
-    dr.ellipse([cx - r, bot_cy - r, cx + r, bot_cy + r], fill=(96, 195, 255, 242))
-    dr.ellipse([cx - r * 0.55, bot_cy - r * 0.35, cx - r * 0.15, bot_cy + r * 0.25], fill=(225, 248, 255, 220))
-    return ss_finish(im, w, h)
-
-
-def main() -> None:
-    if not SRC_SHEET.exists():
-        raise FileNotFoundError(f"Missing {SRC_SHEET} - place parts_chroma_sheet.png in assets-src/onigiri_mc/")
-
-    PARTS_OUT_DIR.mkdir(parents=True, exist_ok=True)
-    PACK_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
-    if QA_OUT_DIR is not None:
-        QA_OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    sheet_rgba = chroma_key_rgba(Image.open(SRC_SHEET))
-    comps = find_components(sheet_rgba)
-    if len(comps) < 9:
-        raise RuntimeError(f"Expected 9 components on parts_chroma_sheet, got {len(comps)}")
-
-    # Classify components deterministically by normalized center coordinates
-    torso_comp = comps[0]  # Largest center piece
-    others = comps[1:9]
-
-    hat_comp = min(others, key=lambda c: (c["cx"] - 0.20) ** 2 + (c["cy"] - 0.20) ** 2)
-    bowtie_comp = min(others, key=lambda c: (c["cx"] - 0.81) ** 2 + (c["cy"] - 0.21) ** 2)
-    arm_r_comp = min(others, key=lambda c: (c["cx"] - 0.17) ** 2 + (c["cy"] - 0.52) ** 2)
-    arm_l_comp = min(others, key=lambda c: (c["cx"] - 0.83) ** 2 + (c["cy"] - 0.50) ** 2)
-    shoes = sorted([c for c in others if c["cx"] < 0.40 and c["cy"] > 0.72], key=lambda c: c["cx"])
-    props_br = sorted([c for c in others if c["cx"] > 0.65 and c["cy"] > 0.68], key=lambda c: c["cx"])
-
-    shoe_r_comp, shoe_l_comp = shoes[0], shoes[1]
-    golden_onigiri_comp, matsuri_fan_comp = props_br[0], props_br[1]
-
-    # Scale torso cleanly onto 864x1152 stage canvas with generous side margins so arms never clip!
-    scale = 0.90
-    tw = int(round(torso_comp["img"].width * scale))
-    th = int(round(torso_comp["img"].height * scale))
-    torso_scaled = torso_comp["img"].resize((tw, th), Image.Resampling.LANCZOS)
-    torso_x = (CANVAS_W - tw) // 2 - 12
-    torso_y = 300
-
-    # Detect exact shirt neckline Y on the unified un-split 3D rice-ball + tuxedo body (ZERO horizontal seam!)
-    t_arr = np.array(torso_scaled, dtype=np.uint8)
-    tr, tg, tb, ta = (
-        t_arr[:, :, 0].astype(np.int16),
-        t_arr[:, :, 1].astype(np.int16),
-        t_arr[:, :, 2].astype(np.int16),
-        t_arr[:, :, 3],
-    )
-    collar_rel_y = int(th * 0.51)
-    for y in range(int(th * 0.42), int(th * 0.68)):
-        dark_cnt = ((ta[y] > 40) & (tr[y] < 95) & (tg[y] < 95) & (tb[y] < 95)).sum()
-        if dark_cnt > tw * 0.14:
-            collar_rel_y = y
-            break
-    # Find where the white shirt V starts along the center column below collar_rel_y
-    mid_x = tw // 2
-    shirt_v_rel_y = collar_rel_y + 28
-    for y in range(collar_rel_y, min(th, collar_rel_y + 95)):
-        if ta[y, mid_x] > 180 and tr[y, mid_x] > 200 and tg[y, mid_x] > 200 and tb[y, mid_x] > 200:
-            shirt_v_rel_y = y
-            break
-    collar_y = torso_y + collar_rel_y
-    bowtie_center_y = torso_y + shirt_v_rel_y - 2
-
-    def scale_img(im: Image.Image, factor: float = scale) -> Image.Image:
-        return im.resize(
-            (max(1, int(round(im.width * factor))), max(1, int(round(im.height * factor)))),
-            Image.Resampling.LANCZOS,
-        )
-
-    shoe_r_img = scale_img(shoe_r_comp["img"], 0.90)
-    shoe_l_img = scale_img(shoe_l_comp["img"], 0.90)
-    arm_r_img = scale_img(arm_r_comp["img"], 0.88)
-    arm_l_img = scale_img(arm_l_comp["img"], 0.86)
-    bowtie_img = scale_img(bowtie_comp["img"], 0.78)
-    hat_img = scale_img(hat_comp["img"], 0.88)
-    gold_onigiri_img = scale_img(golden_onigiri_comp["img"], 0.84)
-    fan_img = scale_img(matsuri_fan_comp["img"], 0.84)
-    sweat_img = scale_img(make_sweat_prop(), 0.86)
-
-    # Clean old parts dir before writing
-    for old_png in PARTS_OUT_DIR.glob("*.png"):
-        old_png.unlink()
-
-    # Facial coordinates aligned harmoniously on the unified white rice-ball face
-    center_x = torso_x + tw // 2
-    eye_r_cx, eye_l_cx = center_x - 58, center_x + 58
-    eye_cy = torso_y + int(collar_rel_y * 0.62)
-    mouth_cx, mouth_cy = center_x, eye_cy + 48
-
-    parts_manifest = []
-    composite_layers = []
-
-    def add_part(*args, **kwargs):
-        entry, padded, pos = save_padded_part(*args, **kwargs)
         parts_manifest.append(entry)
-        pid = entry["id"]
-        is_hidden_expr = pid in (
-            "eye_R_closed",
-            "eye_L_closed",
-            "eye_R_starry",
-            "eye_L_starry",
-            "mouth_pout",
-            "mouth_cavity",
-            "mouth_tongue",
-            "mouth_teeth",
-        )
-        if entry["visible"] and entry["opacity"] > 0.05 and not is_hidden_expr:
-            composite_layers.append((entry["zIndex"], padded, pos))
+        part_images[part_id] = (z_index, padded, pos)
         return entry
 
-    # 0-1: Shoes
-    torso_bot_y = torso_y + th
-    add_part(shoe_r_img, "shoe_R", "Right Dress Shoe", "右黑皮鞋", "body", 0, center_x - 76 - shoe_r_img.width // 2, torso_bot_y - 20, (center_x - 76, torso_bot_y - 8), 4, 4)
-    add_part(shoe_l_img, "shoe_L", "Left Dress Shoe", "左黑皮鞋", "body", 1, center_x + 76 - shoe_l_img.width // 2, torso_bot_y - 20, (center_x + 76, torso_bot_y - 8), 4, 4)
+    # === 0-1: Independent Stepping Shoes (split left/right from 05_shoes.png) ===
+    shoes_mid = SRC_W // 2
+    shoe_r_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
+    shoe_r_full.paste(im_shoes.crop((0, 0, shoes_mid, SRC_H)), (0, 0))
+    shoe_l_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
+    shoe_l_full.paste(im_shoes.crop((shoes_mid, 0, SRC_W, SRC_H)), (shoes_mid, 0))
 
-    # 2: Left waving arm (aligned flush with tuxedo shoulder trim and well inside 864px right border!)
-    arm_l_x = torso_x + tw - 48
-    arm_l_y = collar_y - 38
-    add_part(arm_l_img, "arm_L", "Left Waving Gloved Arm", "左手揮手白手套", "body", 2, arm_l_x, arm_l_y, (arm_l_x + 24, arm_l_y + int(arm_l_img.height * 0.72)), 8, 10)
+    sr_img, sr_x, sr_y = crop_and_scale_canvas_layer(shoe_r_full)
+    sl_img, sl_x, sl_y = crop_and_scale_canvas_layer(shoe_l_full)
+    add_part(sr_img, "shoe_R", "Right Dress Shoe", "右黑皮鞋", "body", 0, sr_x, sr_y, (sr_x + sr_img.width * 0.55, sr_y + sr_img.height * 0.25), 6, 6)
+    add_part(sl_img, "shoe_L", "Left Dress Shoe", "左黑皮鞋", "body", 1, sl_x, sl_y, (sl_x + sl_img.width * 0.45, sl_y + sl_img.height * 0.25), 6, 6)
 
-    # 3: Unified 3D Rice-Ball & Nori Tuxedo Body (100% seam-free continuous 3D surface!)
-    add_part(torso_scaled, "face_base", "3D Rice-Ball & Nori Tuxedo Body", "立體飯糰與海苔禮服主體", "head", 3, torso_x, torso_y, (center_x, collar_y + 24), 14, 18)
+    # === 2-7: Back-tucked Swappable Left Arms (arm_L slot) ===
+    arm_l_ids: list[str] = []
+    al_wave_img, al_wave_x, al_wave_y = crop_and_scale_canvas_layer(im_arm_l_wave)
+    add_part(al_wave_img, "arm_L", "Left Waving Arm", "左手擺手", "body", 2, al_wave_x, al_wave_y, dst_sh_l, 10, 12, visible=True, pose_tag="wave")
+    arm_l_ids.append("arm_L")
 
-    # 4: Gold Bow Tie seated cleanly at the top V-neckline of the white shirt
-    add_part(bowtie_img, "collar_bowtie", "Gold Bow Tie", "金色領結", "body", 4, center_x - bowtie_img.width // 2, bowtie_center_y - bowtie_img.height // 2, (center_x, bowtie_center_y), 6, 6)
+    optional_arm_l = [
+        ("04b_arm_L_idle.png", "arm_L_idle", "Left Idle Arm", "左手待機", 3, "idle", 0, 10),
+        ("04c_arm_L_cheer.png", "arm_L_cheer", "Left Cheer Fist", "左手握拳加油", 4, "cheer", 0, 0),
+        ("04d_arm_L_thumbsup.png", "arm_L_thumbsup", "Left Thumbs Up", "左手比讚", 5, "thumbsup", 0, 0),
+        ("04f_arm_L_finger_heart.png", "arm_L_finger_heart", "Left Finger Heart", "左手韓式比心", 6, "finger_heart", 0, 0),
+        ("04f_arm_L_mini_heart.png", "arm_L_mini_heart", "Left Mini Heart", "左手托紅愛心", 7, "mini_heart", 0, 0),
+    ]
+    for fn, pid, nm, nm_zh, z, tag, dx_adj, dy_adj in optional_arm_l:
+        im_opt = load_rgba_png(fn, required=False)
+        if im_opt is not None:
+            img_s, px, py = crop_and_scale_canvas_layer(im_opt)
+            add_part(img_s, pid, nm, nm_zh, "body", z, px + dx_adj, py + dy_adj, dst_sh_l, 10, 12, visible=False, pose_tag=tag)
+            arm_l_ids.append(pid)
 
-    # 5: Right Microphone Arm (held proudly at right tuxedo shoulder, well inside 0px left border!)
-    arm_r_x = max(8, torso_x - arm_r_img.width + 92)
-    arm_r_y = collar_y - 54
-    add_part(arm_r_img, "arm_R", "Right Microphone Arm", "右手持麥克風", "body", 5, arm_r_x, arm_r_y, (arm_r_x + arm_r_img.width - 34, arm_r_y + int(arm_r_img.height * 0.74)), 8, 10)
+    # === 8-12: Back-tucked Swappable Right Arms (non-mic variants sit cleanly behind tuxedo!) ===
+    arm_r_ids: list[str] = ["arm_R"]
+    optional_arm_r_back = [
+        ("03b_arm_R_idle.png", "arm_R_idle", "Right Idle Arm", "右手待機", 8, 1.0, None, "idle", 0, -12),
+        # Match arm_L_cheer height symmetrically (scale 0.73x & lower 32px around right shoulder)
+        ("03c_arm_R_cheer.png", "arm_R_cheer", "Right Cheer Fist", "右手握拳加油", 9, 0.73, (908.0, 845.0), "cheer", 4, 32),
+        ("03d_arm_R_thumbsup.png", "arm_R_thumbsup", "Right Thumbs Up", "右手比讚", 10, 1.0, None, "thumbsup", 0, 0),
+        ("03e_arm_R_wave.png", "arm_R_wave", "Right Waving Arm", "右手擺手", 11, 1.0, None, "wave", 0, 0),
+    ]
+    for fn, pid, nm, nm_zh, z, escale, anchor, tag, dx_adj, dy_adj in optional_arm_r_back:
+        im_opt = load_rgba_png(fn, required=False)
+        if im_opt is not None:
+            if anchor is not None:
+                img_s, px, py = crop_and_scale_canvas_layer(im_opt, extra_scale=escale, anchor_src=anchor, target_src=shoulder_r_src)
+            else:
+                img_s, px, py = crop_and_scale_canvas_layer(im_opt, extra_scale=escale)
+            add_part(img_s, pid, nm, nm_zh, "body", z, px + dx_adj, py + dy_adj, dst_sh_r, 10, 12, visible=False, pose_tag=tag)
+            arm_r_ids.append(pid)
 
-    # 6-7: Rosy Blush
-    blush_img = scale_img(make_blush(), 0.82)
-    add_part(blush_img, "blush_R", "Right Cheek Blush", "右臉紅暈", "face", 6, eye_r_cx - 48 - blush_img.width // 2, eye_cy + 36 - blush_img.height // 2, (eye_r_cx - 48, eye_cy + 36), 4, 4, opacity=0.82)
-    add_part(blush_img, "blush_L", "Left Cheek Blush", "左臉紅暈", "face", 7, eye_l_cx + 48 - blush_img.width // 2, eye_cy + 36 - blush_img.height // 2, (eye_l_cx + 48, eye_cy + 36), 4, 4, opacity=0.82)
+    # === 14: Unified 3D Rice-Ball & Nori Tuxedo Body (with bow tie & AI MC badge intact!) ===
+    body_img, body_x, body_y = crop_and_scale_canvas_layer(im_body)
+    add_part(body_img, "face_base", "3D Rice-Ball & Nori Tuxedo Body", "立體飯糰與海苔禮服主體", "head", 14, body_x, body_y, (dst_center_x, dst_collar_y + 18), 16, 20)
 
-    # 8-19: Eyes + Hardware Stencil Irises, Highlights, Starry & Closed Wink Arcs
-    sclera_img = scale_img(make_eye_sclera(), 0.80)
-    iris_img = scale_img(make_eye_iris(), 0.80)
-    hl_main = make_highlight(19, 255)
-    hl_sub = make_highlight(10, 235)
-    starry_img = make_starry(34)
-    closed_r = scale_img(make_closed_eye_arc(is_left=False), 0.80)
-    closed_l = scale_img(make_closed_eye_arc(is_left=True), 0.80)
+    # === 15-16: Front-overlapping Right Arms (Mic + Chopsticks sit naturally in front of right lapel!) ===
+    ar_mic_img, ar_mic_x, ar_mic_y = crop_and_scale_canvas_layer(im_arm_r_mic)
+    add_part(ar_mic_img, "arm_R", "Right Microphone Arm", "右手持麥克風", "body", 15, ar_mic_x, ar_mic_y, dst_sh_r, 10, 12, visible=True, pose_tag="mic")
 
-    add_part(sclera_img, "eye_R_sclera", "Right Eye Sclera", "右眼底框", "face", 9, eye_r_cx - sclera_img.width // 2, eye_cy - sclera_img.height // 2, (eye_r_cx, eye_cy), 8, 4)
-    add_part(sclera_img, "eye_L_sclera", "Left Eye Sclera", "左眼底框", "face", 10, eye_l_cx - sclera_img.width // 2, eye_cy - sclera_img.height // 2, (eye_l_cx, eye_cy), 8, 4)
+    im_arm_r_chop = load_rgba_png("03f_arm_R_chopsticks.png", required=False)
+    if im_arm_r_chop is not None:
+        # Rotate clockwise 22 deg around right shoulder so pinched rice clears below eye_R and aims straight at mouth
+        im_chop_rot = im_arm_r_chop.rotate(-22.0, resample=Image.Resampling.BICUBIC, center=shoulder_r_src)
+        ch_img, ch_x, ch_y = crop_and_scale_canvas_layer(im_chop_rot)
+        add_part(ch_img, "arm_R_chopsticks", "Right Chopsticks Arm", "右手持筷吃飯", "body", 16, ch_x, ch_y + 22, dst_sh_r, 10, 12, visible=False, pose_tag="chopsticks")
+        arm_r_ids.append("arm_R_chopsticks")
 
-    add_part(iris_img, "eye_R_iris", "Right Glossy Iris", "右眼瞳", "face", 11, eye_r_cx - iris_img.width // 2, eye_cy - iris_img.height // 2 + 2, (eye_r_cx, eye_cy), 6, 6, clip_by="eye_R_sclera")
-    add_part(iris_img, "eye_L_iris", "Left Glossy Iris", "左眼瞳", "face", 12, eye_l_cx - iris_img.width // 2, eye_cy - iris_img.height // 2 + 2, (eye_l_cx, eye_cy), 6, 6, clip_by="eye_L_sclera")
+    # === 17-19: Paired Both-Hands Chest Gestures (arm_both slot, front of chest!) ===
+    arm_both_ids: list[str] = []
+    im_both_h1 = load_rgba_png("04e_arms_both_heart_01.png", required=False)
+    if im_both_h1 is not None:
+        b1_img, b1_x, b1_y = crop_and_scale_canvas_layer(im_both_h1)
+        add_part(b1_img, "arm_both_heart", "Both Hands Holding Heart", "雙手捧發光紅心", "body", 17, b1_x, b1_y, (dst_center_x, dst_collar_y + 70), 10, 8, visible=False, pose_tag="both_heart")
+        arm_both_ids.append("arm_both_heart")
 
-    add_part(hl_main, "eye_R_highlight_main", "Right Main Catchlight", "右眼主高光", "face", 13, eye_r_cx - 17, eye_cy - 20, (eye_r_cx - 8, eye_cy - 11), 4, 4, clip_by="eye_R_sclera")
-    add_part(hl_main, "eye_L_highlight_main", "Left Main Catchlight", "左眼主高光", "face", 14, eye_l_cx - 17, eye_cy - 20, (eye_l_cx - 8, eye_cy - 11), 4, 4, clip_by="eye_L_sclera")
+    # 04e_arms_both_heart_02 (hollow chest heart), 04e_arms_both_heart_03 (hollow + glowing heart)
+    # & 04g_arms_both_onigiri (Hana-Musubi triangle) — auto-scale cleanly to match tuxedo shoulders!
+    im_both_h2 = load_rgba_png("04e_arms_both_heart_02.png", required=False)
+    if im_both_h2 is not None:
+        h2_bb = tight_bbox(im_both_h2)
+        if h2_bb is not None:
+            h2_cx = (h2_bb[0] + h2_bb[2]) * 0.5
+            h2_cy = (h2_bb[1] + h2_bb[3]) * 0.5
+            h2_scale = 1135.0 / max(1.0, float(h2_bb[2] - h2_bb[0]))
+            b2_img, b2_x, b2_y = crop_and_scale_canvas_layer(
+                im_both_h2, extra_scale=h2_scale, anchor_src=(h2_cx, h2_cy), target_src=(body_cx_src, 935.0)
+            )
+            add_part(b2_img, "arm_both_heart_hollow", "Both Hands Hollow Heart", "雙手空心大比心", "body", 18, b2_x, b2_y, (dst_center_x, dst_collar_y + 75), 10, 8, visible=False, pose_tag="both_heart_hollow")
+            arm_both_ids.append("arm_both_heart_hollow")
 
-    add_part(hl_sub, "eye_R_highlight_sub", "Right Sub Catchlight", "右眼副高光", "face", 15, eye_r_cx + 8, eye_cy + 10, (eye_r_cx + 13, eye_cy + 15), 4, 4, clip_by="eye_R_sclera")
-    add_part(hl_sub, "eye_L_highlight_sub", "Left Sub Catchlight", "左眼副高光", "face", 16, eye_l_cx + 8, eye_cy + 10, (eye_l_cx + 13, eye_cy + 15), 4, 4, clip_by="eye_L_sclera")
+    im_both_h3 = load_rgba_png("04e_arms_both_heart_03.png", required=False)
+    if im_both_h3 is not None:
+        h3_bb = tight_bbox(im_both_h3)
+        if h3_bb is not None:
+            h3_cx = (h3_bb[0] + h3_bb[2]) * 0.5
+            h3_cy = (h3_bb[1] + h3_bb[3]) * 0.5
+            h3_scale = 1135.0 / max(1.0, float(h3_bb[2] - h3_bb[0]))
+            b3_img, b3_x, b3_y = crop_and_scale_canvas_layer(
+                im_both_h3, extra_scale=h3_scale, anchor_src=(h3_cx, h3_cy), target_src=(body_cx_src, 935.0)
+            )
+            add_part(b3_img, "arm_both_heart_glow", "Both Hands Glowing Heart", "雙手閃耀發光比心", "body", 18, b3_x, b3_y, (dst_center_x, dst_collar_y + 75), 10, 8, visible=False, pose_tag="both_heart_glow")
+            arm_both_ids.append("arm_both_heart_glow")
 
-    add_part(starry_img, "eye_R_starry", "Right Starry Sparkle", "右眼星芒", "face", 17, eye_r_cx - starry_img.width // 2, eye_cy - starry_img.height // 2, (eye_r_cx, eye_cy), 4, 4, opacity=0.0, clip_by="eye_R_sclera")
-    add_part(starry_img, "eye_L_starry", "Left Starry Sparkle", "左眼星芒", "face", 18, eye_l_cx - starry_img.width // 2, eye_cy - starry_img.height // 2, (eye_l_cx, eye_cy), 4, 4, opacity=0.0, clip_by="eye_L_sclera")
+    im_both_oni = load_rgba_png("04g_arms_both_onigiri.png", required=False)
+    if im_both_oni is not None:
+        on_bb = tight_bbox(im_both_oni)
+        if on_bb is not None:
+            on_cx = (on_bb[0] + on_bb[2]) * 0.5
+            on_cy = (on_bb[1] + on_bb[3]) * 0.5
+            on_scale = 1135.0 / max(1.0, float(on_bb[2] - on_bb[0]))
+            bo_img, bo_x, bo_y = crop_and_scale_canvas_layer(
+                im_both_oni, extra_scale=on_scale, anchor_src=(on_cx, on_cy), target_src=(body_cx_src, 956.0)
+            )
+            add_part(bo_img, "arm_both_onigiri", "Both Hands Onigiri Triangle", "雙手比三角飯糰", "body", 19, bo_x, bo_y, (dst_center_x, dst_collar_y + 75), 10, 8, visible=False, pose_tag="both_onigiri")
+            arm_both_ids.append("arm_both_onigiri")
 
-    add_part(closed_r, "eye_R_closed", "Right Happy Closed Eye", "右閉眼笑線", "face", 19, eye_r_cx - closed_r.width // 2, eye_cy - closed_r.height // 2, (eye_r_cx, eye_cy), 8, 4, opacity=0.0)
-    add_part(closed_l, "eye_L_closed", "Left Happy Closed Eye", "左閉眼笑線", "face", 20, eye_l_cx - closed_l.width // 2, eye_cy - closed_l.height // 2, (eye_l_cx, eye_cy), 8, 4, opacity=0.0)
+    # === 20-21: 3D Rosy Blush ===
+    blush_r_img, blush_r_x, blush_r_y = crop_and_scale_canvas_layer(eye_r_data["blush"])
+    blush_l_img, blush_l_x, blush_l_y = crop_and_scale_canvas_layer(eye_l_data["blush"])
+    add_part(blush_r_img, "blush_R", "Right Cheek Blush", "右臉3D紅暈", "face", 20, blush_r_x, blush_r_y, (blush_r_x + blush_r_img.width * 0.5, blush_r_y + blush_r_img.height * 0.5), 4, 4, opacity=0.92)
+    add_part(blush_l_img, "blush_L", "Left Cheek Blush", "左臉3D紅暈", "face", 21, blush_l_x, blush_l_y, (blush_l_x + blush_l_img.width * 0.5, blush_l_y + blush_l_img.height * 0.5), 4, 4, opacity=0.92)
 
-    # 21-25: 5-Layer Stencil AIUEO Mouth
-    cavity_img = scale_img(make_mouth_cavity(), 0.78)
-    tongue_img = scale_img(make_mouth_tongue(), 0.78)
-    teeth_img = scale_img(make_mouth_teeth(), 0.78)
-    pout_img = scale_img(make_mouth_pout(), 0.78)
-    mclosed_img = scale_img(make_mouth_closed(), 0.82)
+    # === 22-33: Authentic 3D Glossy Button Eyes (NO white sclera outline!) + Stencil Catchlights ===
+    er_sc_img, er_sc_x, er_sc_y = crop_and_scale_canvas_layer(eye_r_data["sclera"])
+    el_sc_img, el_sc_x, el_sc_y = crop_and_scale_canvas_layer(eye_l_data["sclera"])
+    add_part(er_sc_img, "eye_R_sclera", "Right 3D Glossy Eye Base", "右眼3D珠底", "face", 22, er_sc_x, er_sc_y, dst_eye_r, 8, 6)
+    add_part(el_sc_img, "eye_L_sclera", "Left 3D Glossy Eye Base", "左眼3D珠底", "face", 23, el_sc_x, el_sc_y, dst_eye_l, 8, 6)
 
-    add_part(cavity_img, "mouth_cavity", "Mouth Cavity", "口腔內壁", "face", 21, mouth_cx - cavity_img.width // 2, mouth_cy - cavity_img.height // 2 + 4, (mouth_cx, mouth_cy), 8, 6)
-    add_part(tongue_img, "mouth_tongue", "Mouth Tongue", "粉紅小舌頭", "face", 22, mouth_cx - tongue_img.width // 2, mouth_cy - 1, (mouth_cx, mouth_cy + 13), 6, 4, clip_by="mouth_cavity")
-    add_part(teeth_img, "mouth_teeth", "Upper Teeth", "上排牙齒", "face", 23, mouth_cx - teeth_img.width // 2, mouth_cy - cavity_img.height // 2 + 9, (mouth_cx, mouth_cy - 13), 6, 2, clip_by="mouth_cavity")
-    add_part(pout_img, "mouth_pout", "O-Vowel / Surprised Mouth", "圓唇嘟嘴", "face", 24, mouth_cx - pout_img.width // 2, mouth_cy - pout_img.height // 2 + 3, (mouth_cx, mouth_cy), 8, 6)
-    add_part(mclosed_img, "mouth_closed", "Closed Happy Smile", "閉嘴微笑線", "face", 25, mouth_cx - mclosed_img.width // 2, mouth_cy - mclosed_img.height // 2, (mouth_cx, mouth_cy), 8, 4)
+    er_ir_img, er_ir_x, er_ir_y = crop_and_scale_canvas_layer(eye_r_data["iris"])
+    el_ir_img, el_ir_x, el_ir_y = crop_and_scale_canvas_layer(eye_l_data["iris"])
+    add_part(er_ir_img, "eye_R_iris", "Right Eye Gloss Sheen", "右眼瞳光澤", "face", 24, er_ir_x, er_ir_y, dst_eye_r, 6, 6, clip_by="eye_R_sclera")
+    add_part(el_ir_img, "eye_L_iris", "Left Eye Gloss Sheen", "左眼瞳光澤", "face", 25, el_ir_x, el_ir_y, dst_eye_l, 6, 6, clip_by="eye_L_sclera")
 
-    # 26-27: Eyebrows
-    brow_r = scale_img(make_brow(is_left=False), 0.80)
-    brow_l = scale_img(make_brow(is_left=True), 0.80)
-    add_part(brow_r, "brow_R", "Right Eyebrow", "右眉", "face", 26, eye_r_cx - brow_r.width // 2, eye_cy - 56, (eye_r_cx, eye_cy - 44), 8, 2)
-    add_part(brow_l, "brow_L", "Left Eyebrow", "左眉", "face", 27, eye_l_cx - brow_l.width // 2, eye_cy - 56, (eye_l_cx, eye_cy - 44), 8, 2)
+    if tight_bbox(eye_r_data["hl_main"]) is not None:
+        hm_r_img, hm_r_x, hm_r_y = crop_and_scale_canvas_layer(eye_r_data["hl_main"])
+        add_part(hm_r_img, "eye_R_highlight_main", "Right Main Catchlight", "右眼主高光", "face", 26, hm_r_x, hm_r_y, (hm_r_x + hm_r_img.width * 0.5, hm_r_y + hm_r_img.height * 0.5), 4, 4, clip_by="eye_R_sclera")
+    if tight_bbox(eye_l_data["hl_main"]) is not None:
+        hm_l_img, hm_l_x, hm_l_y = crop_and_scale_canvas_layer(eye_l_data["hl_main"])
+        add_part(hm_l_img, "eye_L_highlight_main", "Left Main Catchlight", "左眼主高光", "face", 27, hm_l_x, hm_l_y, (hm_l_x + hm_l_img.width * 0.5, hm_l_y + hm_l_img.height * 0.5), 4, 4, clip_by="eye_L_sclera")
+    if tight_bbox(eye_r_data["hl_sub"]) is not None:
+        hs_r_img, hs_r_x, hs_r_y = crop_and_scale_canvas_layer(eye_r_data["hl_sub"])
+        add_part(hs_r_img, "eye_R_highlight_sub", "Right Sub Catchlight", "右眼副高光", "face", 28, hs_r_x, hs_r_y, (hs_r_x + hs_r_img.width * 0.5, hs_r_y + hs_r_img.height * 0.5), 4, 4, clip_by="eye_R_sclera")
+    if tight_bbox(eye_l_data["hl_sub"]) is not None:
+        hs_l_img, hs_l_x, hs_l_y = crop_and_scale_canvas_layer(eye_l_data["hl_sub"])
+        add_part(hs_l_img, "eye_L_highlight_sub", "Left Sub Catchlight", "左眼副高光", "face", 29, hs_l_x, hs_l_y, (hs_l_x + hs_l_img.width * 0.5, hs_l_y + hs_l_img.height * 0.5), 4, 4, clip_by="eye_L_sclera")
 
-    # 28: Tilted Black Bowler/Top Hat with Gold Band & Onigiri Badge
-    hat_x = center_x + 48 - hat_img.width // 2
-    hat_y = torso_y - int(hat_img.height * 0.56)
-    add_part(hat_img, "headdress_top_hat", "Onigiri Badge Top Hat", "飯糰徽章黑金禮帽", "accessory", 28, hat_x, hat_y, (center_x + 36, torso_y + 14), 8, 8)
+    # Starry glow eyes (09a_eyes_starry_glow.png) — split by midline & auto-scale to eye centers (+14% dazzling punch!)
+    im_starry = load_rgba_png("09a_eyes_starry_glow.png", required=False)
+    if im_starry is not None:
+        for side_id, half_box, target_c, target_h, z in (
+            ("eye_R_starry", (0, 0, SRC_W // 2, SRC_H), eye_r_src, eye_r_h_src * 1.15, 30),
+            ("eye_L_starry", (SRC_W // 2, 0, SRC_W, SRC_H), eye_l_src, eye_l_h_src * 1.15, 31),
+        ):
+            sub_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
+            sub_full.paste(im_starry.crop(half_box), (half_box[0], 0))
+            sb = tight_bbox(sub_full)
+            if sb is None:
+                continue
+            scx, scy = (sb[0] + sb[2]) * 0.5, (sb[1] + sb[3]) * 0.5
+            s_factor = target_h / max(1.0, float(sb[3] - sb[1]))
+            s_img, sx, sy = crop_and_scale_canvas_layer(sub_full, extra_scale=s_factor, anchor_src=(scx, scy), target_src=target_c)
+            dst_c = dst_eye_r if side_id.startswith("eye_R") else dst_eye_l
+            add_part(s_img, side_id, f"{side_id}", "發光金星星眼", "face", z, sx, sy, dst_c, 6, 6, visible=True, opacity=0.0)
 
-    # 29-31: Three Annual Dinner Toggleable Stage Props (kept well within 864px width!)
-    add_part(gold_onigiri_img, "prop_golden_onigiri", "Golden Foil Onigiri", "金箔好運飯糰", "accessory", 29, min(CANVAS_W - gold_onigiri_img.width - 14, arm_l_x + 40), collar_y - 68, (arm_l_x + 90, collar_y), 6, 6, visible=False)
-    add_part(fan_img, "prop_matsuri_fan", "Matsuri Cheer Fan", "祭典應援扇", "accessory", 30, min(CANVAS_W - fan_img.width - 14, arm_l_x + 38), collar_y - 110, (arm_l_x + 88, collar_y - 10), 6, 6, visible=False)
-    add_part(sweat_img, "prop_void_sweat", "Redraw Sweat Drop", "補抽汗滴", "accessory", 31, center_x + 128, torso_y + 38, (center_x + 150, torso_y + 62), 4, 4, visible=False)
+    # Dramatic Alternative Eye Overlays (PartRole.EYE_ALT — mutually exclusive with normal eyes!)
+    alt_eye_specs = [
+        ("09b_eyes_surprised_white.png", "surprised", "Shocked White Eye", "驚訝大白眼", 32, True, 1.24),
+        ("09c_eyes_cry_tears.png", "cry", "Crying Waterfall Eye", "哭哭瀑布淚眼", 34, False, 1.0),
+        ("09d_eyes_heart.png", "heart", "Heart Eye", "粉紅愛心眼", 36, False, 0.96),
+        ("09e_eyes_money.png", "money", "Money Dollar Eye", "金幣錢錢眼", 38, True, 1.32),
+    ]
+    eye_r_alt_ids: list[str] = []
+    eye_l_alt_ids: list[str] = []
+    for fn, mode_key, nm, nm_zh, z_base, rescale_to_eye, mult in alt_eye_specs:
+        im_alt = load_rgba_png(fn, required=False)
+        if im_alt is None:
+            continue
+        for idx, (side_prefix, half_box, target_c, target_h, dst_c) in enumerate((
+            ("eye_R", (0, 0, SRC_W // 2, SRC_H), eye_r_src, eye_r_h_src * mult, dst_eye_r),
+            ("eye_L", (SRC_W // 2, 0, SRC_W, SRC_H), eye_l_src, eye_l_h_src * mult, dst_eye_l),
+        )):
+            sub_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
+            sub_full.paste(im_alt.crop(half_box), (half_box[0], 0))
+            sb = tight_bbox(sub_full, 10)
+            if sb is None:
+                continue
+            scx, scy = (sb[0] + sb[2]) * 0.5, (sb[1] + sb[3]) * 0.5
+            if rescale_to_eye:
+                s_factor = target_h / max(1.0, float(sb[3] - sb[1]))
+                a_img, ax, ay = crop_and_scale_canvas_layer(sub_full, extra_scale=s_factor, anchor_src=(scx, scy), target_src=target_c)
+            elif abs(mult - 1.0) > 1e-3:
+                a_img, ax, ay = crop_and_scale_canvas_layer(sub_full, extra_scale=mult, anchor_src=(scx, scy), target_src=(scx, scy))
+            else:
+                a_img, ax, ay = crop_and_scale_canvas_layer(sub_full)
+            part_id = f"{side_prefix}_alt_{mode_key}"
+            add_part(a_img, part_id, f"{side_prefix} {nm}", nm_zh, "face", z_base + idx, ax, ay, dst_c, 8, 8, visible=False)
+            if side_prefix == "eye_R":
+                eye_r_alt_ids.append(part_id)
+            else:
+                eye_l_alt_ids.append(part_id)
+
+    # Closed happy eyes & closed smile mouth from 07_face_closed_smile.png
+    cl_r_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
+    cl_r_full.paste(im_closed07.crop((1040, 500, SRC_W // 2, 635)), (1040, 500))
+    cl_l_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
+    cl_l_full.paste(im_closed07.crop((SRC_W // 2, 500, 1680, 635)), (SRC_W // 2, 500))
+    m_cl_full = Image.new("RGBA", (SRC_W, SRC_H), (0, 0, 0, 0))
+    m_cl_full.paste(im_closed07.crop((1230, 625, 1490, 740)), (1230, 625))
+
+    clr_img, clr_x, clr_y = crop_and_scale_canvas_layer(cl_r_full)
+    cll_img, cll_x, cll_y = crop_and_scale_canvas_layer(cl_l_full)
+    add_part(clr_img, "eye_R_closed", "Right Happy Closed Eye", "右閉眼笑線", "face", 40, clr_x, clr_y, dst_eye_r, 8, 4, visible=True, opacity=0.0)
+    add_part(cll_img, "eye_L_closed", "Left Happy Closed Eye", "左閉眼笑線", "face", 41, cll_x, cll_y, dst_eye_l, 8, 4, visible=True, opacity=0.0)
+
+    # === 42-48: 3D Mouths (auto-scaled 08a cavity/tongue + 08b pout + 07 closed + 09f/09g alt mouths) ===
+    cav_raw, tongue_raw = split_mouth_open_cavity_and_tongue(im_mouth_open08a)
+    # Match exact master mouth dimensions (with slight +6% expressiveness)
+    target_mw = max(1, int(round(mouth_w_src * 1.06 * STAGE_SCALE)))
+    target_mh = max(1, int(round(mouth_h_src * 1.06 * STAGE_SCALE)))
+    cav_img = cav_raw.resize((target_mw, target_mh), Image.Resampling.LANCZOS)
+    tongue_scaled_full = tongue_raw.resize((target_mw, target_mh), Image.Resampling.LANCZOS)
+    t_bb = tight_bbox(tongue_scaled_full, 10)
+    cav_x = int(round(dst_mouth[0] - target_mw * 0.5))
+    cav_y = int(round(dst_mouth[1] - target_mh * 0.5))
+    add_part(cav_img, "mouth_cavity", "3D Mouth Cavity", "3D立體口腔", "face", 42, cav_x, cav_y, dst_mouth, 8, 6)
+    if t_bb is not None:
+        t_crop = tongue_scaled_full.crop(t_bb)
+        add_part(t_crop, "mouth_tongue", "3D Mouth Tongue", "3D粉紅小舌頭", "face", 43, cav_x + t_bb[0], cav_y + t_bb[1], (cav_x + (t_bb[0] + t_bb[2]) * 0.5, cav_y + (t_bb[1] + t_bb[3]) * 0.5), 6, 4, clip_by="mouth_cavity")
+
+    pout_img, pout_x, pout_y = crop_and_scale_canvas_layer(im_mouth_pout08b)
+    add_part(pout_img, "mouth_pout", "3D O-Vowel / Surprised Mouth", "3D驚訝圓唇", "face", 44, pout_x, pout_y, dst_mouth, 8, 6)
+
+    mcl_img, mcl_x, mcl_y = crop_and_scale_canvas_layer(m_cl_full)
+    add_part(mcl_img, "mouth_closed", "3D Closed Happy Smile", "3D閉嘴微笑線", "face", 45, mcl_x, mcl_y, dst_mouth, 8, 4)
+
+    mouth_alt_ids: list[str] = []
+    im_cry_m = load_rgba_png("09f_mouth_cry_wavy.png", required=False)
+    if im_cry_m is not None:
+        cm_img, cm_x, cm_y = crop_and_scale_canvas_layer(im_cry_m)
+        add_part(cm_img, "mouth_alt_cry_wavy", "3D Wavy Crying Mouth", "3D委屈波浪哭嘴", "face", 46, cm_x, cm_y, dst_mouth, 8, 6, visible=False)
+        mouth_alt_ids.append("mouth_alt_cry_wavy")
+
+    im_drool_m = load_rgba_png("09g_mouth_feast_drool.png", required=False)
+    if im_drool_m is not None:
+        dm_img, dm_x, dm_y = crop_and_scale_canvas_layer(im_drool_m)
+        add_part(dm_img, "mouth_alt_feast_drool", "3D Foodie Drool Mouth", "3D吃貨流口水嘴", "face", 47, dm_x, dm_y, dst_mouth, 8, 6, visible=False)
+        mouth_alt_ids.append("mouth_alt_feast_drool")
+
+    # === 48-49: 3D Eyebrows ===
+    br_img, br_x, br_y = crop_and_scale_canvas_layer(brow_r_full)
+    bl_img, bl_x, bl_y = crop_and_scale_canvas_layer(brow_l_full)
+    add_part(br_img, "brow_R", "Right 3D Eyebrow", "右3D眉毛", "face", 48, br_x, br_y, (br_x + br_img.width * 0.5, br_y + br_img.height * 0.5), 8, 2)
+    add_part(bl_img, "brow_L", "Left 3D Eyebrow", "左3D眉毛", "face", 49, bl_x, bl_y, (bl_x + bl_img.width * 0.5, bl_y + bl_img.height * 0.5), 8, 2)
+
+    # === 50: Alive Detachable Top Hat ===
+    hat_img, hat_x, hat_y = crop_and_scale_canvas_layer(im_hat)
+    add_part(hat_img, "headdress_top_hat", "Onigiri Badge Top Hat", "活體黑金禮帽", "accessory", 50, hat_x, hat_y, (hat_x + hat_img.width * 0.48, hat_y + hat_img.height * 0.85), 8, 8)
+
+    # === 51-65: All 15 3D Interactive Stage Props ===
+    props_pack_specs: list[dict] = []
+
+    # Anchors on 864x1152 canvas
+    hand_l_palm = (al_wave_x + al_wave_img.width * 0.72, al_wave_y + al_wave_img.height * 0.28)
+    hand_l_fist = (dst_sh_l[0] + 102, dst_sh_l[1] - 66)
+    hand_r_fist = (dst_sh_r[0] - 105, dst_sh_r[1] - 66)
+    forehead_center = (dst_center_x, (src_to_dst(body_cx_src, 385.0))[1])
+    eyes_mid = ((dst_eye_r[0] + dst_eye_l[0]) * 0.5, (dst_eye_r[1] + dst_eye_l[1]) * 0.5)
+    head_float_pos = (dst_center_x + 178, dst_eye_l[1] - 58)
+
+    def register_prop(
+        crop_im: Image.Image,
+        prop_id: str,
+        icon: str,
+        attach: str,
+        en: str,
+        zh_cn: str,
+        zh_tw: str,
+        ja: str,
+        ko: str,
+        keywords: str,
+        max_w: int,
+        max_h: int,
+        center_xy: tuple[float, float],
+        z_index: int,
+        pivot_rel: tuple[float, float] = (0.5, 0.5),
+        rotate_deg: float = 0.0,
+        auto_arm_l: str | None = None,
+        auto_arm_r: str | None = None,
+        hides_parts: list[str] | None = None,
+    ):
+        im_work = crop_im
+        if abs(rotate_deg) > 0.1:
+            im_work = im_work.rotate(rotate_deg, resample=Image.Resampling.BICUBIC, expand=True)
+        fitted = fit_prop_to_max(im_work, max_w, max_h)
+        px = int(round(center_xy[0] - fitted.width * 0.5))
+        py = int(round(center_xy[1] - fitted.height * 0.5))
+        # Clamp safely within canvas margins
+        px = max(8, min(CANVAS_W - fitted.width - 8, px))
+        py = max(8, min(CANVAS_H - fitted.height - 8, py))
+        piv = (px + fitted.width * pivot_rel[0], py + fitted.height * pivot_rel[1])
+        add_part(fitted, prop_id, en, zh_tw, "accessory", z_index, px, py, piv, 6, 6, visible=False)
+        spec: dict = {
+            "id": prop_id,
+            "icon": icon,
+            "attach": attach,
+            "label": {"zh-CN": zh_cn, "zh-TW": zh_tw, "en": en, "ja": ja, "ko": ko},
+            "keywords": keywords,
+        }
+        if auto_arm_l:
+            spec["autoArmL"] = auto_arm_l
+        if auto_arm_r:
+            spec["autoArmR"] = auto_arm_r
+        if hides_parts:
+            spec["hidesParts"] = hides_parts
+        props_pack_specs.append(spec)
+
+    im_10a = load_rgba_png("10a_props_lottery_cheer.png", required=False)
+    if im_10a is not None:
+        p10a = split_horizontal_clusters(im_10a, 4)
+        register_prop(
+            p10a[0], "prop_golden_onigiri", "🍙", "hand_L",
+            "Golden Onigiri", "金箔好运饭团", "金箔好運飯糰", "金箔おむすび", "금박 주먹밥",
+            "金饭团 开奖 好运 golden onigiri prize",
+            142, 142, (hand_l_palm[0] - 8, hand_l_palm[1] - 46), 52, (0.5, 0.78), auto_arm_l="arm_L",
+        )
+        register_prop(
+            p10a[1], "prop_trophy", "🏆", "hand_L",
+            "Gold Award Trophy", "迷你金奖杯", "迷你金獎盃", "ミニ金トロフィー", "미니 황금 트로피",
+            "奖杯 颁奖 大奖 trophy award grand",
+            148, 152, (hand_l_palm[0] - 8, hand_l_palm[1] - 54), 53, (0.5, 0.85), auto_arm_l="arm_L",
+        )
+        register_prop(
+            p10a[2], "prop_void_sweat", "💧", "head_float",
+            "Redraw Sweat Drop", "补抽蓝汗滴", "補抽藍汗滴", "再抽選あせ", "재추첨 땀방울",
+            "汗滴 补抽 缺席 尴尬 sweat redraw void",
+            60, 85, (head_float_pos[0] + 2, head_float_pos[1] + 34), 54, (0.5, 0.5),
+        )
+        register_prop(
+            p10a[3], "prop_matsuri_fan", "🪭", "hand_L",
+            "Matsuri Cheer Fan", "祭典应援扇", "祭典應援扇", "祭りうちわ", "축제 응원 부채",
+            "应援 扇子 祭典 蓄力 matsuri fan cheer",
+            156, 198, (hand_l_fist[0] + 18, hand_l_fist[1] - 66), 55, (0.45, 0.88), rotate_deg=-16.0, auto_arm_l="arm_L_cheer",
+        )
+
+    im_10b = load_rgba_png("10b_props_ganbatte_feast.png", required=False)
+    if im_10b is not None:
+        p10b = split_horizontal_clusters(im_10b, 4)
+        register_prop(
+            p10b[0], "prop_cheer_glowstick", "✨", "hand_L",
+            "Crossed Cheer Lightsticks", "双支应援棒", "雙支應援棒", "ペンライト2本", "응원봉 세트",
+            "应援棒 荧光棒 加油 打call glowstick lightstick cheer",
+            155, 178, (hand_l_fist[0] + 14, hand_l_fist[1] - 52), 56, (0.5, 0.78), auto_arm_l="arm_L_cheer",
+        )
+        register_prop(
+            p10b[1], "prop_headband_ganbatte", "🎌", "head",
+            "Ganbatte Headband", "必胜加油头带", "必勝加油頭帶", "必勝ハチマキ", "필승 머리띠",
+            "头带 必胜 加油 应援 headband ganbatte cheer",
+            215, 118, (forehead_center[0] + 10, forehead_center[1] - 48), 57, (0.5, 0.55), hides_parts=["headdress_top_hat"],
+        )
+        register_prop(
+            p10b[2], "prop_feast_rice_chopsticks", "🍚", "hand_L",
+            "Feast Rice Bowl", "开饭热气饭碗", "開飯熱氣飯碗", "ほかほかご飯", "따끈한 밥그릇",
+            "开饭 吃饭 饭碗 筷子 美味 feast rice bowl dinner",
+            174, 166, (hand_l_palm[0] - 14, hand_l_palm[1] - 40), 58, (0.5, 0.78), auto_arm_l="arm_L",
+        )
+        register_prop(
+            p10b[3], "prop_hana_onigiri_snack", "🍙", "hand_L",
+            "Hana-Musubi Onigiri", "华御结招牌饭团", "華御結招牌飯糰", "華御結おむすび", "하나무스비 주먹밥",
+            "华御结 饭团 吃货 美味 hana musubi onigiri snack eat",
+            144, 144, (hand_l_palm[0] - 8, hand_l_palm[1] - 46), 59, (0.5, 0.78), auto_arm_l="arm_L",
+        )
+
+    im_10c = load_rgba_png("10c_props_full_party.png", required=False)
+    if im_10c is not None:
+        p10c = split_horizontal_clusters(im_10c, 4, merge_gap=110)
+        register_prop(
+            p10c[0], "prop_full_tea_cup", "🍵", "hand_L",
+            "Cozy Matcha Tea", "吃饱热抹茶杯", "吃飽熱抹茶杯", "ほっこり抹茶", "따뜻한 말차잔",
+            "吃饱 抹茶 茶杯 满足 full satisfied tea matcha",
+            124, 150, (hand_l_palm[0] - 10, hand_l_palm[1] - 38), 60, (0.5, 0.78), auto_arm_l="arm_L",
+        )
+        register_prop(
+            p10c[1], "prop_party_popper", "🎉", "hand_L",
+            "Party Popper", "派对庆祝拉炮", "派對慶祝拉炮", "クラッカー", "파티 폭죽",
+            "拉炮 彩带 庆祝 玩得开心 派对 party popper celebrate",
+            162, 168, (hand_l_fist[0] + 18, hand_l_fist[1] - 58), 61, (0.28, 0.82), auto_arm_l="arm_L_cheer",
+        )
+        register_prop(
+            p10c[2], "prop_party_shades", "🕶️", "head",
+            "Cool Party Shades", "酷炫派对墨镜", "酷炫派對墨鏡", "パーティーサングラス", "파티 선글라스",
+            "墨镜 耍酷 玩得开心 跳舞 shades sunglasses cool party",
+            246, 102, (eyes_mid[0], eyes_mid[1] - 2), 62, (0.5, 0.5),
+        )
+        register_prop(
+            p10c[3], "prop_floating_hearts_notes", "💕", "head_float",
+            "Floating Hearts & Notes", "飘浮爱心与音符", "飄浮愛心與音符", "ハートと音符", "하트와 음표",
+            "爱心 音符 开心 跳舞 比心 hearts notes music vibes",
+            140, 140, (head_float_pos[0] + 66, head_float_pos[1] - 48), 63, (0.5, 0.5),
+        )
+
+    im_10d = load_rgba_png("10d_props_split_extras.png", required=False)
+    if im_10d is not None:
+        p10d = split_horizontal_clusters(im_10d, 3)
+        register_prop(
+            p10d[0], "prop_glowstick_R", "🔴", "hand_R",
+            "Right Red Lightstick", "右手红应援棒", "右手紅應援棒", "右手赤ペンライト", "오른손 빨간 응원봉",
+            "右手 红棒 应援 打call 跳舞 glowstick red right",
+            92, 198, (hand_r_fist[0] + 10, hand_r_fist[1] - 102), 64, (0.5, 0.85), rotate_deg=14.0, auto_arm_r="arm_R_cheer",
+        )
+        register_prop(
+            p10d[1], "prop_glowstick_L", "🟡", "hand_L",
+            "Left Gold Lightstick", "左手金应援棒", "左手金應援棒", "左手金ペンライト", "왼손 금색 응원봉",
+            "左手 金棒 应援 打call 跳舞 glowstick gold left",
+            92, 198, (hand_l_fist[0] - 8, hand_l_fist[1] - 100), 65, (0.5, 0.85), rotate_deg=-14.0, auto_arm_l="arm_L_cheer",
+        )
+        register_prop(
+            p10d[2], "prop_feast_bowl_plain", "🍚", "hand_L",
+            "Eating Rice Bowl", "吃饭端碗（配筷子）", "吃飯端碗（配筷子）", "ごはん茶碗", "식사용 밥그릇",
+            "吃饭 端碗 筷子 开吃 eating bowl chopsticks",
+            182, 170, (hand_l_palm[0] - 6, hand_l_palm[1] - 30), 66, (0.5, 0.78), auto_arm_l="arm_L", auto_arm_r="arm_R_chopsticks",
+        )
+
+    variant_groups = {
+        "arm_R": {"defaultPartId": "arm_R", "partIds": arm_r_ids},
+        "arm_L": {"defaultPartId": "arm_L", "partIds": arm_l_ids},
+        "arm_both": {"defaultPartId": "", "exclusiveWith": ["arm_R", "arm_L"], "partIds": arm_both_ids},
+        "eye_R_alt": {"defaultPartId": "", "partIds": eye_r_alt_ids},
+        "eye_L_alt": {"defaultPartId": "", "partIds": eye_l_alt_ids},
+        "mouth_alt": {"defaultPartId": "", "partIds": mouth_alt_ids},
+    }
 
     rig_manifest = {
         "schema": 2,
-        "modelName": "hyakunousha-onigiri-mc-3d",
-        "version": "1.1.0",
+        "modelName": "hyakunousha-onigiri-mc-3d-v2",
+        "version": "2.0.0",
         "canvasWidth": CANVAS_W,
         "canvasHeight": CANVAS_H,
-        "headPivot": [float(center_x), float(collar_y + 12)],
-        "neckPivot": [float(center_x), float(collar_y + 40)],
-        "eyeLCenter": [float(eye_l_cx), float(eye_cy)],
-        "eyeRCenter": [float(eye_r_cx), float(eye_cy)],
-        "mouthCenter": [float(mouth_cx), float(mouth_cy)],
+        "headPivot": [round(float(dst_center_x), 1), round(float(dst_collar_y + 10), 1)],
+        "neckPivot": [round(float(dst_center_x), 1), round(float(dst_collar_y + 38), 1)],
+        "eyeLCenter": [round(float(dst_eye_l[0]), 1), round(float(dst_eye_l[1]), 1)],
+        "eyeRCenter": [round(float(dst_eye_r[0]), 1), round(float(dst_eye_r[1]), 1)],
+        "mouthCenter": [round(float(dst_mouth[0]), 1), round(float(dst_mouth[1]), 1)],
         "bust": False,
+        "necklessMascot": True,
+        "variantGroups": variant_groups,
         "parts": parts_manifest,
     }
-    (PACK_PUBLIC_DIR / "rig.json").write_text(json.dumps(rig_manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(public_dir / "rig.json", rig_manifest)
 
     pack_json = {
         "schema": 1,
@@ -545,110 +981,256 @@ def main() -> None:
             "badgeStyle": "portrait",
         },
         "render": {
-            "bangsShadow": {
-                "alpha": 0.0,
-                "offsetY": 0.0,
-            }
+            "bangsShadow": {"alpha": 0.0, "offsetY": 0.0},
+            "eyeGaze": {
+                "irisX": 4.5,
+                "irisUpY": 3.5,
+                "irisDownY": 3.5,
+                "pupilX": 5.0,
+                "pupilUpY": 4.0,
+                "pupilDownY": 4.0,
+                "highlightMainX": 3.8,
+                "highlightMainY": 3.0,
+                "highlightSubX": 2.4,
+                "highlightSubY": 2.0,
+            },
         },
-        "props": [
-            {
-                "id": "prop_golden_onigiri",
-                "icon": "🍙",
-                "attach": "hand_L",
-                "label": {
-                    "zh-CN": "金箔好运饭团",
-                    "zh-TW": "金箔好運飯糰",
-                    "en": "Golden Onigiri",
-                    "ja": "金箔おむすび",
-                    "ko": "금박 주먹밥",
-                },
-                "keywords": "金饭团 开奖 好运 golden onigiri prize",
-            },
-            {
-                "id": "prop_matsuri_fan",
-                "icon": "🪭",
-                "attach": "hand_L",
-                "label": {
-                    "zh-CN": "祭典应援扇",
-                    "zh-TW": "祭典應援扇",
-                    "en": "Matsuri Fan",
-                    "ja": "祭りうちわ",
-                    "ko": "축제 응원 부채",
-                },
-                "keywords": "应援 扇子 祭典 蓄力 matsuri fan cheer",
-            },
-            {
-                "id": "prop_void_sweat",
-                "icon": "💧",
-                "attach": "head_float",
-                "label": {
-                    "zh-CN": "补抽汗滴",
-                    "zh-TW": "補抽汗滴",
-                    "en": "Redraw Sweat",
-                    "ja": "再抽選あせ",
-                    "ko": "재추첨 땀방울",
-                },
-                "keywords": "汗滴 补抽 缺席 sweat redraw void",
-            },
-        ],
+        "props": props_pack_specs,
         "license": "Proprietary - Hyakunousha Annual Dinner Original Asset",
         "i18n": {
             "zh-CN": {
                 "name": "饭团司仪 AI MC",
                 "studioTitle": "百农社 AI MC Studio",
-                "tagline": "华御结年会 3D 饭团吉祥物主持 · 32 层零颈部撕裂绑定",
-                "featureHint": "硬件遮罩眼神与 AIUEO 口型、黑金礼帽弹跳与三件年会道具",
-                "keywords": "饭团 华御结 百农社 司仪 onigiri mc host",
+                "tagline": "华御结年会 3D 饭团吉祥物 v2 · 像素锁定全表情・全姿势・满血动捕",
+                "featureHint": "3D 五官、活体可脱礼帽、Q 弹律动跳舞、15 件年会美食道具与 Face+Hand+Pose 离线动捕",
+                "keywords": "饭团 华御结 百农社 司仪 onigiri mc host dance mocap",
             },
             "zh-TW": {
                 "name": "飯糰司儀 AI MC",
                 "studioTitle": "百農社 AI MC Studio",
-                "tagline": "華御結年會 3D 飯糰吉祥物主持 · 32 層零頸部撕裂綁定",
-                "featureHint": "硬體遮罩眼神與 AIUEO 口型、黑金禮帽彈跳與三件年會道具",
-                "keywords": "飯糰 華御結 百農社 司儀 onigiri mc host",
+                "tagline": "華御結年會 3D 飯糰吉祥物 v2 · 像素鎖定全表情・全姿勢・滿血動捕",
+                "featureHint": "3D 五官、活體可脫禮帽、Q 彈律動跳舞、15 件年會美食道具與 Face+Hand+Pose 離線動捕",
+                "keywords": "飯糰 華御結 百農社 司儀 onigiri mc host dance mocap",
             },
             "en": {
                 "name": "Onigiri AI MC",
                 "studioTitle": "Hyakunousha AI MC Studio",
-                "tagline": "3D Rice-Ball Gala Host Mascot · 32-Part Rig",
-                "featureHint": "Stencil eyes & AIUEO lip-sync, bouncy bowler hat & 3 gala props",
-                "keywords": "onigiri riceball mc host hyakunousha hana-musubi",
+                "tagline": "3D Rice-Ball Gala Host v2 · Full Poses, Props & Offline Mocap",
+                "featureHint": "3D NB3 facial rig, alive detachable hat, Q-elastic dance physics & 15 gala props",
+                "keywords": "onigiri riceball mc host hyakunousha hana-musubi dance mocap",
             },
             "ja": {
                 "name": "おむすび司会 AI MC",
                 "studioTitle": "百農社 AI MC Studio",
-                "tagline": "華御結 忘年会・新年会 3Dおむすび司会マスコット",
-                "featureHint": "ステンシル瞳＆AIUEOリップシンク・シルクハット物理＆小道具3種",
+                "tagline": "華御結 忘年会 3Dおむすび司会 v2・全身モーション＆15種小道具",
+                "featureHint": "3D表情切替・動くシルクハット・ぷにぷにダンス変形＆オフライン顔手姿勢トラッキング",
                 "keywords": "おむすび おにぎり 司会 百農社 華御結 onigiri mc",
             },
             "ko": {
                 "name": "주먹밥 사회자 AI MC",
                 "studioTitle": "백농사 AI MC Studio",
-                "tagline": "하나무스비 연례 만찬 3D 주먹밥 마스코트 호스트",
-                "featureHint": "스텐실 시선 추적 및 AIUEO 립싱크, 중절모 물리 효과와 소품 3종",
+                "tagline": "하나무스비 연례 만찬 3D 주먹밥 호스트 v2 · 전신 모캡",
+                "featureHint": "3D 표정 전환, 움직이는 중절모, 댄스 물리 효과 및 15종 소품",
                 "keywords": "주먹밥 오니기리 사회자 호스트 onigiri mc",
             },
         },
     }
-    PACK_JSON_PATH.write_text(json.dumps(pack_json, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_json(descriptor, pack_json)
 
-    # Render composite avatar.png + optional dual-background QA preview (#12151C dark & #F3EAD7 stage cream)
-    comp = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-    for _, img_layer, pos in sorted(composite_layers, key=lambda x: x[0]):
-        comp.alpha_composite(img_layer, dest=pos)
-    comp.save(PACK_PUBLIC_DIR / "avatar.png", "PNG")
+    def render_pose(active_ids: set[str]) -> Image.Image:
+        comp = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
+        layers = [part_images[pid] for pid in sorted(active_ids) if pid in part_images]
+        for _, im_l, pos in sorted(layers, key=lambda item: item[0]):
+            comp.alpha_composite(im_l, dest=pos)
+        return comp
 
-    if QA_OUT_DIR is not None:
-        qa = Image.new("RGB", (CANVAS_W * 2, CANVAS_H), (18, 21, 28))
-        dark_bg = Image.new("RGBA", (CANVAS_W, CANVAS_H), (18, 21, 28, 255))
-        dark_bg.alpha_composite(comp)
-        cream_bg = Image.new("RGBA", (CANVAS_W, CANVAS_H), (243, 234, 215, 255))
-        cream_bg.alpha_composite(comp)
-        qa.paste(dark_bg.convert("RGB"), (0, 0))
-        qa.paste(cream_bg.convert("RGB"), (CANVAS_W, 0))
-        qa.resize((864, 576), Image.Resampling.LANCZOS).save(QA_OUT_DIR / "onigiri_mc_composite_check.png", "PNG")
-    print(f"[build_onigiri_mc_rig] Successfully generated {len(parts_manifest)} parts into {PACK_PUBLIC_DIR}")
+    # Default avatar.png (matching 00_master_front!)
+    base_face = {
+        "blush_R", "blush_L", "eye_R_sclera", "eye_L_sclera", "eye_R_iris", "eye_L_iris",
+        "eye_R_highlight_main", "eye_L_highlight_main", "eye_R_highlight_sub", "eye_L_highlight_sub",
+        "mouth_cavity", "mouth_tongue", "brow_R", "brow_L",
+    }
+    base_body = {"shoe_R", "shoe_L", "face_base", "headdress_top_hat"}
+    avatar_comp = render_pose(base_body | base_face | {"arm_R", "arm_L"})
+    avatar_comp.save(public_dir / "avatar.png", "PNG")
+
+    if qa:
+        scenarios = [
+            ("1. Default Host (Mic+Wave)", base_body | base_face | {"arm_R", "arm_L"}),
+            ("2. Hollow Heart + Heart Eyes", base_body | {"blush_R", "blush_L", "brow_R", "brow_L", "eye_R_alt_heart", "eye_L_alt_heart", "mouth_cavity", "mouth_tongue", "arm_both_heart_hollow", "prop_floating_hearts_notes"}),
+            ("3. Onigiri Sign + Starry", base_body | {"blush_R", "blush_L", "brow_R", "brow_L", "eye_R_starry", "eye_L_starry", "mouth_cavity", "mouth_tongue", "arm_both_onigiri"}),
+            ("4. Shocked White + Sweat", base_body | {"blush_R", "blush_L", "brow_R", "brow_L", "eye_R_alt_surprised", "eye_L_alt_surprised", "mouth_pout", "arm_R_idle", "arm_L_idle", "prop_void_sweat"}),
+            ("5. Cry Waterfall + Wavy", base_body | {"blush_R", "blush_L", "brow_R", "brow_L", "eye_R_alt_cry", "eye_L_alt_cry", "mouth_alt_cry_wavy", "arm_R_idle", "arm_L_idle"}),
+            ("6. Money Eyes + Dual Glowsticks", (base_body - {"headdress_top_hat"}) | {"blush_R", "blush_L", "brow_R", "brow_L", "eye_R_alt_money", "eye_L_alt_money", "mouth_cavity", "mouth_tongue", "arm_R_cheer", "arm_L_cheer", "prop_glowstick_R", "prop_glowstick_L", "prop_headband_ganbatte"}),
+            ("7. Eating Bowl + Chopsticks", base_body | (base_face - {"mouth_cavity", "mouth_tongue"}) | {"mouth_alt_feast_drool", "arm_R_chopsticks", "arm_L", "prop_feast_bowl_plain"}),
+            ("8. Party Shades + Finger Heart", base_body | {"blush_R", "blush_L", "brow_R", "brow_L", "eye_R_closed", "eye_L_closed", "mouth_closed", "arm_R_thumbsup", "arm_L_finger_heart", "prop_party_shades"}),
+        ]
+        tw, th = 432, 480
+        qa = Image.new("RGB", (tw * 4, th * 2), (20, 24, 34))
+        draw = ImageDraw.Draw(qa)
+        for idx, (title, pids) in enumerate(scenarios):
+            r, c = divmod(idx, 4)
+            comp = render_pose(pids).crop((0, 120, CANVAS_W, 1080)).resize((tw, th), Image.Resampling.LANCZOS)
+            bg_col = (24, 28, 38, 255) if idx % 2 == 0 else (243, 234, 215, 255)
+            bg = Image.new("RGBA", (tw, th), bg_col)
+            bg.alpha_composite(comp)
+            qa.paste(bg.convert("RGB"), (c * tw, r * th))
+            draw.rectangle([c * tw, r * th, c * tw + tw - 1, r * th + 24], fill=(12, 16, 24))
+            draw.text((c * tw + 6, r * th + 5), title, fill=(255, 224, 130))
+        qa.save(output / "onigiri_mc_v2_8tile_qa.png", "PNG")
+
+    return {
+        "sourceSize": [SRC_W, SRC_H],
+        "stageSize": [CANVAS_W, CANVAS_H],
+        "stageScale": STAGE_SCALE,
+        "sourceCenterX": SRC_CENTER_X,
+        "sourceHatTopY": SRC_HAT_TOP_Y,
+        "stageCenterX": DST_CENTER_X,
+        "stageHatTopY": DST_HAT_TOP_Y,
+        "sourceShoulderL": shoulder_l_src,
+        "sourceShoulderR": shoulder_r_src,
+        "sourceCollarY": collar_y_src,
+        "sourceEyeL": eye_l_src,
+        "sourceEyeR": eye_r_src,
+        "sourceMouth": [mouth_cx_src, mouth_cy_src],
+        "pivots": {part["id"]: part["pivot"] for part in parts_manifest},
+        "anchors": {key: rig_manifest[key] for key in
+                    ("headPivot", "neckPivot", "mouthCenter", "eyeLCenter", "eyeRCenter")},
+    }
+
+
+def write_json(path: pathlib.Path, value: dict) -> None:
+    with path.open("x", encoding="utf-8", newline="\n") as file:
+        json.dump(value, file, ensure_ascii=False, indent=2, allow_nan=False)
+
+
+def digest(path: pathlib.Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def input_files(root: pathlib.Path, expected: dict[str, str]) -> dict[str, pathlib.Path]:
+    """Prefer a private layered master, but never silently substitute a changed file."""
+    root = root.resolve(strict=True)
+    if len(expected) != 35:
+        raise ValueError("Expected exactly 35 source hashes for v2")
+    found = {}
+    problems = []
+    for name, expected_hash in expected.items():
+        if pathlib.Path(name).name != name or not name.endswith(".png"):
+            raise ValueError("Invalid layer name in source profile")
+        src = root / "layers" / name
+        if not src.exists():
+            src = root / name
+        if not src.resolve().is_relative_to(root) or not src.is_file():
+            problems.append(f"missing {name}")
+        elif digest(src) != expected_hash:
+            problems.append(f"SHA-256 mismatch {name}")
+        else:
+            found[name] = src
+    if problems:
+        raise ValueError("Source check failed: " + ", ".join(problems))
+    return found
+
+
+def product_fingerprints(root: pathlib.Path) -> dict[str, str]:
+    """Compare portable JSON values and exact PNG bytes, including the avatar."""
+    folder = root / PACK_REL
+    rig = json.loads((folder / "rig.json").read_text(encoding="utf-8"))
+    pack = json.loads((root / DESCRIPTOR_REL).read_text(encoding="utf-8"))
+    parts = {p["id"] for p in rig["parts"]}
+    if len(parts) != 65 or len(rig["parts"]) != 65 or len(pack["props"]) != 15:
+        raise ValueError("Incomplete v2 pack, expected 65 parts and 15 props")
+    if {p.stem for p in (folder / "parts").glob("*.png")} != parts:
+        raise ValueError("Layer files do not correspond to the rig")
+    if any(p["id"] not in parts for p in pack["props"]):
+        raise ValueError("Pack props missing from the rig")
+    result = {}
+    for key, data in (("rig.json", rig), ("pack.json", pack)):
+        normalized = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        result[key] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    for item in [folder / "avatar.png", *sorted((folder / "parts").glob("*.png"))]:
+        result[item.relative_to(folder).as_posix()] = digest(item)
+    return result
+
+
+def compare(expected: dict[str, str], actual: dict[str, str], what: str) -> None:
+    changed = [k for k in sorted(expected.keys() | actual.keys()) if expected.get(k) != actual.get(k)]
+    if changed:
+        raise ValueError(f"{what} mismatch: {', '.join(changed)}")
+
+
+def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: pathlib.Path | None) -> None:
+    out = output.resolve()
+    if output.exists() or output.is_symlink():
+        raise ValueError("Output must be a new directory. Existing directories are never reused.")
+    protected = [source, REPO_ROOT / "aimc", REPO_ROOT.parent / "langcore-live2d-studio"]
+    if reference:
+        protected.append(reference)
+    if any(out.is_relative_to(path.resolve()) for path in protected):
+        raise ValueError("Output must be outside the original artwork and reference Studio")
+    if any((p / DESCRIPTOR_REL).exists() for p in out.parents):
+        raise ValueError("Output must be isolated from the installed character pack")
+
+
+def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | None = None,
+          *, backup_sources: bool = False, qa: bool = False) -> dict:
+    validate_destination(output, source, reference)
+    profile = json.loads(SOURCE_PROFILE.read_text(encoding="utf-8"))
+    files = input_files(source, profile["sources"])
+    if reference:
+        compare(profile["products"], product_fingerprints(reference), "Reference Studio")
+    output.mkdir(parents=True, exist_ok=False)
+    if backup_sources:
+        backup = output / "private-backup"
+        (backup / "aimc").mkdir(parents=True)
+        (backup / "scripts").mkdir()
+        for name, src in files.items():
+            shutil.copyfile(src, backup / "aimc" / name)
+        for src in (SOURCE_PROFILE, pathlib.Path(__file__), SOURCE_PROFILE.with_name("requirements-rig.txt")):
+            shutil.copyfile(src, backup / "scripts" / src.name)
+        files = input_files(backup / "aimc", profile["sources"])
+    geometry = json.loads(json.dumps(build_layers(files, output, qa), allow_nan=False))
+    if geometry != profile["geometry"]:
+        raise ValueError("Source anchors or exported part pivots differ from the reference")
+    products = product_fingerprints(output)
+    compare(profile["products"], products, "Rebuilt character")
+    compare(profile["sources"], {name: digest(src) for name, src in files.items()}, "Input after rebuild")
+    report = {
+        "schema": 1,
+        "verified": True,
+        "referenceStudio": profile["referenceStudio"],
+        "referenceChecked": bool(reference),
+        "toolchain": {"python": platform.python_version(), "numpy": np.__version__, "Pillow": PIL.__version__},
+        "scriptSha256": digest(pathlib.Path(__file__)),
+        "sources": profile["sources"],
+        "products": products,
+        "geometry": geometry,
+    }
+    if backup_sources:
+        write_json(output / "private-backup" / "source-pivots.json", geometry)
+    write_json(output / "verified-rig.json", report)
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-root", type=pathlib.Path, default=REPO_ROOT / "aimc",
+                        help="Directory containing numbered PNG layers, optionally inside layers/")
+    parser.add_argument("--output-root", type=pathlib.Path, required=True,
+                        help="New isolated directory. Never point at the live Studio.")
+    parser.add_argument("--reference-root", type=pathlib.Path, help="Read-only Studio checkout to compare")
+    parser.add_argument("--backup-sources", action="store_true", help="Include a private offline rebuild kit")
+    parser.add_argument("--qa", action="store_true", help="Also render a contact sheet inside the output")
+    args = parser.parse_args()
+    try:
+        build(args.input_root, args.output_root, args.reference_root,
+              backup_sources=args.backup_sources, qa=args.qa)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        print(f"Rebuild failed. Do not deploy this directory. {err}", file=sys.stderr)
+        return 1
+    print("Verified 35 source layers, 65 parts, 15 props, avatar, rig and pack. See verified-rig.json.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

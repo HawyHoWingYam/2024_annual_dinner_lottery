@@ -220,6 +220,24 @@ test("receiveStageState detects showSeq changes even when lottery version stays 
   assert.equal(res.machine.stageState.showSeq, 2);
 });
 
+test("redraw speech holds the draw and only its scheduled form owns the next prize", () => {
+  const phase = STAGE_PHASES.STANDBY;
+  const view = { version: 2, showSeq: 4, nextPrize: { nextDrawCount: 1 }, drawBlocked: true };
+  const automatic = { ...view, voidPrompt: "auto", selectPrizeBlocked: true };
+  const manual = { ...view, voidPrompt: "manual", selectPrizeBlocked: false };
+  for (const s of [view, automatic, manual]) assert.equal(canStartDraw(phase, s), false);
+  assert.equal(canSelectPrize(phase, manual), true);
+  for (const s of [view, automatic, { ...manual, selectPrizeBlocked: undefined },
+    { ...manual, healthOk: false }, { ...manual, selectPrizeBlocked: true },
+    { ...manual, round: {status:"pending"} }, { ...manual, stageMode: "award" }]) {
+    assert.equal(canSelectPrize(phase, s), false);
+  }
+  const next = receiveStageState(createStageMachine(automatic), manual);
+  assert.equal(next.applied, true);
+  assert.equal(next.machine.stageState.voidPrompt, "manual");
+  assert.equal(canStartDraw(phase, { ...manual, voidPrompt: null, drawBlocked: false }), true);
+});
+
 test("award mode and fullscreen video protect against accidental lottery draw keys", () => {
   const awardStage = {
     version: 1,

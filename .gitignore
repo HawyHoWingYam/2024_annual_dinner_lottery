@@ -6,6 +6,10 @@ error.json
 
 # runtime server cache & uploaded videos
 server/cache/
+server/data/audio_cache/
+**/__pycache__/
+*.pyc
+.env.local
 server/data/videos/*
 !server/data/videos/.gitkeep
 

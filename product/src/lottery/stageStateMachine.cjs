@@ -54,16 +54,61 @@ function transitionPhase(machine, nextPhase) {
   };
 }
 
+function isOlderStageState(current, incoming) {
+  if (!current || !incoming) return false;
+  if (current.serverEpoch && incoming.serverEpoch && current.serverEpoch !== incoming.serverEpoch) {
+    return incoming.serverEpoch < current.serverEpoch;
+  }
+  if (current.version !== incoming.version) return incoming.version < current.version;
+  if (current.showSeq !== incoming.showSeq) return incoming.showSeq < current.showSeq;
+  const oldRound = current.round;
+  const nextRound = incoming.round;
+  if (oldRound && nextRound && oldRound.roundId === nextRound.roundId) {
+    if (nextRound.attempt !== oldRound.attempt) return nextRound.attempt < oldRound.attempt;
+    const progress = r => ({ pending: 0, started: r.revealedAt ? 2 : 1, completed: 3, interrupted: 4 })[r.status];
+    if (progress(nextRound) < progress(oldRound)) return true;
+  }
+  if (incoming.director?.revision !== current.director?.revision) {
+    return incoming.director?.revision < current.director?.revision;
+  }
+  const previous = current.director?.stage;
+  const next = incoming.director?.stage;
+  if (!previous || !next) return false;
+  if (next.revision !== previous.revision) return next.revision < previous.revision;
+  return (next.lastSeen || 0) < (previous.lastSeen || 0);
+}
+
+function cancelStageReveal(machine) {
+  return createStageMachine(machine.pendingStageState ?? machine.stageState);
+}
+
 function receiveStageState(machine, incomingState) {
   if (!incomingState || typeof incomingState !== "object") {
     return { machine, applied: false, deferred: false };
   }
   const latestKnown = machine.pendingStageState ?? machine.stageState;
+  if (isOlderStageState(latestKnown, incomingState)) {
+    return { machine, applied: false, deferred: false };
+  }
   const sameVersion =
     latestKnown && incomingState.version !== undefined && latestKnown.version === incomingState.version;
   const sameShowSeq =
     latestKnown && incomingState.showSeq === latestKnown.showSeq;
-  if (latestKnown && sameVersion && sameShowSeq) {
+  const samePresentation = latestKnown &&
+    latestKnown.serverEpoch === incomingState.serverEpoch &&
+    latestKnown.director?.revision === incomingState.director?.revision &&
+    latestKnown.director?.noRig === incomingState.director?.noRig &&
+    latestKnown.avatar?.online === incomingState.avatar?.online &&
+    latestKnown.avatar?.embedUrl === incomingState.avatar?.embedUrl &&
+    latestKnown.drawBlocked === incomingState.drawBlocked &&
+    latestKnown.voidPrompt === incomingState.voidPrompt &&
+    latestKnown.selectPrizeBlocked === incomingState.selectPrizeBlocked &&
+    latestKnown.healthOk === incomingState.healthOk &&
+    latestKnown.round?.roundId === incomingState.round?.roundId &&
+    latestKnown.round?.attempt === incomingState.round?.attempt &&
+    latestKnown.round?.status === incomingState.round?.status &&
+    latestKnown.round?.revealedAt === incomingState.round?.revealedAt;
+  if (sameVersion && sameShowSeq && samePresentation) {
     return { machine, applied: false, deferred: false };
   }
   if (machine.phase === STAGE_PHASES.STANDBY) {
@@ -99,7 +144,13 @@ function isVideoFullscreenActive(stageState) {
   return Boolean(stageState?.video?.active && stageState?.video?.mode === "fullscreen");
 }
 
+function isRoundBlocked(stageState, blocked = stageState?.drawBlocked) {
+  return Boolean(blocked || stageState?.healthOk === false ||
+    (stageState?.round && stageState.round.status !== "completed"));
+}
+
 function canStartDraw(phase, stageState) {
+  if (isRoundBlocked(stageState)) return false;
   if (phase !== STAGE_PHASES.STANDBY || !stageState || stageState.allCompleted || !stageState.nextPrize) {
     return false;
   }
@@ -110,6 +161,10 @@ function canStartDraw(phase, stageState) {
 }
 
 function canSelectPrize(phase, stageState) {
+  // A manually played reminder has no associated prize. Honour the original
+  // draw lock on older servers and all other blocks, including handoffs.
+  const blocked = stageState?.voidPrompt === "manual" ? stageState.selectPrizeBlocked : stageState?.drawBlocked;
+  if (isRoundBlocked(stageState, blocked)) return false;
   if (stageState?.stageMode === "award" || isVideoFullscreenActive(stageState)) {
     return false;
   }
@@ -248,7 +303,7 @@ function formatNextDrawViewModel(stageState, phase = STAGE_PHASES.STANDBY) {
     countText: `${isRedraw ? "補抽" : "抽出"} ${drawCount} 名`,
     isRedraw,
     completed: false,
-    drawDisabled: busy || drawCount <= 0,
+    drawDisabled: !canStartDraw(phase, stageState),
     buttonText: busy ? "正在揭曉…" : "開始抽獎　✦"
   };
 }
@@ -267,6 +322,7 @@ function getEffectiveAvatarStageState(machine) {
   if (!base) return pending;
   return {
     ...base,
+    director: pending.director !== undefined ? pending.director : base.director,
     video: pending.video !== undefined ? pending.video : base.video,
     avatar: pending.avatar !== undefined ? pending.avatar : base.avatar
   };
@@ -279,7 +335,7 @@ function resolveAvatarStageViewModel({
   revealWinnerCount = 0
 } = {}) {
   const av = stageState?.avatar;
-  const isOffline = av?.online === false;
+  const isOffline = av?.online === false || stageState?.director?.noRig === true;
   const shouldMountIframe = Boolean(av && av.enabled && !isOffline);
   const videoActive = Boolean(stageState?.video?.active || av?.suppressedByVideo);
   const embedUrl = av?.embedUrl || "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1";
@@ -407,6 +463,8 @@ module.exports = {
   isStageBusy,
   isVideoFullscreenActive,
   createStageMachine,
+  isOlderStageState,
+  cancelStageReveal,
   transitionPhase,
   receiveStageState,
   canStartDraw,

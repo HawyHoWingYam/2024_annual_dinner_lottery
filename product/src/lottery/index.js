@@ -1,6 +1,10 @@
 import "./index.css";
+import { createProjection } from "./projection";
+const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
+const { mcShortcut, cueAllowed } = require("./mcKeys.cjs");
 import { gsap } from "gsap";
-const { revealLayoutForCount, awardLayoutForCount } = require("./revealLayout.cjs");
+const { revealLayoutForCount, awardLayoutForCount, projectionLayout } = require("./revealLayout.cjs");
+const { stageGaze } = require("./stageGaze.cjs");
 const { SLOT_COUNT } = require("./logisticsModel.cjs");
 const { roofBurstDuration, fullScreenRainDuration } = require("./animationConfig.cjs");
 const {
@@ -12,6 +16,7 @@ const {
   createStageMachine,
   transitionPhase,
   receiveStageState,
+  isOlderStageState,
   canStartDraw,
   canSelectPrize,
   resolveKeyAction,
@@ -65,7 +70,6 @@ const state = {
   avatarFrameReady: false,
   avatarLastPauseSent: null,
   avatarGazeTimer: null,
-  lastFallbackCueSeq: -1,
   rainScene: null
 };
 
@@ -137,10 +141,9 @@ app.innerHTML = `
     <video id="stageVideoPreload" class="stage-video-preload" preload="metadata" muted aria-hidden="true"></video>
   </section>
   <aside id="avatarStageSlot" class="avatar-stage-slot is-hidden" data-slot="hidden" aria-hidden="true">
-    <iframe id="avatarIframe" class="avatar-iframe" allow="autoplay" title="百農社 AI MC"></iframe>
-    <div id="avatarSpeechPill" class="avatar-speech-pill" hidden></div>
+    <iframe id="avatarIframe" class="avatar-iframe" allow="autoplay; camera" referrerpolicy="origin" title="百農社 AI MC"></iframe>
   </aside>
-  <audio id="avatarFallbackAudio" preload="none" hidden></audio>
+  <div id="avatarSpeechPill" class="avatar-speech-pill" hidden></div>
   <div id="toast" class="toast is-hidden" role="status"></div>`;
 
 const dom = {
@@ -176,10 +179,50 @@ const dom = {
   avatarStageSlot: document.querySelector("#avatarStageSlot"),
   avatarIframe: document.querySelector("#avatarIframe"),
   avatarSpeechPill: document.querySelector("#avatarSpeechPill"),
-  avatarFallbackAudio: document.querySelector("#avatarFallbackAudio"),
   lineStatus: document.querySelector("#lineStatus"),
   toast: document.querySelector("#toast")
 };
+
+const projection = createProjection({
+  iframe: dom.avatarIframe,
+  phase: () => state.machine.phase,
+  onOwner(owns) {
+    document.documentElement.dataset.stagePrimary = String(owns);
+    if (owns) {
+      if (performance.now() < pendingUnlockUntil) handleAudioUnlockGesture();
+      void rounds.sync();
+    } else {
+      pendingUnlockUntil = 0;
+      rounds.cancel();
+      dom.stageVideo.muted = true;
+      state.stageAudioUnlocked = false;
+    }
+    syncAvatarLayer();
+  },
+  onRig(ready) {
+    state.avatarFrameReady = ready;
+    state.avatarLastPauseSent = null;
+    syncAvatarLayer();
+  },
+  onRefresh: pollStageState,
+  onDismiss(roundId, attempt) {
+    const ticket = rounds.activeTicket;
+    if (ticket && ticket.roundId === roundId && ticket.attempt === attempt) dismissReveal();
+  }
+});
+const rounds = createRoundClient({
+  stageId: projection.stageId, isPrimary: projection.owns,
+  canOpen: () => state.machine.phase === STAGE_PHASES.STANDBY,
+  onOpen(prize, winners, ticket) {
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.DRAWING);
+    render();
+    state.machine = transitionPhase(state.machine, STAGE_PHASES.ANIMATING);
+    dom.lineStatus.textContent = "飯糰雨來了！";
+    openReveal(prize, winners, ticket);
+  },
+  onCancel: clearReveal, onState: applyIncomingStageState,
+  onRefresh: pollStageState, onError: message => console.warn("輪次待核對", message)
+});
 
 const WORKER_SPRITE_SETS = Object.freeze({
   female: Object.freeze({
@@ -225,7 +268,7 @@ async function postJson(url, data = {}) {
     body: JSON.stringify(data)
   });
   const payload = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(payload?.error || `Request failed: ${url}`);
+  if (!response.ok) throw Object.assign(new Error(payload?.error || `Request failed: ${url}`), { code: payload?.code });
   return payload;
 }
 
@@ -621,7 +664,43 @@ function textLengthScale(text, normalMax = 4) {
   return 0.58;
 }
 
+// Fit only on a new page or a geometry change. The actual font, CJK line
+// breaks and mixed scripts determine the height. Batch writes before reads
+// so that ten cards cost the same number of layout passes as a single card.
+function fitWinnerLabels(grid, ball) {
+  const labels = Array.from(grid.querySelectorAll(".winner-name,.winner-dept,.winner-prize-box"));
+  labels.forEach(label => label.style.removeProperty("font-size"));
+  const fits = ({ label, height }) =>
+    parseFloat(getComputedStyle(label).height) <= height + .05 && label.scrollWidth <= label.clientWidth + 1;
+  const pending = labels.map(label => {
+    const parent = label.parentElement;
+    const style = getComputedStyle(parent);
+    const height = label.classList.contains("winner-prize-box")
+      ? ball * .17 + 9 // Note allowance in projectionLayout.
+      : parseFloat(parent.childElementCount === 1 ? style.height : style.gridTemplateRows);
+    return { label, height, low: 0, high: parseFloat(getComputedStyle(label).fontSize) };
+  }).filter(row => row.height > 0 && !fits(row));
+  if (!pending.length) return;
+  for (let pass = 0; pass < 8; pass++) {
+    for (const row of pending) {
+      row.size = (row.low + row.high) / 2;
+      row.label.style.fontSize = row.size + "px";
+    }
+    for (const row of pending) {
+      if (fits(row)) row.low = row.size;
+      else row.high = row.size;
+    }
+  }
+  for (const row of pending) {
+    // An unmeasurable element must never keep the last failed bisection
+    // attempt (as small as 1/256 of the original name).
+    if (row.low > 0) row.label.style.fontSize = row.low + "px";
+    else row.label.style.removeProperty("font-size");
+  }
+}
+
 function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForCount, boxField = "subItem" } = {}) {
+  layoutKey = null;
   const count = winners.length;
   const layout = layoutResolver(count);
   if (layout) gridEl.dataset.layout = layout;
@@ -647,7 +726,6 @@ function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForC
     const name = document.createElement("span");
     name.className = "winner-name";
     name.textContent = nameText;
-    name.style.setProperty("--name-scale", String(textLengthScale(nameText, 3.5)));
     text.append(name);
 
     const deptText = String(winner?.department || "").trim();
@@ -655,7 +733,6 @@ function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForC
       const dept = document.createElement("span");
       dept.className = "winner-dept";
       dept.textContent = deptText;
-      dept.style.setProperty("--dept-scale", String(textLengthScale(deptText, 4)));
       text.append(dept);
     }
 
@@ -667,7 +744,6 @@ function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForC
       const prizeBox = document.createElement("div");
       prizeBox.className = "winner-prize-box";
       prizeBox.textContent = boxText;
-      prizeBox.style.setProperty("--sub-scale", String(textLengthScale(boxText, 10.5)));
       card.append(prizeBox);
     }
 
@@ -733,7 +809,10 @@ function syncAwardLayer(stageState) {
   state.awardTimeline?.kill();
 
   const reduced = isReducedMotion();
+  // Cut the old prize on entry. Animate only the incoming award content
+  // so a name cannot appear over a different prize, even on the first frame.
   dom.awardMoment.classList.add("is-active");
+  gsap.set(dom.awardMoment, { autoAlpha: 1 });
   dom.awardMoment.setAttribute("aria-hidden", "false");
   dom.lineStatus.textContent = `頒獎中：${award.title}`;
 
@@ -753,12 +832,6 @@ function syncAwardLayer(stageState) {
 
     gsap.set(dom.awardCover, { autoAlpha: 0, y: 18, scale: .96 });
     const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
-    if (!wasVisible) {
-      gsap.set(dom.awardMoment, { autoAlpha: 0 });
-      tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .15 : .38, ease: "power2.out" }, 0);
-    } else {
-      gsap.set(dom.awardMoment, { autoAlpha: 1 });
-    }
     tl.to(dom.awardCover, { autoAlpha: 1, y: 0, scale: 1, duration: reduced ? .16 : .48, ease: "power2.out" }, wasVisible ? 0 : .08);
     state.awardTimeline = tl;
     return;
@@ -792,12 +865,6 @@ function syncAwardLayer(stageState) {
   gsap.set(cards, { y: 24, scale: .9, autoAlpha: 0 });
 
   const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
-  if (!wasVisible) {
-    gsap.set(dom.awardMoment, { autoAlpha: 0 });
-    tl.to(dom.awardMoment, { autoAlpha: 1, duration: reduced ? .16 : .4, ease: "power2.out" }, 0);
-  } else {
-    gsap.set(dom.awardMoment, { autoAlpha: 1 });
-  }
   tl.to(
     cards,
     {
@@ -814,9 +881,11 @@ function syncAwardLayer(stageState) {
 }
 
 function sendVideoTelemetry(extra = {}) {
+  if (!projection.owns()) return;
   const videoEl = dom.stageVideo;
   const activeVideo = state.latestVideoState;
   const payload = {
+    stageId: projection.stageId,
     filename: state.currentVideoFilename || activeVideo?.filename || "",
     status: !state.videoVisible
       ? "stopped"
@@ -1051,11 +1120,7 @@ function syncVideoLayer(videoState) {
 }
 
 function postMessageToAvatar(payload) {
-  try {
-    dom.avatarIframe?.contentWindow?.postMessage(payload, "*");
-  } catch (_) {
-    // Ignore cross-window errors before load
-  }
+  projection.post(payload);
 }
 
 function syncAwardSpeakingHighlight() {
@@ -1072,6 +1137,30 @@ function syncAwardSpeakingHighlight() {
   });
 }
 
+let layoutKey;
+function syncProjectionLayout() {
+  const activeGrid = state.awardVisible ? dom.awardGrid : dom.winnerGrid;
+  const count = state.awardVisible && dom.awardReveal.hidden ? 0 : activeGrid.childElementCount;
+  const notes = activeGrid.dataset.hasSubItems === "true";
+  const slot = dom.avatarStageSlot.dataset.slot;
+  const video = state.latestVideoState;
+  const key = [activeGrid.id, innerWidth, innerHeight, count, notes, slot, video?.active, video?.corner, video?.mode, video?.cornerSize].join("|");
+  if (layoutKey === key) return;
+  layoutKey = key;
+  const l = projectionLayout({ width: innerWidth, height: innerHeight, count, notes, slot, video });
+  Array.from(activeGrid.children).forEach((card, i) => {
+    card.style.left = l.offset && i >= count - (count % l.columns) ? l.offset + "px" : "";
+  });
+  const root = document.documentElement;
+  root.dataset.presentationSide = l.left ? "left" : l.right ? "right" : "none";
+  root.dataset.presentationMedia = video?.active && video.mode === "corner" ? "corner" : "portrait";
+  Object.entries(l).forEach(([key, value]) => {
+    root.style.setProperty("--projection-" + key, ["scale", "columns"].includes(key) ? String(value) : value + "px");
+  });
+  if (count) fitWinnerLabels(activeGrid, l.ball);
+}
+window.addEventListener("resize", syncProjectionLayout);
+
 function syncAvatarLayer() {
   const effectiveStageState = getEffectiveAvatarStageState(state.machine);
   const vm = resolveAvatarStageViewModel({
@@ -1081,18 +1170,12 @@ function syncAvatarLayer() {
     revealWinnerCount: state.revealWinnerCount
   });
 
-  if (!vm.shouldMountIframe) {
-    if (state.avatarEmbedMountedUrl) {
-      state.avatarEmbedMountedUrl = "";
-      state.avatarFrameReady = false;
-      state.avatarLastPauseSent = null;
-      dom.avatarIframe.src = "about:blank";
-    }
-  } else if (vm.embedUrl && state.avatarEmbedMountedUrl !== vm.embedUrl) {
-    state.avatarEmbedMountedUrl = vm.embedUrl;
+  const url = projection.owns() && vm.shouldMountIframe ? vm.embedUrl : "";
+  if (state.avatarEmbedMountedUrl !== url) {
+    state.avatarEmbedMountedUrl = url;
     state.avatarFrameReady = false;
     state.avatarLastPauseSent = null;
-    dom.avatarIframe.src = vm.embedUrl;
+    projection.embed(url);
   }
 
   const effectiveVisible = vm.visible && state.avatarFrameReady;
@@ -1101,13 +1184,11 @@ function syncAvatarLayer() {
   dom.avatarStageSlot.classList.toggle("is-hidden", !effectiveVisible);
   dom.avatarStageSlot.setAttribute("aria-hidden", effectiveVisible ? "false" : "true");
 
-  const singleShift = effectiveVisible && vm.slot === "reveal-single-side";
-  dom.winnerGrid?.classList.toggle("is-single-with-aimc", singleShift && state.machine.phase !== STAGE_PHASES.STANDBY);
-  dom.awardGrid?.classList.toggle("is-single-with-aimc", singleShift && state.awardVisible);
+  syncProjectionLayout();
 
   if (effectiveVisible && vm.speakingText) {
     dom.avatarSpeechPill.hidden = false;
-    dom.avatarSpeechPill.textContent = vm.speakingText;
+    if (dom.avatarSpeechPill.textContent !== vm.speakingText) dom.avatarSpeechPill.textContent = vm.speakingText;
   } else {
     dom.avatarSpeechPill.hidden = true;
     dom.avatarSpeechPill.textContent = "";
@@ -1124,48 +1205,29 @@ function syncAvatarLayer() {
 
 function computeAndSendProceduralGaze() {
   if (!state.avatarFrameReady || state.avatarLastPauseSent || dom.avatarStageSlot.classList.contains("is-hidden")) return;
-  const slot = dom.avatarStageSlot.dataset.slot;
-  let gx = -0.15;
-  let gy = 0.0;
-
-  if (slot === "roof-hype") {
-    gx = -0.22;
-    gy = 0.82;
-  } else if (state.awardVisible) {
-    const liveStage = getEffectiveAvatarStageState(state.machine);
-    const activeIdx = liveStage?.avatar?.activeAwardHighlightIndex ?? -1;
-    const card = activeIdx >= 0 ? dom.awardGrid?.children?.[activeIdx] : null;
-    if (card) {
-      const rect = card.getBoundingClientRect();
-      const slotRect = dom.avatarStageSlot.getBoundingClientRect();
-      const dx = (rect.left + rect.width * 0.5 - (slotRect.left + slotRect.width * 0.5)) / Math.max(1, window.innerWidth * 0.65);
-      const dy = ((slotRect.top + slotRect.height * 0.45) - (rect.top + rect.height * 0.5)) / Math.max(1, window.innerHeight * 0.65);
-      gx = Math.max(-0.95, Math.min(0.95, dx));
-      gy = Math.max(-0.85, Math.min(0.85, dy));
-    } else {
-      gx = -0.35;
-      gy = 0.25;
-    }
-  } else if (state.rackExchanging) {
-    gx = -0.38;
-    gy = -0.48;
-  } else if (state.servingWorker) {
-    const wRect = state.servingWorker.getBoundingClientRect();
-    const sRect = dom.avatarStageSlot.getBoundingClientRect();
-    const dx = (wRect.left + wRect.width * 0.5 - (sRect.left + sRect.width * 0.5)) / Math.max(1, window.innerWidth * 0.6);
-    gx = Math.max(-0.9, Math.min(0.5, dx));
-    gy = -0.12;
-  } else {
-    const t = performance.now() / 1000;
-    gx = -0.22 + Math.sin(t * 0.85) * 0.16;
-    gy = Math.sin(t * 0.6) * 0.08;
-  }
-
-  postMessageToAvatar({ type: "AVATAR_GAZE", x: gx, y: gy });
+  const activeIdx = state.awardVisible && !dom.awardReveal.hidden
+    ? getEffectiveAvatarStageState(state.machine)?.avatar?.activeAwardHighlightIndex : -1;
+  const gaze = stageGaze({
+    slot: dom.avatarStageSlot.dataset.slot, timeMs: performance.now(),
+    actor: dom.avatarStageSlot, viewport: window,
+    card: Number.isInteger(activeIdx) && activeIdx >= 0 ? dom.awardGrid.children[activeIdx] : null,
+    showingResults: state.awardVisible || state.revealSubStage === "cards",
+    roof: state.revealSubStage === "roof",
+    exchanging: state.rackExchanging, worker: state.servingWorker
+  });
+  postMessageToAvatar({ type: "AVATAR_GAZE", ...gaze });
 }
 
-function handleAudioUnlockGesture() {
-  postMessageToAvatar({ type: "AVATAR_AUDIO_UNLOCK" });
+// A user can tap the projector while its first ownership response is in
+// flight. Remember that gesture very briefly, never the command to play.
+let pendingUnlockUntil = 0;
+function handleAudioUnlockGesture(event) {
+  if (!projection.owns()) {
+    if (event?.isTrusted) pendingUnlockUntil = performance.now() + 1800;
+    return;
+  }
+  pendingUnlockUntil = 0;
+  projection.unlock();
   if (state.stageAudioUnlocked && !state.autoplayMuted) return;
   state.stageAudioUnlocked = true;
   const activeVideo = state.latestVideoState;
@@ -1180,8 +1242,10 @@ function handleAudioUnlockGesture() {
 function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
   if (!latest || typeof latest !== "object") return;
 
-  // Video layer always responds immediately regardless of lottery phase
-  syncVideoLayer(latest.video);
+  if (isOlderStageState(state.machine.pendingStageState ?? state.machine.stageState, latest)) return;
+  projection.sync(latest);
+  syncVideoLayer(projection.owns() ? latest.video : { ...latest.video, muted: true });
+  void rounds.sync(latest);
 
   const update = receiveStageState(state.machine, latest);
   state.machine = update.machine;
@@ -1196,7 +1260,7 @@ function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
   syncAvatarLayer();
 }
 
-function openReveal(prize, winners) {
+function openReveal(prize, winners, ticket) {
   clearTimeout(state.lockoutTimer);
   state.lockoutTimer = null;
   state.revealTimeline?.kill();
@@ -1214,6 +1278,7 @@ function openReveal(prize, winners) {
   dom.drawMoment.classList.add("is-active");
   dom.drawMoment.classList.remove("is-holding");
   dom.drawMoment.setAttribute("aria-hidden", "false");
+  syncProjectionLayout();
   gsap.set(dom.drawWash, { autoAlpha: 0 });
   gsap.set(dom.rainField, { autoAlpha: 0 });
   gsap.set(dom.winnerReveal, { autoAlpha: 0 });
@@ -1292,14 +1357,42 @@ function openReveal(prize, winners) {
   if (winnerPrizeBoxes.length > 0) {
     timeline.to(winnerPrizeBoxes, { y: 0, scale: 1, autoAlpha: 1, duration: namesDuration, stagger: namesStagger, ease: reducedMotion ? "power1.out" : "back.out(1.5)" }, namesStart + subItemOffset);
   }
+  timeline.call(() => { void ticket.visible(); }, [], namesEnd);
   if (!reducedMotion) {
     timeline.to(dom.winnerGrid.children, { scale: 1.035, duration: .3, stagger: .035, yoyo: true, repeat: 1, ease: "sine.inOut" }, namesEnd + .08);
   }
   state.revealTimeline = timeline;
 }
 
+function clearReveal() {
+  clearTimeout(state.lockoutTimer);
+  state.revealTimeline?.kill();
+  gsap.killTweensOf(dom.revealBottom);
+  state.rainScene = null;
+  state.revealTimeline = null;
+  dom.drawMoment.classList.remove("is-active", "is-holding");
+  dom.drawMoment.setAttribute("aria-hidden", "true");
+  dom.rainField.replaceChildren();
+  dom.winnerGrid.replaceChildren();
+  delete dom.winnerGrid.dataset.layout;
+  delete dom.winnerGrid.dataset.hasSubItems;
+  dom.hatch.classList.remove("is-open");
+  state.revealSubStage = "idle";
+  state.revealWinnerCount = 0;
+  state.machine = cancelStageReveal(state.machine);
+  render();
+  syncAwardLayer(state.machine.stageState);
+  syncAvatarLayer();
+  if (!state.awardVisible) {
+    dom.lineStatus.textContent = "店員繼續補貨中";
+    resumeRestockAnimations();
+    if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
+  }
+}
+
 function dismissReveal() {
-  if (state.machine.phase !== STAGE_PHASES.HOLDING) return;
+  if (!projection.owns() || state.machine.phase !== STAGE_PHASES.HOLDING) return;
+  const ticket = rounds.activeTicket;
   clearTimeout(state.lockoutTimer);
   state.lockoutTimer = null;
   state.revealTimeline?.kill();
@@ -1310,26 +1403,8 @@ function dismissReveal() {
   const reducedMotion = isReducedMotion();
   const fadeTimeline = gsap.timeline({
     onComplete: () => {
-      state.rainScene = null;
-      state.revealTimeline = null;
-      dom.drawMoment.classList.remove("is-active", "is-holding");
-      dom.drawMoment.setAttribute("aria-hidden", "true");
-      dom.rainField.replaceChildren();
-      dom.winnerGrid.replaceChildren();
-      delete dom.winnerGrid.dataset.layout;
-      delete dom.winnerGrid.dataset.hasSubItems;
-      dom.hatch.classList.remove("is-open");
-      state.revealSubStage = "idle";
-      state.revealWinnerCount = 0;
-      state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
-      render();
-      syncAwardLayer(state.machine.stageState);
-      syncAvatarLayer();
-      if (!state.awardVisible) {
-        dom.lineStatus.textContent = "店員繼續補貨中";
-        resumeRestockAnimations();
-        if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
-      }
+      clearReveal();
+      if (ticket) void ticket.completed();
     }
   });
   fadeTimeline.to([dom.winnerReveal, dom.drawWash], {
@@ -1350,41 +1425,20 @@ async function runDraw() {
   if (document.activeElement instanceof HTMLElement) {
     document.activeElement.blur();
   }
-  const selectedPrizeId = state.machine.stageState.nextPrize?.prizeId;
-  state.mutationSeq += 1;
-  state.machine = transitionPhase(state.machine, STAGE_PHASES.DRAWING);
-  pauseRestockAnimations();
-  render();
-  dom.lineStatus.textContent = "好運準備起飛";
-
-  try {
-    const result = await postJson("/api/draw", selectedPrizeId ? { prizeId: selectedPrizeId } : {});
-    if (!result?.ok || !Array.isArray(result.winners) || result.winners.length === 0) {
-      throw new Error(result?.error || "沒有可抽出的參加者，請檢查剩餘名單或獎項設定");
-    }
-    state.mutationSeq += 1;
-    if (result.state) {
-      state.machine = receiveStageState(state.machine, result.state).machine;
-    }
-    state.machine = transitionPhase(state.machine, STAGE_PHASES.ANIMATING);
-    dom.lineStatus.textContent = "飯糰雨來了！";
-    openReveal(result.prize, result.winners);
-  } catch (error) {
-    state.machine = transitionPhase(state.machine, STAGE_PHASES.STANDBY);
-    dom.lineStatus.textContent = "店員繼續補貨中";
-    render();
-    resumeRestockAnimations();
-    if (!state.restockTimeline) state.restockTimeline = gsap.delayedCall(.2, runRestockCycle);
-    showToast(error.message || "抽獎失敗，請重試");
-  }
+  if (!projection.owns() || rounds.busy) return;
+  await rounds.draw(state.machine.stageState);
 }
 
 async function selectPrize(direction) {
-  if (!direction || state.selectingPrize || !canSelectPrize(state.machine.phase, state.machine.stageState)) return;
+  if (!projection.owns() || !direction || state.selectingPrize || !canSelectPrize(state.machine.phase, state.machine.stageState)) return;
   state.selectingPrize = true;
   state.mutationSeq += 1;
   try {
-    const result = await postJson("/api/stage/select-prize", { direction });
+    const view = state.machine.stageState;
+    const result = await postJson("/api/stage/select-prize", {
+      direction, stageId: projection.stageId, expectedVersion: view.version,
+      expectedServerEpoch: view.serverEpoch, expectedNextRoundId: view.nextRoundId
+    });
     if (!result?.ok) throw new Error(result?.error || "無法切換獎項");
     state.mutationSeq += 1;
     if (result.state) {
@@ -1393,18 +1447,21 @@ async function selectPrize(direction) {
       if (update.applied) render({ animateSwitch: true });
     }
   } catch (error) {
-    showToast(error.message || "無法切換獎項");
+    // A second operator may have queued the redraw during the last poll.
+    // Keep the operational warning on the console, away from the audience.
+    if (error.code !== "VOID_PROMPT_ACTIVE") showToast(error.message || "無法切換獎項");
+    void pollStageState();
   } finally {
     state.selectingPrize = false;
   }
 }
 
 async function navigateStageAward(action) {
-  if (state.navigatingAward || state.machine.stageState?.stageMode !== "award") return;
+  if (!projection.owns() || state.navigatingAward || state.machine.stageState?.stageMode !== "award") return;
   state.navigatingAward = true;
   state.mutationSeq += 1;
   try {
-    const result = await postJson("/api/stage/awards/navigate", { action });
+    const result = await postJson("/api/stage/awards/navigate", { action, stageId: projection.stageId, expectedAwardRevision: state.machine.stageState.awardRevision, expectedShowSeq: state.machine.stageState.showSeq });
     state.mutationSeq += 1;
     if (result?.state) {
       applyIncomingStageState(result.state);
@@ -1451,26 +1508,7 @@ function connectStageEvents() {
   source.addEventListener("connected", () => {
     pollStageState();
   });
-  source.addEventListener("avatar-speech", event => {
-    try {
-      const data = JSON.parse(event.data || "{}");
-      if (!data.audioUrl || data.cueSeq === state.lastFallbackCueSeq) return;
-      state.lastFallbackCueSeq = data.cueSeq;
-      if (dom.avatarFallbackAudio) {
-        dom.avatarFallbackAudio.pause();
-        dom.avatarFallbackAudio.src = data.audioUrl;
-        dom.avatarFallbackAudio.play().catch(() => {});
-      }
-    } catch (_) {
-      // Ignore malformed SSE payload
-    }
-  });
-  source.addEventListener("avatar-interrupt", () => {
-    if (dom.avatarFallbackAudio && !dom.avatarFallbackAudio.paused) {
-      dom.avatarFallbackAudio.pause();
-      dom.avatarFallbackAudio.currentTime = 0;
-    }
-  });
+  projection.connect(source);
   state.eventSource = source;
 }
 
@@ -1503,6 +1541,37 @@ function bindEvents() {
     if (resolveOverlayClickAction(state.machine.phase) === "dismiss") dismissReveal();
   });
   document.addEventListener("keydown", event => {
+    if (!projection.owns() || event.isComposing || event.keyCode === 229) return;
+    const shortcut = mcShortcut(event);
+    if (shortcut) {
+      event.preventDefault();
+      if (!cueAllowed(state.machine.stageState, shortcut)) return;
+      if (shortcut.action === "speak-preset") {
+        void postJson("/api/admin/avatar/speak", {
+          presetId: shortcut.presetId,
+          expectedLiveRevision: state.machine.stageState?.director?.liveRevision ?? null
+        }).catch(() => {});
+        return;
+      }
+      if (shortcut.action === "draw") return void runDraw();
+      if (shortcut.action === "dismiss") return dismissReveal();
+      if (shortcut.action === "panic-hide") projection.panic();
+      const view = state.machine.stageState;
+      if (shortcut.action === "resume") {
+        shortcut.revision = view?.awardRevision ?? null;
+        shortcut.expectedPosition = view?.director?.position ?? null;
+        shortcut.expectedFailure = view?.director?.failureId ?? null;
+      }
+      if (["return", "set-mode", "takeover", "resume"].includes(shortcut.action)) {
+        shortcut.expectedLiveRevision = view?.director?.liveRevision ?? null;
+      }
+      if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
+        shortcut.expectedLive = view?.director?.live;
+      }
+      void postJson("/api/admin/avatar/control", shortcut).catch(() => {});
+      return;
+    }
+    if (event.shiftKey) return;
     const activeElement = document.activeElement;
     const activeTag = activeElement?.tagName || "";
     const keyInfo = {
@@ -1551,19 +1620,6 @@ async function initialize() {
       runRestockCycle();
     }
     connectStageEvents();
-    window.addEventListener("message", event => {
-      if (event.source !== dom.avatarIframe?.contentWindow) return;
-      if (event.data && event.data.type === "AVATAR_STAGE_READY") {
-        state.avatarFrameReady = true;
-        state.avatarLastPauseSent = null;
-        syncAvatarLayer();
-      }
-    });
-    dom.avatarIframe?.addEventListener("load", () => {
-      if (state.avatarEmbedMountedUrl) {
-        postMessageToAvatar({ type: "AVATAR_STAGE_PING" });
-      }
-    });
     state.avatarGazeTimer = setInterval(computeAndSendProceduralGaze, 55);
     state.pollTimer = setInterval(pollStageState, STAGE_POLL_INTERVAL_MS);
     state.telemetryTimer = setInterval(() => {

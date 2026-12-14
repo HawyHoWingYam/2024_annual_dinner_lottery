@@ -1,0 +1,58 @@
+const MODES = Object.freeze([
+  ["face", "面捕", "頭部與眼神"],
+  ["upper", "上半身", "頭部、手勢與身體"],
+  ["full", "全身", "連同站姿與踏步"],
+  ["live", "即時變聲", "聲音帶動動作"],
+  ["manual", "手動聲卡", "每句由你觸發"],
+  ["auto", "自動主持", "跟隨抽獎與頒獎"],
+  ["audio", "3A 核音備援", "只播已核對的 Edge 音檔"],
+  ["video", "3B 影片", "從影片台選擇播放"],
+  ["human", "3C 純舞台", "場外真人獨立主持"]
+]);
+const ACTIONS = Object.freeze({
+  KeyM: "takeover", KeyB: "return", KeyX: "panic-hide",
+  KeyP: "pause", KeyR: "resume", KeyD: "draw", KeyG: "dismiss"
+});
+// These keys are speech or stage directions only. In particular "V" has no
+// access to draw, void, reset or the saved winner list.
+const SPEECH_KEYS = Object.freeze({
+  welcome: "W", countdown: "C", congrats: "H", claim_remind: "F",
+  void_redraw: "V", bonus_hype: "A"
+});
+const REACTIONS = Object.freeze({
+  listening: { key:"L", label:"聆聽", expr:"focused" },
+  introduce: { key:"I", label:"引導名單", expr:"happy" },
+  name_nod: { key:"N", label:"點頭", expr:"focused" },
+  photo: { key:"O", label:"合照", expr:"happy", props:"arm_L_finger_heart,arm_R" }
+});
+const cueKeys = new Map(Object.entries(SPEECH_KEYS).map(([preset, key]) => ["Key"+key, preset]));
+const gestureKeys = new Map(Object.entries(REACTIONS).map(([motion, options]) => ["Key"+options.key, motion]));
+
+function cueAllowed(state, cmd) {
+  if (cmd.action === "takeover" && ["audio", "video", "human"].includes(state?.director?.mode)) return false;
+  if (cmd.action !== "speak-preset" && cmd.action !== "set-expression") return true;
+  const d = state?.director;
+  if (!d || !state.avatar?.enabled || state.avatar.suppressedByVideo || state.video?.active ||
+      state.videos?.active?.active || d.stage?.connected === false) return false;
+  if (cmd.action === "set-expression") return !d.noRig && !d.studioDisabled && !d.readingName && d.active?.kind !== "name";
+  return !["video","human"].includes(d.mode) && (!d.live || d.live === "off") && !d.pendingLive;
+}
+
+function mcShortcut(event) {
+  if (!event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.repeat ||
+      event.isComposing || event.keyCode === 229 || event.defaultPrevented) return null;
+  const el = event.target;
+  if (el && (el.isContentEditable || ["TEXTAREA", "INPUT", "SELECT"].includes(el.tagName))) return null;
+  const match = /^(?:Digit|Numpad)([1-9])$/.exec(event.code);
+  if (match) return { action: "set-mode", mode: MODES[Number(match[1]) - 1][0] };
+  if (ACTIONS[event.code]) return { action: ACTIONS[event.code] };
+  const presetId = cueKeys.get(event.code);
+  if (presetId) return { action: "speak-preset", presetId };
+  const motionPreset = gestureKeys.get(event.code);
+  if (motionPreset) {
+    const g = REACTIONS[motionPreset];
+    return { action: "set-expression", motionPreset, expression:g.expr, props:g.props?.split(",") || [] };
+  }
+  return null;
+}
+module.exports = { MODES, ACTIONS, SPEECH_KEYS, REACTIONS, mcShortcut, cueAllowed };

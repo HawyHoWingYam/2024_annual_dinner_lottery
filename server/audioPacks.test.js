@@ -1,0 +1,530 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const {setTimeout: wait} = require("node:timers/promises");
+const {
+  buildAwardWinnerKey, buildAwardWinnerScript, createTtsService, sanitizeDepartment,
+  sanitizeNonTieredText, computeClipHash, digest, SOUNDBOARD_PRESETS
+} = require("./ttsService");
+const {audioInfo, timedSegments, validateSegments} = require("./audioFormat");
+const {prepareJobs, validateManifest, reviewScopes} = require("./audioPacks");
+const {loadShow, roleChoices, uniqueTakes, readTake} = require("./voiceProduction");
+const cli = require("./scripts/voice_pack");
+
+function temporary(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "voice-pack-"));
+  t.after(() => fs.rmSync(root, {force:true, recursive:true}));
+  return name => path.join(root, name);
+}
+
+// Synthetic binary fixtures. No speech, real show data, network, or audio device.
+function wav(sample = 1) {
+  const bytes = Buffer.alloc(44 + 16000);
+  bytes.write("RIFF");
+  bytes.writeUInt32LE(bytes.length - 8, 4);
+  bytes.write("WAVEfmt ", 8);
+  bytes.writeUInt32LE(16, 16);
+  bytes.writeUInt16LE(1, 20);
+  bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(8000, 24);
+  bytes.writeUInt32LE(16000, 28);
+  bytes.writeUInt16LE(2, 32);
+  bytes.writeUInt16LE(16, 34);
+  bytes.write("data", 36);
+  bytes.writeUInt32LE(16000, 40);
+  bytes.writeInt16LE(sample, 300);
+  return bytes;
+}
+function mp3() {
+  const bytes = Buffer.alloc(144 * 25, 1);
+  for (let i = 0; i < 25; i++) bytes.writeUInt32BE(0xfff364c4, i*144);
+  return bytes;
+}
+function load(file) { return JSON.parse(fs.readFileSync(file, "utf8")); }
+function save(file, data) { fs.writeFileSync(file, JSON.stringify(data)); }
+
+const base = {fixture:true};
+const fixture = () => loadShow(base);
+const roles = [{voiceId:"female_lively"}, {voiceId:"female_lively", personality:"warm", emotion:"excited"}];
+
+async function prepared(file, version = "v1", edge = false) {
+  const work = file("work-" + version);
+  const pack = file("pack-" + version);
+  const receipt = file("receipt-" + version + ".json");
+  const cache = file("cache");
+  await cli(["prepare", "--out", work, "--version", version, "--fixture", "--voices", "female_lively",
+    ...(edge ? ["--edge","--cache",cache] : ["--model","trial-1","--personalities","lively,warm"])]);
+  const jobs = load(path.join(work, "jobs.json"));
+  const takes = uniqueTakes(jobs.entries);
+  const approved = [], scopes = {}, expected = reviewScopes(jobs.entries);
+  let i = 0;
+  for (const entry of takes) {
+    const target = path.join(work, "takes", entry.takeId + (edge ? ".mp3" : ".wav"));
+    if (!fs.existsSync(target)) fs.writeFileSync(target, edge ? mp3() : wav(++i));
+    const token=readTake(work, entry).token;
+    approved.push(token);
+    scopes[token]=expected.get(entry.takeId);
+  }
+  save(receipt, {schema:2,approved,scopes});
+  const build = () => cli(["build", "--work", work, "--review", receipt, "--out", pack, "--fixture"]);
+  return {pack, jobs, work, takes, receipt, build, cache};
+}
+
+test("sanitizer removes internal fields while preserving names and public merchandise", () => {
+  const text = sanitizeNonTieredText("FT PT Guest tier=Grand pool:small ticketNo:DEMO-97 一等獎 頭獎 大家好");
+  assert.doesNotMatch(text, /\b(?:FT|PT|Guest|tier|Grand|pool|small|ticketNo|DEMO)\b|等獎|頭獎/i);
+  assert.match(text, /大家好/);
+  for (const proper of ["Grand Hyatt", "Small World", "Large Bag", "Medium Roast"]) {
+    assert.equal(sanitizeNonTieredText(proper), proper);
+  }
+  assert.equal(sanitizeDepartment("Guest"), "");
+  assert.equal(buildAwardWinnerScript({name:"Small Guest", department:"PT"}), "恭喜，Small Guest！");
+});
+
+test("stable IDs, duplicate checks, independent performance and one neutral name per voice", () => {
+  const data = fixture();
+  const settings = {version:"one", model:"local-v2", roles};
+  const jobs = prepareJobs(data, settings);
+  assert.equal(jobs.entries.filter(r => r.category === "award-winner").length, 2);
+  const pair = jobs.entries.filter(r => r.key === "soundboard_countdown");
+  assert.equal(pair.length, 2);
+  assert.notEqual(pair[0].takeId, pair[1].takeId);
+  assert.match(pair[1].instruction, /興奮/);
+  assert.equal(jobs.entries.find(r => r.category === "lottery-open").spokenText, "開獎喇！邊位咁好彩呢？");
+  const winner = data.awardsSections[0].winners[1];
+  const key = buildAwardWinnerKey("demo", 1, winner);
+  data.awardsSections[0].winners.reverse();
+  assert.equal(prepareJobs(data, settings).planHash, jobs.planHash);
+  assert.equal(buildAwardWinnerKey("demo", 0, winner), key);
+  winner.pronunciation = "測試二";
+  assert.notEqual(prepareJobs(data, settings).planHash, jobs.planHash);
+  data.awardsSections[0].winners.push(winner);
+  assert.throws(() => prepareJobs(data, settings), /重複/);
+  assert.throws(() => prepareJobs(data, {...settings,version:"../outside"}));
+  assert.throws(() => prepareJobs(data, {...settings,roles:[{voiceId:"toString"}]}));
+});
+
+test("audio containers, language spans and sidecar bounds are verified", () => {
+  assert.equal(audioInfo(wav(), "wav").durationMs, 1000);
+  assert.equal(audioInfo(mp3(), "mp3").durationMs, 600);
+  for (const bytes of [wav().subarray(0,-1), wav(0), Buffer.alloc(0), mp3()]) {
+    assert.throws(() => audioInfo(bytes, "wav"));
+  }
+  assert.throws(() => audioInfo(mp3().subarray(1), "mp3"));
+  assert.throws(() => audioInfo(wav(), "../wav"));
+  const line = "多謝 Demo Team 支持！[JA]ありがとう！[/JA]開獎喇！";
+  const segments = timedSegments(line, 1977);
+  assert.deepEqual(segments.map(s=>s.lang), ["yue","en","yue","ja","yue"]);
+  assert.equal(segments.at(-1).endMs, 1977);
+  assert.deepEqual(validateSegments(line, segments, 1977), segments);
+  segments[1].startMs--;
+  assert.throws(() => validateSegments(line, segments, 1977));
+});
+
+test("no personal data synthesis on network and no stale name-only override", async t => {
+  const file = temporary(t);
+  const service = createTtsService({cacheDir:file("cache")});
+  t.after(() => service.close());
+  const text = "示範部，測試甲！";
+  const req = {text, clipKey:"award_winner_old", voiceId:"male_host"};
+  fs.mkdirSync(path.join(service.overridesDir,"male_host"), {recursive:true});
+  fs.writeFileSync(path.join(service.overridesDir,"male_host", req.clipKey+".wav"), wav());
+  assert.equal(service.resolveCachedClip(req), null);
+  await assert.rejects(service.synthesizeToCache(req), /網上 Edge/);
+  await assert.rejects(service.synthesizeToCache({...req, clipKey:"soundboard_welcome"}), /網上 Edge/);
+  fs.mkdirSync(path.join(service.cacheDir,"male_host"));
+  fs.writeFileSync(path.join(service.cacheDir,"male_host", computeClipHash("male_host", text)+".mp3"), mp3());
+  assert.equal(service.resolveCachedClip(req).verified, false);
+  assert.equal(service.resolveCachedClip({...req, edgeOnly:true}), null);
+  assert.equal(service.resolveCachedClip({...req, winner:{name:"測試甲", pronunciation:"示範"}}), null);
+});
+
+test("repeat admin polling has no audio reads, lstat or readdir", t => {
+  const file = temporary(t);
+  const svc = createTtsService({cacheDir:file("cache"), synthesizeSegment:async()=>mp3()});
+  const data = fixture();
+  const original = svc.inspectCacheCoverage(data);
+  for (const name of ["lstatSync", "readFileSync", "readdirSync"]) {
+    const method = t.mock.method(fs, name);
+    for (let n=0;n<30;n++) assert.strictEqual(svc.inspectCacheCoverage(data), original);
+    assert.equal(method.mock.callCount(),0);
+    method.mock.restore();
+  }
+  svc.invalidateIndex();
+  assert.notStrictEqual(svc.inspectCacheCoverage(data),original);
+});
+
+test("rehearsal validates spoken text and approvals, changed timing or audio need a fresh receipt", async t => {
+  const file = temporary(t);
+  const job = await prepared(file);
+  const {work, takes, build, pack} = job;
+  const page = await cli(["review","--work",work]);
+  assert.equal(page.cards, takes.length);
+  const html = fs.readFileSync(path.join(work,"review.html"), "utf8");
+  assert.match(html, /SHA-256/);
+  const script = html.match(/<script>([^]*)<\/script>/)[1];
+  assert.doesNotThrow(() => new Function(script));
+  const prefix = path.join(work, "takes", takes[0].takeId);
+  const src = fs.readFileSync(prefix+".wav");
+  fs.writeFileSync(prefix+".wav", wav(1234));
+  await assert.rejects(build(), /未核准/);
+  assert.equal(fs.existsSync(pack), false);
+  fs.writeFileSync(prefix+".wav",src);
+  save(prefix+".segments.json", {timingSource:"aligned",sha256:digest(src),segments:timedSegments(takes[0].spokenText,999)});
+  await assert.rejects(build(), /未核准/);
+  fs.unlinkSync(prefix+".segments.json");
+  const result = await build();
+  assert.equal(result.version,"v1");
+  await assert.rejects(build(), /已存在/);
+});
+
+test("scope hashes survive reordering, reject changed use receipts and allow deployed legacy schema 1",async t=>{
+  const file=temporary(t);
+  const job=await prepared(file);
+  const scopes=reviewScopes(job.jobs.entries);
+  assert.deepEqual(scopes,reviewScopes([...job.jobs.entries].reverse()));
+  const current=load(job.receipt);
+  save(job.receipt,{schema:1,approved:current.approved});
+  await assert.rejects(job.build(),/使用位置未核准/);
+  save(job.receipt,current);
+  await job.build();
+  const manifest=load(path.join(job.pack,"manifest.json"));
+  assert.equal(Object.keys(manifest.reviewScopes).length,job.takes.length);
+  manifest.reviewScopes[manifest.entries[0].takeId]="missing";
+  assert.throws(()=>validateManifest(manifest,fixture()),/用途/);
+  delete manifest.reviewScopes;
+  assert.equal(validateManifest(manifest,fixture()).size,job.takes.length);
+});
+
+test("expanding 8 to 70 roles preserves the 116 existing use scopes, including shared synthetic names",()=>{
+  const data=fixture();
+  data.awardsSections[0].winners=Array.from({length:14},(_,i)=>({
+    winnerId:"demo-"+i,name:"測試"+i,department:"合成資料"
+  }));
+  data.prizes.push({prizeId:"demo-2",itemName:"測試獎品二"});
+  function scopeFor(version,personalities,emotions) {
+    const roles=roleChoices({personalities,emotions});
+    const jobs=prepareJobs(data,{version,roles,style:"edge-beats"});
+    return reviewScopes(jobs.entries);
+  }
+  const subset=scopeFor("eight","lively,warm","neutral,happy");
+  const full=scopeFor("seventy","lively,playful,warm,calm,formal","neutral,happy,excited,surprised,tense,touched,playful");
+  assert.equal(subset.size,116);
+  assert.equal(full.size,798);
+  for (const [takeId,scope] of subset) assert.equal(full.get(takeId),scope);
+});
+
+test("validated local import/export, explicit rollback, reordering and changed readings", async t => {
+  const file = temporary(t);
+  const one = await prepared(file);
+  const two = await prepared(file,"v2");
+  await one.build();
+  await two.build();
+  const svc = createTtsService({cacheDir:one.cache, synthesizeSegment:async()=>mp3()});
+  const data = fixture();
+  const opts = {...data,fixture:true};
+  assert.equal((await svc.importPack(one.pack,opts)).activeVersion,"v1");
+  assert.equal(svc.inspectCacheCoverage(opts).allReady, true);
+  assert.equal(svc.inspectCacheCoverage({...opts,emotion:"excited"}).readyAwards,2);
+  const cue = one.takes.find(t => t.key==="soundboard_countdown" && t.personality==="lively");
+  const req = {clipKey:cue.key, text:cue.text};
+  assert.equal(svc.resolveCachedClip(req).version, "v1");
+  assert.equal(svc.resolveCachedClip({...req, personality:"formal"}), null);
+  assert.equal(svc.resolveCachedClip({...req, voiceId:"male_host"}), null);
+  assert.equal(svc.resolveCachedClip({...req, edgeOnly:true}), null);
+  await assert.rejects(svc.synthesizeToCache({...req,emotion:"excited"}), /缺句/);
+  const winner = data.awardsSections[0].winners[1];
+  const nameReq = {clipKey:buildAwardWinnerKey("demo",1,winner), text:buildAwardWinnerScript(winner), winner};
+  const name = svc.resolveCachedClip({...nameReq, emotion:"excited"});
+  assert.equal(name.verified,true);
+  assert.equal(name.spokenText, nameReq.text);
+  assert.ok(!JSON.stringify(name.segments).includes(winner.pronunciation));
+  assert.equal(svc.resolveCachedClip({...nameReq,winner:{...winner,pronunciation:""}}),null);
+  assert.equal(svc.resolveCachedClip({...nameReq,text:"其他名字"}),null);
+  data.awardsSections[0].winners.reverse();
+  assert.equal((await svc.importPack(two.pack,opts)).previousVersion,"v1");
+  assert.equal((await svc.exportPack(file("backup"),opts)).version,"v2");
+  assert.equal((await svc.verifyPack(opts)).version,"v2");
+  winner.pronunciation = "新讀音";
+  await assert.rejects(svc.rollbackPack(opts),/讀音/);
+  assert.equal(svc.getPackStatus().activeVersion,"v2");
+  winner.pronunciation = "測試一";
+  assert.equal((await svc.rollbackPack(opts)).activeVersion,"v1");
+  fs.writeFileSync(name.filePath,wav(1234));
+  assert.equal(svc.resolveCachedClip(nameReq),null);
+  assert.equal(svc.inspectCacheCoverage(opts).allReady,false);
+});
+
+test("stale or damaged role pack never falls back to a legacy file", async t => {
+  const file = temporary(t);
+  const job = await prepared(file);
+  await job.build();
+  const data = fixture();
+  const svc = createTtsService({cacheDir:job.cache, synthesizeSegment:async()=>mp3()});
+  const manifest = load(path.join(job.pack, "manifest.json"));
+  const row = manifest.entries[0];
+  const sha = row.sha256;
+  row.sha256 = "../x";
+  assert.throws(()=>validateManifest(manifest,data));
+  row.sha256 = sha;
+  row.approval = "stale";
+  assert.throws(()=>validateManifest(manifest,data), /核准/);
+  const filename = path.join(job.pack,"audio",sha+".wav");
+  const saved = fs.readFileSync(filename);
+  fs.writeFileSync(filename,wav(101));
+  await assert.rejects(svc.importPack(job.pack,data), /摘要/);
+  assert.equal(svc.getPackStatus().activeVersion,null);
+  fs.writeFileSync(filename,saved);
+  await svc.importPack(job.pack,data);
+  fs.mkdirSync(path.join(job.cache,row.voiceId));
+  fs.writeFileSync(path.join(job.cache,row.voiceId,computeClipHash(row.voiceId,row.text)+".mp3"),mp3());
+  save(path.join(job.cache,"packs","roles.json"), {active:{version:"../x", hash:sha}});
+  assert.ok(svc.refreshPacks().error);
+  assert.equal(svc.resolveCachedClip({clipKey:row.key,text:row.text}), null);
+});
+
+test("Edge requires approved exact readings and fresh source hashes, independent of role packs", async t => {
+  const file = temporary(t);
+  const job = await prepared(file, "e1", true);
+  await job.build();
+  await cli(["install","--edge","--fixture","--cache",job.cache,"--pack",job.pack]);
+  const svc = createTtsService({cacheDir:job.cache, synthesizeSegment:async()=>mp3()});
+  const opts = {...fixture(), edgeOnly:true};
+  const row = job.takes.find(t=>t.pronunciation);
+  const req = {clipKey:row.key, text:row.text, edgeOnly:true};
+  assert.equal(svc.inspectCacheCoverage(opts).verified,true);
+  assert.equal(svc.resolveCachedClip(req), null);
+  assert.equal(svc.resolveCachedClip({...req,pronunciation:row.pronunciation}).source,"edge");
+  assert.equal(svc.resolveCachedClip({...req,pronunciation:row.pronunciation,edgeOnly:false}),null);
+  const missing = {...opts, awardsSections: structuredClone(opts.awardsSections)};
+  missing.awardsSections[0].winners[1].pronunciation = "另一讀音";
+  assert.equal(svc.inspectCacheCoverage(missing).allReady,false);
+  assert.equal((await cli(["verify","--fixture","--edge","--cache",job.cache])).version,"e1");
+});
+
+test("running service defers CLI import until the active segment finishes", async t => {
+  const file = temporary(t);
+  const job = await prepared(file);
+  await job.build();
+  fs.mkdirSync(job.cache);
+  const svc = createTtsService({cacheDir:job.cache});
+  t.after(() => svc.close());
+  assert.equal(svc.getPackStatus().activeVersion,null);
+  let busy = true;
+  svc.setPackRefreshGuard(()=> !busy);
+  await cli(["install","--fixture","--cache",job.cache,"--pack",job.pack]);
+  for (let i=0; i<80 && !svc.getPackStatus().pendingRefresh; i++) await wait(50);
+  assert.equal(svc.getPackStatus().pendingRefresh, true);
+  assert.equal(svc.getPackStatus().activeVersion,null);
+  busy = false;
+  for (let i=0; i<80 && !svc.getPackStatus().activeVersion; i++) await wait(50);
+  assert.equal(svc.getPackStatus().activeVersion,"v1");
+});
+
+test("fixture CLI refuses custom event CSV neighbours and linked caches before writing anything", async t => {
+  const file = temporary(t);
+  const job = await prepared(file);
+  await job.build();
+  for (const csv of ["prizes.csv","participants.csv","pool_quotas.csv","awards.csv"]) {
+    const dir = file("event-" + csv);
+    const cache = path.join(dir,"audio_cache");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir,csv),"not a real CSV");
+    await assert.rejects(cli(["install","--fixture","--pack",job.pack,"--cache",cache]), /獨立排練快取/);
+    await assert.rejects(cli(["rollback","--fixture","--edge","--cache",cache]), /獨立排練快取/);
+    assert.deepEqual(fs.readdirSync(dir), [csv]);
+  }
+  fs.mkdirSync(file("other"));
+  fs.symlinkSync(file("other"),job.cache,"junction");
+  await assert.rejects(cli(["install","--fixture","--pack",job.pack,"--cache",job.cache]), /獨立排練快取/);
+  assert.deepEqual(fs.readdirSync(file("other")), []);
+});
+
+test("fixture CLI keeps standalone install and rollback, rejects event imports both ways even with matching scripts", async t => {
+  const file = temporary(t);
+  const one = await prepared(file);
+  const two = await prepared(file,"v2");
+  await one.build();
+  await two.build();
+  const args = ["--fixture","--cache",one.cache];
+  await cli(["install",...args,"--pack",one.pack]);
+  await cli(["install",...args,"--pack",two.pack]);
+  assert.equal((await cli(["rollback",...args])).activeVersion,"v1");
+  assert.equal((await cli(["verify",...args])).version,"v1");
+
+  // Exercise the event path solely with matching, fictional fixture CSVs.
+  const dir = file("custom");
+  fs.mkdirSync(dir);
+  const {prizes,awardsSections:[section]} = fixture();
+  fs.writeFileSync(path.join(dir,"prizes.csv"),"prize_id,label,item_name,tier,count,draw_count\n" +
+    [prizes[0].prizeId,"Demo",prizes[0].itemName,"Small",1,1].join(","));
+  fs.writeFileSync(path.join(dir,"awards.csv"),"section_id,section_title,subtitle,name,department,winner_id,pronunciation\n" +
+    section.winners.map(w=>[section.sectionId,section.title,section.subtitle,w.name,w.department,w.winnerId,w.pronunciation].join(",")).join("\n"));
+  const cache = file("standalone");
+  const event = ["--data",dir,"--cache",cache];
+  await assert.rejects(cli(["install",...event,"--pack",one.pack]), /獨立排練快取/);
+  assert.equal(fs.existsSync(cache),false);
+  const manifestFile = path.join(two.pack,"manifest.json");
+  const manifest = load(manifestFile);
+  delete manifest.fixture; // Legacy event package with no explicit fixture flag.
+  save(manifestFile,manifest);
+  await assert.rejects(cli(["install","--fixture","--cache",cache,"--pack",two.pack]), /獨立排練快取/);
+  assert.equal((await cli(["install",...event,"--pack",two.pack])).activeVersion,"v2");
+  const pointer = path.join(cache,"packs","roles.json");
+  const before = fs.readFileSync(pointer);
+  await assert.rejects(cli(["install","--fixture","--cache",cache,"--pack",one.pack]), /獨立排練快取/);
+  assert.equal(fs.existsSync(path.join(cache,"packs","roles-v1")),false);
+  assert.deepEqual(fs.readFileSync(pointer),before);
+  // Simulate an old mixed cache. Neither rollback path may cross purposes.
+  const mixed = ["--cache",file("mixed")];
+  await cli(["install","--fixture",...mixed,"--pack",one.pack]);
+  await cli(["install","--data",dir,...mixed,"--pack",two.pack]);
+  await assert.rejects(cli(["rollback","--data",dir,...mixed]), /獨立排練快取/);
+  await assert.rejects(cli(["rollback","--fixture",...mixed]), /獨立排練快取/);
+  assert.equal((await cli(["status",...mixed])).activeVersion,"v2");
+});
+
+test("fixture writers recheck the destination under the channel lock and reject stale event revisions", async t => {
+  const {createPackStore} = require("./audioPacks");
+  const file = temporary(t);
+  const one = await prepared(file), two = await prepared(file,"v2");
+  await one.build();
+  await two.build();
+  const cache = file("isolated");
+  const stale = createPackStore(cache);
+  const event = createPackStore(cache);
+  const suite = {...fixture(),fixture:true};
+  const real = {...fixture(),fixture:false};
+  const target = path.join(two.pack,"manifest.json");
+  save(target,{...load(target),fixture:false});
+  await event.importPack(two.pack,real);
+  const pointer = path.join(cache,"packs","roles.json");
+  const before = fs.readFileSync(pointer);
+  assert.equal(stale.getPackStatus().activeVersion,null);
+  await assert.rejects(stale.importPack(one.pack,suite),/獨立排練快取/);
+  await assert.rejects(stale.rollbackPack(suite),/獨立排練快取/);
+  await assert.rejects(stale.exportPack(file("wrong-purpose"),suite),/獨立排練快取/);
+  assert.equal(fs.existsSync(file("wrong-purpose")),false);
+  assert.equal(fs.existsSync(path.join(cache,"packs","roles-v1")),false);
+  assert.deepEqual(fs.readFileSync(pointer),before);
+  assert.equal((await event.verifyPack(real)).version,"v2");
+});
+
+test("fixture CLI checks the other channel and an earlier event revision before touching a standalone cache", async t => {
+  const file = temporary(t);
+  const one = await prepared(file);
+  const two = await prepared(file,"v2");
+  const backup = await prepared(file,"e1",true);
+  for (const job of [one,two,backup]) await job.build();
+  const {createPackStore} = require("./audioPacks");
+  for (const [job,edgeOnly] of [[two,false],[backup,true]]) {
+    const source = path.join(job.pack,"manifest.json");
+    save(source,{...load(source),fixture:false});
+    const cache = file("old-" + job.jobs.version);
+    const store = createPackStore(cache);
+    await store.importPack(job.pack,{...fixture(),edgeOnly});
+    if (!edgeOnly) await store.importPack(one.pack,fixture());
+    const before = store.getPackStatus();
+    await assert.rejects(cli(["install","--fixture","--cache",cache,"--pack",one.pack]), /獨立排練快取/);
+    await assert.rejects(cli(["rollback","--fixture","--cache",cache]), /獨立排練快取/);
+    assert.deepEqual(store.refreshPacks(), before);
+  }
+});
+
+test("six-pair blind audition only uses the exact three public scripts", async t => {
+  const file = temporary(t);
+  const cache = file("baseline");
+  const work = file("pilot");
+  const {phrases} = require("./scripts/pilot_edge");
+  for (const voice of ["female_lively","male_host"]) {
+    fs.mkdirSync(path.join(cache,voice),{recursive:true});
+    for (const preset of SOUNDBOARD_PRESETS.filter(p => Object.hasOwn(phrases,p.id))) {
+      assert.equal(phrases[preset.id].map(p=>p[0]).join(""),preset.text);
+      fs.writeFileSync(path.join(cache,voice,computeClipHash(voice,preset.text)+".mp3"),mp3());
+    }
+  }
+  const result = await cli(["prepare","--pilot","--version","pilot","--model","test","--out",work,"--cache",cache]);
+  assert.equal(result.copied,6);
+  for (const row of load(path.join(work,"render.json"))) {
+    fs.writeFileSync(path.join(work,"takes",row.takeId+".wav"),wav());
+  }
+  assert.equal((await cli(["review","--work",work])).cards,6);
+  assert.match(fs.readFileSync(path.join(work,"review.html"),"utf8"), /pilot-ratings\.json/);
+  await assert.rejects(cli(["build","--work",work,"--out",file("pack"),"--review",file("receipt"),"--fixture"]), /試音/);
+});
+
+test("isolated synthetic helper supports same display name with distinct IDs for both channels", async t => {
+  const file = temporary(t);
+  const buildFixturePack = require("./testing/buildFixturePack");
+  const args = {
+    cacheDir:file("cache"), awardsSections:[{sectionId:"demo",title:"測試",winners:[
+      {name:"示範",department:"測試組",winnerId:"one"},
+      {name:"示範",department:"測試組",winnerId:"two",pronunciation:"試範"}
+    ]}]
+  };
+  await buildFixturePack(args);
+  await buildFixturePack({...args,edgeOnly:false});
+  const svc = createTtsService({cacheDir:args.cacheDir, synthesizeSegment:async()=>mp3()});
+  const preset = SOUNDBOARD_PRESETS[0];
+  for (const edgeOnly of [true,false]) {
+    assert.equal(svc.inspectCacheCoverage({...args,edgeOnly}).verified,true);
+    const clip = svc.resolveCachedClip({clipKey:"soundboard_"+preset.id,text:preset.text,edgeOnly});
+    assert.equal(clip.durationMs,1728);
+    await assert.rejects(svc.exportPack(file("outside"),{...args,edgeOnly}),/測試音庫/);
+  }
+});
+
+test("opt-in beat production rebuilds phrases from public constants and never sends names, CSV, or aliases", async t => {
+  const file = temporary(t);
+  const render = require("./scripts/edge_beats");
+  const work = file("beats");
+  const calls = [];
+  const fake = async (...args) => { calls.push(args); return mp3(); };
+  const result = await cli(["prepare","--fixture","--out",work,"--version","beats1","--edge-beats"]);
+  assert.equal(result.entries,26);
+  await assert.rejects(render({work},fake), /publicEdge/);
+  assert.deepEqual(await render({work,dryRun:true},fake),{
+    publicTakes:22, uniquePhrases:48, missingLocalNames:4
+  });
+  assert.equal(calls.length,0);
+  const source = path.join(work,"jobs.json");
+  const jobs = load(source);
+  const original = jobs.entries[0].spokenText;
+  jobs.entries[0].spokenText = "私密資料";
+  save(source,jobs);
+  await assert.rejects(render({work,publicEdge:true},fake), /公開句/);
+  assert.equal(calls.length,0);
+  jobs.entries[0].spokenText = original;
+  save(source,jobs);
+  await render({work,publicEdge:true},fake);
+  assert.equal(calls.length,48);
+  assert.doesNotMatch(JSON.stringify(calls), /測試|示範|Demo|私密|延長保養/);
+  assert.equal(calls.filter(c=>c[4]==="ja").length,2);
+  const pilot = calls.find(c=>c[1]==="三、二、一，");
+  assert.deepEqual(pilot.slice(2), ["-7%","+5Hz","yue"]);
+  const rows = load(path.join(work,"phrases.json"));
+  assert.equal(rows.length,22);
+  assert.equal(rows.filter(r=>r.parts.some(p=>p.lang==="ja")).length,2);
+});
+
+test("prize and award CSV loader skips participant data and uses only matching corrected cached reading", async t => {
+  const file = temporary(t);
+  const data = file("data");
+  const work = file("beats");
+  const cache = file("cache");
+  fs.mkdirSync(data);
+  fs.writeFileSync(path.join(data,"prizes.csv"),"prize_id,label,item_name,tier,count,draw_count\nP1,測試,Sample,Small,1,1\n");
+  fs.writeFileSync(path.join(data,"awards.csv"),
+    "section_id,section_title,name,department,winner_id,pronunciation\nD,示範,測試甲,示範部,A01,測試乙\n");
+  const voiceId = "female_lively";
+  fs.mkdirSync(path.join(cache,voiceId),{recursive:true});
+  fs.writeFileSync(path.join(cache,voiceId,computeClipHash(voiceId,"示範部，測試甲！")+".mp3"),mp3());
+  const args = ["prepare","--data",data,"--cache",cache,"--edge-beats","--version","demo","--voices",voiceId];
+  assert.equal((await cli([...args,"--out",work])).copied,0);
+  fs.writeFileSync(path.join(cache,voiceId,computeClipHash(voiceId,"示範部，測試乙！")+".mp3"),mp3());
+  assert.equal((await cli([...args,"--out",file("second")])).copied,1);
+});

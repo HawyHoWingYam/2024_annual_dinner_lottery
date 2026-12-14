@@ -1,0 +1,119 @@
+# 抽獎自動檢查
+
+[Lottery checks 工作流程](../.github/workflows/lottery-ci.yml) 在推送到 `feat/issue-5-onigiri-mc-v2`，或開立、更新及重開拉取請求時執行。同一拉取請求或分支的新執行會取消正在跑的舊一輪。工作只要求 `contents: read`，取出程式碼後不保留 Git 登入資料，亦不發表留言或上傳截圖、報告和建置檔。
+
+## 工作與資料範圍
+
+兩項工作均在 Ubuntu 24.04 上執行，每項時限 15 分鐘。工作流程指定了各自的稀疏取出清單，略過實際參加者、頒獎名單、錄音、影片及活動結果。
+
+| 工作 | 環境 | 核對內容 |
+| --- | --- | --- |
+| Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
+| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)、[同稿語音比較](delivery-lab.md)、[試咪台、響度配平和私人盲聽](host-audition.md)、離線綵排包和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列八組 Chromium 綵排 |
+
+單元測試只取出兩份非個人資料的獎項及配額樣本。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
+
+瀏覽器工作使用 [show-server.cjs](../e2e/show-server.cjs) 在系統臨時目錄另建虛構場次及測試音庫。八組測試均不啟動 Studio 或變聲服務，沒有實體相機、咪高峰或私人錄音需求。
+
+| 套件 | 核對內容 | 本機報告目錄 |
+| --- | --- | --- |
+| `stage` | 減少動態效果。主投影解鎖、兩個控制台、靜音預覽、十人抽獎、變更投影解析度及頒獎翻頁 | `artifacts/ci` |
+| `stage --normal` | 完整動畫再測同一流程，確認縮放後短名維持目標字級，文字在飯糰斜邊之內 | `artifacts/ci-normal` |
+| `video --normal` | 合成 WebM、跳播、角落與全屏切換、急停及只顯示名單 | `artifacts/ci-video` |
+| `recovery` | 音檔失效、名單更改、回應遺失、投影重載、服務重啟和手動重顯 | `artifacts/ci-recovery` |
+| `meter_continuity` | 模擬慢速讀取效能計數器，保持主投影心跳，另阻塞本機路由核對失聯撤銷權限 | `artifacts/ci-meter` |
+| `control_focus` | 輸入時快捷鍵暫停、急停按掣、兩台同步角色與獨立的裝置及讀名位置草稿 | `artifacts/ci-control-focus` |
+| `console_load --stage-only` | 從後台開獨立投影，單雙控台輪詢、切換、急停、讀檔及復原。CI 核對功能，無頭機效能和焦點資訊只供診斷 | `artifacts/ci-console` |
+| `concurrency` | 雙控台同時操作時的過期指令、資料匯入、作廢、重設及全屏影片保護 | `artifacts/ci-concurrency` |
+
+## 從乾淨副本重現
+
+以下是 Linux Bash 指令。請在包含本次改動的 Git 專案根目錄執行。每組都只取出 `HEAD` 已提交的內容，在獨立臨時目錄安裝套件和執行測試。先核對 `node --version`。未提交或未列入工作流程的檔案不會出現在副本。
+
+### 伺服器、前端及建置
+
+在 Node.js 22 和 24 各執行一次。
+
+```bash
+(
+  set -euo pipefail
+  work="$(mktemp -d)"
+  echo "$work"
+  git archive --format=tar HEAD product ':(glob)server/*.js' \
+    ':(glob)server/package*.json' ':(glob)server/scripts/*.js' \
+    ':(glob)server/scripts/*.cjs' server/testing \
+    server/data/prizes.csv server/data/pool_quotas.csv | tar -x -C "$work"
+  cd "$work"
+  node server/testing/prepareCiData.cjs
+  npm --prefix server ci --ignore-scripts --no-audit --no-fund
+  npm --prefix product ci --ignore-scripts --no-audit --no-fund
+  npm --prefix server test
+  npm --prefix product test
+  npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
+)
+```
+
+### Chromium 工作
+
+切換至 Node.js 24，準備 Python 3.12、venv 及 Chromium 系統相依套件。以下步驟把瀏覽器下載到該次臨時目錄。GitHub 執行器會用 `python -m playwright install --with-deps chromium` 同時安裝系統套件。如需完全照做，請使用可安裝系統套件的隔離 Ubuntu 環境。
+
+```bash
+(
+  set -euo pipefail
+  work="$(mktemp -d)"
+  echo "$work"
+  git archive --format=tar HEAD product ':(glob)server/*.js' \
+    ':(glob)server/package*.json' server/testing \
+    ':(glob)server/scripts/listening*.cjs' ':(glob)server/scripts/expressive*.py' server/scripts/voice_pack.js \
+    ':(glob)server/scripts/meanvc*.py' ':(glob)server/scripts/test_meanvc*.py' \
+    server/scripts/meanvc_compare.html server/scripts/whole_handoff.py server/scripts/whole_handoff.html \
+    server/scripts/test_whole_handoff.py server/scripts/llvc_state.py server/scripts/llvc_blocks.py \
+    server/scripts/render_voice.py server/scripts/test_render_voice.py \
+    server/scripts/timbre_probe.py server/scripts/test_timbre_probe.py \
+    server/scripts/test_llvc_state.py e2e/machine_report.html \
+    server/scripts/demo_listening.py server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
+    scripts/pa_latency.py scripts/test_pa_latency.py scripts/pose_panel.py scripts/pose_panel.html scripts/test_pose_panel.py \
+    scripts/rehearsal_room.py scripts/rehearsal_room.html scripts/rehearsal_preview.py scripts/rehearsal_films.py \
+    server/scripts/cosy_pilot.py server/scripts/delivery_lab.py server/scripts/delivery_lab.html \
+    ':(glob)server/scripts/host_*.py' ':(glob)server/scripts/host_*.js' \
+    ':(glob)server/scripts/host_*.cjs' ':(glob)server/scripts/host_*.html' ':(glob)e2e/host_*.test.cjs' \
+    ':(glob)e2e/*.py' \
+    ':(glob)e2e/*.js' e2e/show-server.cjs e2e/console_load_server.cjs | tar -x -C "$work"
+  cd "$work"
+  npm --prefix server ci --ignore-scripts --no-audit --no-fund
+  npm --prefix product ci --ignore-scripts --no-audit --no-fund
+  python3.12 -m venv .venv
+  source .venv/bin/activate
+  export PLAYWRIGHT_BROWSERS_PATH="$PWD/.browsers"
+  python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt
+  python -m playwright install chromium
+  npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
+  node --test e2e/host_*.test.cjs
+  ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
+  python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
+  python -B server/scripts/test_timbre_probe.py
+  python -B server/scripts/test_llvc_state.py
+  python -B server/scripts/test_whole_handoff.py
+  ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
+  python -B scripts/test_pa_latency.py
+  python -B scripts/test_pose_panel.py
+  python -B e2e/listening_test.py
+  python -B -X utf8 e2e/host_panel_smoke.py
+  python -B -X utf8 e2e/machine_report_browser.py
+  python -B -X utf8 e2e/review_browser.py
+  python e2e/rehearsal.py --suite stage --out artifacts/ci
+  python e2e/rehearsal.py --suite stage --normal --out artifacts/ci-normal
+  python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
+  python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery
+  python e2e/rehearsal.py --suite concurrency --out artifacts/ci-concurrency
+  python -B -X utf8 e2e/meter_continuity.py --out artifacts/ci-meter
+  python -B -X utf8 e2e/control_focus.py --out artifacts/ci-control-focus
+  python -B -X utf8 e2e/console_load.py --stage-only --out artifacts/ci-console
+)
+```
+
+## 查看結果與限制
+
+在終端輸出的臨時目錄內，先看對應套件的 `summary.json`，再按最後一個步驟查 `browser.log` 和失敗截圖。若出現找不到模組或圖片，核對該檔案已提交並列入相應工作的取出清單。若安裝失敗，核對鎖檔及套件來源能否連線。
+
+[快捷鍵與播音](shortcut-tests.md)、[角色中斷復原](rig-recovery.md) 和 [完整綵排](dress.md) 另需本機環境。合成聽評數據只用來檢查介面及匯入邏輯。粵語聽感、真人接手、相機校準、實體投影和音響延遲仍須逐項在演出機確認。

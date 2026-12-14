@@ -1,15 +1,26 @@
-version: '3.8'
-
-volumes:
-  lottery_log:
 services:
   lottery:
-    container_name: lottery
-    expose:
-      - 28458
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    read_only: true
     ports:
-      - "28458:8888"
+      - "127.0.0.1:${LOTTERY_REHEARSAL_PORT:-18888}:18888"
     volumes:
-      - "lottery_log:/var/log"
-    image: "panda1024/lottery:v0.3"
-    restart: always
+      - type: bind
+        source: "${LOTTERY_REHEARSAL_DIR:?Set LOTTERY_REHEARSAL_DIR to an isolated rehearsal directory}/dist"
+        target: /app/product/dist
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${LOTTERY_REHEARSAL_DIR:?Set LOTTERY_REHEARSAL_DIR}/data"
+        target: /app/server/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${LOTTERY_REHEARSAL_DIR:?Set LOTTERY_REHEARSAL_DIR}/cache"
+        target: /app/server/cache
+        bind:
+          create_host_path: false

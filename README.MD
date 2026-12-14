@@ -1,229 +1,92 @@
-# Lottery program
+# Annual dinner lottery and Cantonese MC
 
-Annual dinner lottery program, 3D sphere raffle, support for configuration of prize information, import participants information by `Excel`, and export lottery results by `Excel`
-If programm is helpful for you😎😎😎, it will be greatful to comment us with⭐**star**⭐ 😘😘😘😍🥰🎉🎈🎃
+[简体中文](README-ZH_CN.MD) · [繁中現場操作卡](docs/operator-card.md) · [Windows launcher](docs/start-show.md) · [CI](docs/ci.md)
 
-[点击跳转至中文使用文档](https://github.com/moshang-xc/lottery/blob/master/README-ZH_CN.MD)
+Run the draw, fixed award lists, video and the MC from one Windows computer. The projection owns the MC audio and the character. One or two control windows can operate the same show. Start with an isolated rehearsal to keep test draws away from event records.
 
-> Try it now:  [https://moshang-xc.github.io/lottery/](https://moshang-xc.github.io/lottery/)
+## First run with test tones
 
-## Technology Stack
+Use Windows PowerShell, Node.js 22 or later with npm, and a current Edge or Chrome browser. Open PowerShell in this checkout, beside `start-show.ps1`. Install dependencies while online. Use a separate installation directory for preparation if another show is already running.
 
-Technology stack: Node + Express + Three.js
-
-Server: Express + Node
-
-Web Page: Three.js, References to the official 3D example of `Three.js`
-
-## Function Description:
-
-1. The result can ben save and downloaded to excel synchronously🎉
-2. The winner will not participate in the drawing, and the drawing person can be drawn again if he/she not on site🎁
-3. Refresh or trun off the server will save the winner data and will not resrt the lottery data, only by click the reset button on the page can the  lottery data be reset🧧
-4. The number of prizes is able to configure🎈
-5. After all the prizes have been drawn, you can continue to draw special prizes(For example:Red pockets, additional prizes, etc). By default, one is extracted at once🧨
-
-## Preview
-
-> Try it now:  [https://moshang-xc.github.io/lottery/](https://moshang-xc.github.io/lottery/)
-
-![lottery.gif](https://raw.githubusercontent.com/moshang-xc/blog/master/share/lottery.gif)
-
-![index.jpg](https://raw.githubusercontent.com/moshang-xc/blog/master/share/index.jpg)
-
-![start.jpg](https://raw.githubusercontent.com/moshang-xc/blog/master/share/start.jpg)
-
-![end.jpg](https://raw.githubusercontent.com/moshang-xc/blog/master/share/end.jpg)
-
-## Install
-```
-git clone https://github.com/moshang-xc/lottery.git
-
-cd lottery
-
-# Server plugin installation
-cd server
-npm install
-
-# Front-end plugin installation
-cd ../product
-npm install
-
-# Package
-npm run build
-
-# Running
-npm run serve
-
-# Developing & debugging
-npm run dev
-
+```powershell
+node --version
+npm.cmd --prefix server ci --ignore-scripts --no-audit --no-fund
+npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
+.\start-show.ps1 -Rehearsal -NoStudio -NoVoice -CheckOnly
 ```
 
-## Directory Structure
-```
-Lottery
-├── product
-│   ├── src
-│   │   ├── lottery
-│   │   │   └── index.js
-│   │   ├── lib
-│   │   ├── img
-│   │   ├── css
-│   │   └── data
-│   ├── package.json
-│   └── webpack.config.js
-├── server
-│   ├── config.js
-│   ├── server.js
-│   └── package.js
+Check the terminal for errors. A build marked `needed` will run on launch. The check leaves the services stopped. Start the isolated show with the same options.
+
+```powershell
+.\start-show.ps1 -Rehearsal -NoStudio -NoVoice
 ```
 
-> 1. product is Front-end page directory
-> 4. server is Server directory
-> 5. config is Profile for prize information
+1. Wait for `"event":"ready"`. Keep PowerShell open. The launcher builds into `artifacts/show-dist` when required.
+2. Open one [projection](http://127.0.0.1:18888/) and click an empty corner to unlock sound. Open [the console](http://127.0.0.1:18888/admin.html#aimc) in another window. Use the terminal URLs if you changed ports.
+3. Confirm **隔離綵排**, **主投影 · 就緒** and **音訊 · 就緒**. Press `Shift+W` outside a form field. Expect a test tone. This first run needs no Studio, Python, voice model or physical devices.
+4. Check the selected test prize. Press `Shift+D` once to draw, wait for the winner cards, then press `Shift+G` to dismiss them. Check the saved round in the console. [Silent preview](http://127.0.0.1:18888/?preview=1) is for viewing only.
+5. Type `stop` in PowerShell and press Enter. Wait for `stopped` before launching another configuration. A new rehearsal normally creates a fresh temporary event. To resume one, pass its printed `rehearsalDir` to `-RehearsalDir` with the same voice library.
 
-## Configuration Information
-### Lottery personnel list information configuration
-The lottery list information is in the **`server/data/user.xlsx`** file, information could only fill in base on the format, file name and title are not able to revise
+## Rehearse with the character and speech
 
-### Prize information configuration
-Prize information is filled in the **server/config.js** file, and the file name cannot be modified.
+Choose the components needed for the next run. The launcher uses existing local installations. It does not install packages or fetch models.
 
-**The configuration of the prizes is described as follows:**
+| Component | Preparation |
+| --- | --- |
+| Studio character | Use a compatible, prepared local Studio installation with its dependencies and character assets. The launcher checks the adjacent `..\langcore-live2d-studio` directory by default. Use `-StudioDir` for another location. `-NoStudio` skips character rendering and camera tracking. |
+| Recorded demo speech | Prepare the local `artifacts/demo-speech-v1` library as described in [Demo speech](docs/demo-speech.md). The build needs the public dialogue takes, timing data, fixed fictional name clips and mixing tools. The completed library is outside Git. Generating the sample names uses an online service. |
+| Live conversion | Follow the optional setup below. `-NoVoice` disables live conversion and microphone access while keeping prepared clips available. |
 
-| Parameter | Value Type | Description                                                  |
-| --------- | ---------- | ------------------------------------------------------------ |
-| type      | Number     | Type of prize, unique identifier, 0 is the placeholder for the default special prize, other prizes cannot be used |
-| count | Number | Prizes amount                                                 |
-| text  | String |  Prizes name                                     |
-| title | String | Prizes description                                              |
-| img   | String | Image URL of the prize, image is under**img** catalog                |
+With all three components ready, check and launch the demo. For a character and speech rehearsal without live conversion, append `-NoVoice` to both commands.
 
-
-```js
-// Prize information, the first item is reserved and cannot be modified. Other items can be modified as required
-// Prize in
-let prizes = [{
-        type: 0,
-        count: 1000,
-        title: "",
-        text: "Special Price"
-    },
-    {
-        type: 1,
-        count: 2,
-        text: "Special Price"
-        title: "Mystery jackpot"
-        img: "../img/secrit.jpg"
-    },
-    {
-        type: 2,
-        count: 5,
-        text: "First prize"
-        title: "Mac Pro",
-        img: "../img/mbp.jpg"
-    }
-    ...
-];
+```powershell
+.\start-show.ps1 -Rehearsal -DemoVoices -CheckOnly
+.\start-show.ps1 -Rehearsal -DemoVoices
 ```
 
-### The configuration of the number of prizes drawn each time
+The demo has two voices, five personalities and seven emotions. [Cantonese performance demos](docs/demo-whole.md) pair full sentences with the original phrasing for the countdown, congratulations and a bonus. The ten-line pack also covers the photo invitation and redraw. Add `-DemoWhole` to try six lines or `-DemoWhole -DemoExtra` to try ten. Use `-DemoAuto` for [twenty complete AI performances](docs/automatic-host.md) including the draw, redraw and award introduction. Select 元氣 and 興奮 in the console. Open the [private rehearsal room](docs/rehearsal-room.md) to try the character, compare both versions offline and rehearse the keyboard controls. The 3A backup uses tones by default. Add `-DemoBackup` to both commands to also hear the [separate rehearsal MP3 library](docs/demo-speech.md#示範備播). The [offline speech preview](docs/voice-preview.md) pairs the 70 combinations with the animated host. Omit the demo voice pack flags for a tone-only run with the other selected services. All rehearsals disable online synthesis and block camera and microphone access by default. Use only fictional data in rehearsal. Keep demo assets and temporary results separate from event folders.
 
-**EACH_COUNT**It is used to configure the number of lottery draws each time, which corresponds to the prizes one by one. For example, the number of lottery draws corresponding to the above prize configuration is as follows：
+### Optional live conversion on the same computer
 
-```js
-const EACH_COUNT = [1, 1, 5];
+For the reference setup, install 64-bit Python 3.11 with the Windows Python launcher. Check permission to use the model before running the explicit install step. The final command downloads the reference model if missing and verifies it.
+
+```powershell
+py -3.11 -m venv .\artifacts\mc-onnx
+$py = '.\artifacts\mc-onnx\Scripts\python.exe'
+& $py -m pip install -r .\server\scripts\requirements-voice.txt
+& $py .\server\scripts\live_voice.py --install
 ```
 
-Configuration above means the order of the number of prizes to be drawn at one time is：one special prize per time, one grand prize per time and 5 first prize per time.
+The default live profiles share a reference voice. See [Voice configuration](docs/start-show.md) for a separate `-Profiles` file. To try the computer's camera or microphone, stop the previous rehearsal and run `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices`. Omit `-DemoVoices` if the demo library is unavailable. Access still needs manual activation.
 
-### Enterprise Identity Configuration
+Use headphones, unlock the projection audio, select and apply the input and output, then run **變聲自檢**. Press `Shift+M` and wait for **可以講嘢** before speaking. Press `Shift+B` to hand back. For fixed sections use `Shift+6`. The [operator card](docs/operator-card.md) covers the other modes, two-person operation and camera loss.
 
-This identification is used to display on the lottery card. 
+## Event operation with offline speech
 
-```js
-const COMPANY = "MoShang";
+**Omitting `-Rehearsal` selects event data.** Stop all rehearsal services and close their browser tabs first. Back up the event and verify the intended result directory before starting. Use the [backup procedure](docs/event-backup.md) and [voice preparation guide](docs/voice-production.md) for event-specific materials.
+
+- Prepare participants, quotas, prizes and optional award lists with the console's UTF-8 CSV templates. Preview and validate edits before applying. Give people with the same name and public department in one award section distinct `winner_id` values.
+- The defaults are `server/data` for inputs and media and `server/cache` for saved results. To change them, pass **both** `-DataDir` and `-CacheDir` to the check and the launch. Use separate local directories. Keep lists, audio, videos, backups and exported records private.
+- `-Offline` disables online speech synthesis and pre-baking. Check local audio coverage, backup clips, videos, the projection and the physical audio route separately. The launcher uses the selected Studio and voice services unless explicitly disabled.
+
+```powershell
+.\start-show.ps1 -Offline -CheckOnly
 ```
 
+Verify participant and record counts, version and paths. If they match the intended event, start it with the same component and directory options.
 
-## Docker Deployment plan
-
-### Summary
-
-This project is support to deploy by Docker. Docker is a platform with lightweight containerization, allows you to quickly deploy, test and run the applications. This text will introduce how to deploy the project by Docker.
-
-### System Requirement
-
-Before you use the Docker to deploy the project, you need to ensure you have download below software:
-
-- Docker (Please refer Docker official file to get the installation instructions)
-- Docker Compose
-
-### Installation
-
-1. Download and unzip the source code for the project
-
-2. Access the project directory after unzipped the file
-
-3. Execute the following command to build the Docker mirror image:
-
-   ```
-   ./build.sh [TAG]
-   ```
-
-   It will use Dockerfile to set up the Docker mirror image named `lottery:[TAG]`. If no tag is specified, the 'latest' tag is used by default
-   
-4. Execute the following command to run the local container:
-
-   ```
-   ./dev.sh [TAG]
-   ```
-
-   This will start the container and deploy the application in the Docker container. You can test loacally to ensure all running fulently.  
-Please be pay attention that all applicaiton in the container will monitor port 8888 and port 443.
-
-5. Execute the following command to tag the Docker mirror image and push it to the remote Docker repository
-
-   ```
-   ./tagpush.sh [TAG]
-   ```
-
-   It will tag the Docker mirror image and push it to the remote Docker repository, please build up your repo at https://hub.docker.com/ if you want to us Docker official hub.
-
-6. Ensure it has a file named `docker-compose.yml` and add below information:
-
-   ```
-   version: '3.8'
-   
-   volumes:
-     lottery_log:
-   
-   services:
-     lottery:
-       container_name: lottery
-       expose:
-         - 8888
-       ports:
-         - "28458:8888"
-         - "443:443"
-       volumes:
-         - "lottery_log:/var/log"
-       image: "panda1024/lottery:[TAG]" 
-       restart: always
-   ```
-
-  Kindly take note that `[TAG]` should be replaced with the name of the mirror image you pushed to the Docker repository
-
-7. Run the following command in the project directory on the server to deploy the application using Docker Compose:
-
-```
-docker-compose up -d
+```powershell
+.\start-show.ps1 -Offline
 ```
 
-This will start a Docker Compose stack and deploy the project into it. Note that port 8888 and port 443 of the container are mapped to port 8888 and port 443 on the server. If you wish to use a different port, please change the `docker-compose.yml` file accordingly.
+Confirm **語音 · 限本機** and the expected event details. The rehearsal banner must be absent. During a live event, `Shift+D` saves a real draw. `Shift+V` only plays the redraw announcement. Use the console's separate confirmation for a void.
 
+**Emergency stop** — use `Shift+X` or **急停**. Check the mute acknowledgement and physical output. Stop the video separately if necessary. Select **恢復至待命** to return to silent standby. Check the last completed line before resuming. If a reveal was interrupted, compare the saved round and use **重顯本輪**. See [lottery recovery](docs/lottery-recovery.md).
 
-## License
+## Further checks
 
-MIT
+[Rehearsal matrix](docs/e2e-matrix.md) · [Computer comparison](docs/machine-report.md) · [Voice comparison](docs/meanvc-trial.md) · [Shortcut tests](docs/shortcut-tests.md) · [Character recovery](docs/rig-recovery.md) · [Full rehearsal](docs/dress.md) · [Isolated CI checks](docs/ci.md) · [Container rehearsal](docs/container-rehearsal.md)
+
+## Origin and license
+
+Based on [moshang-xc/lottery](https://github.com/moshang-xc/lottery) and its Three.js draw interface. The [MIT license](LICENSE) retains the original copyright notice. Check the separate terms for Studio, media, voices and model weights before use or redistribution.

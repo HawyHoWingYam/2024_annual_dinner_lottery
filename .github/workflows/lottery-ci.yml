@@ -1,0 +1,151 @@
+name: Lottery checks
+
+on:
+  push:
+    branches: [feat/issue-5-onigiri-mc-v2]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lottery-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Tests and build on Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /product/
+            /server/*.js
+            /server/package*.json
+            /server/scripts/*.js
+            /server/scripts/*.cjs
+            /server/testing/
+            /server/data/prizes.csv
+            /server/data/pool_quotas.csv
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Prepare synthetic participants and awards
+        run: node server/testing/prepareCiData.cjs
+      - name: Install locked dependencies
+        run: |
+          npm --prefix server ci --ignore-scripts --no-audit --no-fund
+          npm --prefix product ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix server test
+      - run: npm --prefix product test
+      - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
+
+  stage:
+    name: Stage and Admin in Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /product/
+            /server/*.js
+            /server/package*.json
+            /server/testing/
+            /server/scripts/listening*.cjs
+            /scripts/pa_latency.py
+            /scripts/test_pa_latency.py
+            /scripts/pose_panel.py
+            /scripts/pose_panel.html
+            /scripts/rehearsal_films.py
+            /scripts/rehearsal_preview.py
+            /scripts/rehearsal_room.py
+            /scripts/rehearsal_room.html
+            /scripts/test_pose_panel.py
+            /server/scripts/host_*.py
+            /server/scripts/host_*.js
+            /server/scripts/host_*.cjs
+            /server/scripts/host_*.html
+            /e2e/host_*.test.cjs
+            /server/scripts/cosy_pilot.py
+            /server/scripts/delivery_lab.py
+            /server/scripts/delivery_lab.html
+            /server/scripts/opening_readings.py
+            /server/scripts/opening_compare.py
+            /server/scripts/opening_listen.html
+            /server/scripts/expressive_challenge.py
+            /server/scripts/expressive_pilot.py
+            /server/scripts/expressive_compare.py
+            /server/scripts/demo_listening.py
+            /server/scripts/timbre_probe.py
+            /server/scripts/test_timbre_probe.py
+            /server/scripts/llvc_blocks.py
+            /server/scripts/llvc_state.py
+            /server/scripts/test_llvc_state.py
+            /server/scripts/whole_handoff.py
+            /server/scripts/whole_handoff.html
+            /server/scripts/test_whole_handoff.py
+            /server/scripts/meanvc*.py
+            /server/scripts/meanvc_compare.html
+            /server/scripts/test_meanvc*.py
+            /server/scripts/pilot_mix.py
+            /server/scripts/requirements-audition.txt
+            /server/scripts/render_voice.py
+            /server/scripts/test_render_voice.py
+            /server/scripts/voice_pack.js
+            /e2e/*.py
+            /e2e/machine_report.html
+            /e2e/*.js
+            /e2e/show-server.cjs
+            /e2e/console_load_server.cjs
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install locked dependencies and Chromium
+        run: |
+          npm --prefix server ci --ignore-scripts --no-audit --no-fund
+          npm --prefix product ci --ignore-scripts --no-audit --no-fund
+          python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt
+          python -m playwright install --with-deps chromium
+      - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
+      - name: Launch isolated synthetic show without Studio or voice models
+        run: |
+          node --test e2e/host_*.test.cjs
+          ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
+          python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
+          python -B server/scripts/test_timbre_probe.py
+          python -B server/scripts/test_llvc_state.py
+          python -B server/scripts/test_whole_handoff.py
+          ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
+          python -B scripts/test_pa_latency.py
+          python -B scripts/test_pose_panel.py
+          python -B e2e/listening_test.py
+          python -B -X utf8 e2e/host_panel_smoke.py
+          python -B -X utf8 e2e/machine_report_browser.py
+          python -B -X utf8 e2e/review_browser.py
+          python e2e/rehearsal.py --suite stage --out artifacts/ci
+          python e2e/rehearsal.py --suite stage --normal --out artifacts/ci-normal
+          python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
+          python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery
+          python e2e/rehearsal.py --suite concurrency --out artifacts/ci-concurrency
+      - name: Verify local routing during a slow meter and a deliberate heartbeat interruption
+        run: python -B -X utf8 e2e/meter_continuity.py --out artifacts/ci-meter
+      - name: Verify two operator consoles keep local drafts and guard focused controls
+        run: python -B -X utf8 e2e/control_focus.py --out artifacts/ci-control-focus
+      - name: Verify the projection popup and isolated single and dual operator actions
+        run: python -B -X utf8 e2e/console_load.py --stage-only --out artifacts/ci-console

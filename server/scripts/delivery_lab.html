@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>飯糰主持 · 粵語試音室</title>
+<style>
+:root{color-scheme:light;--ink:#143d33;--pine:#185342;--gold:#ffda8d;--paper:#f8f5ec;--white:#fffef9;--line:#d9dbcd;--muted:#56665e;--red:#a63e26}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 "Microsoft JhengHei UI","PingFang HK",sans-serif}
+h1,h2,h3,p,blockquote,figure{margin:0}
+h1,h2{font-family:"PMingLiU","Noto Serif TC",serif;line-height:1.25;letter-spacing:.05em}
+header,main,footer{margin:auto;width:min(92%,1180px)}
+header,footer,.brand,.intro,.counter,.summary,.actions,.listen,.tools,.title,.notice{display:flex;align-items:center;gap:12px}
+header,footer,.intro,.counter,.actions,.tools,.title{justify-content:space-between}
+header{height:84px;border-bottom:1px solid var(--line)}
+.brand{font-weight:800;letter-spacing:.05em;font-size:18px}
+.brand svg{width:41px;height:41px}
+.notice{font-size:14px;gap:10px;font-weight:600}
+.notice strong{color:var(--red);border:1px solid #d7b5a6;border-radius:20px;padding:4px 12px;background:#fff4eb}
+.intro{margin:clamp(22px,3.2vw,42px) 0 25px;align-items:end}
+h1{font-size:clamp(29px,3vw,42px)}
+.intro p{color:var(--muted);margin-top:8px}
+.progress{width:200px;flex-shrink:0;margin-bottom:4px}
+.counter{font-size:14px;color:var(--muted)}
+#count{color:var(--ink);font-variant-numeric:tabular-nums;font-size:17px}
+#ticks{display:flex;gap:4px;margin-top:9px}
+#ticks i{flex:1;height:6px;background:#dedfd1;border-radius:5px}
+#ticks .done{background:var(--pine)}
+main>section{display:grid;grid-template-columns:minmax(240px,27%) minmax(0,1fr);gap:22px;align-items:start}
+aside,article{border-radius:18px;min-width:0}
+aside{background:#ebe9dd;padding:20px}
+article{border:1px solid var(--line);background:var(--white);overflow:hidden;box-shadow:0 12px 34px #334d3a0d}
+button{display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:44px;font:inherit;font-weight:650;color:inherit;cursor:pointer;border:1px solid #c3ccc0;background:transparent;padding:8px 14px;border-radius:9px}
+button:disabled{color:#67736d;background:#f1f1e8;border-color:#dedfd4;cursor:default}
+button:enabled:hover{background:#f3f6e9;border-color:var(--pine)}
+button:focus-visible{outline:3px solid #d47c1d;outline-offset:-3px}
+#voices,#tracks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+#voices{padding:4px;background:#dedfd1;border-radius:12px;margin-bottom:16px}
+#voices button{border:0;font-size:16px}
+#voices button[aria-pressed=true]{background:var(--pine);color:white}
+#scenes{display:grid;gap:5px}
+#scenes button{justify-content:flex-start;border-color:transparent;padding:12px;gap:12px;text-align:left}
+#scenes button[aria-pressed=true]{background:var(--white);border-color:#d9d9c7}
+#scenes button[aria-pressed=true] .number{color:var(--red)}
+.number{font:15px Consolas,monospace;color:var(--muted)}
+.mark{margin-left:auto;display:inline-flex;align-items:center;justify-content:center;font-size:13px;color:var(--muted);font-weight:500;min-width:22px}
+.mark.done{border-radius:50%;background:#daeadf;color:#12503c;height:22px;font-weight:800}
+.title{padding:24px 30px;background:var(--ink);color:var(--white);position:relative;isolation:isolate;min-height:180px}
+.title:before{content:"";position:absolute;inset:0;z-index:-1;background:repeating-radial-gradient(circle at 88% 62%,transparent 0 18px,#fae8a909 19px 20px,transparent 21px 27px);mask-image:linear-gradient(90deg,transparent 20%,black 87%)}
+.title svg{width:clamp(140px,18vw,210px);flex-shrink:0;align-self:center}
+#context{font-size:14px;font-weight:700;letter-spacing:.12em;color:var(--gold)}
+h2{font-size:clamp(26px,2.4vw,35px);margin:6px 0 9px}
+#tip{color:#e0ece2;text-wrap:pretty;max-width:30em}
+.panel{padding:24px 30px}
+#tracks{gap:16px}
+.track{min-width:0}
+.listen{position:relative;overflow:hidden;border:1px solid #bfcbbd;justify-content:flex-start;width:100%;padding:18px 20px;gap:16px;border-radius:13px;text-align:left;background:#fbfbf5}
+.listen[aria-pressed=true]{background:#eaf4e8;box-shadow:inset 0 0 0 1px var(--pine);border-color:var(--pine)}
+.listen strong,.listen small{display:block}
+.listen strong{font-size:22px;letter-spacing:.04em}
+.listen small{font-size:14px;font-weight:500;color:var(--muted)}
+.icon{display:grid;place-items:center;width:46px;height:46px;background:var(--pine);border-radius:50%;flex-shrink:0}
+.icon:after{content:"";border:8px solid transparent;border-right:0;border-left:12px solid white;margin-left:3px}
+[aria-pressed=true] .icon:after{border:0;width:13px;height:13px;background:white;margin:0;border-radius:1px}
+.meter{position:absolute;inset:auto 0 0;height:4px;background:#e7e7db}
+.meter i{display:block;height:100%;background:var(--red);transform:scaleX(0);transform-origin:left}
+.answer{margin:12px 3px 0;overflow-wrap:anywhere;font-size:16px;line-height:1.45}
+.answer small{display:block;color:var(--muted);font-size:13px;margin-top:4px}
+.actions{margin:18px 0;flex-wrap:wrap}
+.summary{gap:8px}
+#pair{background:var(--pine);border-color:var(--pine);color:white}
+#pair:hover{background:#0e382d}
+#status{font-size:14px;color:var(--muted)}
+.tools{padding-top:18px;border-top:1px solid var(--line);flex-wrap:wrap}
+#next{border-color:transparent;padding-inline:7px;color:var(--red)}
+#script{border-left:3px solid #b48435;background:#f7f2df;padding:13px 18px;font-size:18px;line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:17px}
+footer{padding:24px 0 30px;color:var(--muted);font-size:14px;flex-wrap:wrap}
+kbd{border:1px solid #bfc7b8;border-bottom-width:2px;border-radius:4px;background:var(--white);padding:2px 6px;font:bold 13px Consolas,monospace}
+#problem{padding:28px;color:var(--red)}
+@media(max-width:1000px){
+ main>section{gap:14px;grid-template-columns:226px minmax(0,1fr)}
+ aside{padding:13px}
+ .title,.panel{padding:20px}
+ .listen{padding:16px 14px;gap:11px}
+ .title svg{width:142px}
+ .summary{gap:6px}
+ .intro p{font-size:15px}
+}
+@media(max-width:820px){
+ main>section{grid-template-columns:1fr}
+ header{height:69px}
+ .intro{margin:18px 0;align-items:flex-start}
+ .intro p{margin-top:6px}
+ .progress{width:125px}
+ aside{padding:9px}
+ #voices{margin-bottom:6px}
+ #scenes{grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+ #scenes button{padding:6px 10px;font-size:15px;gap:6px;justify-content:center}
+ .number{display:none}
+ .mark{margin-left:0}
+ .title{min-height:140px}
+ .title svg{width:129px}
+ .keys{display:none}
+}
+@media(max-width:560px){
+ header,main,footer{width:94%}
+ .brand{font-size:16px;gap:7px}
+ .brand svg{width:34px;height:34px}
+ .notice{font-size:13px}
+ .notice strong{padding:3px 8px}
+ .notice span{display:none}
+ .intro{display:block;margin:16px 0 13px}
+ .intro p{font-size:14px}
+ .progress{display:flex;width:100%;gap:13px;align-items:center;margin-top:9px}
+ .counter{gap:6px;font-size:13px}
+ #count{font-size:14px}
+ #ticks{flex:1;margin:0}
+ main>section{gap:10px}
+ aside{padding:7px}
+ #scenes button{font-size:14px;gap:3px;padding:6px 1px}
+ .mark{font-size:12px;min-width:19px}
+ .mark.done{height:19px}
+ .title,.panel{padding:15px}
+ .title{min-height:123px;gap:6px}
+ .title svg{width:86px}
+ h2{font-size:24px;margin:4px 0}
+ #context{font-size:12px}
+ #tip{font-size:14px}
+ #tracks{gap:9px}
+ .listen{padding:11px 10px 14px;gap:9px}
+ .listen strong{font-size:18px}
+ .listen small{font-size:13px}
+ .icon{width:34px;height:34px}
+ .actions{margin:12px 0;gap:8px}
+ .actions .summary{width:100%}
+ #pair{flex:1}
+ #stop{width:30%}
+ .tools{padding-top:12px;gap:6px;font-size:14px}
+ .tools button{padding:7px 9px}
+ #script{font-size:16px;padding:10px 13px}
+ footer{padding-top:15px;font-size:13px}
+}
+</style>
+</head>
+<body>
+<header>
+ <div class="brand">
+  <svg viewBox="0 0 48 48" aria-hidden="true"><rect width="48" height="48" rx="13" fill="#153f35"/>
+   <path fill="#fff9e8" d="M7 32 18 14q6-9 12 0l11 18q3 8-7 8H14q-10 0-7-8"/>
+   <path fill="#153f35" d="M17 33h14v8H17z"/><circle cx="18" cy="25" r="2" fill="#153f35"/><circle cx="30" cy="25" r="2" fill="#153f35"/>
+   <path d="M21 29q3 4 6 0" fill="none" stroke="#153f35" stroke-width="2" stroke-linecap="round"/></svg>
+  飯糰主持 · 粵語試音室
+ </div>
+ <div class="notice"><span>本機盲聽</span><strong>合成示範 · 未經核音</strong></div>
+</header>
+<main>
+ <div class="intro">
+  <div><h1>同一句，兩種講法</h1><p>每組 A、B 次序隨機。兩段都聽完，就可以睇稿同揭曉版本。</p></div>
+  <div class="progress"><div class="counter">已聽完 <strong id="count"></strong></div><div id="ticks" aria-hidden="true"></div></div>
+ </div>
+ <p id="problem" role="alert" hidden>試音資料唔齊，請重新建立本機試聽頁。</p>
+ <section id="lab" hidden>
+  <aside aria-label="揀試音組合">
+   <div id="voices" role="group" aria-label="聲線"></div>
+   <div id="scenes" role="group" aria-label="試音場景"></div>
+  </aside>
+  <article>
+   <div class="title">
+    <div><div id="context"></div><h2 id="scene"></h2><p id="tip"></p></div>
+    <svg viewBox="0 0 210 136" aria-hidden="true">
+     <ellipse cx="105" cy="121" rx="73" ry="8" fill="#0c2c25"/>
+     <g fill="none" stroke="#efc778" stroke-width="3" stroke-linecap="round">
+      <path d="M20 54v22m-8-15v8m16-22v36m155-15v26m8-33v40m8-28v16"/>
+      <path d="M166 40V20l19-5v20"/>
+     </g>
+     <g fill="#efc778"><ellipse cx="162" cy="40" rx="6" ry="4"/><ellipse cx="181" cy="35" rx="6" ry="4"/></g>
+     <path d="M46 77a59 59 0 1 1 118 0" stroke="#f1c374" stroke-width="10" fill="none"/>
+     <path d="M52 84 87 33q18-22 36 0l35 51q17 33-16 33H68Q35 117 52 84" fill="#fff9e8"/>
+     <path d="M86 95h38v23H86z" fill="#215342"/>
+     <g fill="#bc4b32" stroke="#f6ba78" stroke-width="3"><rect x="34" y="62" width="23" height="41" rx="10"/><rect x="153" y="62" width="23" height="41" rx="10"/></g>
+     <g fill="none" stroke="#173e34" stroke-linecap="round" stroke-width="4"><path d="M77 70q6 6 12 0m32 0q6 6 12 0M99 80q6 7 12 0"/></g>
+     <g fill="#efb59b"><ellipse cx="72" cy="80" rx="7" ry="3.5"/><ellipse cx="138" cy="80" rx="7" ry="3.5"/></g>
+    </svg>
+   </div>
+   <div class="panel">
+    <div id="tracks"></div>
+    <div class="actions">
+     <div class="summary"><button id="pair">連聽 A → B</button><button id="stop" disabled>停止</button></div>
+     <span id="status" role="status">先揀一段聽吓</span>
+    </div>
+    <div class="tools">
+     <div class="summary">
+      <button id="read" aria-expanded="false" aria-controls="script" disabled>睇稿</button>
+      <button id="reveal" aria-expanded="false" aria-controls="tracks" disabled>揭曉版本</button>
+     </div>
+     <button id="next">下一組 →</button>
+    </div>
+    <blockquote id="script" hidden></blockquote>
+   </div>
+  </article>
+ </section>
+</main>
+<footer><span>只供本機試聽，唔記分，唔計入五人盲聽。重開就會清空進度。</span>
+ <span class="keys"><kbd>A</kbd> 聽 A　<kbd>B</kbd> 聽 B　<kbd>Esc</kbd> 停止</span></footer>
+<script id="data" type="application/json">{{PAYLOAD}}</script>
+<script>
+(() => {
+'use strict';
+const $=id=>document.getElementById(id);
+const voices={female_lively:'女聲',male_host:'男聲'};
+const cues={
+  countdown:['倒數開獎','聽吓倒數之前有冇留位畀台下應，最後一拍夠唔夠力。'],
+  congrats:['得獎祝賀','聽吓把聲有冇笑意，同埋尾嗰幾個字有冇趕住講完。'],
+  bonus_hype:['加碼打氣','由驚喜到帶大家歡呼，聽吓邊段最有現場感。'],
+  department:['部門人名','唔睇字，試吓聽唔聽得出長部門名去到邊度，邊幾個字係人名。'],
+  welcome:['粵日雙語','由廣東話轉去日文，再轉返廣東話，聽吓節奏同聲線順唔順。'],
+  award:['英文獎名','留意英文獎名有冇讀漏字，同前後嘅廣東話接得順唔順。'],
+  auto_open:['開獎提問','開獎同提問之間，飯糰有冇畀台下吸一啖氣？留意最後嗰個「呢」。'],
+  auto_multi:['多人同賀','聽吓第一句有幾開心，第二句係咪真係想邀請大家拍掌。'],
+  auto_single:['一人得獎','聽落似唔似笑住同得獎嗰位同事講？留意後半句有冇一口氣趕住讀。'],
+  auto_redraw:['補抽提問','聽吓飯糰提起多一次機會嗰陣，有冇帶動到你嘅期待。'],
+  auto_cover:['頒獎開場','第一句要清楚聽到「頒獎」。留意邀請大家拍掌嗰陣，有冇逐步加強語氣。']
+};
+const slots=['A','B'], groups=[], cache=new Map();
+let audio, current, active, pause, raf;
+const heard=g=>g.versions.every(v=>v.done);
+const number=n=>String(n).padStart(2,'0');
+function prepare(){
+  const data=JSON.parse($('data').textContent);
+  $('data').remove();
+  if(location.protocol!=='file:' || location.hostname || data.report.format!=='delivery-lab-v1' ||
+      data.report.synthetic!==true || !Array.isArray(data.report.groups)) throw Error();
+  audio=data.audio;
+  for(const voice of Object.keys(voices)) for(const scene of Object.keys(cues)){
+    const row=data.report.groups.find(g=>g.voiceId===voice && g.scene===scene);
+    if(!row)continue;
+    if(!row.text || row.versions.length!==2 || row.versions.some(v=>!v.label ||
+        !/^[a-f0-9]{64}$/.test(v.sha256) || typeof audio[v.sha256]!=='string')) throw Error();
+    const versions=row.versions.map(v=>({...v,done:false}));
+    if(crypto.getRandomValues(new Uint8Array(1))[0]&1)versions.reverse();
+    groups.push({voice,scene,text:row.text,versions,read:false,reveal:false});
+  }
+  if(!groups.length || groups.length!==data.report.groups.length)throw Error();
+  for(const g of groups)$('ticks').append(document.createElement('i'));
+  for(const slot of slots){
+    const track=document.createElement('div');
+    track.className='track';
+    track.innerHTML='<button class="listen" aria-pressed="false"><span class="icon" aria-hidden="true"></span>'+
+      '<span><strong>聽 '+slot+'</strong><small></small></span><span class="meter" aria-hidden="true"><i></i></span></button>'+
+      '<div class="answer" hidden><b></b><small></small></div>';
+    const button=track.querySelector('button');
+    button.id='play-'+slot;
+    button.onclick=()=>active?.slot===slot ? stop() : play(slot);
+    track.querySelector('.answer').id='label-'+slot;
+    $('tracks').append(track);
+  }
+  for(const [voice,label] of Object.entries(voices)){
+    const options=groups.filter(g=>g.voice===voice);
+    if(!options.length)continue;
+    const button=document.createElement('button');
+    button.dataset.voice=voice;
+    button.textContent=label;
+    button.onclick=()=>select(options.find(g=>g.scene===current.scene)||options[0]);
+    $('voices').append(button);
+  }
+  for(const [scene,[label]] of Object.entries(cues)){
+    if(!groups.some(g=>g.scene===scene))continue;
+    const button=document.createElement('button');
+    button.dataset.scene=scene;
+    button.innerHTML='<span class="number" aria-hidden="true"></span>'+label+'<span class="mark"></span>';
+    button.onclick=()=>select(groups.find(g=>g.voice===current.voice && g.scene===scene));
+    $('scenes').append(button);
+  }
+  current=groups[0];
+  $('lab').hidden=false;
+  refresh('先揀一段聽吓');
+}
+function refresh(message){
+  const g=current, complete=heard(g);
+  $('count').textContent=groups.filter(heard).length+' / '+groups.length+' 組';
+  groups.forEach((r,i)=>$('ticks').children[i].classList.toggle('done',heard(r)));
+  for(const b of $('voices').children)b.setAttribute('aria-pressed',String(b.dataset.voice===g.voice));
+  let n=0;
+  for(const b of $('scenes').children){
+    const target=groups.find(r=>r.voice===g.voice && r.scene===b.dataset.scene);
+    b.hidden=!target;
+    if(!target)continue;
+    b.setAttribute('aria-pressed',String(target===g));
+    b.querySelector('.number').textContent=number(++n);
+    const mark=b.querySelector('.mark'), done=target.versions.filter(v=>v.done).length;
+    mark.classList.toggle('done',done===2);
+    mark.textContent=done===2?'✓':done+'/2';
+    mark.setAttribute('aria-label','聽完 '+done+' 段');
+  }
+  $('context').textContent=voices[g.voice]+'　／　第 '+number(groups.indexOf(g)+1)+' 組';
+  [$('scene').textContent,$('tip').textContent]=cues[g.scene];
+  for(const [i,slot] of slots.entries()){
+    const button=$('play-'+slot), item=g.versions[i], live=active?.slot===slot;
+    button.setAttribute('aria-pressed',String(live));
+    button.querySelector('small').textContent=live?'播放緊':item.done?'聽完，可重播':'未聽完';
+    const label=$('label-'+slot);
+    label.hidden=!g.reveal;
+    label.querySelector('b').textContent=g.reveal?item.label:'';
+    const style={directed:'情緒指令',cantonese:'指定粵語',reference:'聲線參考',hk:'粵語讀稿'}[item.style];
+    const take=Number.isInteger(item.seed)?' · '+(style?style+' · ':'')+'種子 '+item.seed:'';
+    label.querySelector('small').textContent=g.reveal?
+      (item.durationMs/1000).toFixed(2)+' 秒 · '+item.lufs.toFixed(1)+' LUFS'+take:'';
+    if(!live)button.querySelector('i').style.transform='scaleX(0)';
+  }
+  $('stop').disabled=!active && pause===undefined;
+  $('read').disabled=$('reveal').disabled=!complete;
+  $('read').setAttribute('aria-expanded',String(g.read));
+  $('reveal').setAttribute('aria-expanded',String(g.reveal));
+  $('read').textContent=g.read?'收起稿':'睇稿';
+  $('reveal').textContent=g.reveal?'收起版本':'揭曉版本';
+  $('script').hidden=!g.read;
+  $('script').textContent=g.read?g.text:'';
+  $('status').textContent=message || (complete?'兩段都聽完喇':'聽完兩段就可以睇稿');
+}
+function select(group){
+  if(!group || current===group)return;
+  clear();
+  current=group;
+  refresh();
+}
+function clear(){
+  clearTimeout(pause);
+  pause=undefined;
+  cancelAnimationFrame(raf);
+  const old=active;
+  active=undefined;
+  if(old?.source){
+    old.source.onended=null;
+    old.source.stop();
+    old.source.disconnect();
+  }
+}
+function stop(message='已停止'){
+  clear();
+  refresh(message);
+}
+let context;
+function decode(item){
+  const sha=item.sha256;
+  if(!cache.has(sha)){
+    const bytes=Uint8Array.from(atob(audio[sha]),c=>c.charCodeAt(0));
+    cache.set(sha,context.decodeAudioData(bytes.buffer).catch(error=>{cache.delete(sha);throw error;}));
+  }
+  return cache.get(sha);
+}
+async function play(slot,pair=false){
+  clear();
+  const item=current.versions[slots.indexOf(slot)], job=active={slot};
+  refresh('準備試聽 '+slot);
+  try{
+    context??=new AudioContext();
+    if(context.state!=='running')await context.resume();
+    if(active!==job)return;
+    const buffer=await decode(item);
+    if(active!==job)return;
+    const source=context.createBufferSource();
+    source.buffer=buffer;
+    source.connect(context.destination);
+    source.onended=()=>{
+      if(active!==job)return;
+      cancelAnimationFrame(raf);
+      source.disconnect();
+      active=undefined;
+      item.done=true;
+      if(pair){
+        pause=setTimeout(()=>document.hidden?stop():play('B'),400);
+        refresh('準備播放 B');
+      }else refresh(heard(current)?'兩段都聽完喇':'聽完 '+slot+'，試吓另一段');
+    };
+    source.start();
+    job.source=source;
+    const at=context.currentTime, bar=$('play-'+slot).querySelector('i');
+    $('status').textContent='播放緊 '+slot;
+    function progress(){
+      if(active!==job)return;
+      bar.style.transform='scaleX('+Math.min(1,(context.currentTime-at)/buffer.duration)+')';
+      raf=requestAnimationFrame(progress);
+    }
+    progress();
+  }catch{
+    if(active===job)stop('播唔到，請檢查本機試音檔再試。');
+  }
+}
+try{prepare();}catch{$('problem').hidden=false;$('lab').hidden=true;return;}
+$('stop').onclick=()=>stop();
+$('pair').onclick=()=>play('A',true);
+$('next').onclick=()=>select(groups[(groups.indexOf(current)+1)%groups.length]);
+for(const id of ['read','reveal'])$(id).onclick=()=>{
+  if(!heard(current))return;
+  current[id]=!current[id];
+  refresh($('status').textContent);
+};
+document.addEventListener('keydown',e=>{
+  if(e.repeat || e.isComposing || e.ctrlKey || e.altKey || e.metaKey)return;
+  if(e.code==='Escape')stop();
+  if(e.code==='KeyA')play('A');
+  if(e.code==='KeyB')play('B');
+});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)stop();});
+window.addEventListener('pagehide',()=>stop());
+})();
+</script>
+</body>
+</html>

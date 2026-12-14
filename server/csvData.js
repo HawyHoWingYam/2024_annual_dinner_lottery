@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { parse } = require("csv-parse/sync");
+const { sanitizeDepartment } = require("./speechPlan");
 
 const UTF8_BOM = "\uFEFF";
 
@@ -16,7 +17,7 @@ const CSV_HEADERS = {
 
 const REQUIRED_PRIZE_HEADERS = CSV_HEADERS.prizes.filter(col => col !== "sub_items");
 const REQUIRED_AWARD_HEADERS = ["section_id", "section_title", "name"];
-const OPTIONAL_AWARD_HEADERS = ["subtitle", "department", "note", "per_page", "video_file"];
+const OPTIONAL_AWARD_HEADERS = ["subtitle", "department", "note", "per_page", "video_file", "winner_id", "pronunciation"];
 const MAX_AWARD_PER_PAGE = 20;
 
 const ELIGIBLE_TRUE = new Set(["y", "yes", "true", "1"]);
@@ -230,6 +231,8 @@ function parseParticipantsCsv(csvText) {
 
   const rows = [];
   const errors = [];
+  const tickets = new Map();
+  const participants = new Map();
 
   for (const { raw, rowNumber } of parsed.dataRows) {
     const rowErrors = [];
@@ -238,11 +241,16 @@ function parseParticipantsCsv(csvText) {
     const name = raw.name;
     const group = normalizeGroup(raw.group);
     const role = normalizeRole(raw.role);
-    const department = raw.department || group;
+    const department = raw.department || "";
     const eligible = parseEligible(raw.eligible);
 
     if (!ticketNo) rowErrors.push(`第 ${rowNumber} 列：ticket_no 不可為空`);
     if (!participantId) rowErrors.push(`第 ${rowNumber} 列：participant_id 不可為空`);
+    for (const [field, value, seen] of [["ticket_no", ticketNo, tickets], ["participant_id", participantId, participants]]) {
+      if (!value) continue;
+      if (seen.has(value)) rowErrors.push(`第 ${rowNumber} 列：${field} 與第 ${seen.get(value)} 列重複`);
+      else seen.set(value, rowNumber);
+    }
     if (!name) rowErrors.push(`第 ${rowNumber} 列：name 不可為空`);
     if (!group) rowErrors.push(`第 ${rowNumber} 列：group 不可為空`);
     if (!role) rowErrors.push(`第 ${rowNumber} 列：role 不可為空`);
@@ -352,6 +360,9 @@ function parsePoolQuotasCsv(csvText) {
     if (parsedTiers.errors.length > 0) {
       parsedTiers.errors.forEach(msg => rowErrors.push(`第 ${rowNumber} 列：${msg}`));
     }
+    if (role !== "FT" && parsedTiers.tiers.some(tier => tier === "Large" || tier === "Grand")) {
+      rowErrors.push(`第 ${rowNumber} 列：只有 FT 組別的 allowed_tiers 可包含 Large 或 Grand`);
+    }
 
     if (rowErrors.length > 0) {
       errors.push(...rowErrors);
@@ -388,6 +399,8 @@ function parseAwardsCsv(csvText) {
   const errors = [];
   const sectionsMap = new Map();
   const sections = [];
+  const winnerIds = new Map();
+  const publicNames = new Map();
 
   for (const { raw, rowNumber } of parsed.dataRows) {
     const rowErrors = [];
@@ -399,6 +412,26 @@ function parseAwardsCsv(csvText) {
     const note = raw.note || "";
     const perPageRaw = String(raw.per_page ?? "").trim();
     const videoFile = String(raw.video_file ?? "").trim();
+    const privateFields = {};
+    // Match the name and department used by buildAwardWinnerKey. Notes,
+    // pronunciation and row order cannot distinguish two recipients.
+    if (sectionId && name) {
+      const identity = JSON.stringify([sectionId, sanitizeDepartment(department), name]);
+      const first = publicNames.get(identity);
+      if (!first) {
+        publicNames.set(identity, { rowNumber, hasId: Boolean(raw.winner_id) });
+      } else if (!first.hasId || !raw.winner_id) {
+        rowErrors.push(`第 ${rowNumber} 列：與第 ${first.rowNumber} 列在同一部分的公開部門及姓名相同，請為兩列分別填寫不同的 winner_id`);
+      }
+    }
+    if (raw.winner_id) {
+      const key = JSON.stringify([sectionId, raw.winner_id]);
+      if (winnerIds.has(key)) {
+        rowErrors.push(`第 ${rowNumber} 列：同一部分的 winner_id 與第 ${winnerIds.get(key)} 列重複，請為兩列分別填寫不同的 winner_id`);
+      } else winnerIds.set(key, rowNumber);
+      privateFields.winnerId = raw.winner_id;
+    }
+    if (raw.pronunciation) privateFields.pronunciation = raw.pronunciation;
 
     let perPage = null;
     if (perPageRaw !== "") {
@@ -475,6 +508,7 @@ function parseAwardsCsv(csvText) {
 
     section.winners.push({
       index: section.winners.length,
+      ...privateFields,
       name,
       department,
       note
@@ -482,6 +516,7 @@ function parseAwardsCsv(csvText) {
 
     rows.push({
       sectionId,
+      ...privateFields,
       sectionTitle,
       subtitle,
       name,

@@ -1,4 +1,9 @@
 import "./index.css";
+import { setupDirector } from "./director";
+const { roundNotice, showContext } = require("./directorStatus.cjs");
+const { SPEECH_KEYS, REACTIONS } = require("../lottery/mcKeys.cjs");
+const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
+let director;
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -45,6 +50,7 @@ const ui = {
   state: null,
   lastRenderedVersion: null,
   lastRenderedShowSeq: null,
+  lastRenderedContentSeq: null,
   lastSyncAt: null,
   connectionError: null,
   isMutating: false,
@@ -405,12 +411,14 @@ function mountShell() {
               <p>HYAKUNOUSHA ANNUAL DINNER ADMIN</p>
             </div>
           </div>
-          <a class="stage-link" href="/" target="_blank" rel="noopener noreferrer">
-            開啟投影舞台 ↗
+          <a class="stage-link" href="/" target="_blank" rel="noopener noreferrer"
+             title="以獨立視窗開啟主投影，請保持可見。若被攔截，按住 Shift 再按連結。">
+            開啟獨立投影 ↗
           </a>
         </div>
 
         <div class="header-controls">
+          <span id="show-context" data-kind="unknown" role="status">場次待核對</span>
           <div id="sync-pill" class="sync-pill" aria-live="polite">
             <span class="sync-dot" aria-hidden="true"></span>
             <span id="sync-text">連線中…</span>
@@ -474,6 +482,7 @@ function mountShell() {
       <div id="admin-sections" hidden>
         <!-- Top Live Stage Overview Strip -->
         <section id="live-stage-banner" class="live-stage-banner" aria-label="大螢幕即時狀態總覽"></section>
+        <section id="mc-round" aria-label="開抽與揭曉"></section>
 
         <!-- Section 1: Live Dashboard -->
         <section id="dashboard" class="panel">
@@ -567,10 +576,10 @@ function mountShell() {
         <section id="aimc" class="panel">
           <div class="panel-head">
             <div>
-              <div class="panel-kicker">3D ONIGIRI AI MC · LIVE2D &amp; MULTILINGUAL TTS</div>
-              <h2 class="panel-title">AI MC 虛擬主持導播台（粵・英・日雙聲道）</h2>
+              <div class="panel-kicker">ONIGIRI MC　 /　 LIVE CONTROL</div>
+              <h2 class="panel-title">飯糰導播台</h2>
               <p class="panel-subtitle">
-                預設自動跟隨抽獎與頒獎狀態（頒獎逐人唸出部門與姓名並高亮飯糰、抽獎僅播無分級氣氛短句）；任何影片播放時自動靜音避讓，亦支援一鍵緊急隱藏。
+                按住 Shift 配合下列鍵位。接手會等當句讀完，見到「可以講嘢」先開口。急停只會停止主持聲畫。
               </p>
             </div>
             <div class="panel-head-actions">
@@ -580,18 +589,17 @@ function mountShell() {
               <button type="button" class="btn btn-secondary btn-sm" data-action="avatar-prebake" data-all-voices="false">
                 補齊當前聲線快取
               </button>
-              <button type="button" id="btn-aimc-panic-top" class="btn btn-danger btn-sm" data-action="avatar-cmd" data-cmd="panic-hide">
-                🚨 PANIC MUTE &amp; HIDE
-              </button>
+
             </div>
           </div>
 
+          <div id="mc-controls"></div>
           <div id="aimc-director-body"></div>
 
           <form id="aimc-adhoc-form" class="aimc-adhoc-bar">
             <div class="aimc-adhoc-label">
-              <strong>老闆臨時加碼 ／ 即興播報（支援粵語、英文、或以 [JA]...[/JA] 夾日文）</strong>
-              <span>自動過濾分級字眼並寫入本地快取，即時驅動 AI MC 30fps 口型播報</span>
+              <strong>本機短句插播</strong>
+              <span>輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。</span>
             </div>
             <div class="aimc-adhoc-controls">
               <input
@@ -599,11 +607,11 @@ function mountShell() {
                 class="inline-input aimc-adhoc-input"
                 type="text"
                 maxlength="220"
-                placeholder="例如：嘩！多謝西田社長特別加碼現金禮券！[JA]ありがとうございます！[/JA]"
+                placeholder="輸入完整本機稿件，可包含 [JA]…[/JA]"
                 autocomplete="off"
               />
               <button type="submit" id="aimc-adhoc-submit" class="btn btn-primary btn-sm">
-                即時合成並播報
+                安排插播
               </button>
             </div>
           </form>
@@ -821,7 +829,24 @@ function bindEvents() {
   const root = document.getElementById("admin-app");
   if (!root) return;
 
+  director = setupDirector({
+    root, state: () => ui.state, request: apiRequest,
+    refresh: () => fetchAdminState({ forceRender: true }),
+    error: message => showToast(message, "error"),
+    control: handleAvatarControl, speak: handleAvatarSpeak, blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.connectionError)
+  });
   root.addEventListener("click", event => {
+    const stageLink = event.target.closest("a.stage-link");
+    if (stageLink) {
+      if (event.defaultPrevented || event.button || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+      event.preventDefault();
+      // A background tab may stop drawing while the operator works. Request
+      // one separate top-level window from this gesture. With noopener a
+      // successful open can return null too, so never retry automatically.
+      window.open(stageLink.href, "_blank", "popup,width=1440,height=810,noopener,noreferrer");
+      showToast("投影請保持獨立視窗可見。若未有新視窗，按住 Shift 再按連結。", "info", 5500);
+      return;
+    }
     const prizeFilterBtn = event.target.closest("[data-prize-filter]");
     if (prizeFilterBtn) {
       ui.prizeFilter = prizeFilterBtn.dataset.prizeFilter || "all";
@@ -855,7 +880,7 @@ function bindEvents() {
     } else if (action === "award-present") {
       const sectionId = actionEl.dataset.sectionId;
       const skipCover = actionEl.dataset.skipCover === "true";
-      if (sectionId) handlePresentAward({ sectionId, skipCover, playLinkedVideo: false });
+      if (sectionId) handlePresentAward({ sectionId, skipCover, displayOnly: actionEl.dataset.displayOnly === "true" });
     } else if (action === "award-present-video") {
       const sectionId = actionEl.dataset.sectionId;
       if (sectionId) {
@@ -901,8 +926,14 @@ function bindEvents() {
       if (actionEl.dataset.muted !== undefined) payload.muted = actionEl.dataset.muted === "true";
       if (actionEl.dataset.enabled !== undefined) payload.enabled = actionEl.dataset.enabled === "true";
       if (actionEl.dataset.expression) payload.expression = actionEl.dataset.expression;
-      if (actionEl.dataset.prop) payload.props = [actionEl.dataset.prop];
-      else if (actionEl.dataset.clearProps === "true") payload.props = [];
+      if (actionEl.dataset.motion) payload.motionPreset = actionEl.dataset.motion;
+      if (actionEl.dataset.props) {
+        payload.props = actionEl.dataset.props.split(",").map(s => s.trim()).filter(Boolean);
+      } else if (actionEl.dataset.prop) {
+        payload.props = [actionEl.dataset.prop];
+      } else if (actionEl.dataset.clearProps === "true") {
+        payload.props = [];
+      }
       handleAvatarControl(payload);
     } else if (action === "avatar-speak-preset") {
       const presetId = actionEl.dataset.presetId;
@@ -934,10 +965,6 @@ function bindEvents() {
       const pct = Number(target.value);
       if (Number.isFinite(pct)) {
         handleVideoControl({ action: "config", volume: pct / 100, muted: pct <= 0 }, { silent: true });
-      }
-    } else if (target.id === "aimc-voice-select") {
-      if (target.value) {
-        handleAvatarControl({ action: "set-voice", voiceId: target.value });
       }
     }
   });
@@ -1031,21 +1058,30 @@ function bindEvents() {
     });
   }
 
+  let csvRead = 0;
   const fileInputs = root.querySelectorAll("[data-csv-input]");
   fileInputs.forEach(input => {
     input.addEventListener("change", () => {
       const file = input.files && input.files[0];
       const kind = input.dataset.csvInput;
       if (!file || !kind) return;
+      if (ui.csvPreview?.applying) {
+        input.value = "";
+        return showToast("請先等候目前檔案完成套用", "info");
+      }
+      const read = ++csvRead;
+      ui.csvPreview = null;
+      renderCsvValidationPanel();
+      input.value = "";
 
       const reader = new FileReader();
       reader.onload = () => {
+        if (read !== csvRead) return;
         const csvText = typeof reader.result === "string" ? reader.result : "";
-        input.value = "";
         handleValidateCsv(kind, file.name, csvText);
       };
       reader.onerror = () => {
-        input.value = "";
+        if (read !== csvRead) return;
         showToast(`讀取檔案「${file.name}」失敗，請確認檔案未受損且為 UTF-8 編碼`, "error");
       };
       reader.readAsText(file, "UTF-8");
@@ -1077,6 +1113,12 @@ function updateSyncPill() {
   const pill = document.getElementById("sync-pill");
   const textEl = document.getElementById("sync-text");
   if (!pill || !textEl) return;
+  const tag = document.getElementById("show-context");
+  const context = showContext(ui.state?.director, ui.connectionError);
+  if (tag && tag.dataset.kind !== context.kind) {
+    tag.dataset.kind = context.kind;
+    tag.textContent = context.label;
+  }
 
   if (ui.connectionError) {
     pill.classList.add("is-error");
@@ -1261,7 +1303,7 @@ function renderAlertBanners() {
         <div class="alert-banner is-warning" role="alert">
           <div class="alert-body">
             <div class="alert-title">🔇 大螢幕尚未解鎖聲音（自動降級為靜音起播）</div>
-            <div>瀏覽器安全限制會阻擋未點擊過頁面的有聲自動播放；請到投影大螢幕視窗任意點擊一下（或按任意鍵），聲音就會立即恢復、無須重播。</div>
+            <div>瀏覽器安全限制會阻擋未點擊過頁面的有聲自動播放；請在獨立投影視窗的空白角落按一下，避開開抽區。核對音訊就緒及目前播報位置。</div>
           </div>
         </div>
       `);
@@ -1296,6 +1338,7 @@ function renderAlertBanners() {
                       type="button"
                       class="btn btn-accent btn-sm"
                       data-action="select-prize"
+                      ${selectionGuard(state)}
                       data-prize-id="${escapeHtml(prize.prizeId)}"
                     >切為下一輪補抽</button>`
               }
@@ -1542,7 +1585,19 @@ function renderPrizeSection() {
   // Spotlight
   const spotlight = document.getElementById("next-draw-spotlight");
   if (spotlight) {
-    if (!selectedPrize || selectedPrize.remaining <= 0) {
+    const reveal = roundNotice(state);
+    if (reveal?.active) {
+      spotlight.innerHTML = `
+        <div class="next-draw-card">
+          <div class="next-draw-info">
+            <div class="next-draw-eyebrow">本輪抽獎</div>
+            <h3 class="next-draw-title">${escapeHtml(reveal.prize || reveal.code)}</h3>
+            <div class="next-draw-meta">${escapeHtml(reveal.detail)} · 完成本輪後再顯示下一獎</div>
+          </div>
+          <a class="badge badge-teal" href="#mc-round">${escapeHtml(reveal.title)}</a>
+        </div>
+      `;
+    } else if (!selectedPrize || selectedPrize.remaining <= 0) {
       spotlight.innerHTML = `
         <div class="next-draw-card is-done">
           <div class="next-draw-info">
@@ -1560,7 +1615,7 @@ function renderPrizeSection() {
         <div class="next-draw-card ${isRedraw ? "is-redraw" : ""}">
           <div class="next-draw-info">
             <div class="next-draw-eyebrow">
-              <span>目前投影舞台「下一輪抽出」</span>
+              <span>下一輪抽出</span>
               ${formatTierBadge(selectedPrize.tier)}
               ${isRedraw ? `<span class="badge badge-warn">補抽輪次</span>` : ""}
             </div>
@@ -1579,7 +1634,7 @@ function renderPrizeSection() {
               }
             </div>
           </div>
-          <span class="badge badge-teal">★ 投影舞台已同步</span>
+          <span class="badge badge-teal">已選定下一獎</span>
         </div>
       `;
     }
@@ -1640,6 +1695,7 @@ function renderPrizeSection() {
             type="button"
             class="btn ${isRedraw ? "btn-accent" : "btn-secondary"} btn-sm"
             data-action="select-prize"
+            ${selectionGuard(state)}
             data-prize-id="${escapeHtml(prize.prizeId)}"
           >
             ${isRedraw ? "切為下一輪補抽" : "設為下一輪"}
@@ -1776,6 +1832,7 @@ function renderRecordsSection() {
             type="button"
             class="btn btn-accent btn-sm"
             data-action="select-prize"
+            ${selectionGuard(state)}
             data-prize-id="${escapeHtml(rec.prizeId)}"
           >
             切為補抽
@@ -2094,7 +2151,14 @@ function renderLiveStageBanner() {
   const video = state.videos?.active || {};
   const tel = state.videos?.telemetry || {};
 
-  const stageSummary = isAward
+  const reveal = roundNotice(state);
+  const stageSummary = reveal?.active
+    ? `
+      <span class="live-chip is-lottery">${escapeHtml(reveal.title)}</span>
+      <strong>${escapeHtml(reveal.prize || "本輪抽獎")}</strong>
+      <span class="live-sub">${escapeHtml(reveal.detail)}</span>
+    `
+    : isAward
     ? `
       <span class="live-chip is-award">頒獎進行中</span>
       <strong>${escapeHtml(award.title)}</strong>
@@ -2123,9 +2187,11 @@ function renderLiveStageBanner() {
       <div class="live-banner-main">${stageSummary}</div>
       <div class="live-banner-actions">
         ${
-          isAward
-            ? `<button type="button" class="btn btn-primary btn-sm" data-action="award-exit">返回抽獎舞台</button>`
-            : `<a class="btn btn-secondary btn-sm" href="#awards">切入頒獎 ↓</a>`
+          reveal?.active
+            ? `<a class="btn btn-secondary btn-sm" href="#mc-round">核對本輪</a>`
+            : isAward
+              ? `<button type="button" class="btn btn-primary btn-sm" data-action="award-exit">返回抽獎舞台</button>`
+              : `<a class="btn btn-secondary btn-sm" href="#awards">切入頒獎 ↓</a>`
         }
       </div>
     </div>
@@ -2183,7 +2249,8 @@ function renderAwardsSection() {
         </div>
         <div class="award-cache-status">
           <span class="badge ${cov.allAwardsReady ? "badge-ok" : "badge-warn"}">
-            ${cov.allAwardsReady ? "✓" : "⚠"} 頒獎本地語音快取：${cov.readyAwards ?? 0} / ${cov.awardExpected ?? 0} 句就緒
+            ${cov.invalidAwards ? "⚠ 頒獎名單有誤，待修正再核音" :
+              `${cov.allAwardsReady ? "✓" : "⚠"} 頒獎本地語音快取：${cov.readyAwards ?? 0} / ${cov.awardExpected ?? 0} 句就緒`}
           </span>
           <button type="button" class="btn btn-secondary btn-xs" data-action="avatar-prebake" data-all-voices="false">
             重新檢查／補齊快取
@@ -2201,7 +2268,7 @@ function renderAwardsSection() {
           ? `<div class="award-preview-chips">${activeAward.winners
               .map(
                 (w, idx) =>
-                  `<span class="award-winner-chip ${idx === activeHl ? "is-speaking-chip" : ""}">${idx === activeHl ? "🔊 " : ""}${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
+                  `<span class="award-winner-chip ${idx === activeHl ? "is-speaking-chip" : ""}"><span data-voice-icon ${idx === activeHl ? "" : "hidden"}>🔊 </span>${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
               )
               .join("")}</div>`
           : `<div class="panel-subtitle" style="margin:6px 0 0;">目前大螢幕正顯示「獎項標題封面頁」（共 ${activeAward.totalWinners} 位得獎人，分 ${activeAward.totalPages} 頁）。準備好時請點擊「揭曉名單」。</div>`;
@@ -2292,7 +2359,8 @@ function renderAwardsSection() {
           <td>
             <div class="row-action-group">
               <button type="button" class="btn btn-secondary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="false">顯示封面</button>
-              <button type="button" class="btn btn-primary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="true">直接顯名單</button>
+              <button type="button" class="btn btn-primary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="true">按預設揭曉</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="award-present" data-section-id="${escapeHtml(sec.sectionId)}" data-skip-cover="true" data-display-only="true">只顯示名單</button>
               ${linkedBtn}
             </div>
           </td>
@@ -2517,31 +2585,12 @@ function renderAimcSection() {
 
   const av = ui.state.avatar || {};
   const health = av.live2dHealth || {};
-  const voices = Array.isArray(av.voices) ? av.voices : [];
   const soundboard = Array.isArray(av.soundboard) ? av.soundboard : [];
   const cov = av.cacheCoverage || {};
   const enabled = Boolean(av.enabled);
   const currentSlot = av.mode === "manual" && av.slotOverride ? av.slotOverride : "auto";
 
-  const panicTopBtn = document.getElementById("btn-aimc-panic-top");
-  if (panicTopBtn) {
-    if (enabled) {
-      panicTopBtn.textContent = "🚨 PANIC MUTE & HIDE";
-      panicTopBtn.className = "btn btn-danger btn-sm";
-      panicTopBtn.dataset.cmd = "panic-hide";
-    } else {
-      panicTopBtn.textContent = "🍙 恢復顯示 AI MC";
-      panicTopBtn.className = "btn btn-primary btn-sm";
-      panicTopBtn.dataset.cmd = "restore";
-    }
-  }
 
-  const voiceOptionsHtml = voices
-    .map(
-      v =>
-        `<option value="${escapeHtml(v.id)}" ${v.id === av.voiceId ? "selected" : ""}>${escapeHtml(v.label)}</option>`
-    )
-    .join("");
 
   const slotButtons = [
     { key: "auto", label: "AUTO 自動跟隨" },
@@ -2556,26 +2605,83 @@ function renderAimcSection() {
     )
     .join("");
 
-  const exprButtons = [
-    { label: "😊 開心歡呼", expr: "happy", prop: "" },
-    { label: "😉 俏皮眨眼", expr: "wink", prop: "" },
-    { label: "🤩 星芒驚喜", expr: "starry", prop: "" },
-    { label: "🍙 手捧金飯糰", expr: "happy", prop: "prop_golden_onigiri" },
+  const renderHotkeyList = list =>
+    list
+      .map(b => {
+        const propsAttr = b.props
+          ? `data-props="${escapeHtml(b.props)}"`
+          : b.prop
+            ? `data-prop="${escapeHtml(b.prop)}"`
+            : `data-clear-props="true"`;
+        const motionAttr = b.motion ? `data-motion="${escapeHtml(b.motion)}"` : "";
+        return `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${escapeHtml(b.expr)}" ${propsAttr} ${motionAttr}>${b.label}${b.key ? ` <kbd>⇧ ${b.key}</kbd>` : ""}</button>`;
+      })
+      .join("");
+
+  const poseButtons = renderHotkeyList([
+    { ...REACTIONS.listening, motion: "listening" },
+    { label: "期待揭曉", expr: "starry", motion: "anticipation" },
+    { ...REACTIONS.introduce, motion: "introduce" },
+    { ...REACTIONS.name_nod, motion: "name_nod" },
+    { label: "祝賀收勢", expr: "happy", motion: "congrats_bow" },
+    { ...REACTIONS.photo, motion: "photo" },
+    { label: "🎤 主持標配", expr: "happy", props: "arm_R,arm_L,headdress_top_hat" },
+    { label: "😌 雙手待機", expr: "default", props: "arm_R_idle,arm_L_idle,headdress_top_hat" },
+    { label: "🙌 雙手歡呼", expr: "starry", props: "arm_R_cheer,arm_L_cheer", motion: "double_cheer" },
+    { label: "👍 雙手比讚", expr: "happy", props: "arm_R_thumbsup,arm_L_thumbsup" },
+    { label: "🫰 手指比心", expr: "heart_eyes", props: "arm_R,arm_L_finger_heart" },
+    { label: "❤️ 雙手捧心", expr: "heart_eyes", props: "arm_both_heart,prop_floating_hearts_notes" },
+    { label: "🫶 空心大比心", expr: "heart_eyes", props: "arm_both_heart_hollow,prop_floating_hearts_notes" },
+    { label: "💖 閃耀大比心", expr: "heart_eyes", props: "arm_both_heart_glow,prop_floating_hearts_notes" },
+    { label: "🍙 華御結三角", expr: "starry", props: "arm_both_onigiri" },
+    { label: "🎩 脫帽鞠躬", expr: "happy", props: "arm_R,arm_L,headdress_top_hat", motion: "hat_tip_bow" },
+    { label: "💃 Q彈律動舞", expr: "happy", props: "arm_R_cheer,arm_L_cheer", motion: "dance_groove" }
+  ]);
+
+  const exprButtons = renderHotkeyList([
+    { label: "😊 開心大笑", expr: "happy" },
+    { label: "😉 俏皮眨眼", expr: "wink" },
+    { label: "🤩 發光金星眼", expr: "starry" },
+    { label: "😳 驚嚇大白眼", expr: "shocked", prop: "prop_void_sweat", motion: "void_shrug" },
+    { label: "😭 哭哭瀑布淚", expr: "cry", props: "arm_R_idle,arm_L_idle" },
+    { label: "😍 粉紅愛心眼", expr: "heart_eyes", prop: "prop_floating_hearts_notes" },
+    { label: "🤑 金幣錢錢眼", expr: "money_eyes" },
+    { label: "🤤 開飯吃貨", expr: "feast_happy", prop: "prop_feast_rice_chopsticks" },
+    { label: "😌 吃飽滿足", expr: "feast_full", props: "arm_R_idle,arm_L,prop_full_tea_cup" }
+  ]);
+
+  const propButtons = renderHotkeyList([
+    { label: "🍙 金箔飯糰", expr: "happy", prop: "prop_golden_onigiri" },
+    { label: "🏆 迷你金獎盃", expr: "starry", prop: "prop_trophy" },
     { label: "🪭 祭典應援扇", expr: "starry", prop: "prop_matsuri_fan" },
-    { label: "💧 補抽汗滴", expr: "pout", prop: "prop_void_sweat" }
-  ]
-    .map(
-      b =>
-        `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${b.expr}" ${b.prop ? `data-prop="${b.prop}"` : `data-clear-props="true"`}>${b.label}</button>`
-    )
-    .join("");
+    { label: "✨ 雙支應援棒", expr: "starry", prop: "prop_cheer_glowstick" },
+    { label: "🔴🟡 雙棒打Call", expr: "starry", props: "prop_glowstick_R,prop_glowstick_L,prop_headband_ganbatte", motion: "dance_groove" },
+    { label: "🎌 必勝頭帶", expr: "happy", prop: "prop_headband_ganbatte" },
+    { label: "🥢 拿筷子吃飯", expr: "feast_happy", prop: "prop_feast_bowl_plain", motion: "feast_chew" },
+    { label: "🍙 華御結御結", expr: "feast_happy", prop: "prop_hana_onigiri_snack" },
+    { label: "🎉 派對拉炮", expr: "happy", prop: "prop_party_popper" },
+    { label: "🕶️ 派對墨鏡", expr: "smug", prop: "prop_party_shades" },
+    { label: "🧹 清空道具", expr: "default", props: "arm_R,arm_L,headdress_top_hat" }
+  ]);
 
   const soundboardHtml = soundboard
     .map(
       p =>
-        `<button type="button" class="btn btn-accent btn-sm" data-action="avatar-speak-preset" data-preset-id="${escapeHtml(p.id)}" title="${escapeHtml(p.text)}">🔊 ${escapeHtml(p.label)}</button>`
+        `<button type="button" class="btn btn-accent btn-sm" data-action="avatar-speak-preset" data-preset-id="${escapeHtml(p.id)}" title="${escapeHtml(p.text)}">🔊 ${escapeHtml(p.label)}${Object.hasOwn(SPEECH_KEYS,p.id) ? ` <kbd>⇧ ${SPEECH_KEYS[p.id]}</kbd>` : ""}</button>`
     )
     .join("");
+
+  let studioEndpointLabel = ":5173";
+  try {
+    const parsedStudioUrl = new URL(health.studioUrl || "http://127.0.0.1:5173");
+    if (parsedStudioUrl.port) {
+      studioEndpointLabel = `:${parsedStudioUrl.port}`;
+    } else if (parsedStudioUrl.host) {
+      studioEndpointLabel = parsedStudioUrl.host;
+    }
+  } catch (_) {
+    studioEndpointLabel = ":5173";
+  }
 
   container.innerHTML = `
     <div class="video-deck aimc-deck ${!enabled ? "is-aimc-disabled" : ""}">
@@ -2583,16 +2689,16 @@ function renderAimcSection() {
         <div class="video-now-playing">
           <div class="video-now-title">
             <span class="badge ${!enabled ? "badge-warn" : health.online ? "badge-ok" : "badge-neutral"}">
-              ${!enabled ? "已手動隱藏 (PANIC HIDE)" : health.online ? "Live2D 引擎在線 (:5173)" : "Live2D 未連線 · 舞台純語音備援就緒"}
+              ${!enabled ? "已手動隱藏 (PANIC HIDE)" : health.online ? `Live2D 引擎在線 (${escapeHtml(studioEndpointLabel)})` : "Studio 未連線，請核對備援模式"}
             </span>
             ${av.suppressedByVideo ? `<span class="badge badge-teal">🎬 目前正自動避讓影片播放</span>` : ""}
             <span class="badge ${cov.allReady ? "badge-ok" : "badge-warn"}">
-              全場語音快取：${cov.readyTotal ?? 0} / ${cov.totalExpected ?? 0} 句
+              ${cov.invalidAwards ? "頒獎名單待修正，無法核對全場語音" : `全場語音快取：${cov.readyTotal ?? 0} / ${cov.totalExpected ?? 0} 句`}
             </span>
-            ${av.speakingText ? `<span class="badge badge-teal">🔊 正在播報：${escapeHtml(av.speakingText)}</span>` : ""}
+            <span id="aimc-current-cue" class="badge badge-teal" ${av.speakingText ? "" : "hidden"}>${av.speakingText ? "🔊 正在播報　" + escapeHtml(av.speakingText) : ""}</span>
           </div>
           <div class="cell-sub">
-            相鄰引擎位址：<code class="mono">${escapeHtml(health.studioUrl || "http://127.0.0.1:5173")}</code>（執行根目錄 <code class="mono">.\\start-with-aimc.ps1</code> 即可一鍵雙開）
+            ${ui.state.director?.studioDisabled ? "本場未啟用 Studio" : "Studio　" + escapeHtml(health.studioUrl || "http://127.0.0.1:5173")}　·　啟動演出用 <code class="mono">.\\start-show.ps1</code>
           </div>
         </div>
         <div class="video-transport-btns">
@@ -2609,10 +2715,7 @@ function renderAimcSection() {
       </div>
 
       <div class="video-deck-controls">
-        <div class="deck-group">
-          <label class="deck-group-label" for="aimc-voice-select">主持聲線選擇（男女雙聲道 · 粵/英/日）</label>
-          <select id="aimc-voice-select" class="inline-select">${voiceOptionsHtml}</select>
-        </div>
+
         <div class="deck-group">
           <span class="deck-group-label">舞台站位調度</span>
           <div class="seg-group">${slotButtons}</div>
@@ -2621,11 +2724,19 @@ function renderAimcSection() {
 
       <div class="aimc-hotkeys-grid">
         <div class="deck-group">
-          <span class="deck-group-label">六鍵表情與年會道具熱鍵</span>
+          <span class="deck-group-label">姿勢、招牌手勢與活體律動（含脫帽／跳舞）</span>
+          <div class="row-action-group">${poseButtons}</div>
+        </div>
+        <div class="deck-group">
+          <span class="deck-group-label">戲劇化 3D 表情組</span>
           <div class="row-action-group">${exprButtons}</div>
         </div>
         <div class="deck-group">
-          <span class="deck-group-label">六鍵零延遲預錄快捷聲卡</span>
+          <span class="deck-group-label">開獎・應援・開飯吃飽・派對 3D 道具組</span>
+          <div class="row-action-group">${propButtons}</div>
+        </div>
+        <div class="deck-group">
+          <span class="deck-group-label">本機快捷聲卡</span>
           <div class="row-action-group">${soundboardHtml}</div>
         </div>
       </div>
@@ -2645,18 +2756,18 @@ function renderLiveDock() {
   const hasVideos = (state.videos?.items || []).length > 0;
   const isPlaying = Boolean(video.active && video.status === "playing");
 
+  const reveal = roundNotice(state);
+  const stageLabel = reveal?.active
+    ? [reveal.title, reveal.code].join(" · ")
+    : isAward
+      ? `${award.title} · ${award.step === "cover" ? "封面" : `${award.page + 1}/${award.totalPages}頁`}`
+      : "抽獎待機中";
   dock.hidden = false;
   dock.innerHTML = `
     <div class="live-dock-inner">
       <div class="dock-cluster dock-stage-cluster">
         <span class="live-chip ${isAward ? "is-award" : "is-lottery"}">${isAward ? "頒獎中" : "抽獎舞台"}</span>
-        <span class="dock-label" title="${isAward ? escapeHtml(award.title) : "抽獎待機"}">
-          ${
-            isAward
-              ? `${escapeHtml(award.title)} · ${award.step === "cover" ? "封面" : `${award.page + 1}/${award.totalPages}頁`}`
-              : "抽獎待機中"
-          }
-        </span>
+        <span class="dock-label" title="${escapeHtml(stageLabel)}">${escapeHtml(stageLabel)}</span>
         ${
           isAward
             ? `
@@ -2669,18 +2780,13 @@ function renderLiveDock() {
       </div>
 
       <div class="dock-cluster dock-aimc-cluster">
-        <span class="live-chip ${state.avatar?.enabled && !state.avatar?.suppressedByVideo ? "is-lottery" : "is-idle"}">
-          ${!state.avatar?.enabled ? "AI MC 隱藏" : state.avatar?.suppressedByVideo ? "AI MC 避讓" : "AI MC"}
-        </span>
-        <button
-          type="button"
-          class="btn btn-xs ${state.avatar?.enabled ? "btn-danger" : "btn-primary"}"
-          data-action="avatar-cmd"
-          data-cmd="${state.avatar?.enabled ? "panic-hide" : "restore"}"
-          title="一鍵靜音並隱藏／恢復 AI MC"
-        >
-          ${state.avatar?.enabled ? "🚨 緊急隱藏 MC" : "🍙 恢復 MC"}
-        </button>
+        <a class="live-chip is-lottery" href="#aimc">飯糰</a>
+        <div class="mc-dock-readout">
+          <span id="mc-dock-status"></span>
+          <span id="mc-keyboard-note" role="status" aria-hidden="true"
+                title="離開輸入欄位或選單就可以再用快捷鍵">快捷鍵暫停 · 急停請按掣</span>
+        </div>
+        ${director.transport()}
       </div>
 
       <div class="dock-cluster dock-video-cluster">
@@ -2756,12 +2862,87 @@ function renderAll() {
   renderRecordsSection();
   renderCsvSectionMeta();
   renderLiveDock();
+  director.render();
   if (ui.csvPreview) {
     renderCsvValidationPanel();
   }
 
   ui.lastRenderedVersion = ui.state.version ?? null;
   ui.lastRenderedShowSeq = ui.state.showSeq ?? null;
+  ui.lastRenderedContentSeq = ui.state.contentSeq ?? null;
+}
+
+const redrawLockText = "補抽提示播完或停聲後才可更改下一輪";
+function selectionGuard(state) {
+  return state.voidPrompt === "auto" ? `disabled title="${redrawLockText}"` : "";
+}
+
+function updateSelectionGuard(button) {
+  const held = ui.state?.voidPrompt === "auto";
+  button.disabled = held;
+  if (held) button.title = redrawLockText;
+  else button.removeAttribute("title");
+}
+
+function applyAdminState(data, forceRender = false) {
+  const prev = ui.state;
+  if (!data || isOlderStageState(prev, data)) return false;
+  const reconnect = !!ui.connectionError;
+  ui.connectionError = null;
+  ui.lastSyncAt = new Date();
+  ui.state = data;
+  const editing = document.activeElement?.matches?.("[data-playlist-field='title']");
+  const structural = ui.lastRenderedContentSeq == null
+    ? data.showSeq !== ui.lastRenderedShowSeq : data.contentSeq !== ui.lastRenderedContentSeq;
+  const a = data.avatar || {};
+  const old = prev?.avatar || {};
+  if (forceRender || !prev || data.version !== ui.lastRenderedVersion ||
+      prev.serverEpoch !== data.serverEpoch || (structural && !editing)) {
+    renderAll();
+    return true;
+  }
+  // Name highlights, live readiness and frame samples arrive on both consoles.
+  // Patch only their own controls so a held key or focused field stays put.
+  updateSyncPill();
+  if (reconnect) renderAlertBanners();
+  if (prev.voidPrompt !== data.voidPrompt) {
+    document.querySelectorAll('[data-action="select-prize"]').forEach(updateSelectionGuard);
+  }
+  // Acknowledgements can change the reveal phase without editing a prize or
+  // playlist. Do not rebuild controls on routine frame or microphone reports.
+  if (["roundId", "attempt", "status", "revealedAt"].some(k => prev.round?.[k] !== data.round?.[k])) {
+    renderLiveStageBanner();
+    renderLiveDock();
+    renderPrizeSection();
+  }
+  patchVideoTelemetryUi();
+  const coverage = a.cacheCoverage;
+  const packChanged = coverage?.readyTotal !== old.cacheCoverage?.readyTotal ||
+    coverage?.totalExpected !== old.cacheCoverage?.totalExpected ||
+    coverage?.verified !== old.cacheCoverage?.verified || coverage?.invalidAwards !== old.cacheCoverage?.invalidAwards ||
+    a.voiceId !== old.voiceId;
+  if (packChanged || a.awardPresenterMode !== old.awardPresenterMode) renderAwardsSection();
+  else if (a.activeAwardHighlightIndex !== old.activeAwardHighlightIndex) {
+    document.querySelectorAll("#award-active-spotlight .award-winner-chip").forEach((chip, index) => {
+      const active = index === a.activeAwardHighlightIndex;
+      chip.classList.toggle("is-speaking-chip", active);
+      const icon = chip.querySelector("[data-voice-icon]");
+      if (icon) icon.hidden = !active;
+    });
+  }
+  if (packChanged || a.live2dHealth?.online !== old.live2dHealth?.online ||
+      ["enabled", "slotOverride", "mode", "lotteryVoiceMuted", "suppressedByVideo"].some(k => a[k] !== old[k])) {
+    renderNavCounts();
+    renderAimcSection();
+  } else if (a.speakingText !== old.speakingText) {
+    const cue = document.getElementById("aimc-current-cue");
+    if (cue) {
+      cue.hidden = !a.speakingText;
+      cue.textContent = a.speakingText ? "🔊 正在播報　" + a.speakingText : "";
+    }
+  }
+  director.render();
+  return true;
 }
 
 async function fetchAdminState({ forceRender = false, showToastOnSuccess = false } = {}) {
@@ -2777,29 +2958,30 @@ async function fetchAdminState({ forceRender = false, showToastOnSuccess = false
     return false;
   }
 
-  ui.connectionError = null;
-  ui.lastSyncAt = new Date();
-  const prevVersion = ui.lastRenderedVersion;
-  const prevShowSeq = ui.lastRenderedShowSeq;
-  ui.state = data;
-
-  const isEditingInline = document.activeElement?.matches?.("[data-playlist-field='title']");
-  if (
-    forceRender ||
-    prevVersion === null ||
-    data.version !== prevVersion ||
-    (data.showSeq !== prevShowSeq && !isEditingInline)
-  ) {
-    renderAll();
-  } else {
-    updateSyncPill();
-    patchVideoTelemetryUi();
-  }
+  if (!applyAdminState(data, forceRender)) return false;
 
   if (showToastOnSuccess) {
     showToast(`已同步最新狀態（v${data.version ?? 0}）`, "info", 2200);
   }
   return true;
+}
+
+let refreshing = false;
+let refreshPending = false;
+async function refreshAdminEvents() {
+  if (refreshing) {
+    refreshPending = true;
+    return;
+  }
+  refreshing = true;
+  try {
+    do {
+      refreshPending = false;
+      if (!ui.isMutating) await fetchAdminState();
+    } while (refreshPending);
+  } finally {
+    refreshing = false;
+  }
 }
 
 function connectAdminEvents() {
@@ -2808,11 +2990,8 @@ function connectAdminEvents() {
     ui.eventSource.close();
   }
   const source = new EventSource("/api/events");
-  source.addEventListener("update", () => {
-    if (!ui.isMutating) {
-      fetchAdminState();
-    }
-  });
+  source.addEventListener("update", refreshAdminEvents);
+  source.addEventListener("connected", refreshAdminEvents);
   source.addEventListener("telemetry", event => {
     try {
       const tel = JSON.parse(event.data);
@@ -2830,33 +3009,38 @@ function connectAdminEvents() {
 function scheduleNextPoll() {
   if (ui.pollTimer) window.clearTimeout(ui.pollTimer);
   ui.pollTimer = window.setTimeout(async () => {
-    if (!ui.isMutating) {
-      await fetchAdminState();
-    }
+    await refreshAdminEvents();
     scheduleNextPoll();
   }, POLL_INTERVAL_MS);
 }
 
+function editExpectation(view) {
+  return {
+    expectedVersion: view.version,
+    expectedServerEpoch: view.serverEpoch,
+    expectedNextRoundId: view.nextRoundId
+  };
+}
+
 async function handleSelectPrize(prizeId, triggerButton) {
-  if (ui.isMutating) return;
+  if (ui.isMutating || !ui.state) return;
   ui.isMutating = true;
   if (triggerButton) triggerButton.disabled = true;
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/select-prize", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/select-prize", {
       method: "POST",
-      body: JSON.stringify({ prizeId })
+      body: JSON.stringify({ prizeId, ...editExpectation(ui.state) })
     });
 
     if (networkError || !httpOk || !data?.ok) {
       showToast(data?.error || networkError || "切換下一輪獎項失敗", "error");
+      if (status === 409) await fetchAdminState();
       return;
     }
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -2866,7 +3050,7 @@ async function handleSelectPrize(prizeId, triggerButton) {
     showToast(`已將下一輪切換為「${label}」，投影舞台將自動同步`, "success");
   } finally {
     ui.isMutating = false;
-    if (triggerButton && triggerButton.isConnected) triggerButton.disabled = false;
+    if (triggerButton && triggerButton.isConnected) updateSelectionGuard(triggerButton);
   }
 }
 
@@ -2878,7 +3062,7 @@ function openVoidModal(recordId) {
     return;
   }
 
-  ui.voidModalRecord = rec;
+  ui.voidModalRecord = { ...rec, expected: editExpectation(ui.state) };
   ui.voidSubmitting = false;
 
   const modal = document.getElementById("void-modal");
@@ -2950,23 +3134,27 @@ async function handleConfirmVoid() {
   }
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/void", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/void", {
       method: "POST",
       body: JSON.stringify({
         recordId: rec.recordId,
+        ...rec.expected,
         selectForRedraw
       })
     });
 
     if (networkError || !httpOk || !data?.ok) {
       showToast(data?.error || networkError || "作廢操作失敗", "error");
+      if (status === 409) {
+        ui.voidSubmitting = false;
+        closeVoidModal();
+        await fetchAdminState();
+      }
       return;
     }
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -2991,7 +3179,11 @@ async function handleConfirmVoid() {
 }
 
 async function handleResetAll() {
-  if (ui.isMutating) return;
+  if (ui.isMutating || !ui.state) return;
+  if (ui.state.round && ui.state.round.status !== "completed") {
+    return showToast("請先完成本輪揭曉", "error");
+  }
+  const expected = editExpectation(ui.state);
 
   const firstConfirm = window.confirm(
     "確定要重置所有抽獎紀錄嗎？\n\n此操作將清除所有已抽出（VALID）與已作廢（VOIDED）的紀錄，並將各組別配額與獎項進度全部歸零。"
@@ -3008,20 +3200,19 @@ async function handleResetAll() {
   if (resetBtn) resetBtn.disabled = true;
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/reset", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/reset", {
       method: "POST",
-      body: JSON.stringify({})
+      body: JSON.stringify(expected)
     });
 
     if (networkError || !httpOk || !data?.ok) {
       showToast(data?.error || networkError || "重置所有紀錄失敗", "error");
+      if (status === 409) await fetchAdminState();
       return;
     }
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -3034,7 +3225,7 @@ async function handleResetAll() {
 }
 
 async function handleValidateCsv(kind, fileName, csvText) {
-  ui.csvPreview = {
+  const pending = {
     kind,
     fileName,
     csvText,
@@ -3042,6 +3233,7 @@ async function handleValidateCsv(kind, fileName, csvText) {
     loading: true,
     applying: false
   };
+  ui.csvPreview = pending;
   updateActiveCsvCardHighlight();
   renderCsvValidationPanel();
 
@@ -3049,6 +3241,7 @@ async function handleValidateCsv(kind, fileName, csvText) {
     method: "POST",
     body: JSON.stringify({ kind, csvText })
   });
+  if (ui.csvPreview !== pending) return;
 
   if (networkError) {
     ui.csvPreview = {
@@ -3104,7 +3297,7 @@ async function handleValidateCsv(kind, fileName, csvText) {
 
 async function handleApplyCsv() {
   const preview = ui.csvPreview;
-  if (!preview || preview.loading || preview.applying) return;
+  if (!preview || preview.loading || preview.applying || ui.isMutating) return;
 
   const dataset = CSV_DATASET_MAP.get(preview.kind);
   const blocked = Boolean(
@@ -3120,10 +3313,11 @@ async function handleApplyCsv() {
   renderCsvValidationPanel();
 
   try {
-    const { httpOk, data, networkError } = await apiRequest("/api/admin/csv/apply", {
+    const { httpOk, status, data, networkError } = await apiRequest("/api/admin/csv/apply", {
       method: "POST",
       body: JSON.stringify({
         kind: preview.kind,
+        csvRevision: preview.result.csvRevision,
         csvText: preview.csvText
       })
     });
@@ -3133,11 +3327,13 @@ async function handleApplyCsv() {
       preview.result = {
         ...(preview.result || {}),
         ...(data || {}),
+        ...(status === 409 ? { health: null, csvRevision: null } : {}),
         ok: false,
         error: data?.error || networkError || "套用設定檔失敗"
       };
       renderCsvValidationPanel();
       showToast(preview.result.error, "error", 5000);
+      if (status === 409) await fetchAdminState();
       return;
     }
 
@@ -3145,9 +3341,7 @@ async function handleApplyCsv() {
     ui.csvPreview = null;
 
     if (data.state) {
-      ui.state = data.state;
-      ui.lastSyncAt = new Date();
-      renderAll();
+      applyAdminState(data.state, true);
     } else {
       await fetchAdminState({ forceRender: true });
     }
@@ -3163,23 +3357,26 @@ async function handleApplyCsv() {
   }
 }
 
-async function handlePresentAward({ sectionId, skipCover = false, playLinkedVideo = false, videoMode = "corner" }) {
+function awardExpectation() {
+  const current = ui.state?.director?.progress?.revision;
+  return current ? { expectedAwardRevision: current } : { expectedShowSeq: ui.state?.showSeq };
+}
+
+async function handlePresentAward({ sectionId, skipCover = false, playLinkedVideo, displayOnly = false, videoMode = "corner" }) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/present", {
     method: "POST",
-    body: JSON.stringify({ sectionId, skipCover, playLinkedVideo, videoMode })
+    body: JSON.stringify({ sectionId, skipCover, displayOnly, playLinkedVideo: displayOnly ? false : playLinkedVideo, videoMode, ...awardExpectation() })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "切換頒獎畫面失敗", "error");
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   const title = data.state?.awards?.active?.title || sectionId;
   showToast(
-    playLinkedVideo
+    data.state?.videos?.active?.active && !displayOnly
       ? `已切入頒獎「${title}」並同步於小角落播放關聯影片`
       : `已將大螢幕切至頒獎「${title}」（${skipCover ? "名單頁" : "標題封面"}）`,
     "success",
@@ -3190,32 +3387,28 @@ async function handlePresentAward({ sectionId, skipCover = false, playLinkedVide
 async function handleNavigateAward(action) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/navigate", {
     method: "POST",
-    body: JSON.stringify({ action })
+    body: JSON.stringify({ action, ...awardExpectation() })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "頒獎翻頁失敗", "error");
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
 }
 
 async function handleExitAward({ stopVideo = false } = {}) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/exit", {
     method: "POST",
-    body: JSON.stringify({ stopVideo })
+    body: JSON.stringify({ stopVideo, ...awardExpectation() })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "返回抽獎舞台失敗", "error");
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   showToast("已無縫返回抽獎待機舞台（原輪次進度已保留）", "info", 2400);
 }
@@ -3230,9 +3423,7 @@ async function handleClearPresentedAwards() {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   showToast("已清除所有「已頒發」標記", "info", 2200);
 }
@@ -3247,9 +3438,7 @@ async function handleVideoControl(payload, { silent = false } = {}) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   if (!silent && payload.action === "stop") {
     showToast("已停止並隱藏影片疊加層", "info", 2000);
@@ -3266,19 +3455,20 @@ async function handleAvatarControl(payload) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state);
   }
   if (payload.action === "panic-hide") {
-    showToast("已立即靜音並隱藏舞台 AI MC", "info", 2200);
+    showToast("已發出急停，請核對投影確認", "info", 2000);
   }
 }
 
 async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null } = {}) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/avatar/speak", {
     method: "POST",
-    body: JSON.stringify(presetId ? { presetId } : { text })
+    body: JSON.stringify({
+      ...(presetId ? { presetId } : { text }),
+      expectedLiveRevision: ui.state?.director?.liveRevision ?? null
+    })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "AI MC 語音播報失敗", "error");
@@ -3286,11 +3476,9 @@ async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null
   }
   if (clearInputEl) clearInputEl.value = "";
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state);
   }
-  showToast(`AI MC 播報中：「${data.spokenText || text}」`, "success", 2600);
+  showToast(data.waiting ? "已排入下一句" : "已送至主投影，等候起播", "info", 1800);
 }
 
 async function handleAvatarPrebake({ allVoices = false } = {}) {
@@ -3304,9 +3492,7 @@ async function handleAvatarPrebake({ allVoices = false } = {}) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   const s = data.summary || {};
   showToast(
@@ -3329,8 +3515,8 @@ async function handleAvatarCheckHealth() {
   }
   showToast(
     data.live2dHealth?.online
-      ? "Live2D 引擎 (:5173) 連線正常！"
-      : "目前未偵測到 :5173 Live2D 引擎，舞台將自動使用本地語音備援",
+      ? `Studio 回應正常 · ${data.live2dHealth.studioUrl}，請另核對角色首幀`
+      : "未能連接 Studio，請手動核對演出模式",
     data.live2dHealth?.online ? "success" : "info",
     2800
   );
@@ -3346,9 +3532,7 @@ async function savePlaylistItems(nextItems) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
 }
 
@@ -3382,9 +3566,7 @@ async function handleDeleteVideo(filename) {
     return;
   }
   if (data.state) {
-    ui.state = data.state;
-    ui.lastSyncAt = new Date();
-    renderAll();
+    applyAdminState(data.state, true);
   }
   showToast(`已刪除影片「${filename}」`, "info", 2400);
 }
@@ -3440,7 +3622,7 @@ async function handleUploadVideos(files) {
         }
       });
       uploadedCount += 1;
-      if (res.state) {
+      if (res.state && !isOlderStageState(ui.state, res.state)) {
         ui.state = res.state;
         ui.lastSyncAt = new Date();
       }

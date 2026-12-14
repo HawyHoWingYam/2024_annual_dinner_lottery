@@ -1,0 +1,584 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const net = require("node:net");
+const { spawn, spawnSync } = require("node:child_process");
+const { createInterface } = require("node:readline");
+const { once } = require("node:events");
+
+const ROOT = path.resolve(__dirname, "..");
+const ENTRY = path.join(ROOT, "server/scripts/startShow.cjs");
+const PS = path.join(ROOT, "start-show.ps1");
+const HOST = "127.0.0.1";
+const local = port => "http://" + HOST + ":" + port;
+const offline = ["--no-studio", "--no-voice"];
+const integration = process.env.RUN_LAUNCHER_SERVICES === "1";
+const cwd = { cwd: ROOT, windowsHide: true };
+function fixture(t) {
+  const parent = fs.realpathSync.native(os.tmpdir());
+  const dir = fs.mkdtempSync(path.join(parent, "mc-e2e-"));
+  t.after(() => {
+    assert.equal(fs.realpathSync.native(dir), dir);
+    assert.equal(path.dirname(dir), parent);
+    assert.match(path.basename(dir), /^mc-e2e-\w+$/);
+    fs.rmSync(dir, { recursive: true, maxRetries: 3 });
+  });
+  return dir;
+}
+
+async function listen(port = 0) {
+  const server = net.createServer(socket => socket.destroy()).listen({ host: HOST, port, exclusive: true });
+  await once(server, "listening");
+  return server;
+}
+async function available(ports = [0, 0, 0]) {
+  const servers = [];
+  try {
+    for (const port of ports) servers.push(await listen(port));
+    return servers.map(s => s.address().port);
+  } finally {
+    await Promise.all(servers.map(s => new Promise(resolve => s.close(resolve))));
+  }
+}
+
+const options = ([lottery, studio, voice], dir, args) => [
+  "--rehearsal", "--lottery-port", String(lottery), "--studio-port", String(studio),
+  "--voice-port", String(voice), "--rehearsal-dir", dir, ...args
+];
+
+function invoke(args, code = 1, ps = false) {
+  const run = ps ? ["powershell.exe", "-NoProfile", "-File", PS] : [process.execPath, ENTRY];
+  const result = spawnSync(run[0], [...run.slice(1), ...args], { ...cwd, timeout: 25000, encoding: "utf8" });
+  assert.equal(result.status, code, result.error?.message || result.stderr || result.stdout);
+  return JSON.parse(result.stdout.trim().split(/\r?\n/).pop());
+}
+
+// Scope all tests to explicitly synthetic data. Never fall back to a default event.
+async function launch(ports, dir, args, action) {
+  const child = spawn(process.execPath, [ENTRY, ...options(ports, dir, args)], {
+    ...cwd, stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, MC_NO_VOICE: "1", MC_NO_STUDIO: "1" }
+  });
+  const done = once(child, "close");
+  const timer = setTimeout(() => child.kill(), 180000);
+  child.stdin.on("error", () => {});
+  child.stderr.resume();
+  const lines = createInterface({ input: child.stdout });
+  const messages = [];
+  lines.on("line", line => { if (line.startsWith("{")) messages.push(JSON.parse(line)); });
+  try {
+    for await (const line of lines) {
+      if (!line.startsWith("{")) continue;
+      const info = JSON.parse(line);
+      if (info.event === "error") assert.fail(info.reason);
+      if (info.event !== "ready") continue;
+      assert.equal(info.rehearsal, true);
+      assert.equal(info.offline, true);
+      assert.equal(info.eventData.participants, 32);
+      assert.equal(info.eventData.audioCoverage, true);
+      assert.equal(fs.realpathSync.native(info.rehearsalDir), dir);
+      assert.equal(info.stage, local(ports[0]) + "/");
+      const api = async (route, body) => {
+        const res = await fetch(info.stage + "api/" + route, {
+          ...(body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+          redirect: "error", signal: AbortSignal.timeout(3000)
+        });
+        assert.equal(res.status, 200, route);
+        const policy = args.includes("--enable-devices") ? (args.includes("--no-voice") ? "microphone=()" : null) :
+          "camera=(), microphone=()";
+        assert.equal(res.headers.get("permissions-policy"), policy);
+        return res.json();
+      };
+      return await action(info, api);
+    }
+    assert.fail("Launcher exited before ready");
+  } finally {
+    child.stdin.end("stop\n");
+    const [exit] = await done;
+    clearTimeout(timer);
+    assert.equal(exit, 0, messages.find(m => m.event === "error")?.reason);
+    assert.equal(messages.at(-1)?.event, "stopped");
+    await available(ports);
+  }
+}
+
+test("CLI and PowerShell check-only use no runtime files and reject conflicting options", async t => {
+  const dir = fixture(t);
+  const p = await available();
+  const base = options(p, dir, offline);
+  assert.equal(invoke([...base, "--check-only"], 0).event, "check");
+  if (process.platform === "win32") {
+    const event = invoke(["-Rehearsal", "-CheckOnly", "-NoVoice", "-NoStudio", "-RehearsalDir", dir,
+      "-LotteryPort", String(p[0])], 0, true);
+    assert.equal(event.rehearsal, true);
+    assert.deepEqual(event.ports, [p[0]]);
+  }
+  for (const flag of ["--demo-voices","--demo-backup","--enable-devices"]) {
+    assert.match(invoke([flag, "--check-only", ...offline]).reason, /--rehearsal/);
+  }
+  assert.match(invoke([...base, "--demo-backup"]).reason, /--demo-voices/);
+  assert.match(invoke([...base, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
+  assert.match(invoke([...base, "--rebuild", "--no-build"]).reason, /Rebuild/);
+  assert.match(invoke([...base, "--profiles", dir]).reason, /profiles/);
+  assert.match(invoke([...base, "--dist-dir", dir]).reason, /front-end/);
+  assert.match(invoke(options([p[0], p[0], p[2]], dir, [])).reason, /different/);
+  assert.match(invoke(options([0, p[1], p[2]], dir, offline)).reason, /Invalid/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  fs.writeFileSync(path.join(dir, "owner.txt"), "keep", { flag: "wx" });
+  assert.match(invoke([...base, "--check-only"]).reason, /isolated/);
+  assert.equal(fs.readFileSync(path.join(dir, "owner.txt"), "utf8"), "keep");
+  await available(p);
+});
+
+test("3B rejects event paths and missing rehearsal opt-in before service checks", t => {
+  const root = fixture(t);
+  const args = [...offline, "--check-only", "--demo-video",
+    "--data-dir", path.join(root, "data"), "--cache-dir", path.join(root, "results")];
+  assert.match(invoke(args).reason, /--rehearsal with --demo-video/);
+  assert.match(invoke([...args, "--rehearsal"]).reason, /forbids event/);
+  assert.deepEqual(fs.readdirSync(root), []);
+});
+
+test("event launcher protects the original backup and accepts only a completed, matching restore pair", async t => {
+  const backup = require("../server/scripts/eventBackup.cjs");
+  const root = fixture(t);
+  const data = path.join(root, "data"), cache = path.join(root, "cache");
+  fs.mkdirSync(data);
+  fs.mkdirSync(cache);
+  const rows = {
+    participants: ["ticket_no,participant_id,name,department,group,role,eligible",
+      "T1,TEST1,TEST-ALPHA,TEST,TEST,FT,Y", "T2,TEST2,TEST-BETA,TEST,TEST,FT,Y"],
+    pool_quotas: ["pool,group,role,winner_quota,allowed_tiers", "Demo,TEST,FT,2,Small|Grand"],
+    prizes: ["prize_id,label,item_name,sub_items,tier,count,draw_count",
+      "P1,SECOND,BOX,,Grand,1,1", "P2,FIRST,VOUCHER,,Small,1,1"]
+  };
+  for (const [name, lines] of Object.entries(rows)) {
+    fs.writeFileSync(path.join(data, name + ".csv"), lines.join("\r\n") + "\r\n", { flag: "wx" });
+  }
+  const kit = path.join(root, "backup");
+  const saved = backup.create({ data, cache, stopped: true, initial: true, out: kit });
+  const trusted = { from: kit, sha256: saved.sha256 };
+  const first = path.join(root, "first"), second = path.join(root, "second");
+  backup.restore({ ...trusted, out: first });
+  backup.restore({ ...trusted, out: second });
+  const [port] = await available();
+  const dirs = (folder, results = path.join(folder, "cache")) => [
+    ...offline, "--offline", "--lottery-port", String(port),
+    "--data-dir", path.join(folder, "data"), "--cache-dir", results
+  ];
+  const check = (...args) => invoke([...args, "--check-only"]).reason;
+  assert.match(check(...dirs(kit)), /backup itself/);
+  // Even without --check-only, a forbidden data path must fail before
+  // loading a front-end or a service. An invalid dist keeps this test bounded.
+  assert.match(invoke([...dirs(kit), "--dist-dir", root]).reason, /backup itself/);
+  assert.match(check(...dirs(root, kit)), /backup itself/);
+  assert.match(check(...dirs(first, path.join(second, "cache"))), /same completed restore/);
+  assert.match(check(...dirs(first, path.join(first, "cahce"))), /same completed restore/);
+  assert.equal(fs.existsSync(path.join(first, "cahce")), false);
+  const verified = invoke([...dirs(first), "--check-only"], 0);
+  assert.equal(verified.rehearsal, false);
+  assert.equal(verified.eventData.participants, 2);
+  assert.deepEqual(fs.readdirSync(path.join(first, "cache")), []);
+  fs.writeFileSync(path.join(second, "restore-complete.json"), "");
+  assert.match(check(...dirs(second)), /Incomplete event restore/);
+  for (const folder of [data, cache]) {
+    const marker = path.join(folder, ".synthetic-testing");
+    fs.writeFileSync(marker, "synthetic", { flag: "wx" });
+    assert.match(check(...dirs(root)), /not event data/);
+    fs.unlinkSync(marker);
+  }
+  assert.deepEqual(backup.verify(trusted), saved);
+});
+
+test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a service", async t => {
+  for (const extra of [[], ["--demo-voices"], ["--demo-voices", "--demo-backup"]]) {
+    assert.match(invoke([...offline, "--check-only", "--demo-whole", ...extra]).reason, /--rehearsal/);
+  }
+  assert.match(invoke([...offline, "--rehearsal", "--demo-whole", "--check-only"]).reason, /--demo-voices/);
+  assert.match(invoke([...offline, "--rehearsal", "--demo-voices", "--demo-extra", "--check-only"]).reason, /--demo-whole/);
+  assert.match(invoke([...offline, "--demo-auto", "--check-only"]).reason, /--rehearsal/);
+  assert.match(invoke([...offline, "--demo-voices", "--demo-whole", "--demo-extra", "--check-only"]).reason, /--rehearsal/);
+  const dir = fixture(t);
+  const args = [...offline, "--rehearsal", "--demo-voices", "--demo-whole", "--check-only"];
+  assert.match(invoke([...args, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
+  if (process.platform === "win32") {
+    const check = ["-Rehearsal", "-DemoWhole", "-CheckOnly", "-NoStudio", "-NoVoice"];
+    assert.match(invoke(check, 1, true).reason, /--demo-voices/);
+  }
+  const { prepareFixture } = require("./show-server.cjs");
+  await assert.rejects(prepareFixture(dir, { demoWhole: true }), /needs the matching synthetic demo/);
+  await assert.rejects(prepareFixture(dir, { demoVoices: true, demoExtra: true }), /requires the whole-phrase/);
+  await assert.rejects(prepareFixture(dir, { demoVoices: true, demoAuto: true }), /requires the extended/);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("resuming a whole-phrase rehearsal checks both the version marker and the installed role index", t => {
+  const { checkVoiceLibrary } = require("./show-server.cjs");
+  const { digest } = require("../server/speechPlan");
+  const dir = fixture(t);
+  const packs = path.join(dir, "data/audio_cache/packs");
+  const version = "demo-whole-v1";
+  const flags = { demoVoices:true, demoWhole:true };
+  const selected = path.join(packs, "roles-" + version);
+  fs.mkdirSync(selected, { recursive:true });
+  fs.writeFileSync(path.join(dir, "demo-voices"), version, {flag:"wx"});
+  const manifest = JSON.stringify({ synthetic:true, channel:"roles", version });
+  fs.writeFileSync(path.join(selected, "manifest.json"), manifest, {flag:"wx"});
+  const active = { version, hash:digest(manifest) };
+  const pointer = path.join(packs, "roles.json");
+  fs.writeFileSync(pointer, JSON.stringify({ active }), {flag:"wx"});
+  checkVoiceLibrary(dir, flags);
+  assert.throws(() => checkVoiceLibrary(dir, {...flags, demoExtra:true}), /change its voice library/);
+  assert.throws(() => checkVoiceLibrary(dir, {demoVoices:true}), /change its voice library/);
+  assert.throws(() => checkVoiceLibrary(dir, {}), /change its voice library/);
+  for (const changed of [{ ...active, version:"demo-speech-v1" }, { ...active, hash:"0".repeat(64) }]) {
+    fs.writeFileSync(pointer, JSON.stringify({ active:changed }));
+    assert.throws(() => checkVoiceLibrary(dir, flags), /change its voice library/);
+  }
+  fs.writeFileSync(pointer, JSON.stringify({ active }));
+  fs.mkdirSync(path.join(packs, "roles-demo-speech-v1"));
+  assert.throws(() => checkVoiceLibrary(dir, flags), /change its voice library/);
+});
+
+test("occupied ports are never reused or stopped", async t => {
+  const dir = fixture(t);
+  const other = await listen();
+  t.after(() => other.close());
+  const p = await available();
+  for (const i of [0, 1, 2]) {
+    const selected = [...p];
+    selected[i] = other.address().port;
+    assert.match(invoke(options(selected, dir, [])).reason, /Cannot bind/);
+    assert.ok(other.listening);
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("explicit profile errors stop startup without reverting to the bundled reference", async t => {
+  const dir = fixture(t);
+  const p = await available();
+  const file = path.join(fixture(t), "voice profiles.json");
+  const args = options(p, dir, ["--no-studio", "--profiles", file]);
+  assert.match(invoke(args).reason, /Missing -Profiles JSON/);
+  if (process.platform === "win32") {
+    assert.match(invoke(["-Rehearsal", "-NoStudio", "-LotteryPort", String(p[0]), "-VoicePort", String(p[2]),
+      "-RehearsalDir", dir, "-Profiles", file], 1, true).reason, /Missing -Profiles JSON/);
+  }
+  fs.writeFileSync(file, "[", { flag: "wx" });
+  assert.match(invoke(args).reason, /Cannot parse -Profiles/);
+  if (integration) {
+    for (const [spec, pattern] of [
+      [{ file: "missing.onnx" }, /Missing local LLVC/],
+      [{ file: graph, ratio: 100 }, /pitch ratio/],
+      [{ file: graph, sha256: "0".repeat(64) }, /checksum/]
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ male_host: spec }));
+      assert.match(invoke(args).reason, pattern);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+  await available(p);
+});
+
+test("isolated offline draw survives stop/start, duplicate cache ownership is refused", async t => {
+  const dir = fixture(t);
+  const ports = await available();
+  const old = await launch(ports, dir, offline, async (info, api) => {
+    assert.ok(["built", "reused"].includes(info.build.mode));
+    assert.deepEqual(info.ports, [ports[0]]);
+    const other = await available();
+    const duplicate = invoke(options(other, dir, [...offline, "--dist-dir", info.build.dir]));
+    assert.match(duplicate.reason, /cache is already in use/);
+    const formal = [...offline, "--check-only", "--offline", "--dist-dir", info.build.dir];
+    const data = path.join(dir, "data");
+    const cache = path.join(dir, "results");
+    assert.match(invoke([...formal, "--data-dir", data, "--cache-dir", cache]).reason, /not event data/);
+    for (const folder of [data, cache]) {
+      assert.equal(fs.readFileSync(path.join(folder, ".synthetic-testing"), "utf8"), "synthetic");
+    }
+    const out = path.join(dir, "forbidden");
+    assert.throws(() => require("../server/scripts/eventBackup.cjs").create({
+      data, cache, out, stopped: true, initial: true
+    }), /REHEARSAL_SOURCE/);
+    assert.equal(fs.existsSync(out), false);
+    // Exercise the event check path with a clean set of fictional CSVs only.
+    const empty = fixture(t);
+    const clonedData = path.join(empty, "csv");
+    fs.mkdirSync(clonedData);
+    for (const name of ["awards", "participants", "prizes", "pool_quotas"]) {
+      fs.copyFileSync(path.join(data, name + ".csv"), path.join(clonedData, name + ".csv"));
+    }
+    const checked = invoke([...formal, "--data-dir", clonedData, "--cache-dir", path.join(empty, "records")], 0);
+    assert.equal(checked.event, "check");
+    assert.equal(checked.rehearsal, false);
+    assert.equal(checked.offline, true);
+    assert.equal(checked.eventData.participants, 32);
+    assert.deepEqual(fs.readdirSync(empty), ["csv"]);
+    const stage = await api("state");
+    const admin = await api("state?view=admin");
+    assert.deepEqual(admin.director.rehearsal, {demoVoices:false, enableDevices:false});
+    assert.equal(admin.director.offline,true);
+    const bake = await fetch(info.stage+"api/admin/avatar/prebake", {method:"POST"});
+    assert.equal(bake.status,409);
+    assert.match((await bake.json()).error,/離線播放/);
+    assert.equal(stage.director.rehearsal, undefined);
+    assert.equal(admin.director.studioDisabled, true);
+    assert.equal(admin.director.voiceDisabled, true);
+    assert.equal(stage.director.vcPort, null);
+    assert.equal(stage.director.noRig, true);
+    const round = await api("draw", {
+      prizeId: stage.selectedPrizeId, roundId: stage.nextRoundId,
+      expectedVersion: stage.version, expectedShowSeq: stage.showSeq, requestId: "restart-test"
+    });
+    assert.equal(round.round.status, "pending");
+    return { epoch: stage.serverEpoch, round: await api("rounds/" + round.roundId), id: round.roundId };
+  });
+  await launch(ports, dir, [...offline, "--no-build"], async (info, api) => {
+    assert.equal(info.build.mode, "reused");
+    const stage = await api("state");
+    assert.ok(stage.serverEpoch > old.epoch);
+    assert.equal(stage.round.status, "interrupted");
+    assert.equal(stage.round.roundId, old.id);
+    const current = await api("rounds/" + old.id);
+    assert.ok(current.winners?.length);
+    assert.deepEqual(current.winners, old.round.winners);
+  });
+});
+
+test("3B installs only in the selected rehearsal, waits for manual playback and checks every restart",
+  { skip: process.env.RUN_LAUNCHER_VIDEO !== "1" }, async t => {
+    const dir = fixture(t);
+    const p = await available();
+    const name = "3B-practice.webm";
+    const original = fs.readFileSync(path.join(ROOT, "server/testing/fixtures", name));
+    const folder = path.join(dir, "data/videos");
+    const installed = path.join(folder, name);
+    const video = [...offline, "--demo-video"];
+    const preflight = options(p, dir, [...video, "--check-only"]);
+    assert.equal(invoke(preflight, 0).demoVideo, true);
+    if (process.platform === "win32") {
+      const checked = invoke(["-Rehearsal", "-DemoVideo", "-NoStudio", "-NoVoice", "-CheckOnly",
+        "-LotteryPort", String(p[0]), "-RehearsalDir", dir], 0, true);
+      assert.equal(checked.demoVideo, true);
+      assert.equal(checked.enableDevices, false);
+    }
+    assert.deepEqual(fs.readdirSync(dir), []);
+
+    await launch(p, dir, offline, async (info, api) => {
+      assert.deepEqual((await api("state?view=admin")).videos.items, []);
+      const other = await available();
+      assert.match(invoke(options(other, dir, [...video, "--dist-dir", info.build.dir])).reason, /cache is already in use/);
+      assert.deepEqual(fs.readdirSync(folder), []);
+    });
+    assert.equal(invoke(preflight, 0).demoVideo, true);
+    assert.deepEqual(fs.readdirSync(folder), []);
+    for (const restart of [false, true]) {
+      const before = restart && fs.statSync(installed, { bigint: true }).mtimeNs;
+      await launch(p, dir, [...video, "--no-build"], async (info, api) => {
+        assert.equal(info.demoVideo, true);
+        assert.deepEqual(fs.readdirSync(folder), [name]);
+        assert.deepEqual(fs.readFileSync(installed), original);
+        if (restart) assert.equal(fs.statSync(installed, { bigint: true }).mtimeNs, before);
+        const admin = await api("state?view=admin");
+        assert.deepEqual(admin.director.rehearsal, { demoVoices: false, demoVideo: true, enableDevices: false });
+        assert.deepEqual(admin.videos.items.map(item => item.filename), [name]);
+        assert.equal(admin.videos.active.active, false);
+        assert.deepEqual(admin.awards.missingVideos.map(item => item.videoFile).sort(), ["absent.mp4", "demo.webm"]);
+        const response = await fetch(new URL(admin.videos.items[0].url, info.stage), {
+          redirect: "error", signal: AbortSignal.timeout(3000), headers: { Range: "bytes=0-31" }
+        });
+        assert.equal(response.status, 206);
+        assert.match(response.headers.get("content-type"), /^video\/webm/);
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), original.subarray(0, 32));
+        await api("admin/avatar/control", { action:"set-mode", mode:"video", expectedLiveRevision: admin.director.liveRevision });
+        const waiting = await api("state");
+        assert.equal(waiting.director.mode, "video");
+        assert.equal(waiting.director.rehearsal, undefined);
+        assert.equal(waiting.video.active, false);
+        assert.equal(waiting.director.live, "off");
+        for (const mode of ["fullscreen", "corner"]) {
+          await api("admin/videos/control", { action:"load-play", mode, filename:name });
+          const { video: clip } = await api("state");
+          assert.equal(clip.active, true);
+          assert.equal(clip.status, "playing");
+          assert.equal(clip.mode, mode);
+          assert.equal(clip.filename, name);
+          assert.equal(clip.loop, false);
+          await api("admin/videos/control", { action:"stop" });
+          const stopped = await api("state");
+          assert.equal(stopped.video.active, false);
+          assert.equal(stopped.director.mode, "video");
+        }
+      });
+    }
+    assert.match(invoke(options(p, dir, [...offline, "--check-only"])).reason, /3B practice video requires/);
+
+    // Even a folder with no rehearsal markers must reject the reserved name
+    // and a byte-identical practice clip accidentally copied under a new name.
+    const event = fixture(t);
+    const data = path.join(event, "data");
+    const films = path.join(data, "videos");
+    fs.mkdirSync(films, { recursive: true });
+    for (const csv of ["participants", "prizes", "pool_quotas", "awards"]) {
+      fs.copyFileSync(path.join(dir, "data", csv + ".csv"), path.join(data, csv + ".csv"));
+    }
+    const formal = [...offline, "--check-only", "--lottery-port", String(p[0]),
+      "--data-dir", data, "--cache-dir", path.join(event, "results")];
+    fs.writeFileSync(path.join(films, name), original, { flag:"wx" });
+    assert.match(invoke(formal).reason, /3B practice video requires/);
+    fs.renameSync(path.join(films, name), path.join(films, "renamed.webm"));
+    assert.match(invoke(formal).reason, /Renamed 3B practice video/);
+    assert.deepEqual(fs.readdirSync(event), ["data"]);
+
+    const changed = Buffer.from(original);
+    changed[changed.length - 1] ^= 1;
+    fs.writeFileSync(installed, changed);
+    assert.match(invoke(preflight).reason, /invalid 3B practice video/);
+    assert.deepEqual(fs.readFileSync(installed), changed);
+  });
+
+const demo = process.env.RUN_LAUNCHER_DEMO === "1";
+test("a synthetic Cantonese rehearsal can restart, but cannot become a tone or event library",
+  {skip:!demo}, async t => {
+    const dir = fixture(t);
+    const p = await available();
+    const base = [...offline, "--demo-voices"];
+    for (const devices of [false,true]) {
+      const args = devices ? [...base, "--enable-devices", "--no-build"] : base;
+      await launch(p, dir, args, async (info, api) => {
+        assert.equal(info.demoVoices,true);
+        const a = await api("state?view=admin");
+        assert.deepEqual(a.director.rehearsal,{demoVoices:true,enableDevices:devices});
+        assert.equal((await api("state")).director.rehearsal,undefined);
+        const control = async data => {
+          const req = await fetch(info.stage+"api/admin/avatar/control", {
+            method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)
+          });
+          assert.equal(req.status,409);
+          return (await req.json()).error;
+        };
+        assert.match(await control({action:"set-voice",voiceId:"female_warm"}), /試聽包/);
+        if (!devices) {
+          for (const mode of ["live","face","upper","full"])
+            assert.match(await control({action:"set-mode", mode}), /EnableDevices/);
+        }
+      });
+    }
+    assert.match(invoke(options(p,dir,[...offline,"--check-only"])).reason,/change its voice library/);
+    assert.equal(fs.readFileSync(path.join(dir,"demo-voices"),"utf8"), "demo-speech-v1");
+  });
+
+test("spoken backup is opt-in, read back on restart and never swapped for a tone",
+  {skip:process.env.RUN_LAUNCHER_BACKUP !== "1"}, async t => {
+    const dir = fixture(t);
+    const p = await available();
+    const flags = [...offline, "--demo-voices", "--demo-backup"];
+    for (const extra of [[], ["--no-build"]]) {
+      await launch(p, dir, [...flags,...extra], async (info, api) => {
+        assert.equal(info.demoBackup, true);
+        const {director:d} = await api("state?view=admin");
+        assert.deepEqual(d.rehearsal, {demoVoices:true, demoBackup:true, enableDevices:false});
+        assert.equal(d.pack.edgeVersion, "demo-backup-v1");
+        assert.equal(d.pack.activeVersion, "demo-speech-v1");
+        assert.equal((await api("state")).director.rehearsal, undefined);
+      });
+    }
+    assert.match(invoke(options(p,dir,[...offline,"--demo-voices","--check-only"])).reason,/change its backup library/);
+    assert.equal(fs.readFileSync(path.join(dir,"demo-backup"),"utf8"), "demo-backup-v1");
+    assert.equal(fs.existsSync(path.join(dir,"data/audio_cache/packs/edge-synthetic-1")),false);
+  });
+
+for (const [version, switchName, extended, automatic] of [
+  ["demo-whole-v1", "RUN_LAUNCHER_WHOLE", false, false],
+  ["demo-whole-v2", "RUN_LAUNCHER_EXTRA", true, false],
+  ["demo-whole-v3", "RUN_LAUNCHER_AUTO", true, true]
+]) {
+  test(version + " starts and resumes with its selected backup only",
+    {skip:process.env[switchName] !== "1"}, async t => {
+      for (const backup of [false, true]) {
+        const dir = fixture(t);
+        const p = await available();
+        const baseFlags = [...offline, ...(backup ? ["--demo-backup"] : [])];
+        const flags = [...baseFlags, ...(automatic ? ["--demo-auto"] : ["--demo-voices", "--demo-whole",
+          ...(extended ? ["--demo-extra"] : [])])];
+        const preflight = invoke(options(p, dir, [...flags, "--check-only"]), 0);
+        assert.equal(preflight.demoWhole, true);
+        assert.equal(Boolean(preflight.demoExtra), extended);
+        assert.equal(Boolean(preflight.demoAuto), automatic);
+        assert.deepEqual(fs.readdirSync(dir), []);
+        for (const extra of [[], ["--no-build"]]) {
+          await launch(p, dir, [...flags, ...extra], async (info, api) => {
+            assert.equal(info.demoWhole, true);
+            assert.equal(Boolean(info.demoExtra), extended);
+            assert.equal(Boolean(info.demoAuto), automatic);
+            const {director:d} = await api("state?view=admin");
+            assert.deepEqual(d.rehearsal, {demoVoices:true, demoWhole:true, ...(extended ? {demoExtra:true} : {}),
+              ...(automatic ? {demoAuto:true} : {}),
+              ...(backup ? {demoBackup:true} : {}), enableDevices:false});
+            assert.equal(d.pack.activeVersion, version);
+            assert.equal(d.pack.edgeVersion, backup ? "demo-backup-v1" : "synthetic-1");
+            assert.equal(d.pack.error, null);
+            assert.equal((await api("state")).director.rehearsal, undefined);
+          });
+        }
+        const withoutWhole = [...baseFlags, "--demo-voices"];
+        if (automatic) {
+          const prior = [...withoutWhole, "--demo-whole", "--demo-extra", "--check-only"];
+          assert.match(invoke(options(p, dir, prior)).reason, /change its voice library/);
+        }
+        if (extended) {
+          const original = [...withoutWhole, "--demo-whole"];
+          assert.match(invoke(options(p, dir, [...original, "--check-only"])).reason, /change its voice library/);
+        }
+        assert.match(invoke(options(p, dir, [...withoutWhole, "--check-only"])).reason, /change its voice library/);
+        assert.equal(fs.readFileSync(path.join(dir, "demo-voices"), "utf8"), version);
+        assert.equal(fs.existsSync(path.join(dir, "data/audio_cache/packs/roles-demo-speech-v1")), false);
+      }
+    });
+}
+
+const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
+test("real local Studio and LLVC combinations, no browser or device", { skip: !integration }, async t => {
+  let dist;
+  const file = path.join(fixture(t), "voice profiles.json");
+  const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(graph)).digest("hex");
+  fs.writeFileSync(file, JSON.stringify({ male_host: { file: graph, sha256, ratio: 0.87 } }), { flag: "wx" });
+  for (const [studio, voice] of [[true, true], [true, false], [false, true]]) {
+    const dir = fixture(t);
+    const ports = await available();
+    const args = dist ? ["--dist-dir", dist] : [];
+    if (!voice) args.push("--no-voice");
+    if (!studio) args.push("--no-studio", "--profiles", file);
+    await launch(ports, dir, args, async (info, api) => {
+      dist = info.build.dir;
+      const stage = await api("state");
+      const admin = await api("state?view=admin");
+      assert.equal(admin.director.studioDisabled, !studio);
+      assert.equal(admin.director.voiceDisabled, !voice);
+      assert.equal(stage.director.noRig, !studio);
+      assert.equal(stage.director.vcPort, voice ? ports[2] : null);
+      assert.equal(!!info.studio, studio);
+      assert.equal(!!info.voice, voice);
+      if (studio) {
+        const res = await fetch(local(ports[1]) + "/", { signal: AbortSignal.timeout(3000) });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=()");
+      } else await available([ports[1]]);
+      if (voice) {
+        assert.equal(info.voice.protocol, "onigiri.llvc.1");
+        assert.equal(info.voice.reference, studio);
+        const status = await (await fetch(local(ports[2])+"/health")).json();
+        assert.equal(status.reference,studio);
+        assert.equal(status.blockSize,studio ? 416 : 832);
+        if (studio) assert.match(status.referenceGraphSha256, /^[0-9a-f]{64}$/);
+        else assert.equal(status.referenceGraphSha256, null);
+        assert.equal(status.referenceGraphSha256,info.voice.referenceGraphSha256);
+        assert.equal(status.blockMs,studio ? 26 : 52);
+        assert.deepEqual(info.voice.profiles, studio ? ["female_lively", "female_warm", "male_host"] : ["male_host"]);
+      } else await available([ports[2]]);
+    });
+  }
+});

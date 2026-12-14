@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:; base-uri 'none'; form-action 'none'">
+<title>飯糰在做甚麼？ · 舞台動作盲測</title>
+<style>
+:root{--ink:#193d36;--accent:#135e50;--line:#d9e2d9;--muted:#577168;--paper:#f6f5ed;--gold:#ffbd65}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.55 "Microsoft JhengHei","PingFang HK",system-ui,sans-serif}
+main{width:min(97%,1780px);margin:auto;padding:clamp(14px,3vw,36px)}
+header,.row,.tools,footer,nav,.brand{display:flex;align-items:center;gap:12px;justify-content:space-between}
+header{border-bottom:1px solid var(--line);padding-bottom:17px}
+.brand{justify-content:start;font-weight:800;font-size:19px}
+.badge{font-size:14px;padding:6px 14px;background:#e3ebe0;color:#315c50;border-radius:25px}
+h1,h2,p{margin:0}h1{font-size:clamp(25px,3vw,36px);letter-spacing:.015em;line-height:1.3}
+h2,legend{font-size:21px;font-weight:800;padding:0}
+.subtitle{color:var(--muted);margin-top:5px;font-size:15px}
+.row{padding:22px 0}
+.position{font-weight:800;text-align:right;white-space:nowrap}
+.position span{font-size:24px;color:var(--accent)}
+#marks{display:flex;gap:4px;margin-top:6px}
+#marks i{width:clamp(10px,1.75vw,30px);height:5px;background:#dbe1d7;border-radius:6px}
+#marks .filled{background:var(--accent)}
+#marks .here{background:#cf792e}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) clamp(275px,24%,345px);gap:20px;align-items:start}
+#screen{background:#112f2b;color:white;border-radius:20px;overflow:hidden;box-shadow:0 6px 20px #132e2715}
+.film{display:grid;place-items:center;position:relative;aspect-ratio:16 / 9;background:#101c1a}
+video{width:100%;height:100%;object-fit:contain;display:block;position:absolute;inset:0}
+#poster{position:absolute;inset:0;display:grid;place-items:center;text-align:center;background:radial-gradient(ellipse at center,#22534b,#102e2a)}
+#poster span{width:74px;height:74px;display:grid;place-items:center;margin:0 auto 10px;border-radius:50%;background:var(--gold);color:#183d32}
+#poster strong{font-size:20px;color:white}
+.tools{justify-content:start;padding:13px 16px}
+button{font:inherit;font-weight:700;border:1px solid #cbdbd2;border-radius:12px;padding:11px 17px;background:white;color:var(--ink);cursor:pointer}
+button:hover:enabled{border-color:#14816d}
+button:focus-visible{outline:3px solid #c37321;outline-offset:3px}
+button:disabled{opacity:.48;cursor:default}
+#play{min-width:110px;background:var(--gold);color:#24392f;border:none}
+#posterPlay{border:0;background:transparent;padding:10px}
+#fullscreen{background:transparent;color:white;border-color:#58756d;white-space:nowrap}
+#timeline{flex:1;min-width:15px;height:7px;border:none;accent-color:var(--gold)}
+#time{font:14px ui-monospace,monospace;color:#ceded8;white-space:nowrap}
+#screen:fullscreen{width:100vw;height:100vh;border-radius:0;display:flex;flex-direction:column;justify-content:center;background:#101c1a}
+#screen:fullscreen .film{width:100%;flex:1;min-height:0;aspect-ratio:auto}
+#screen:fullscreen .tools{flex:none}
+#status{font-size:15px;margin:12px 4px 0;color:var(--muted);min-height:24px}
+aside,#done{background:white;border-radius:20px;padding:22px;border:1px solid var(--line)}
+fieldset{padding:0;border:0;margin:0;min-width:0}
+fieldset button{display:flex;align-items:center;gap:13px;width:100%;text-align:left;margin-top:11px;padding:14px}
+fieldset button:before{content:"";width:18px;height:18px;border-radius:100%;border:2px solid #c8d7cf}
+fieldset button[aria-pressed=true]{color:#105448;background:#e5f3eb;border-color:#21705f}
+fieldset button[aria-pressed=true]:before{border-color:var(--accent);background:var(--accent);box-shadow:inset 0 0 0 4px white}
+fieldset button:last-child{color:#526b61}
+nav{border-top:1px solid var(--line);padding-top:17px;margin-top:19px;gap:8px}
+nav button{padding:11px 12px;font-size:16px}
+.primary{background:var(--accent);color:white;border-color:var(--accent);flex:1}
+.primary:hover:enabled{background:#104e44}
+small,footer{font-size:14px;color:var(--muted)}
+#notice{display:block;margin-top:13px}
+footer{padding-top:18px;align-items:start}
+#done{max-width:640px;margin:7vh auto;text-align:center;padding:38px}
+#done h1{margin:18px auto 12px}
+#done p{margin:12px auto}
+#done .primary{padding:15px 26px;margin:10px 0}
+@media(max-width:850px){
+  main{width:100%;padding:16px}.grid{grid-template-columns:1fr;gap:12px}.row{padding:15px 0}
+  .brand{gap:7px;font-size:16px}.badge{padding:5px 9px}.tools{gap:8px;padding:11px}
+  .tools button{font-size:15px;padding:9px}#play{min-width:80px}
+  aside{padding:16px}#screen,aside{border-radius:14px}
+  fieldset button{display:inline-flex;width:49%;margin-top:10px;padding:11px;gap:7px;font-size:16px}
+  #marks{gap:2px}.position{font-size:14px}.position span{font-size:19px}
+  footer{display:block}#poster span{width:50px;height:50px}#poster strong{font-size:16px}
+}
+@media(max-width:430px){#time{display:none}fieldset button{width:100%}.subtitle{font-size:14px}#marks i{width:7px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand">
+<svg width="43" height="40" viewBox="0 0 54 48" aria-hidden="true">
+<path d="M5 30Q6 21 17 8Q27 -3 37 8Q48 20 50 31Q53 43 40 44H15Q1 44 5 30Z" fill="#fff" stroke="#1a5849" stroke-width="3"/>
+<path d="M19 44V35Q19 30 23 30H32Q36 30 36 35V44" fill="#1a5849"/>
+<circle cx="18" cy="20" r="2.6" fill="#1a5849"/><circle cx="36" cy="20" r="2.6" fill="#1a5849"/>
+<path d="M24 23Q27 26 30 23" stroke="#1a5849" stroke-width="2" fill="none" stroke-linecap="round"/>
+<circle cx="13" cy="25" r="3" fill="#f5ba87"/><circle cx="41" cy="25" r="3" fill="#f5ba87"/>
+</svg>飯糰主持　·　動作盲測</div>
+<strong id="seat" class="badge">匿名席</strong>
+</header>
+<section id="survey">
+<div class="row">
+<div><h1>飯糰做緊咩？</h1><p class="subtitle">睇完每段無聲影片，再揀最接近嘅動作。唔肯定可以重播。</p></div>
+<div class="position">片段 <span id="position">1</span> / 9<div id="marks" aria-hidden="true"></div></div>
+</div>
+<div class="grid">
+<div>
+<section id="screen" aria-label="無聲舞台">
+<div class="film">
+<video id="clip" muted playsinline preload="auto" disablepictureinpicture disableremoteplayback aria-label="動作片段"></video>
+<div id="poster"><button id="posterPlay" disabled><span aria-hidden="true">
+<svg width="27" height="27" viewBox="0 0 24 24"><path d="M6 3L22 12L6 21Z" fill="currentColor"/></svg>
+</span><strong id="cover">準備片段中</strong></button></div>
+</div>
+<div class="tools">
+<button id="play" disabled>播放</button>
+<progress id="timeline" value="0" max="1" aria-label="播放進度"></progress>
+<span id="time">0:00</span>
+<button id="fullscreen">全螢幕</button>
+</div>
+</section>
+<p id="status" role="status" aria-live="polite">核對影片中…</p>
+</div>
+<aside>
+<fieldset id="choices" disabled>
+<legend>你睇到邊個動作？</legend>
+<button data-choice="listening" aria-pressed="false">聆聽</button>
+<button data-choice="look" aria-pressed="false">望向名單</button>
+<button data-choice="congrats" aria-pressed="false">祝賀</button>
+<button data-choice="unknown" aria-pressed="false">睇唔出</button>
+</fieldset>
+<nav aria-label="片段切換"><button id="prev" disabled>上一段</button><button id="next" class="primary" disabled>下一段</button>
+<button id="submit" class="primary" disabled hidden>確認提交</button></nav>
+<small id="notice">提交前可以改選。每段只計最後一個選擇。</small>
+</aside>
+</div>
+<footer>全程匿名，無需輸入姓名。請獨立作答，同一個席位只限一人。<span>答案只保留在本機，提交後不可更改。</span></footer>
+</section>
+<section id="done" hidden>
+<span class="badge">9 / 9　已完成</span>
+<h1 tabindex="-1" id="finished">答案已鎖定</h1>
+<p>多謝你！請下載呢一份匿名答案，交畀負責人。重複下載只會得到同一份答案。</p>
+<button id="export" class="primary">下載匿名答案 JSON</button>
+<p id="delivery" role="status" class="subtitle"></p>
+</section>
+</main>
+<script id="payload" type="application/json">__SEAT_JSON__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const data=JSON.parse($("payload").textContent);
+$("payload").remove();
+const video=$("clip"), screenBox=$("screen");
+const options=[...$("choices").querySelectorAll("button")];
+const key="pose-v1-"+data.batchId+"-"+data.seat;
+const answers=data.clips.map(c=>({id:c.id,sha256:c.sha256,choice:null,plays:0}));
+const encoder=new TextEncoder();
+let n=0, generation=0, ready=false, running=false, locking=false, locked=null;
+let url=null, started=0, linear=false;
+$("seat").textContent="匿名席 "+data.seat;
+const status=text=>{$("status").textContent=text;};
+const answered=a=>a.plays>0&&options.some(b=>b.dataset.choice===a.choice);
+async function sha(bytes){
+  const out=await crypto.subtle.digest("SHA-256",bytes);
+  return Array.from(new Uint8Array(out),x=>x.toString(16).padStart(2,"0")).join("");
+}
+function seal(v){
+  const rows=v.answers.map(a=>[a.id,a.sha256,a.choice,a.plays]);
+  return sha(encoder.encode(JSON.stringify([v.format,v.batchId,v.seat,v.ticket,rows])));
+}
+function render(){
+  const row=answers[n], last=n===answers.length-1;
+  const blocked=!ready||running||locking||!!locked;
+  $("position").textContent=String(n+1);
+  $("marks").replaceChildren(...answers.map((a,i)=>{
+    const el=document.createElement("i");
+    el.className=i===n?"here":answered(a)?"filled":"";
+    return el;
+  }));
+  $("play").textContent=row.plays?"重播":running?"播放中":"播放";
+  $("posterPlay").disabled=$("play").disabled=blocked;
+  $("choices").disabled=blocked||!row.plays;
+  for(const b of options)b.setAttribute("aria-pressed",String(row.choice===b.dataset.choice));
+  $("prev").disabled=n===0||running||locking||!!locked;
+  $("next").hidden=last;
+  $("next").disabled=blocked||!answered(row);
+  $("submit").hidden=!last;
+  $("submit").disabled=blocked||!last||!answers.every(answered);
+  $("notice").textContent=last?"確認後會鎖定九段答案，不可再改。":"提交前可以改選。每段只計最後一個選擇。";
+}
+function release(){
+  ++generation;
+  ready=running=false;
+  video.onended=video.onerror=video.onloadedmetadata=null;
+  video.pause();
+  video.removeAttribute("src");
+  video.load();
+  if(url)URL.revokeObjectURL(url);
+  url=null;
+}
+function invalid(message){
+  release();
+  $("poster").hidden=false;
+  $("cover").textContent="未能播放";
+  status(message);
+  render();
+}
+function clock(sec){
+  return Math.floor(sec/60)+":"+String(Math.floor(sec%60)).padStart(2,"0");
+}
+async function load(i){
+  if(locked||locking||running||i<0||i>=answers.length)return;
+  release();
+  const id=generation, clip=data.clips[i];
+  n=i;
+  $("poster").hidden=false;
+  $("cover").textContent="核對片段中";
+  $("timeline").value=0;
+  $("time").textContent="0:00";
+  status("核對影片中…");
+  render();
+  try{
+    const binary=atob(clip.video), bytes=new Uint8Array(binary.length);
+    for(let j=0;j<binary.length;j++)bytes[j]=binary.charCodeAt(j);
+    if(await sha(bytes)!==clip.sha256)throw Error("digest");
+    if(id!==generation)return;
+    video.onerror=()=>{if(id===generation)invalid("瀏覽器未能解碼，請用支援 H.264 的 Edge 或 Chromium。");};
+    video.onloadedmetadata=()=>{
+      if(id!==generation)return;
+      if(video.videoWidth!==1440||video.videoHeight!==810||!Number.isFinite(video.duration)||video.duration<=0){
+        return invalid("片段尺寸或時長不符，請向負責人索取原頁。");
+      }
+      ready=true;
+      $("cover").textContent="播放第 "+(n+1)+" 段";
+      $("time").textContent=clock(0)+" / "+clock(video.duration);
+      status(answered(answers[n])?"已保留原來的選擇，可重播或改選。":"完整播放後，先可以揀答案。");
+      render();
+    };
+    url=URL.createObjectURL(new Blob([bytes],{type:"video/mp4"}));
+    video.muted=true;
+    video.volume=0;
+    video.src=url;
+  }catch(e){
+    if(id===generation)invalid("未能核對影片，請使用原本的離線頁及支援本機檔案驗證的瀏覽器。");
+  }
+}
+async function play(){
+  if(!ready||running||locked||locking)return;
+  const id=generation, row=answers[n];
+  running=true;
+  linear=true;
+  video.playbackRate=1;
+  if(video.currentTime>0)video.currentTime=0;
+  started=performance.now();
+  $("poster").hidden=true;
+  $("timeline").value=0;
+  status("播放中…");
+  render();
+  video.onended=()=>{
+    if(id!==generation||!running)return;
+    running=false;
+    const complete=linear&&video.ended&&video.playbackRate===1&&
+      video.currentTime>=video.duration-.08&&performance.now()-started>=video.duration*1000-160;
+    if(complete){
+      row.plays++;
+      $("timeline").value=1;
+      status("已播完，可以重播或揀最接近嘅動作。");
+    }else status("未能確認完整播放，請重播。");
+    render();
+  };
+  try{await video.play();}
+  catch(e){
+    if(id===generation){
+      running=false;
+      $("poster").hidden=false;
+      status("未能播放，請再按播放或使用支援 H.264 的瀏覽器。");
+      render();
+    }
+  }
+}
+video.onseeking=()=>{if(running&&video.currentTime>.15)linear=false;};
+video.onratechange=()=>{if(running&&video.playbackRate!==1)linear=false;};
+video.ontimeupdate=()=>{
+  if(!ready)return;
+  $("timeline").value=Math.min(1,video.currentTime/video.duration);
+  $("time").textContent=clock(video.currentTime)+" / "+clock(video.duration);
+};
+$("play").onclick=$("posterPlay").onclick=play;
+$("prev").onclick=()=>load(n-1);
+$("next").onclick=()=>{if(answered(answers[n]))load(n+1);};
+for(const b of options)b.onclick=()=>{
+  if($("choices").disabled||locked||locking||!answers[n].plays)return;
+  answers[n].choice=b.dataset.choice;
+  render();
+};
+function fullscreenLabel(){
+  $("fullscreen").textContent=document.fullscreenElement?"退出全螢幕":"全螢幕";
+}
+document.addEventListener("fullscreenchange",fullscreenLabel);
+$("fullscreen").onclick=async()=>{
+  try{
+    if(document.fullscreenElement)await document.exitFullscreen();
+    else await screenBox.requestFullscreen();
+  }catch(e){status("此瀏覽器不支援全螢幕，可在原視窗繼續播放。");}
+};
+function stored(){
+  try{return localStorage.getItem(key);}catch(e){return null;}
+}
+async function finish(vote,persistent){
+  if(vote.batchId!==data.batchId||vote.format!==data.format||vote.seat!==data.seat||
+     vote.ticket!==data.ticket||vote.answers.length!==answers.length||
+     !vote.answers.every((a,i)=>a.id===answers[i].id&&a.sha256===answers[i].sha256&&
+       Number.isSafeInteger(a.plays)&&answered(a))||await seal(vote)!==vote.seal)throw Error("invalid");
+  locked=vote;
+  release();
+  $("survey").hidden=true;
+  $("done").hidden=false;
+  $("finished").focus();
+  $("delivery").textContent=persistent?"可在同一瀏覽器重開本檔，再下載已鎖定的答案。":
+    "瀏覽器未能保留這份答案。關頁前請立即下載，切勿重投。";
+}
+function unavailable(){
+  locking=true;
+  invalid("儲存的答案或席位資料未能通過核對。請聯絡負責人，切勿重投。");
+}
+$("submit").onclick=async()=>{
+  if(locked||locking||$("submit").disabled||!answers.every(answered))return;
+  locking=true;
+  render();
+  const vote={format:data.format,batchId:data.batchId,seat:data.seat,ticket:data.ticket,answers};
+  try{
+    vote.seal=await seal(vote);
+    const prior=stored();
+    if(prior)return await finish(JSON.parse(prior),true);
+    let persistent=true;
+    try{localStorage.setItem(key,JSON.stringify(vote));}
+    catch(e){persistent=false;}
+    await finish(vote,persistent);
+  }catch(e){unavailable();}
+};
+$("export").onclick=()=>{
+  if(!locked)return;
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(locked,null,2)],{type:"application/json"}));
+  a.download="pose-"+data.batchId.slice(0,10)+"-seat-"+data.seat+".json";
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),8000);
+  $("delivery").textContent="請確認 JSON 已下載，只交回這一份答案。";
+};
+addEventListener("beforeunload",event=>{
+  if(!locked&&answers.some(answered)){event.preventDefault();event.returnValue="";}
+});
+(async()=>{
+  const prior=stored();
+  if(!prior)return load(0);
+  try{await finish(JSON.parse(prior),true);}catch(e){unavailable();}
+})();
+</script>
+</body>
+</html>

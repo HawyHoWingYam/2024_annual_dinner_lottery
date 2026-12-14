@@ -1,4 +1,5 @@
 const test = require("node:test");
+const { randomUUID } = require("node:crypto");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
@@ -92,6 +93,37 @@ async function fetchJson(url, options = {}) {
   });
   const body = await res.json();
   return { status: res.status, headers: res.headers, body };
+}
+
+async function editExpectation(srv) {
+  const { body: snapshot } = await fetchJson(srv.baseUrl + "/api/state?view=admin");
+  return {
+    expectedVersion: snapshot.version, expectedServerEpoch: snapshot.serverEpoch,
+    expectedNextRoundId: snapshot.nextRoundId
+  };
+}
+
+// Exercise the production draw protocol in existing end-to-end scenarios.
+// New interruption and failure cases intentionally control each ACK separately.
+async function drawAndComplete(srv, prizeId) {
+  const post = (path, body) => fetchJson(srv.baseUrl + path, { method: "POST", body: JSON.stringify(body) });
+  const stageId = "test-projection";
+  const presence = await post("/api/stage/presence", { stageId });
+  assert.equal(presence.body.primary, true);
+  const { body: state } = await fetchJson(srv.baseUrl + "/api/state");
+  const result = await post("/api/draw", {
+    prizeId: prizeId || state.selectedPrizeId, requestId: randomUUID(),
+    expectedVersion: state.version, roundId: state.nextRoundId
+  });
+  if (result.body.ok) {
+    for (const status of ["started", "revealed", "completed"]) {
+      const ack = await post("/api/rounds/" + result.body.roundId + "/ack", {
+        stageId, status, attempt: result.body.round.attempt
+      });
+      assert.equal(ack.status, 200, ack.body.error);
+    }
+  }
+  return result;
 }
 
 test("static routes return text/html, /admin redirects, and /api handles CORS cleanly", async t => {
@@ -224,10 +256,7 @@ test("draw, prize selection, version bumps, and persistence reload across fresh 
   assert.equal(adminSel.body.state.version, 4);
 
   // Draw explicitly for P32
-  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({ prizeId: "P32" })
-  });
+  const drawRes = await drawAndComplete(srv, "P32");
   assert.equal(drawRes.status, 200);
   assert.equal(drawRes.body.ok, true);
   assertNoForbiddenKeys(drawRes.body);
@@ -261,10 +290,7 @@ test("draw, prize selection, version bumps, and persistence reload across fresh 
   });
   assert.equal(badSelect.status, 400);
 
-  const badRedraw = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({ prizeId: "P32" })
-  });
+  const badRedraw = await drawAndComplete(srv, "P32");
   assert.equal(badRedraw.status, 400);
 
   // Verify persistence files on disk in temp cacheDir
@@ -308,10 +334,7 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
   });
 
   // Draw P32 (10 winners)
-  const draw1 = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({})
-  });
+  const draw1 = await drawAndComplete(srv);
   assert.equal(draw1.status, 200);
   assert.equal(draw1.body.prize.prizeId, "P32");
   assert.equal(draw1.body.state.selectedPrizeId, "P31");
@@ -324,7 +347,7 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
   // Void winner #1 with selectForRedraw: false
   const void1 = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: firstWinner.recordId, selectForRedraw: false })
+    body: JSON.stringify({ recordId: firstWinner.recordId, selectForRedraw: false, ...await editExpectation(srv) })
   });
   assert.equal(void1.status, 200);
   assert.equal(void1.body.ok, true);
@@ -347,14 +370,14 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
   // Re-voiding the same record returns 400
   const dupVoid = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: firstWinner.recordId })
+    body: JSON.stringify({ recordId: firstWinner.recordId, ...await editExpectation(srv) })
   });
   assert.equal(dupVoid.status, 400);
 
   // Void winner #2 with selectForRedraw: true
   const void2 = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: secondWinner.recordId, selectForRedraw: true })
+    body: JSON.stringify({ recordId: secondWinner.recordId, selectForRedraw: true, ...await editExpectation(srv) })
   });
   assert.equal(void2.status, 200);
   assert.equal(void2.body.state.selectedPrizeId, "P32");
@@ -368,10 +391,7 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
   assert.equal(stageBeforeRedraw.body.nextPrize.nextDrawCount, 2);
 
   // Redraw P32 (draws 2 replacement winners)
-  const redrawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({})
-  });
+  const redrawRes = await drawAndComplete(srv);
   assert.equal(redrawRes.status, 200);
   assertNoForbiddenKeys(redrawRes.body);
   assert.equal(redrawRes.body.prize.prizeId, "P32");
@@ -383,8 +403,8 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
   const adminAfterRedraw = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
   const records = adminAfterRedraw.body.records;
   assert.equal(records.length, 12);
-  assert.equal(records[0].recordId, "REC-0012-P32");
-  assert.equal(records[11].recordId, "REC-0001-P32");
+  assert.equal(records[0].recordId, redrawRes.body.winners[1].recordId);
+  assert.equal(records[11].recordId, draw1.body.winners[0].recordId);
   const validRecords = records.filter(r => r.status === "VALID");
   const voidedRecords = records.filter(r => r.status === "VOIDED");
   assert.equal(validRecords.length, 10);
@@ -533,7 +553,7 @@ test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and 
 
   const validApply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
     method: "POST",
-    body: JSON.stringify({ kind: "participants", csvText: validExtraParticipantCsv })
+    body: JSON.stringify({ kind: "participants", csvText: validExtraParticipantCsv, csvRevision: validVal.body.csvRevision })
   });
   assert.equal(validApply.status, 200);
   assert.equal(validApply.body.ok, true);
@@ -547,10 +567,7 @@ test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and 
   assert.equal(savedParticipantsBuf[2], 0xbf);
 
   // 6. Now perform a draw on P32 to enter mid-event state
-  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({})
-  });
+  const drawRes = await drawAndComplete(srv);
   assert.equal(drawRes.status, 200);
   assert.equal(drawRes.body.prize.prizeId, "P32");
 
@@ -581,9 +598,13 @@ test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and 
     "P31,第 2 輪,旅遊享受類,Klook 旅遊禮券 $500:1|迪士尼門票 2 張:1|KKday 餐飲 $500:1|Trip.com $500:1|永安旅遊禮券 $500:1,Small,5,5",
     "P31,加碼第 2 輪,精選旅遊好禮,Klook 旅遊禮券 $500:1|迪士尼門票 2 張:1|KKday 餐飲 $500:1|Trip.com $500:1|永安旅遊禮券 $500:1,Small,5,5"
   );
-  const p31Apply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+  const p31Preview = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
     method: "POST",
     body: JSON.stringify({ kind: "prizes", csvText: updatedP31Csv })
+  });
+  const p31Apply = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
+    method: "POST",
+    body: JSON.stringify({ kind: "prizes", csvText: updatedP31Csv, csvRevision: p31Preview.body.csvRevision })
   });
   assert.equal(p31Apply.status, 200);
   assert.equal(p31Apply.body.ok, true);
@@ -658,15 +679,15 @@ test("audit CSV and XLSX exports include UTF-8 BOM, exact 13 headers (A+B), and 
   });
 
   // Draw P32 (10 winners), void 1 with selectForRedraw: true, redraw 1 replacement -> 10 VALID + 1 VOIDED = 11 rows
-  await fetchJson(`${srv.baseUrl}/api/draw`, { method: "POST", body: JSON.stringify({}) });
+  await drawAndComplete(srv);
   const admin1 = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
   const targetRecord = admin1.body.records[0];
 
   await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: targetRecord.recordId, selectForRedraw: true })
+    body: JSON.stringify({ recordId: targetRecord.recordId, selectForRedraw: true, ...await editExpectation(srv) })
   });
-  await fetchJson(`${srv.baseUrl}/api/draw`, { method: "POST", body: JSON.stringify({}) });
+  await drawAndComplete(srv);
 
   // Export CSV
   const csvRes = await fetch(`${srv.baseUrl}/api/admin/export/csv`);
@@ -737,11 +758,11 @@ test("POST /api/admin/reset clears records, resets selectedPrizeId, rewrites emp
     fixture.cleanup();
   });
 
-  await fetchJson(`${srv.baseUrl}/api/draw`, { method: "POST", body: JSON.stringify({}) });
+  await drawAndComplete(srv);
 
   const resetRes = await fetchJson(`${srv.baseUrl}/api/admin/reset`, {
     method: "POST",
-    body: JSON.stringify({})
+    body: JSON.stringify(await editExpectation(srv))
   });
   assert.equal(resetRes.status, 200);
   assert.equal(resetRes.body.ok, true);
@@ -817,10 +838,7 @@ test("blank prize label stays empty string in stage displayLabel and completing 
   assert.equal(beforeDraw.body.nextPrize.displayLabel, "");
   assert.equal(beforeDraw.body.allCompleted, false);
 
-  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({})
-  });
+  const drawRes = await drawAndComplete(srv);
   assert.equal(drawRes.status, 200);
   assert.equal(drawRes.body.prize.displayLabel, "");
   assert.equal(drawRes.body.winners[0].subItem, "");
@@ -833,7 +851,7 @@ test("blank prize label stays empty string in stage displayLabel and completing 
   const winnerRecordId = drawRes.body.winners[0].recordId;
   const voidRes = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: winnerRecordId, selectForRedraw: false })
+    body: JSON.stringify({ recordId: winnerRecordId, selectForRedraw: false, ...await editExpectation(srv) })
   });
   assert.equal(voidRes.status, 200);
   assert.equal(voidRes.body.state.selectedPrizeId, "P01");
@@ -852,10 +870,7 @@ test("POST /api/draw -> void -> redraw preserves exact subItem slot on P31 (旅�
   });
 
   // Draw P31 (旅遊享受類: 5 distinct subItems)
-  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({ prizeId: "P31" })
-  });
+  const drawRes = await drawAndComplete(srv, "P31");
   assert.equal(drawRes.status, 200);
   assertNoForbiddenKeys(drawRes.body);
   assert.equal(drawRes.body.prize.itemName, "旅遊享受類");
@@ -874,17 +889,14 @@ test("POST /api/draw -> void -> redraw preserves exact subItem slot on P31 (旅�
   const disneyWinner = drawRes.body.winners[1];
   const voidRes = await fetchJson(`${srv.baseUrl}/api/admin/void`, {
     method: "POST",
-    body: JSON.stringify({ recordId: disneyWinner.recordId, selectForRedraw: true })
+    body: JSON.stringify({ recordId: disneyWinner.recordId, selectForRedraw: true, ...await editExpectation(srv) })
   });
   assert.equal(voidRes.status, 200);
   assert.equal(voidRes.body.voidedRecord.subItem, "迪士尼門票 2 張");
   assert.equal(voidRes.body.state.selectedPrizeId, "P31");
 
   // Redraw -> replacement MUST receive exact "迪士尼門票 2 張" without leaking internal fields
-  const redrawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({})
-  });
+  const redrawRes = await drawAndComplete(srv);
   assert.equal(redrawRes.status, 200);
   assertNoForbiddenKeys(redrawRes.body);
   assert.equal(redrawRes.body.prize.prizeId, "P31");
@@ -908,10 +920,7 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
   });
 
   // Perform a real lottery draw first so hasHistory === true
-  const drawRes = await fetchJson(`${srv.baseUrl}/api/draw`, {
-    method: "POST",
-    body: JSON.stringify({ prizeId: "P32" })
-  });
+  const drawRes = await drawAndComplete(srv, "P32");
   assert.equal(drawRes.status, 200);
   const nextPrizeBeforeAward = drawRes.body.state.selectedPrizeId;
 
@@ -933,7 +942,7 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
 
   const applyRes = await fetchJson(`${srv.baseUrl}/api/admin/csv/apply`, {
     method: "POST",
-    body: JSON.stringify({ kind: "awards", csvText: tplText })
+    body: JSON.stringify({ kind: "awards", csvText: tplText, csvRevision: validateRes.body.csvRevision })
   });
   assert.equal(applyRes.status, 200);
   assert.equal(applyRes.body.ok, true);
@@ -955,10 +964,16 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
   assert.equal(stageState.body.award.title, "年度傑出表現獎");
   assert.equal(stageState.body.selectedPrizeId, nextPrizeBeforeAward);
 
+  const action = (path, data) => fetchJson(srv.baseUrl + "/api/" + path, { method: "POST", body: JSON.stringify(data) });
+  assert.equal((await action("stage/awards/navigate", { stageId: "preview", action: "next" })).status, 409);
+  assert.equal((await action("admin/awards/present", { sectionId: "AWD-01", expectedShowSeq: -1 })).status, 409);
+  const queued = await action("admin/avatar/control", { action: "set-role", voiceId: "male_host", personality: "warm" });
+  assert.equal(queued.body.state.avatar.voiceId, "female_lively");
+  assert.equal(queued.body.state.director.pendingRole.voiceId, "male_host");
   // Stage keyboard advances from cover -> winner 1 -> winner 2
   const stageAdvance1 = await fetchJson(`${srv.baseUrl}/api/stage/awards/navigate`, {
     method: "POST",
-    body: JSON.stringify({ action: "advance" })
+    body: JSON.stringify({ action: "advance", stageId: "test-projection", expectedAwardRevision: stageState.body.awardRevision })
   });
   assert.equal(stageAdvance1.status, 200);
   assertNoForbiddenKeys(stageAdvance1.body);
@@ -967,10 +982,16 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
 
   const stageAdvance2 = await fetchJson(`${srv.baseUrl}/api/stage/awards/navigate`, {
     method: "POST",
-    body: JSON.stringify({ action: "next" })
+    body: JSON.stringify({ action: "next", stageId: "test-projection", expectedAwardRevision: stageAdvance1.body.state.awardRevision })
   });
   assert.equal(stageAdvance2.body.state.award.page, 1);
 
+  for (const path of ["admin/awards/navigate", "admin/awards/exit", "admin/awards/present"]) {
+    const stale = await action(path, { action: "prev", sectionId: "AWD-01", expectedAwardRevision: stageState.body.awardRevision });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.state.awards.active.page, 1);
+  }
+  assert.equal(stageAdvance2.body.state.avatar.voiceId, "female_lively");
   // Exit award -> returns cleanly to untouched nextPrizeBeforeAward
   const exitRes = await fetchJson(`${srv.baseUrl}/api/admin/awards/exit`, {
     method: "POST",
@@ -979,6 +1000,15 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
   assert.equal(exitRes.status, 200);
   assert.equal(exitRes.body.state.stageMode, "lottery");
   assert.equal(exitRes.body.state.selectedPrizeId, nextPrizeBeforeAward);
+  assert.equal(exitRes.body.state.avatar.voiceId, "male_host");
+  assert.equal(exitRes.body.state.director.personality, "warm");
+  assert.equal(exitRes.body.state.director.pendingRole, null);
+  const only = await action("admin/awards/present", { sectionId: "AWD-03", skipCover: true, playLinkedVideo: false });
+  assert.equal(only.body.state.director.paused, true);
+  const moved = await action("admin/awards/navigate", { action: "next", expectedAwardRevision: only.body.state.director.progress.revision });
+  assert.equal(moved.body.state.awards.active.page, 1);
+  assert.equal(moved.body.state.director.active, null);
+  assert.equal(moved.body.state.director.paused, true);
 });
 
 test("video streaming upload, HTTP Range 206 playback, transport controls, linked award shortcut, and SSE push work end-to-end", async t => {
@@ -1090,6 +1120,42 @@ test("video streaming upload, HTTP Range 206 playback, transport controls, linke
   assert.equal(delRes.body.state.videos.items.length, 0);
 });
 
+async function attachProjection(t, srv) {
+  const abort = new AbortController();
+  const response = await fetch(srv.baseUrl + "/api/events", { signal: abort.signal });
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  t.after(() => abort.abort());
+  let buffer = "";
+  const stageId = randomUUID();
+  const post = (url, data) => fetchJson(srv.baseUrl + url, {
+    method: "POST", body: JSON.stringify({ stageId, ...data })
+  });
+  assert.equal((await post("/api/stage/presence", {})).body.primary, true);
+  async function next(type) {
+    const guard = setTimeout(() => abort.abort(), 3500);
+    try {
+      for (;;) {
+        if (!buffer.includes("\n\n")) {
+          const data = await reader.read();
+          if (data.done) throw new Error("stream closed");
+          buffer += data.value;
+          continue;
+        }
+        const at = buffer.indexOf("\n\n");
+        const msg = buffer.slice(0, at);
+        buffer = buffer.slice(at + 2);
+        if (!msg.startsWith("event: mc\n")) continue;
+        const m = JSON.parse(msg.split("data: ")[1]);
+        if (m.stageId === stageId && m.type === type) return m;
+      }
+    } finally { clearTimeout(guard); }
+  }
+  return { next, post, ack: async (cue, event) => {
+    const r = await post("/api/stage/mc", { seq: cue.seq, cueId: cue.cueId, event });
+    return r.body.accepted;
+  } };
+}
+
 test("AI MC award sequencer reads winners sequentially with card highlights and mutes immediately on video playback or PANIC HIDE", async t => {
   const fixture = createTempFixture();
   fs.writeFileSync(
@@ -1137,14 +1203,14 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
     staticDir: fixture.staticDir,
     avatarBridge: fakeBridge,
     ttsService: fakeTts,
-    awardInterWinnerPauseMs: 40,
-    lotteryCongratsDelayMs: 0
+    awardInterWinnerPauseMs: 40
   });
   t.after(async () => {
     await srv.close();
     fixture.cleanup();
   });
 
+  const screen = await attachProjection(t, srv);
   // Switch voice to male_host & prebake
   const voiceSwitch = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
     method: "POST",
@@ -1169,16 +1235,25 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
   assert.equal(presentRes.status, 200);
   assert.equal(presentRes.body.state.videos.active.active, false);
 
-  await new Promise(r => setTimeout(r, 80));
+  const first = await screen.next("play");
+  assert.equal(presentRes.body.state.avatar.activeAwardHighlightIndex, -1);
+  assert.equal(first.text, "廠房生產部，陳志明！");
+  assert.equal(first.nameReading, true);
+  assert.equal(first.voiceId, "male_host");
+  assert.equal((await fetch(srv.baseUrl + first.audioUrl)).status, 200);
+  assert.equal(await screen.ack(first, "ended"), false);
+  assert.equal(await screen.ack(first, "started"), true);
   const stageDuringFirst = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
   assertNoForbiddenKeys(stageDuringFirst.body);
   assert.equal(stageDuringFirst.body.avatar.activeAwardHighlightIndex, 0);
-  assert.equal(performed[0].text, "廠房生產部，陳志明！");
-
-  // Wait for second winner + page end
-  await new Promise(r => setTimeout(r, 1100));
-  assert.equal(performed.length, 2);
-  assert.equal(performed[1].text, "中環分店，林詩韻！");
+  assert.equal(performed.length, 0, "no parallel playback in Studio");
+  assert.equal(await screen.ack(first, "ended"), true);
+  const second = await screen.next("play");
+  assert.equal(second.text, "中環分店，林詩韻！");
+  assert.equal(await screen.ack(first, "ended"), false);
+  assert.equal(await screen.ack(second, "started"), true);
+  assert.equal((await fetchJson(srv.baseUrl + "/api/state")).body.avatar.activeAwardHighlightIndex, 1);
+  assert.equal(await screen.ack(second, "ended"), true);
   const stageAfterPageDone = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
   assert.equal(stageAfterPageDone.body.avatar.activeAwardHighlightIndex, -1);
   assert.equal(stageAfterPageDone.body.award.page, 0, "stays on page 0 waiting for manual Next");
@@ -1189,7 +1264,8 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
     body: JSON.stringify({ action: "load-play", filename: "backup.mp4", mode: "corner" })
   });
   assert.equal(playBackup.status, 200);
-  assert.ok(interruptCount >= 1);
+  assert.equal(interruptCount, 0);
+  assert.equal((await screen.next("stop")).panic, false);
   const stageWithVideo = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
   assert.equal(stageWithVideo.body.avatar.suppressedByVideo, true);
 
@@ -1200,4 +1276,171 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
   });
   assert.equal(panicRes.status, 200);
   assert.equal(panicRes.body.state.avatar.enabled, false);
+  assert.equal(panicRes.body.state.director.mute, "pending");
+  const panic = await screen.next("stop");
+  assert.equal(panic.panic, true);
+  assert.equal(await screen.ack(panic, "muted"), true);
+  const admin = await fetchJson(srv.baseUrl + "/api/state?view=admin");
+  assert.equal(admin.body.director.mute, "confirmed");
+});
+
+test("AI MC /speak rejects manual hidden slot (400), set-expression skips bridge calls during active video, /favicon.ico returns 204, and watchFiles canonicalizes temp dirs", async t => {
+  const fixture = createTempFixture();
+  fs.mkdirSync(path.join(fixture.dataDir, "videos"), { recursive: true });
+  fs.writeFileSync(path.join(fixture.dataDir, "videos", "clip.mp4"), "0123456789abcdef", "utf8");
+
+  const bridgeSetStates = [];
+  const bridgePerforms = [];
+  const fakeBridge = {
+    studioUrl: "http://127.0.0.1:5182",
+    async checkStatus() {
+      return { online: true, studioUrl: "http://127.0.0.1:5182", characterId: "onigiri_mc" };
+    },
+    getCachedStatus() {
+      return { online: true, studioUrl: "http://127.0.0.1:5182", characterId: "onigiri_mc" };
+    },
+    async setState(payload) {
+      bridgeSetStates.push(payload);
+      return { ok: true };
+    },
+    async perform(payload) {
+      bridgePerforms.push(payload);
+      return { ok: true };
+    },
+    async interrupt() {
+      return { ok: true };
+    }
+  };
+
+  const { createTtsService } = require("./ttsService");
+  const fakeTts = createTtsService({
+    cacheDir: path.join(fixture.dataDir, "audio_cache"),
+    synthesizeSegment: async () => Buffer.alloc(600, 0x33)
+  });
+
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir,
+    watchFiles: true,
+    avatarBridge: fakeBridge,
+    ttsService: fakeTts
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  const screen = await attachProjection(t, srv);
+  // P2-10: /favicon.ico returns 204 instead of 404
+  const favRes = await fetch(`${srv.baseUrl}/favicon.ico`);
+  assert.equal(favRes.status, 204);
+
+  // P2-10: uploading a video under watchFiles:true on Windows temp dir succeeds without libuv crash
+  const uploadRes = await fetch(`${srv.baseUrl}/api/admin/videos/upload`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent("watcher_probe.mp4")
+    },
+    body: Buffer.from("0123456789abcdef")
+  });
+  assert.equal(uploadRes.status, 200);
+
+  // P2-7: manual hidden slot rejects /api/admin/avatar/speak with 400 and does not call perform
+  const hideSlot = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-slot", slotOverride: "hidden" })
+  });
+  assert.equal(hideSlot.status, 200);
+  assert.equal(hideSlot.body.state.avatar.mode, "manual");
+  assert.equal(hideSlot.body.state.avatar.slotOverride, "hidden");
+
+  const blockedSpeak = await fetchJson(`${srv.baseUrl}/api/admin/avatar/speak`, {
+    method: "POST",
+    body: JSON.stringify({ presetId: "welcome" })
+  });
+  assert.equal(blockedSpeak.status, 400);
+  assert.equal(blockedSpeak.body.ok, false);
+  assert.equal(
+    blockedSpeak.body.error,
+    "目前 AI MC 站位為「暫時隱藏」，請先切回 AUTO 或其他顯示站位再進行播報"
+  );
+  assert.equal(bridgePerforms.length, 0);
+
+  // Restore AUTO slot -> /speak works cleanly again
+  const autoSlot = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-slot", slotOverride: "auto" })
+  });
+  assert.equal(autoSlot.status, 200);
+  const okSpeak = await fetchJson(`${srv.baseUrl}/api/admin/avatar/speak`, {
+    method: "POST",
+    body: JSON.stringify({ presetId: "welcome" })
+  });
+  assert.equal(okSpeak.status, 200);
+  assert.equal(okSpeak.body.ok, true);
+  assert.equal(bridgePerforms.length, 0);
+  const welcome = await screen.next("play");
+  assert.equal(welcome.cueId, okSpeak.body.cueId);
+  assert.equal(await screen.ack(welcome, "started"), true);
+
+  // P2-8: set-expression updates showState but skips bridge forwarding while video is active
+  const playClip = await fetchJson(`${srv.baseUrl}/api/admin/videos/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "load-play", filename: "clip.mp4", mode: "fullscreen" })
+  });
+  assert.equal(playClip.status, 200);
+  const performsBeforeVideoExpr = bridgePerforms.length;
+  const statesBeforeVideoExpr = bridgeSetStates.length;
+
+  const exprDuringVideo = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({
+      action: "set-expression",
+      expression: "starry",
+      props: ["prop_matsuri_fan"],
+      motionPreset: "dance_groove"
+    })
+  });
+  assert.equal(exprDuringVideo.status, 200);
+  assert.equal(exprDuringVideo.body.state.avatar.expression, "starry");
+  assert.equal(bridgePerforms.length, performsBeforeVideoExpr);
+  assert.equal(bridgeSetStates.length, statesBeforeVideoExpr);
+
+  const exprStateOnlyDuringVideo = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-expression", expression: "happy" })
+  });
+  assert.equal(exprStateOnlyDuringVideo.status, 200);
+  assert.equal(exprStateOnlyDuringVideo.body.state.avatar.expression, "happy");
+  assert.equal(bridgeSetStates.length, statesBeforeVideoExpr);
+
+  assert.equal(await screen.ack(welcome, "ended"), false, "video cancels the pending output");
+  // Stop video -> queue visual cues exclusively on the projection.
+  await fetchJson(`${srv.baseUrl}/api/admin/videos/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "stop" })
+  });
+  const exprNormal = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-expression", expression: "happy" })
+  });
+  assert.equal(exprNormal.status, 200);
+  assert.equal(bridgeSetStates.length, statesBeforeVideoExpr);
+  assert.equal((await screen.next("config")).config.expression, "happy");
+
+  const exprWithMotion = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({
+      action: "set-expression",
+      expression: "starry",
+      motionPreset: "dance_groove"
+    })
+  });
+  assert.equal(exprWithMotion.status, 200);
+  assert.equal(bridgePerforms.length, performsBeforeVideoExpr);
+  const config = (await screen.next("config")).config;
+  assert.deepEqual(config.keyframes, require("./avatarBridge").MOTION_PRESETS.dance_groove);
+  assert.equal(config.expression, "surprised");
 });
