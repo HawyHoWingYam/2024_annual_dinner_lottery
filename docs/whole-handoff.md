@@ -2,6 +2,8 @@
 
 用同一對飯糰聲線聽「預製整句 → 接咪變聲 → 預製整句」。先聽交接一刻音量會否突然轉細，再配平聽咬字、音色及粵語語氣。所有咪輸入都係公開合成聲卡。工具沒有即場收音、真人身份認定、評分或正式音庫安裝功能。
 
+要加入自己經變聲後的即興及同稿對答，請用[私人試咪台](host-audition.md)。它使用本頁鎖定的 `whole-handoff-02` 參照另開一輪五席盲聽。
+
 ## 製作試聽頁
 
 在專案根目錄開啟 PowerShell，沿用本機已有的兩個 Python 3.11 環境。主程式跟[整句試音](expressive-comparison.md)使用 NumPy、SciPy、SoundFile 及 pyloudnorm，會載入已有的 `artifacts/voice-tools/`。它自動啟動 `artifacts/mc-onnx/Scripts/python.exe` 執行本機 ONNX 推理。兩者之間只傳記憶體內的合成訊號及量測資料。運算逐段進行，限制為單執行緒。
