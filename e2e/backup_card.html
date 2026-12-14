@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-HK">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>3B 後備影片綵排</title>
+<style>body{margin:0;background:#092e2b}canvas{width:100%;display:block}</style>
+<canvas width="1280" height="720" aria-label="後備影片綵排，聽三聲提示音時逐一亮燈。"></canvas>
+<script>
+"use strict";
+// A deterministic six-second animation. The companion encoder supplies the
+// three notes. Opening this source by itself is silent and requests no device.
+const stage = document.querySelector("canvas"), ctx = stage.getContext("2d");
+const {PI, sin, cos, exp, pow, min, max} = Math;
+const cream="#fff7df", ink="#123c37", pine="#0b4a40", gold="#f0ae39";
+function grad(x,y,u,v,...colors){
+  const g=ctx.createLinearGradient(x,y,u,v);
+  colors.forEach((c,i)=>g.addColorStop(i/(colors.length-1),c));
+  return g;
+}
+function shape(d,fill,edge="",width=1){
+  const p=new Path2D(d);
+  if(fill){ctx.fillStyle=fill;ctx.fill(p)}
+  if(edge){ctx.strokeStyle=edge;ctx.lineWidth=width;ctx.stroke(p)}
+}
+function rect(x,y,w,h,r,c){
+  ctx.beginPath();ctx.roundRect(x,y,w,h,r);ctx.fillStyle=c;ctx.fill();
+}
+function ellipse(x,y,a,b,fill){
+  ctx.beginPath();ctx.ellipse(x,y,a,b,0,0,2*PI);ctx.fillStyle=fill;ctx.fill();
+}
+function centered(text,x,y,size,color,font="Microsoft JhengHei"){
+  ctx.font='bold '+size+'px "'+font+'",sans-serif';
+  ctx.textBaseline="middle";ctx.textAlign="center";ctx.fillStyle=color;ctx.fillText(text,x,y);
+}
+function sparkle(x,y,size,color,rot=0){
+  ctx.save();ctx.translate(x,y);ctx.rotate(rot);ctx.scale(size/24,size/24);
+  shape("M0-24 Q3-3 21 0 Q3 3 0 24 Q-3 3-21 0 Q-3-3 0-24",color);
+  ctx.restore();
+}
+function curtain(){
+  ctx.save();
+  const d="M-3-3H300 C265 195 146 356 38 381 Q89 518 104 730H-3Z";
+  shape(d,grad(0,0,220,100,"#082824","#1c6053","#0b453c","#196351","#0b382e"));
+  ctx.clip(new Path2D(d));
+  for(let i=0;i<6;i++){
+    ctx.beginPath();ctx.moveTo(36+i*45,-20);
+    ctx.bezierCurveTo(17+i*37,190,i*30,313,-50+i*20,369);
+    ctx.lineTo(i*30-29,762);ctx.strokeStyle=i%2?"#99d3ac38":"#051a192d";ctx.lineWidth=i%2?4:19;ctx.stroke();
+  }
+  ctx.restore();
+  shape("M289 0 C256 203 142 348 32 378 Q78 504 94 720","","#f9d789",6);
+  shape("M269 0 Q194 274 24 369","","#b9ae6e",2);
+  shape("M-4 346 Q18 359 52 357 Q65 367 55 390 Q31 392-4 373Z",grad(0,351,0,390,"#ffe7a8","#dca43d","#b77620"));
+  ellipse(51,383,13,14,"#ffdf82");
+  shape("M48 392Q29 418 34 450Q49 458 66 450Q68 415 54 392Z",gold);
+}
+function hat(){
+  ctx.save();ctx.translate(64,-119);ctx.rotate(.27);
+  ellipse(0,0,76,14,"#082421");
+  shape("M-48-5 L-56-78 Q-2-96 56-78 L48-5 Q0 14-48-5",grad(-52,0,52,0,"#0a2e2a","#24534a","#092a26"));
+  ellipse(0,-78,56,10,"#396357");
+  shape("M-51-29 Q0-14 51-29 L49-13 Q0 4-49-13Z",grad(-51,0,51,0,"#d4962b","#ffe19a","#d48e23"));
+  sparkle(29,-24,14,cream);ctx.restore();
+}
+function mascot(t,accent){
+  const rise=12*sin(t*PI*2-.42)+accent*25;
+  ellipse(640,488,119-rise*.56,12,"#9f753824");
+  ctx.save();ctx.translate(640,355-rise);ctx.scale(.88,.88);ctx.rotate(.046*sin(PI*t-.8));
+  const body="M-144 23 Q-135-10-64-98 C-30-140 30-140 64-98 Q142-4 148 35 C160 91 124 119 73 123 Q0 129-73 123 C-131 118-164 86-144 23Z";
+  // Layered ivory edge and a soft shadow keep the white card legible when reduced.
+  ctx.save();ctx.shadowColor="#704b2224";ctx.shadowBlur=16;ctx.shadowOffsetY=8;
+  shape(body,grad(-12,-70,28,124,"#fff","#fffcf4","#f7e1bd"),"#583f2f",6);ctx.restore();
+  ctx.save();ctx.clip(new Path2D(body));
+  for(let i=0;i<85;i++){
+    let x=sin(i*117.84)*134,y=cos(89.51*i)*128;
+    if(Math.abs(x)<82 && y>-56)continue;
+    ctx.save();ctx.translate(x,y);ctx.rotate(i*24);ellipse(0,0,3,6,"#dcc0904b");ctx.restore();
+  }
+  shape("M-82 143 L-69 70 Q-68 59-56 59 H56 Q68 59 69 70 L82 143Z",grad(-80,60,80,130,"#25473d","#0d332f","#1f5646"));
+  ctx.restore();shape(body,"","#583f2f",6);
+  for(const side of [-1,1]){
+    const x=side*54;
+    ellipse(side*88,24,23,11,"#ffb293");
+    const blink=1-.96*exp(-pow((t-(side===1?3.26:3.16))/.093,2));
+    ctx.save();ctx.translate(x,1);ctx.scale(1,blink);
+    ellipse(0,0,14,21,"#3b2b26");ellipse(-4,-9,5,6,"white");ellipse(4,9,2.7,3.4,"#fff6cf");ctx.restore();
+    ctx.save();ctx.translate(x,-34-3*accent);
+    shape("M-12 2 Q0-8 12 2","","#674332",5);ctx.restore();
+  }
+  ctx.save();ctx.translate(0,23);ctx.scale(1,1+accent*.2);
+  shape("M-19-1 Q0 8 19-1 C14 26-14 26-19-1Z","#743830","#422821",4);
+  shape("M-10 11 Q0 5 10 11 Q0 19-10 11","#ff9972");ctx.restore();
+  hat();
+  ctx.save();ctx.translate(0,81);ctx.rotate(-.05);
+  for(const side of [-1,1]){
+    ctx.save();ctx.scale(side,1);
+    shape("M0-4 Q23-23 35-20 C49-13 47 18 36 20 Q16 18 0 4Z",
+      grad(13,-21,26,20,"#ffeda4","#f3ad3d","#c67b19"),"#875626",3);ctx.restore();
+  }
+  ellipse(0,0,12,13,"#fbd36a");ellipse(-2,-5,5,3,"#fff3ca");ctx.restore();
+  ctx.restore();
+}
+function render(seconds){
+  const t=max(0,min(6,seconds)), beats=[1,3,5];
+  const pulse=beats.reduce((a,at)=>a+exp(-pow((t-at-.06)/.18,2)),0);
+  ctx.lineCap="round";ctx.lineJoin="round";
+  rect(0,0,1280,720,0,grad(0,0,0,720,"#f7db9d","#fff7df","#f4dfb0"));
+  for(let side of [-1,1]){
+    ctx.save();ctx.translate(640,0);ctx.scale(side,1);
+    shape("M-323 0L-218 0L186 570L-392 570Z",grad(0,0,0,560,"#ffffff59","#fffef100"));
+    ctx.restore();
+  }
+  curtain();ctx.save();ctx.translate(1280,0);ctx.scale(-1,1);curtain();ctx.restore();
+  rect(426,46,428,73,36.5,pine);rect(436,55,83,55,28,"#ffdf81");
+  centered("3B",478,84,37,ink,"Arial");centered("後備影片綵排",676,85,37,cream);
+  for(let i=0;i<12;i++){
+    const side=i%2?-1:1, z=i>>1;
+    const x=640+side*[242,334,197,264,374,350][z];
+    const y=[210,277,363,420,381,161][z]+sin(t*3+i)*7;
+    sparkle(x,y,([21,11,14,9,17,8][z]+sin(t*3+i)*4)*(1+.6*pulse),
+      i%3===0?"#cc8d28":i%3===1?"#eeb646":"#3e8c75",sin(t*3+i)*.3);
+  }
+  mascot(t,pulse);
+  centered("聽唔聽到三聲提示音？",640,542,52,ink);
+  rect(251,613,778,10,5,"#d9bc88");rect(251,613,max(1,778*t/6),10,5,pine);
+  for(const [i,at] of beats.entries()){
+    const x=251+at*778/6, on=t>=at;
+    if(on && t<at+.5){
+      ctx.save();ctx.globalAlpha=1-2*(t-at);
+      ellipse(x,618,36+44*(t-at),36+44*(t-at),"#d69d41");ctx.restore();
+    }
+    ellipse(x,618,34,34,cream);ellipse(x,618,28,28,on?pine:"#eed4a0");
+    centered(String(i+1),x,620,34,on?cream:"#79633b","Arial");
+  }
+}
+render(1.15);
+</script>
+</html>

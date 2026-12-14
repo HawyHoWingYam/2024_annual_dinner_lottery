@@ -9,7 +9,7 @@
 .\start-show.ps1 -Rehearsal -DemoVoices
 ```
 
-這個入口用本機[粵語示範音庫](demo-speech.md)，包含兩把聲、五種性格、七種情緒和虛構得獎者。若另一部機未製作示範音庫，可在兩條命令都刪去 `-DemoVoices`，先用測試音走一次流程。若已備妥 `artifacts/demo-backup-v1`，在兩條命令同時加 `-DemoBackup` 可一併試聽 3A 的示範人聲。想聽飯糰一口氣演繹倒數、祝賀及加碼，可另加 `-DemoWhole`，在後台選「元氣」及「興奮」。新場需預先建好[獨立試演包](demo-whole.md)，也可直接開該頁的離線聲畫對照。所有綵排均不會發佈或核准正式音檔。
+這個入口用本機[粵語示範音庫](demo-speech.md)，包含兩把聲、五種性格、七種情緒和虛構得獎者。若另一部機未製作示範音庫，可在兩條命令都刪去 `-DemoVoices`，先用測試音走一次流程。若已備妥 `artifacts/demo-backup-v1`，在兩條命令同時加 `-DemoBackup` 可一併試聽 3A 的示範人聲。想聽飯糰一口氣演繹倒數、祝賀及加碼，可另加 `-DemoWhole`，在後台選「元氣」及「興奮」。加埋合照及補抽請用 `-DemoVoices -DemoWhole -DemoExtra`。六句版和十句版分開建包，`-DemoExtra` 不會自動選擇舊版。新場需預先建好[獨立試演包](demo-whole.md)，也可直接開該頁的離線聲畫對照。所有綵排均不會發佈或核准正式音檔。
 
 等候終端出現 `"event":"ready"`。在同一部電腦開啟[管理台](http://127.0.0.1:18888/admin.html)，按「開啟獨立投影」。若瀏覽器攔截或開成分頁，按住 Shift 再按連結，或用獨立視窗開[投影](http://127.0.0.1:18888/)。把投影視窗移到大螢幕，保持可見。切到同一視窗其他分頁可能令投影停格，詳見[單雙控台比較](console-load.md)。自訂埠時採用終端列出的 Admin 和 Stage 網址。保留 PowerShell 視窗，停機前先完成或中止播報，輸入 `stop` 按 Enter 或按 Ctrl+C，等候 `"event":"stopped"`。
 
@@ -19,6 +19,24 @@
 | 播報及影片 | 加 `-DemoVoices` 可聽 70 組示範。加 `-DemoVoices -DemoBackup` 可試 3A 的示範 MP3。缺少相應選項的主版或備援為測試音，停用網上合成。範例刻意保留兩個缺影片的提示 | 使用活動音庫及影片。正式演出加 `-Offline`，缺檔會停聲及提示 |
 | 相機及咪 | 預設兩個網頁及 Studio 都禁用相機及咪。加 `-EnableDevices` 後仍要操作員手動啟用，Studio 始終收不到原咪 | 啟動器不取用裝置。操作員在網頁內另行啟用並授權所需裝置 |
 | 重啟 | 預設開新場次。指定原 `-RehearsalDir` 才沿用同一組測試資料 | 沿用當前活動結果。已抽出但未完成展示的一輪會標示為中斷，操作員先核對紀錄，再決定重播 |
+
+### 只練 3B 手選影片
+
+在 PowerShell 逐行執行。預檢成功後才執行第二行。這組命令毋須 Studio、變聲服務或示範音庫，咪及相機保持關閉。
+
+```powershell
+.\start-show.ps1 -Rehearsal -DemoVideo -NoStudio -NoVoice -CheckOnly
+.\start-show.ps1 -Rehearsal -DemoVideo -NoStudio -NoVoice
+```
+
+1. 等候 `ready`，開啟管理台及獨立投影，在主投影解鎖音訊。確認管理台顯示綵排。
+2. 在管理台按 **Shift + 8** 選 3B，確認顯示「影片待選」。這一步不會播放影片。
+3. 在影片清單找到 `3B-practice.webm`，按「全屏播」。核對主投影的六秒綵排字卡、進度及三聲輕提示音。再按「角落播」試小視窗，並試一次手動停止。
+4. 確認停片後仍為 3B。先核對正在進行的環節及播報位置，再手動切回需要的模式。兩個範例獎項仍刻意缺片，練習片沒有綁定獎項。
+
+`-DemoVideo` 只接受 `-Rehearsal`，可另配 `-DemoVoices -DemoBackup` 一併練習 3A 備播。單用音庫選項不會加入影片。啟動器會先核對隨附測試片的 SHA-256，取得場次鎖後才把影片放入該場暫存資料夾的 `data/videos`。預檢不會複製影片。沿用已含練習片的 `-RehearsalDir` 要再加 `-DemoVideo`，同檔直接重用，同名異檔會中止啟動。要移除練習片，請省略 `-RehearsalDir` 和 `-DemoVideo` 開新場。
+
+請勿把練習片上傳或複製到活動目錄。正式啟動時若影片目錄有這個保留檔名或內容完全相同的改名影片，啟動器會拒絕開場。請保留原檔並核對所選目錄。
 
 ### 試用電腦鏡頭及變聲
 
@@ -32,7 +50,7 @@
 .\start-show.ps1 -Rehearsal -DemoVoices -RehearsalDir "$env:TEMP\mc-e2e-XXXXXX"
 ```
 
-沿用目錄時必須保持 `-DemoVoices`、`-DemoWhole` 及 `-DemoBackup` 的原有選擇。若要換音庫，請另開新場。綵排只接受系統暫存目錄直屬的 `mc-e2e-*` 空目錄，或由此工具建立並有合成標記的測試目錄，拒絕連結、`-DataDir` 及 `-CacheDir`。程式保留該目錄以便復查。綵排可驗證離線抽獎及播放，也可配合手動啟用的裝置試用收音及動作。會場延遲、收音和正式名單仍要在實際設備逐項驗收。
+沿用目錄時必須保持 `-DemoVoices`、`-DemoWhole`、`-DemoExtra` 及 `-DemoBackup` 的原有選擇。若要換音庫，請另開新場。綵排只接受系統暫存目錄直屬的 `mc-e2e-*` 空目錄，或由此工具建立並有合成標記的測試目錄，拒絕連結、`-DataDir` 及 `-CacheDir`。程式保留該目錄以便復查。綵排可驗證離線抽獎及播放，也可配合手動啟用的裝置試用收音及動作。會場延遲、收音和正式名單仍要在實際設備逐項驗收。
 
 ## 正式啟動
 
@@ -129,3 +147,22 @@ finally {
 ```
 
 完整測試覆蓋 PowerShell 參數、埠衝突、同一結果目錄互斥、錯誤角色檔案、只載入指定角色、四組啟動設定、關閉後釋放埠以及重啟保留相同一輪和中獎資料。
+
+### 3B 瀏覽器及檔案覆測
+
+`e2e/backup_video.py` 透過啟動器另起空白綵排場，模擬新版綵排室的「只練應急」，需要預先備妥兩套示範音庫、前端建置和 Playwright。測試在後台按 `Shift+8`，核對按鍵不自動播放，實際按全屏及角落按鈕，檢查三次音量峰值、預覽靜音、自然結束、暫停、繼續及中斷後的模式。瀏覽器的實體輸出保持靜音，場地音響另試。
+
+~~~powershell
+python -B -X utf8 e2e/backup_video.py --dist artifacts/e2e-static --out artifacts/practice-video-01
+~~~
+
+[練習片](../server/testing/fixtures/3B-practice.webm)由[獨立的程式動畫](../e2e/backup_card.html)和三聲合成音製作，沒有場地、真人或正式獎項素材。維護時可用 `python -B -X utf8 e2e/backup_card.py --check` 解碼驗證。用 `--out artifacts/backup-card-02` 取代 `--check` 可在新目錄另製一份。需要支援 VP8 和 Opus 的 FFmpeg、可用繁中字體及 Playwright。另製的影片不會自動匯入，若要更換附送片需核對新畫面及聲音、同步啟動器的檔案長度和 SHA-256。
+
+單獨驗證 3B 啟動器可用以下命令。它會啟動隔離的本機抽獎服務，核對檔案、HTTP 分段讀取、待選、手動播放與停止的投影狀態、重啟及正式路徑隔離。畫面及提示音請按上面的步驟在投影上覆核。
+
+```powershell
+$previousVideo = $env:RUN_LAUNCHER_VIDEO
+$env:RUN_LAUNCHER_VIDEO = '1'
+try { node --test --test-name-pattern='3B' e2e/launcher.test.cjs }
+finally { $env:RUN_LAUNCHER_VIDEO = $previousVideo }
+```

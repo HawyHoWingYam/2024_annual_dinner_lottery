@@ -18,6 +18,9 @@ const HOST = "127.0.0.1";
 const VOICE = path.join(__dirname, "live_voice.py");
 const RIG = "characters/onigiri_mc/rig.json";
 const POLICY = "camera=(), microphone=()";
+const DEMO_VIDEO = "3B-practice.webm";
+const DEMO_VIDEO_SIZE = 612424;
+const DEMO_VIDEO_SHA = "af25adf93e2dcea7ee20ec7e4ef03a0cf0595bb4afc6ad75523da53b3ee1d2ed";
 const url = port => "http://" + HOST + ":" + port;
 const log = (event, info = {}) => console.log(JSON.stringify({ event, ...info }));
 const json = file => JSON.parse(fs.readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
@@ -30,7 +33,8 @@ function check(condition, reason) {
 }
 
 function config(argv) {
-  const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-backup", "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
+  const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-extra", "demo-backup", "demo-video",
+    "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
     "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
@@ -43,6 +47,8 @@ function config(argv) {
     check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(opts[key]), "Use local paths only");
   }
   check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"]), "Rehearsal forbids event data or cache paths");
+  check(opts.rehearsal || !opts["demo-video"], "Use --rehearsal with --demo-video");
+  check(!opts["demo-extra"] || opts["demo-whole"], "Use --demo-whole with --demo-extra");
   check(opts.rehearsal || !(opts["demo-voices"] || opts["demo-whole"] || opts["demo-backup"] || opts["enable-devices"]),
     "Use --rehearsal with --demo-voices, --demo-whole, --demo-backup or --enable-devices");
   check(!opts["demo-whole"] || opts["demo-voices"], "Use --demo-voices with --demo-whole");
@@ -65,8 +71,8 @@ function config(argv) {
   check(new Set(ports).size === ports.length, "Active ports must be different");
   return {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
-    demoVoices: !!opts["demo-voices"], demoWhole: !!opts["demo-whole"],
-    demoBackup: !!opts["demo-backup"], enableDevices: !!opts["enable-devices"],
+    demoVoices: !!opts["demo-voices"], demoWhole: !!opts["demo-whole"], demoExtra: !!opts["demo-extra"],
+    demoBackup: !!opts["demo-backup"], demoVideo: !!opts["demo-video"], enableDevices: !!opts["enable-devices"],
     offline: !!(opts.rehearsal || opts.offline),
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
     noBuild: !!opts["no-build"], rebuild: !!opts.rebuild,
@@ -108,7 +114,7 @@ function hashTree(dir, roots, source = false) {
   return hash.digest("hex");
 }
 
-function checkDist(dir, demoWhole = false) {
+function checkDist(dir, demoWhole = false, demoExtra = false) {
   check(directory(dir), "Front-end build is missing");
   const files = ["index.html", "admin.html", "lottery.js", "admin.js", "img/onigiri-winner.svg",
     "worker/female-walk-01.webp", "worker/male-walk-01.webp", "mc-voice-worker.js", "mc-voice-worklet.js"];
@@ -132,6 +138,7 @@ function checkDist(dir, demoWhole = false) {
     admin.includes("voiceDisabled") && admin.includes("studioDisabled") && admin.includes("rehearsalNotice") &&
     admin.includes("mc-offline") && admin.includes("panicRevision") && admin.includes("expectedFailure"),
     "Incompatible Stage or Admin bundle");
+  check(!demoExtra || admin.includes("demoExtra"), "Admin bundle lacks the extended demo notice. Rebuild the front-end");
   check(!demoWhole || admin.includes("demoWhole"), "Admin bundle lacks the whole-phrase notice. Rebuild the front-end");
   check(fs.readFileSync(path.join(dir, "mc-voice-worker.js"), "utf8").includes("onigiri.llvc.1") &&
     fs.readFileSync(path.join(dir, "mc-voice-worklet.js"), "utf8").includes("onigiri-converter"),
@@ -145,7 +152,7 @@ function frontend(c) {
     }
   }
   if (c.dist) {
-    checkDist(c.dist, c.demoWhole);
+    checkDist(c.dist, c.demoWhole, c.demoExtra);
     return { mode: "external", dir: c.dist };
   }
   const key = hashTree(PRODUCT, ["package-lock.json", "package.json", "webpack.config.js", "postcss.config.js",
@@ -159,7 +166,7 @@ function frontend(c) {
         if (!directory(folder) || !regular(path.join(folder, "ready.json"))) continue;
         const meta = json(path.join(folder, "ready.json"));
         if (meta.key !== key) continue;
-        checkDist(dir, c.demoWhole);
+        checkDist(dir, c.demoWhole, c.demoExtra);
         if (hashTree(dir, ["."]) === meta.output) return { mode: "reused", dir, key };
       } catch { /* Ignore an incomplete previous build. */ }
     }
@@ -175,7 +182,7 @@ function frontend(c) {
     cwd: PRODUCT, windowsHide: true, timeout: 120000, encoding: "utf8", env: { ...process.env, NODE_ENV: "production" }
   });
   check(result.status === 0, "Webpack failed. Check product dependencies and build configuration");
-  checkDist(dir, c.demoWhole);
+  checkDist(dir, c.demoWhole, c.demoExtra);
   fs.writeFileSync(path.join(folder, "ready.json"), JSON.stringify({ key, output: hashTree(dir, ["."]) }),
     { flag: "wx", flush: true });
   return { mode: "built", dir, key };
@@ -259,6 +266,38 @@ function voiceInfo(c) {
   return { python, profiles: names, reference: !c.profiles, buildReference, referenceGraphSha256, protocol: "onigiri.llvc.1" };
 }
 
+function readPracticeVideo(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  const reason = "Missing or invalid 3B practice video. Check the fixture or start a new rehearsal";
+  check(stat?.isFile() && stat.size === DEMO_VIDEO_SIZE, reason);
+  const bytes = fs.readFileSync(file);
+  check(sha(bytes) === DEMO_VIDEO_SHA, reason);
+  return bytes;
+}
+
+// Reserve the practice filename. Also catch a renamed copy without hashing
+// large event videos or depending on the testing fixture in an event install.
+function checkPracticeVideo(dataDir, enabled) {
+  const folder = path.join(dataDir, "videos");
+  if (!fs.existsSync(folder)) {
+    check(!enabled, "Missing rehearsal videos directory");
+    return false;
+  }
+  const { isAllowedVideoFilename } = require("../mediaStore");
+  let present = false;
+  for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+    const file = path.join(folder, entry.name);
+    if (entry.name.toLowerCase() === DEMO_VIDEO.toLowerCase()) {
+      check(enabled && entry.name === DEMO_VIDEO, "3B practice video requires --rehearsal --demo-video and its original filename");
+      readPracticeVideo(file);
+      present = true;
+    } else if (entry.isFile() && isAllowedVideoFilename(entry.name) && fs.statSync(file).size === DEMO_VIDEO_SIZE) {
+      check(sha(fs.readFileSync(file)) !== DEMO_VIDEO_SHA, "Renamed 3B practice video found. Use a separate video folder");
+    }
+  }
+  return present;
+}
+
 function verifyData({ dataDir, cacheDir }, isolated = false) {
   check(directory(dataDir), "Missing event data directory");
   check(!fs.existsSync(cacheDir) || directory(cacheDir), "Invalid event cache directory");
@@ -268,6 +307,7 @@ function verifyData({ dataDir, cacheDir }, isolated = false) {
     check(!fs.existsSync(path.join(dataPath, "audio_cache", ".synthetic-testing")) &&
       ![dataPath, cachePath].some(folder => fs.existsSync(path.join(path.dirname(folder), "synthetic.only"))),
       "Rehearsal files are not event data. Use --rehearsal with a dedicated folder");
+    checkPracticeVideo(dataPath, false);
   }
   const separate = (base, dir) => {
     const relative = path.relative(base, dir);
@@ -295,16 +335,19 @@ function cacheLocation(dir) {
     path.join(fs.realpathSync.native(path.dirname(dir)), path.basename(dir));
 }
 
-function checkDemoSources({ demoVoices, demoBackup, demoWhole }) {
+function checkDemoSources({ demoVoices, demoBackup, demoWhole, demoExtra }) {
   if (demoBackup) require("../testing/demoBackup").preflightDemoBackup();
   if (demoWhole) {
-    const { VERSION, preflightDemoWhole } = require("../testing/demoWhole");
-    const error = "Missing or invalid " + VERSION + ". Run node server/scripts/demo_whole.cjs --check";
+    const packs = require("../testing/demoWhole");
+    const expected = demoExtra ? packs.EXTRA_VERSION : packs.VERSION;
+    const error = "Missing or invalid " + expected + ". Run node server/scripts/demo_whole.cjs --check" +
+      (demoExtra ? " --extra" : "");
     let library;
-    try { library = preflightDemoWhole(); }
+    try { library = demoExtra ? packs.preflightDemoExtra() : packs.preflightDemoWhole(); }
     catch { check(false, error); }
-    check(library?.version === VERSION && library.synthetic && library.channel === "roles" &&
-      library.roles === 70 && library.entries === 1580 && library.assets === 802 && library.replacements === 6, error);
+    check(library?.version === expected && library.synthetic && library.channel === "roles" &&
+      library.roles === 70 && library.entries === 1580 && library.assets === 802 &&
+      library.replacements === (demoExtra ? 10 : 6), error);
   } else if (demoVoices) {
     const { VERSION } = require("../testing/demoSpeech");
     const folder = path.join(ROOT, "artifacts", VERSION);
@@ -342,6 +385,7 @@ function checkRehearsal(dir, c) {
   check(regular(path.join(dir, "synthetic.only")) &&
     fs.readFileSync(path.join(dir, "synthetic.only"), "utf8") === "isolated" &&
     regular(path.join(dir, "data/audio_cache/.synthetic-testing")), "Not an isolated rehearsal");
+  checkPracticeVideo(path.join(dir, "data"), c.demoVideo);
   verifyData({ dataDir: path.join(dir, "data"), cacheDir: path.join(dir, "results") }, true);
 }
 
@@ -371,7 +415,8 @@ async function prepareData(c) {
   if (!fs.existsSync(root)) fs.mkdirSync(root);
   checkRehearsal(root, c);
   const rehearsal = {demoVoices:c.demoVoices, enableDevices:c.enableDevices,
-    ...(c.demoBackup ? {demoBackup:true} : {}), ...(c.demoWhole ? {demoWhole:true} : {})};
+    ...(c.demoBackup ? {demoBackup:true} : {}), ...(c.demoWhole ? {demoWhole:true} : {}),
+    ...(c.demoExtra ? {demoExtra:true} : {}), ...(c.demoVideo ? {demoVideo:true} : {})};
   const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root, rehearsal);
   check(fixture.dataDir && fixture.cacheDir, "Missing rehearsal paths");
   fs.mkdirSync(fixture.cacheDir, { recursive: true });
@@ -523,9 +568,19 @@ async function checkStage(c, dir) {
     check(admin.director.rehearsal?.demoVoices === c.demoVoices && admin.director.rehearsal?.enableDevices === c.enableDevices &&
       Boolean(admin.director.rehearsal?.demoBackup) === c.demoBackup &&
       Boolean(admin.director.rehearsal?.demoWhole) === c.demoWhole &&
+      Boolean(admin.director.rehearsal?.demoExtra) === c.demoExtra &&
+      Boolean(admin.director.rehearsal?.demoVideo) === c.demoVideo &&
       !stage.director.rehearsal, "Mismatched rehearsal flags");
+    if (c.demoVideo) {
+      const route = require("../mediaStore").buildVideoUrl(DEMO_VIDEO);
+      const item = admin.videos.items.find(video => video.filename === DEMO_VIDEO);
+      check(item?.url === route && !stage.video.active && !admin.videos.active.active &&
+        sha(await get(c.lotteryPort, route, "bytes")) === DEMO_VIDEO_SHA,
+        "3B practice video is missing, active or invalid");
+    }
     if (c.demoVoices) {
-      const expected = c.demoWhole ? require("../testing/demoWhole").VERSION : require("../testing/demoSpeech").VERSION;
+      const expected = c.demoExtra ? require("../testing/demoWhole").EXTRA_VERSION :
+        c.demoWhole ? require("../testing/demoWhole").VERSION : require("../testing/demoSpeech").VERSION;
       check(admin.director.pack?.activeVersion === expected && !admin.director.pack.error,
         "Spoken rehearsal voice library failed validation");
     }
@@ -561,13 +616,17 @@ async function main(argv) {
       MC_VOICE_PORT: String(c.voicePort), MC_INFERENCE: "cpu", LIVE2D_STUDIO_URL: url(c.studioPort)
     });
     const { createApp } = require("../server");
+    let practiceVideo;
     if (c.rehearsal) {
       checkRehearsal(c.rehearsalDir, c);
       checkDemoSources(c);
+      if (c.demoVideo) practiceVideo = readPracticeVideo(path.join(ROOT, "server/testing/fixtures", DEMO_VIDEO));
     }
     const info = {
       offline: c.offline, rehearsal: c.rehearsal, demoVoices: c.demoVoices, demoBackup: c.demoBackup,
-      ...(c.demoWhole ? {demoWhole:true} : {}), enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
+      ...(c.demoWhole ? {demoWhole:true} : {}), ...(c.demoExtra ? {demoExtra:true} : {}),
+      ...(c.demoVideo ? {demoVideo:true} : {}),
+      enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
       eventData: c.rehearsal ? "synthetic" : verifyData(c), build: frontend(c)
     };
@@ -582,6 +641,10 @@ async function main(argv) {
       lock.once("error", err => reject(Object.assign(err, { reason: "The event cache is already in use or unavailable" })));
       lock.listen(pipe, resolve);
     });
+    // A second process must not inject a video into a running rehearsal.
+    if (c.rehearsal && c.demoVideo && !checkPracticeVideo(dirs.dataDir, true)) {
+      fs.writeFileSync(path.join(dirs.dataDir, "videos", DEMO_VIDEO), practiceVideo, { flag: "wx", flush: true });
+    }
     await Promise.race([startDependencies(c, info, children, stop.signal), stopped]);
     if (stop.signal.aborted) return;
     app = createApp({ ...dirs, offline: c.offline, staticDir: info.build.dir, watchFiles: true, live2dStudioUrl: url(c.studioPort) });
@@ -602,7 +665,9 @@ async function main(argv) {
         : "REHEARSAL ONLY - no physical camera or microphone.");
       console.log(c.demoBackup ? "Offline demo - 70 voice combinations with synthetic Cantonese backup." :
         c.demoVoices ? "Offline demo - 70 voice combinations. Backup uses test tones." : "Test tones only.");
-      if (c.demoWhole) console.log("Whole-phrase rehearsal - lively + excited. Countdown, congratulations and bonus.");
+      if (c.demoWhole) console.log("Whole-phrase rehearsal - lively + excited. Countdown, congratulations and bonus." +
+        (c.demoExtra ? " Includes the photo invitation and redraw." : ""));
+      if (c.demoVideo) console.log("3B rehearsal - select " + DEMO_VIDEO + " manually from the Admin video list.");
     }
     if (c.offline) console.log("Offline playback - no network speech synthesis or pre-baking.");
     console.log("Stage   " + base + "/");

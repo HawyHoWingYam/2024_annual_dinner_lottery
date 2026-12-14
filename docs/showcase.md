@@ -11,8 +11,15 @@ python -m pip install --target artifacts/capture-deps imageio-ffmpeg==0.6.0
 python -B -X utf8 e2e/showcase.py --dist artifacts/e2e-static --out artifacts/showcase-01
 ```
 
-- 順序為女聲倒數 → 抽十人 → 飯糰指向名單 → 女聲祝賀 → 退場，然後轉男聲，穩定讀一個虛構部門和姓名，再邀請合照。每次結果會隨機抽出。
-- 正常結束時四句各有一次開始和結束，共十筆抽獎紀錄，沒有要求實體裝置。每幀須為 1440 × 810。若 Edge 的主控台視窗比投影高，程式會先校正無頭瀏覽器的內容區。
+十句版可建立另一段示範。需要 [`demo-whole-v2`](demo-whole.md)、`voice-picks-02.json` 及 `demo-backup-v1`。拍攝前先核對 10 項替換、1,580 個用途及備援。啟動場次仍鎖住咪及鏡頭。兩把聲都選元氣、興奮，穩定讀名保持原檔。
+
+```powershell
+python -B -X utf8 e2e/showcase.py --extra --dist artifacts/e2e-static --out artifacts/run-whole3
+```
+
+- 十句版錄影會先播放女聲加碼、倒數，抽十人後引導視線，播放祝賀。完成退場轉男聲，讀一個虛構部門和姓名，再邀請合照。五句各播一次，核對實際請求與檔案摘要，包含四段指定全句和一段穩定讀名。若重拍請使用 `run-whole4` 等新名稱。
+- 原版順序為女聲倒數 → 抽十人 → 飯糰指向名單 → 女聲祝賀 → 退場，然後轉男聲，穩定讀一個虛構部門和姓名，再邀請合照。每次結果會隨機抽出。
+- 正常結束時原版四句及十句版示範的五句都各有一次開始和結束，共十筆抽獎紀錄，沒有要求實體裝置。每幀須為 1440 × 810。若 Edge 的主控台視窗比投影高，程式會先校正無頭瀏覽器的內容區。
 - `onigiri-rehearsal.mp4` 為 30 fps、48 kHz 單聲道。FFmpeg 會從頭解碼到尾檢查兩條軌道。`recording.json` 包括來源更新率、幀距、時鐘差及音訊跳格。`summary.json` 是主持流程結果，`timing.json`、`frames`、`host.wav` 供本機核對，保留約數百 MB 空間。
 - 可用 `--record-only` 先錄原檔，再給相同輸出位置加 `--encode-only` 編碼。已存在的成片不會被覆蓋。
 - 瀏覽器以畫面時間戳回傳 JPEG，音訊取自主音量之後。程式以兩個時鐘的同步紀錄配對，靜音區跳格用等長靜音保留時間。若遇倒退或距有聲樣本 50 毫秒內的跳格會拒絕輸出。

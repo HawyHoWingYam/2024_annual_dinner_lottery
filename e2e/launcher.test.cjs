@@ -133,11 +133,22 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
   await available(p);
 });
 
+test("3B rejects event paths and missing rehearsal opt-in before service checks", t => {
+  const root = fixture(t);
+  const args = [...offline, "--check-only", "--demo-video",
+    "--data-dir", path.join(root, "data"), "--cache-dir", path.join(root, "results")];
+  assert.match(invoke(args).reason, /--rehearsal with --demo-video/);
+  assert.match(invoke([...args, "--rehearsal"]).reason, /forbids event/);
+  assert.deepEqual(fs.readdirSync(root), []);
+});
+
 test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a service", async t => {
   for (const extra of [[], ["--demo-voices"], ["--demo-voices", "--demo-backup"]]) {
     assert.match(invoke([...offline, "--check-only", "--demo-whole", ...extra]).reason, /--rehearsal/);
   }
   assert.match(invoke([...offline, "--rehearsal", "--demo-whole", "--check-only"]).reason, /--demo-voices/);
+  assert.match(invoke([...offline, "--rehearsal", "--demo-voices", "--demo-extra", "--check-only"]).reason, /--demo-whole/);
+  assert.match(invoke([...offline, "--demo-voices", "--demo-whole", "--demo-extra", "--check-only"]).reason, /--rehearsal/);
   const dir = fixture(t);
   const args = [...offline, "--rehearsal", "--demo-voices", "--demo-whole", "--check-only"];
   assert.match(invoke([...args, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
@@ -147,6 +158,7 @@ test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a
   }
   const { prepareFixture } = require("./show-server.cjs");
   await assert.rejects(prepareFixture(dir, { demoWhole: true }), /needs the matching synthetic demo/);
+  await assert.rejects(prepareFixture(dir, { demoVoices: true, demoExtra: true }), /requires the whole-phrase/);
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
@@ -166,6 +178,7 @@ test("resuming a whole-phrase rehearsal checks both the version marker and the i
   const pointer = path.join(packs, "roles.json");
   fs.writeFileSync(pointer, JSON.stringify({ active }), {flag:"wx"});
   checkVoiceLibrary(dir, flags);
+  assert.throws(() => checkVoiceLibrary(dir, {...flags, demoExtra:true}), /change its voice library/);
   assert.throws(() => checkVoiceLibrary(dir, {demoVoices:true}), /change its voice library/);
   assert.throws(() => checkVoiceLibrary(dir, {}), /change its voice library/);
   for (const changed of [{ ...active, version:"demo-speech-v1" }, { ...active, hash:"0".repeat(64) }]) {
@@ -274,6 +287,98 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
   });
 });
 
+test("3B installs only in the selected rehearsal, waits for manual playback and checks every restart",
+  { skip: process.env.RUN_LAUNCHER_VIDEO !== "1" }, async t => {
+    const dir = fixture(t);
+    const p = await available();
+    const name = "3B-practice.webm";
+    const original = fs.readFileSync(path.join(ROOT, "server/testing/fixtures", name));
+    const folder = path.join(dir, "data/videos");
+    const installed = path.join(folder, name);
+    const video = [...offline, "--demo-video"];
+    const preflight = options(p, dir, [...video, "--check-only"]);
+    assert.equal(invoke(preflight, 0).demoVideo, true);
+    if (process.platform === "win32") {
+      const checked = invoke(["-Rehearsal", "-DemoVideo", "-NoStudio", "-NoVoice", "-CheckOnly",
+        "-LotteryPort", String(p[0]), "-RehearsalDir", dir], 0, true);
+      assert.equal(checked.demoVideo, true);
+      assert.equal(checked.enableDevices, false);
+    }
+    assert.deepEqual(fs.readdirSync(dir), []);
+
+    await launch(p, dir, offline, async (info, api) => {
+      assert.deepEqual((await api("state?view=admin")).videos.items, []);
+      const other = await available();
+      assert.match(invoke(options(other, dir, [...video, "--dist-dir", info.build.dir])).reason, /cache is already in use/);
+      assert.deepEqual(fs.readdirSync(folder), []);
+    });
+    assert.equal(invoke(preflight, 0).demoVideo, true);
+    assert.deepEqual(fs.readdirSync(folder), []);
+    for (const restart of [false, true]) {
+      const before = restart && fs.statSync(installed, { bigint: true }).mtimeNs;
+      await launch(p, dir, [...video, "--no-build"], async (info, api) => {
+        assert.equal(info.demoVideo, true);
+        assert.deepEqual(fs.readdirSync(folder), [name]);
+        assert.deepEqual(fs.readFileSync(installed), original);
+        if (restart) assert.equal(fs.statSync(installed, { bigint: true }).mtimeNs, before);
+        const admin = await api("state?view=admin");
+        assert.deepEqual(admin.director.rehearsal, { demoVoices: false, demoVideo: true, enableDevices: false });
+        assert.deepEqual(admin.videos.items.map(item => item.filename), [name]);
+        assert.equal(admin.videos.active.active, false);
+        assert.deepEqual(admin.awards.missingVideos.map(item => item.videoFile).sort(), ["absent.mp4", "demo.webm"]);
+        const response = await fetch(new URL(admin.videos.items[0].url, info.stage), {
+          redirect: "error", signal: AbortSignal.timeout(3000), headers: { Range: "bytes=0-31" }
+        });
+        assert.equal(response.status, 206);
+        assert.match(response.headers.get("content-type"), /^video\/webm/);
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), original.subarray(0, 32));
+        await api("admin/avatar/control", { action:"set-mode", mode:"video", expectedLiveRevision: admin.director.liveRevision });
+        const waiting = await api("state");
+        assert.equal(waiting.director.mode, "video");
+        assert.equal(waiting.director.rehearsal, undefined);
+        assert.equal(waiting.video.active, false);
+        assert.equal(waiting.director.live, "off");
+        for (const mode of ["fullscreen", "corner"]) {
+          await api("admin/videos/control", { action:"load-play", mode, filename:name });
+          const { video: clip } = await api("state");
+          assert.equal(clip.active, true);
+          assert.equal(clip.status, "playing");
+          assert.equal(clip.mode, mode);
+          assert.equal(clip.filename, name);
+          assert.equal(clip.loop, false);
+          await api("admin/videos/control", { action:"stop" });
+          const stopped = await api("state");
+          assert.equal(stopped.video.active, false);
+          assert.equal(stopped.director.mode, "video");
+        }
+      });
+    }
+    assert.match(invoke(options(p, dir, [...offline, "--check-only"])).reason, /3B practice video requires/);
+
+    // Even a folder with no rehearsal markers must reject the reserved name
+    // and a byte-identical practice clip accidentally copied under a new name.
+    const event = fixture(t);
+    const data = path.join(event, "data");
+    const films = path.join(data, "videos");
+    fs.mkdirSync(films, { recursive: true });
+    for (const csv of ["participants", "prizes", "pool_quotas", "awards"]) {
+      fs.copyFileSync(path.join(dir, "data", csv + ".csv"), path.join(data, csv + ".csv"));
+    }
+    const formal = [...offline, "--check-only", "--lottery-port", String(p[0]),
+      "--data-dir", data, "--cache-dir", path.join(event, "results")];
+    fs.writeFileSync(path.join(films, name), original, { flag:"wx" });
+    assert.match(invoke(formal).reason, /3B practice video requires/);
+    fs.renameSync(path.join(films, name), path.join(films, "renamed.webm"));
+    assert.match(invoke(formal).reason, /Renamed 3B practice video/);
+    assert.deepEqual(fs.readdirSync(event), ["data"]);
+
+    const changed = Buffer.from(original);
+    changed[changed.length - 1] ^= 1;
+    fs.writeFileSync(installed, changed);
+    assert.match(invoke(preflight).reason, /invalid 3B practice video/);
+    assert.deepEqual(fs.readFileSync(installed), changed);
+  });
+
 const demo = process.env.RUN_LAUNCHER_DEMO === "1";
 test("a synthetic Cantonese rehearsal can restart, but cannot become a tone or event library",
   {skip:!demo}, async t => {
@@ -325,33 +430,44 @@ test("spoken backup is opt-in, read back on restart and never swapped for a tone
     assert.equal(fs.existsSync(path.join(dir,"data/audio_cache/packs/edge-synthetic-1")),false);
   });
 
-test("whole-phrase rehearsal starts and resumes with its selected backup only",
-  {skip:process.env.RUN_LAUNCHER_WHOLE !== "1"}, async t => {
-    for (const backup of [false, true]) {
-      const dir = fixture(t);
-      const p = await available();
-      const flags = [...offline, "--demo-voices", "--demo-whole", ...(backup ? ["--demo-backup"] : [])];
-      const preflight = invoke(options(p, dir, [...flags, "--check-only"]), 0);
-      assert.equal(preflight.demoWhole, true);
-      assert.deepEqual(fs.readdirSync(dir), []);
-      for (const extra of [[], ["--no-build"]]) {
-        await launch(p, dir, [...flags, ...extra], async (info, api) => {
-          assert.equal(info.demoWhole, true);
-          const {director:d} = await api("state?view=admin");
-          assert.deepEqual(d.rehearsal, {demoVoices:true, demoWhole:true,
-            ...(backup ? {demoBackup:true} : {}), enableDevices:false});
-          assert.equal(d.pack.activeVersion, "demo-whole-v1");
-          assert.equal(d.pack.edgeVersion, backup ? "demo-backup-v1" : "synthetic-1");
-          assert.equal(d.pack.error, null);
-          assert.equal((await api("state")).director.rehearsal, undefined);
-        });
+for (const extended of [false, true]) {
+  const version = extended ? "demo-whole-v2" : "demo-whole-v1";
+  const switchName = extended ? "RUN_LAUNCHER_EXTRA" : "RUN_LAUNCHER_WHOLE";
+  test(version + " starts and resumes with its selected backup only",
+    {skip:process.env[switchName] !== "1"}, async t => {
+      for (const backup of [false, true]) {
+        const dir = fixture(t);
+        const p = await available();
+        const flags = [...offline, "--demo-voices", "--demo-whole", ...(extended ? ["--demo-extra"] : []),
+          ...(backup ? ["--demo-backup"] : [])];
+        const preflight = invoke(options(p, dir, [...flags, "--check-only"]), 0);
+        assert.equal(preflight.demoWhole, true);
+        assert.equal(Boolean(preflight.demoExtra), extended);
+        assert.deepEqual(fs.readdirSync(dir), []);
+        for (const extra of [[], ["--no-build"]]) {
+          await launch(p, dir, [...flags, ...extra], async (info, api) => {
+            assert.equal(info.demoWhole, true);
+            assert.equal(Boolean(info.demoExtra), extended);
+            const {director:d} = await api("state?view=admin");
+            assert.deepEqual(d.rehearsal, {demoVoices:true, demoWhole:true, ...(extended ? {demoExtra:true} : {}),
+              ...(backup ? {demoBackup:true} : {}), enableDevices:false});
+            assert.equal(d.pack.activeVersion, version);
+            assert.equal(d.pack.edgeVersion, backup ? "demo-backup-v1" : "synthetic-1");
+            assert.equal(d.pack.error, null);
+            assert.equal((await api("state")).director.rehearsal, undefined);
+          });
+        }
+        const withoutWhole = flags.filter(f => f !== "--demo-whole" && f !== "--demo-extra");
+        if (extended) {
+          const original = flags.filter(f => f !== "--demo-extra");
+          assert.match(invoke(options(p, dir, [...original, "--check-only"])).reason, /change its voice library/);
+        }
+        assert.match(invoke(options(p, dir, [...withoutWhole, "--check-only"])).reason, /change its voice library/);
+        assert.equal(fs.readFileSync(path.join(dir, "demo-voices"), "utf8"), version);
+        assert.equal(fs.existsSync(path.join(dir, "data/audio_cache/packs/roles-demo-speech-v1")), false);
       }
-      const withoutWhole = flags.filter(f => f !== "--demo-whole");
-      assert.match(invoke(options(p, dir, [...withoutWhole, "--check-only"])).reason, /change its voice library/);
-      assert.equal(fs.readFileSync(path.join(dir, "demo-voices"), "utf8"), "demo-whole-v1");
-      assert.equal(fs.existsSync(path.join(dir, "data/audio_cache/packs/roles-demo-speech-v1")), false);
-    }
-  });
+    });
+}
 
 const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
 test("real local Studio and LLVC combinations, no browser or device", { skip: !integration }, async t => {

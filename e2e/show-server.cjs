@@ -40,7 +40,14 @@ function writeFixture(dataDir) {
   }
 }
 
-function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false} = {}) {
+function wholePack(extra) {
+  const packs = require("../server/testing/demoWhole");
+  return extra ? { version: packs.EXTRA_VERSION, install: packs.installDemoExtra } :
+    { version: packs.VERSION, install: packs.installDemoWhole };
+}
+
+function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false, demoExtra = false} = {}) {
+  assert(!demoExtra || demoWhole, "Extended playback requires the whole-phrase rehearsal");
   const marker = path.join(root, "demo-voices");
   const packs = path.join(root, "data/audio_cache/packs");
   const mismatch = "Start a new rehearsal to change its voice library";
@@ -50,7 +57,7 @@ function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false} = {}) {
     if (fs.existsSync(packs)) assert(!fs.readdirSync(packs).some(name => name.startsWith("roles-demo-")), mismatch);
     return;
   }
-  const { VERSION } = demoWhole ? require("../server/testing/demoWhole") : require("../server/testing/demoSpeech");
+  const VERSION = demoWhole ? wholePack(demoExtra).version : require("../server/testing/demoSpeech").VERSION;
   assert(fs.lstatSync(marker).isFile() && fs.readFileSync(marker, "utf8") === VERSION, mismatch);
   // The marker, selected pack and actual directory must all name the same
   // isolated library. A stale pointer must never turn a resume into a swap.
@@ -63,7 +70,8 @@ function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false} = {}) {
   assert(manifest.synthetic === true && manifest.version === VERSION && manifest.channel === "roles", mismatch);
 }
 
-async function prepareFixture(folder, {demoVoices = false, demoBackup = false, demoWhole = false} = {}) {
+async function prepareFixture(folder, {demoVoices = false, demoBackup = false, demoWhole = false, demoExtra = false} = {}) {
+  assert(!demoExtra || demoWhole, "Extended playback requires the whole-phrase rehearsal");
   assert(!demoBackup || demoVoices, "Spoken backup needs the matching synthetic demo");
   assert(!demoWhole || demoVoices, "Whole-phrase playback needs the matching synthetic demo");
   const root = path.resolve(os.tmpdir(), path.basename(folder));
@@ -102,9 +110,9 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false, d
       await buildFixturePack(base);
     }
     if (demoWhole) {
-      const { installDemoWhole, VERSION } = require("../server/testing/demoWhole");
-      await installDemoWhole(base.cacheDir, base, path.resolve(__dirname, "../artifacts", VERSION));
-      fs.writeFileSync(demoMarker, VERSION, {flag:"wx"});
+      const { install, version } = wholePack(demoExtra);
+      await install(base.cacheDir, base, path.resolve(__dirname, "../artifacts", version));
+      fs.writeFileSync(demoMarker, version, {flag:"wx"});
     } else if (demoVoices) {
       const { installDemo, VERSION } = require("../server/testing/demoSpeech");
       await installDemo(base.cacheDir, base, path.resolve(__dirname, "../artifacts", VERSION));
@@ -116,17 +124,19 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false, d
     assert.equal(demoBackup, fs.existsSync(backupMarker), "Start a new rehearsal to change its backup library");
     if (demoBackup) assert.equal(fs.readFileSync(backupMarker, "utf8"), require("../server/testing/demoBackup").VERSION);
   }
-  checkVoiceLibrary(root, {demoVoices, demoWhole});
+  checkVoiceLibrary(root, {demoVoices, demoWhole, demoExtra});
   return { dataDir, cacheDir };
 }
 
 async function boot() {
   const [folder, dist, port, studioPort, vcPort, inference = "cpu", suite] = process.argv.slice(2);
   assert.equal(fs.existsSync(path.join(dist, "mc-voice-worklet.js")), true);
-  const demoVoices = ["demo","dress","crew","whole"].includes(suite);
-  const rehearsal = demoVoices ? {demoVoices, enableDevices:suite !== "demo",
-    ...(["crew","whole"].includes(suite) ? {demoBackup:true} : {}),
-    ...(suite === "whole" ? {demoWhole:true} : {})} : null;
+  const recordExtra = suite === "showcase-extra";
+  const whole = suite === "whole" || suite === "whole-extra" || recordExtra;
+  const demoVoices = whole || ["demo","dress","crew"].includes(suite);
+  const rehearsal = demoVoices ? {demoVoices, enableDevices:suite !== "demo" && !recordExtra,
+    ...(suite === "crew" || whole ? {demoBackup:true} : {}),
+    ...(whole ? {demoWhole:true} : {}), ...(suite === "whole-extra" || recordExtra ? {demoExtra:true} : {})} : null;
   const { dataDir, cacheDir } = await prepareFixture(folder, rehearsal || {});
   assert(["auto", "cpu"].includes(inference));
   process.env.MC_INFERENCE = inference;

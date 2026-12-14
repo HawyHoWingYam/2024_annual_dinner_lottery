@@ -2,6 +2,7 @@
 import argparse
 import base64
 import bisect
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -10,10 +11,11 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 import wave
 
 from playwright.sync_api import sync_playwright
-from demo import load_demo, select_role
+from demo import AUDIO, load_demo, select_role
 from rehearsal import ROOT, Show
 
 # Read the same post-gain MC bus that the lip-sync test measures. The tap
@@ -90,6 +92,7 @@ TAP = r"""async () => {
 
 def commands(show):
     page = show.stage
+    extra = show.args.suite == "showcase-extra"
     def speak(key, kind="insert"):
         if key:
             show.spin("Shift+" + key, show.admin)
@@ -98,6 +101,9 @@ def commands(show):
         assert not d["failed"] and not d["queued"]
         page.wait_for_timeout(330)
     page.wait_for_timeout(520)
+    if extra:
+        show.note("Whole-phrase invitation to applaud the bonus")
+        speak("A")
     show.note("Female countdown, fictional draw and presentation")
     speak("C")
     show.spin("Shift+D", show.admin)
@@ -108,7 +114,8 @@ def commands(show):
     show.spin("Shift+G", show.admin)
     show.until(lambda s: s["round"]["status"] == "completed", 10, "completed draw")
     show.note("Male voice at a new segment, fictional stable name and photo invitation")
-    select_role(show, ("male_host", "warm", "happy"))
+    male = ("male_host", "lively", "excited") if extra else ("male_host", "warm", "happy")
+    select_role(show, male)
     show.change_mode("auto")
     page.wait_for_timeout(520)
     show.present("B1")
@@ -123,18 +130,35 @@ def commands(show):
     assert not show.rig().evaluate("captureLog.length")
     events = show.get_log()
     for key in ("started", "ended"):
-        assert sum(e.get("event")==key and not e.get("retry") for e in events)==4, key
+        assert sum(e.get("event")==key and not e.get("retry") for e in events)==(5 if extra else 4), key
     assert len(show.api()["records"]) == 10
 
 
 def capture(show, output):
-    load_demo(show.temp)
     admin = show.api()
-    assert admin["director"]["rehearsal"] == {"demoVoices":True, "enableDevices":False}
-    assert not admin["records"] and show.args.suite=="demo"
-    show.change_mode("manual")
-    select_role(show, ("female_lively", "playful", "excited"))
+    assert not admin["records"] and show.args.suite in ("demo", "showcase-extra")
+    extra = show.args.suite == "showcase-extra"
+    flags = {"demoVoices":True, "enableDevices":False}
     page = show.stage
+    if extra:
+        from whole import library, selection, version
+        flags.update(demoWhole=True, demoExtra=True, demoBackup=True)
+        plays = []
+        comparison, chosen = selection(True)
+        roles, _ = library(show, comparison, chosen)
+        voice_version = version(show)
+        female = ("female_lively", "lively", "excited")
+        expected = [chosen[(*female, "soundboard_"+scene)] for scene in ("bonus_hype", "countdown", "congrats")]
+        expected.append(next(r["sha256"] for r in roles.values() if r["voiceId"]=="male_host"
+                             and r["category"]=="award-winner" and r["text"]=="活動策劃部，小青！"))
+        expected.append(chosen["male_host","lively","excited","soundboard_claim_remind"])
+        page.on("response", lambda r: plays.append(r) if urlsplit(r.url).path.startswith(AUDIO) else None)
+    else:
+        load_demo(show.temp)
+        female = ("female_lively", "playful", "excited")
+    assert admin["director"]["rehearsal"] == flags
+    show.change_mode("manual")
+    select_role(show, female)
     page.bring_to_front()
     client = show.ctx.new_cdp_session(page)
     # The most recently opened console can leave the headless window
@@ -172,6 +196,15 @@ def capture(show, output):
     assert not tap["overflow"] and tap["peak"]>.01 and not tap["missing"], (tap["peak"],tap["gaps"])
     assert len(frames) > 200
     assert sizes == {(1440,810)}, sizes
+    if extra:
+        # Match the actual five decoded resources to the four selected lines
+        # and the single unmodified name after recording the synthetic show.
+        assert len(plays) == len(expected) == 5
+        for response, sha in zip(plays, expected):
+            assert response.status == 200 and sha256(response.body()).hexdigest()==sha
+            assert urlsplit(response.url).path==AUDIO+"packs/roles-"+voice_version+"/audio/"+sha+".wav"
+        show.measurements["showcase"]=dict(synthetic=True, version=voice_version, sha256=expected,
+                                           tenWinners=True, nameUnmodified=True, deviceRequests=0)
     assert not show.errors, show.errors[:3]
 
 
@@ -231,6 +264,7 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--encode-only", action="store_true")
     parser.add_argument("--record-only", action="store_true")
+    parser.add_argument("--extra", action="store_true", help="Show the extended whole-line demo with devices locked")
     args=parser.parse_args()
     output=args.out.resolve()
     if not __debug__ or output.parent!=(ROOT/"artifacts").resolve() or args.record_only and args.encode_only:
@@ -242,7 +276,8 @@ def main():
         ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
     if not args.encode_only:
         output.mkdir(exist_ok=False)
-        options=SimpleNamespace(suite="demo",studio=ROOT.parent/"langcore-live2d-studio",out=output,
+        options=SimpleNamespace(suite="showcase-extra" if args.extra else "demo",
+            studio=ROOT.parent/"langcore-live2d-studio",out=output,
             dist=args.dist.resolve(),normal=True,gpu="default",mic_wav=None,inference="cpu")
         with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
             show = Show(options, temp)

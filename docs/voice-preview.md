@@ -1,6 +1,6 @@
 # 飯糰離線試音室
 
-開啟本機的 `artifacts/onigiri-voice.html` 即可聽 2 把聲 × 5 種性格 × 7 種情緒。每個組合均有開場、倒數、祝賀、合照、補抽、加碼六個場景。舞台角色和聲音跟隨同一段示範對白，適合排戲及揀選角色方向。頁面不會開咪、取用鏡頭或連接抽獎服務，也不會寫入核音決定。
+開啟本機的 `artifacts/onigiri-voice-v2.html` 即可聽 2 把聲 × 5 種性格 × 7 種情緒。每個組合均有開場、倒數、祝賀、合照、補抽、加碼六個場景。舞台角色和聲音跟隨同一段示範對白，適合排戲及揀選角色方向。頁面不會開咪、取用鏡頭或連接抽獎服務，也不會寫入核音決定。
 
 ## 同句比較
 
@@ -8,7 +8,7 @@
 2. 改一項再聽，例如只改性格為沉穩，或者只換男聲。要比較其他組合，先按「將所選設為參考」。更換場景時兩邊會同步換稿。
 3. 按 `Esc` 停止、`A` 聽參考。焦點在空白處時空格鍵播所選。每次只播一個檔，轉場、換設定及離開分頁均會停止。需要匿名比較原稿和新版請用[盲聽工具](listening.md)。
 
-倒數、祝賀及加碼會跟隨每份錄音的停頓安排重音動作。其他三張聲卡保留原有動作。要聽同稿的 AI 全句演繹和原版連播，請用[六句全句試演](demo-whole.md)。
+新版在倒數、祝賀及加碼的基礎上，為合照及補抽加入停頓後的手勢和抬頭回應。歡迎詞仍分開處理粵語和日語。`artifacts/onigiri-voice.html` 保留舊版示範。此處的 420 種組合採用節奏版音檔。要聽 AI 全句演繹和同稿節奏版連播，請用[十句及六句全句試演](demo-whole.md)。
 
 ## 私人重建
 
@@ -16,8 +16,8 @@
 
 ```powershell
 $build = "..\langcore-live2d-studio\scripts\build-stage-rehearsal.mjs"
-node $build .\server\avatarBridge.js onigiri-voice.html speech
-python -B -X utf8 e2e/offline_preview.py --page artifacts/onigiri-voice.html --out artifacts/preview-check-01
+node $build .\server\avatarBridge.js onigiri-voice-v2.html speech
+python -B -X utf8 e2e/offline_preview.py --page artifacts/onigiri-voice-v2.html --out artifacts/preview-check-v2-01
 ```
 
 以上命令不覆蓋舊頁或舊測試結果，重跑請改用新的檔名和目錄。搬至另一部電腦時，把 HTML 與 `demo-speech-v1/audio/` 內對應 WAV 保持相同相對位置。不要發佈至公開網站或送入 Git。可在同一套 Studio 以 `node $build .\server\avatarBridge.js onigiri-poses.html poses` 建立獨立的 15 段無聲動作預覽，結果在 Studio 的 `exports/`。

@@ -3,7 +3,9 @@ param(
     [switch]$Rehearsal,
     [switch]$DemoVoices,
     [switch]$DemoWhole,
+    [switch]$DemoExtra,
     [switch]$DemoBackup,
+    [switch]$DemoVideo,
     [switch]$EnableDevices,
     [switch]$Offline,
     [switch]$CheckOnly,
@@ -30,7 +32,9 @@ $cli = @('--lottery-port', "$LotteryPort", '--studio-port', "$StudioPort", '--vo
 if ($Rehearsal) { $cli += '--rehearsal' }
 if ($DemoVoices) { $cli += '--demo-voices' }
 if ($DemoWhole) { $cli += '--demo-whole' }
+if ($DemoExtra) { $cli += '--demo-extra' }
 if ($DemoBackup) { $cli += '--demo-backup' }
+if ($DemoVideo) { $cli += '--demo-video' }
 if ($EnableDevices) { $cli += '--enable-devices' }
 if ($Offline) { $cli += '--offline' }
 if ($CheckOnly) { $cli += '--check-only' }

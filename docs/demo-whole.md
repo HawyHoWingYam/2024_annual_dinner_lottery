@@ -1,10 +1,31 @@
 # 飯糰粵語全句試演
 
-這次只比較 **女聲、男聲各三句**。固定性格「元氣」和情緒「興奮」，聽倒數、祝賀、加碼。兩版都是合成示範，A、B 只標示來源。請逐句記下哪個版本較自然，也可保留「未能分辨」或「兩版都要重做」的意見。
+可選 **十句版** 或 **六句版**。兩版都是全 AI 綵排，固定性格「元氣」和情緒「興奮」，男女聲分開演繹。六句版包括倒數、祝賀、加碼，十句版加入邀請上台合照及補抽。A、B 只標示來源，請逐句比較語氣、字調、動作和停頓。兩版都要重做或暫時無法選擇亦可保留。
+
+## 十句版快速開始
+
+用 Edge 或 Chromium 開啟 `artifacts/onigiri-whole-v2.html`，按「連續比較」逐句聽節奏版及全句版。可先看[新版示範影片](showcase.md)。要試實際後台及投影，在專案根目錄執行以下指令。預設鎖定咪及鏡頭，示範不使用變聲服務。
+
+```powershell
+node server/scripts/demo_whole.cjs --check --extra
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoWhole -DemoExtra -DemoBackup -NoVoice -CheckOnly
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoWhole -DemoExtra -DemoBackup -NoVoice
+```
+
+後台應顯示「全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼／合照／補抽」及 `demo-whole-v2`。只有控制台顯示測試標記。選「元氣」及「興奮」，再試以下兩張聲卡和下文的三張。要單獨比較語氣，可以到 `artifacts/expressive-compare-02/review.html` 聽同一把聲的自然節奏版、興奮節奏版及全句版。只有原來的三種場景另有舊版基準。
+
+| 聲卡 | 按鍵 | 建議留心 |
+| --- | --- | --- |
+| 上台合照 `claim_remind` | Shift+F | 「領獎」後稍停，「影張靚相」帶笑，空手做邀請手勢 |
+| 補抽提示 `void_redraw` | Shift+V | 開頭惋惜，轉到「機會」時抬頭打氣，清楚說出「準備補抽」 |
+
+快捷鍵只播聲卡。作廢及開抽要另外操作。選擇其他情緒、照稿開獎、獎項專用對白、粵日歡迎、穩定讀名及 3A 備播，都保留原有錄音。兩套全句包互相獨立，核音標記均為 `synthetic-unreviewed`。不會將全句包或選擇檔匯入正式活動。
+
+## 六句版
 
 已有 `artifacts/onigiri-whole.html` 可直接試聽。要試控台和投影，按下文啟動隔離綵排。只有缺少成品時才需要建包。
 
-## 離線聽 A/B
+### 離線聽 A/B
 
 用 Edge 或 Chromium 在本機開啟 `artifacts/onigiri-whole.html`。先選一把聲和一張聲卡，保持音量不變。以下括號內是頁面控制項的識別碼。
 
@@ -23,7 +44,7 @@
 
 在主投影測試 `e2e/whole.py` 中，以錄音重新找出重音位置，並核對實際角色動作。兩把聲合共十二個位置，各自偏差目標不超過 150 毫秒。這個數字衡量手勢和頭部的重拍。對嘴、送到會場喇叭的聲音與實體投影另行量度。聽過對白和動作後，再到[接咪對照](whole-handoff.md)比較預製聲與變聲。
 
-## 啟動隔離綵排
+### 啟動六句版隔離綵排
 
 在抽獎專案根目錄開 PowerShell。以下用已備妥的全句包，保留飯糰，停用即時變聲服務。咪及鏡頭預設鎖定。每一步成功才做下一步。
 
@@ -56,7 +77,7 @@ node server/scripts/demo_whole.cjs --check
 - 要接續上次綵排，沿用相同的示範及備播旗標，另加 `-RehearsalDir` 和上次 `ready` 列出的 `rehearsalDir`。啟動器會核對場次的 `demo-voices` 標記、角色庫版本及索引摘要。切換原節奏版、全句版或 3A 來源時，省略 `-RehearsalDir` 開新場。不要改寫標記或把兩套角色庫混在同一場。
 - 缺檔、版本不符或後台沒顯示全句標記時，先停止試演。核對 `--check` 和[啟動器設定](start-show.md)。若指定了舊 `-DistDir`，請用支援全句標記的前端版本。要單獨聽原節奏版，可另開 `.\start-show.ps1 -Rehearsal -DemoVoices -NoVoice`。
 
-## 製作人建包
+## 製作六句版
 
 如已有 `artifacts/demo-whole-v1/`，直接用 `--check`。建包指令會拒絕覆蓋現有版本。製作時需要[原節奏示範庫](demo-speech.md) `artifacts/demo-speech-v1/`、[全句比較頁](expressive-comparison.md) `artifacts/expressive-compare-01/` 以及本機混音 Python 環境。只接受同一批次有製作紀錄的 `kind=whole`。按比較頁實際試聽選擇，保留 `review.html` 和 `metrics.json`。
 
@@ -109,7 +130,23 @@ node server/scripts/demo_whole.cjs --check
 
 核對輸出中的 `version` 為 `demo-whole-v1`、`synthetic` 為 `true`、`channel` 為 `roles`，以及 `comparisonId` 與選擇檔相符。預期有 70 組配搭、1,580 個播報位置、802 個音檔和 6 項替換。只有六段入選，全包檢查仍會核對其餘錄音及摘要。`--check` 可直接檢查已建好的獨立包，毋須重新合成。
 
-## 私人頁及軟件覆測
+## 製作十句版
+
+請先試聽及選好同一批次的十句，按[比較頁指引](expressive-comparison.md)保留選定演繹的製作紀錄。十句版使用 `artifacts/expressive-compare-02` 和 `artifacts/voice-picks-02.json`。可沿用上文六句版的選擇格式，改用 `02` 的比較批次及輸出檔，迴圈加上 `claim_remind` 和 `void_redraw`，相應數量檢查改為十項。兩句新增演繹須使用該聲線已選的原三句中無參考聲音的一段作音色根據。如果更換原始角色，必須重新核對所有引用，不可更改選擇檔冒充另一把聲。
+
+```powershell
+node server/scripts/demo_whole.cjs build --extra --comparison artifacts/expressive-compare-02 --selection artifacts/voice-picks-02.json
+node server/scripts/demo_whole.cjs --check --extra
+node ../langcore-live2d-studio/scripts/build-stage-rehearsal.mjs server/avatarBridge.js onigiri-whole-v2.html whole --extra
+python -B -X utf8 e2e/whole_preview.py --extra --page artifacts/onigiri-whole-v2.html --out artifacts/whole-preview-v2-01
+python -B -X utf8 e2e/whole.py --extra --dist artifacts/e2e-static --out artifacts/whole-extended-01
+```
+
+十句版仍有 70 組配搭、802 個 WAV 和 1,580 個用途，當中只有 10 個用途換成入選的全句。測試目標是 A/B 合共 20 次正常播放，主投影 10 句加 3 個對照，16 次動作重拍偏差各在 150 毫秒內。另在元氣及興奮設定下驗證讀名時沒有星星眼和誇張眉部動作。
+
+補抽先問得獎同事是否在場，再把機會交給下一位。程式按該段音訊的主要停頓，在前段收斂笑意和眉眼，保留一滴汗，第二句開始收起汗珠並還原所選情緒。偵測不到分句就沿用原動作。只在已識別的補抽聲卡生效，途中手動指定的表情或道具優先，讀名和接咪不受影響。十句版實投覆測從 WebGL 取得每幀，對照實播 WAV 量度前後表情和汗珠。這些動作不會觸發真正補抽。
+
+## 六句版私人頁及軟件覆測
 
 使用支援 `whole` 的配套 Studio，備齊原節奏及全句示範庫。以下指令在抽獎專案根目錄執行。已有私人頁可跳過重建。瀏覽器覆測需要本機 Playwright、相配的瀏覽器及未使用的輸出目錄。投影覆測另需已建置的 `artifacts/e2e-static/`、原選擇檔及 `demo-backup-v1`。
 

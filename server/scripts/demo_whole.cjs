@@ -12,24 +12,29 @@ const {timedSegments}=require("../audioFormat");
 const {selectedClips}=require("../voiceCandidate");
 const {demoJobs,VERSION:BASE}=require("../testing/demoSpeech");
 const {physical}=require("../testing/demoBackup");
-const {VERSION,SOURCE,checkSix,inventory,readWav,preflightDemoWhole}=require("../testing/demoWhole");
+const {VERSION,SOURCE,checkSix,inventory,readWav,preflightDemoWhole,
+  EXTRA_VERSION,EXTRA_SOURCE,EXTRA_INPUTS,checkTen,inventoryExtra,preflightDemoExtra}=require("../testing/demoWhole");
 
 const root=path.dirname(SOURCE);
 const original=path.join(root,BASE);
-const comparison=path.join(root,"expressive-compare-01");
-const selection=path.join(root,"voice-picks-01.json");
+const inputs={comparison:"expressive-compare-01",selection:"voice-picks-01.json"};
 const usage="node server/scripts/demo_whole.cjs build --comparison artifacts/expressive-compare-01 "+
-  "--selection artifacts/voice-picks-01.json [--python python] 或 --check";
+  "--selection artifacts/voice-picks-01.json [--python python] 或 build --extra "+
+  "--comparison artifacts/expressive-compare-02 --selection artifacts/voice-picks-02.json "+
+  "[--python python] 或 --check [--extra]";
 
-function compose(baseBytes,choices,python,load) {
+function composePack(baseBytes,choices,python,load,extra) {
+  const version=extra ? EXTRA_VERSION : VERSION;
+  const comparison=path.join(root,extra ? EXTRA_INPUTS.comparison : inputs.comparison);
   const base=JSON.parse(baseBytes.toString("utf8"));
   const prior=inventory(base,false);
   if (choices?.schema!==1 || typeof choices.comparisonId!=="string" || !/^[a-f0-9]{64}$/.test(choices.comparisonId)) {
     throw new Error("示範全句的選擇格式或比較批次不符。");
   }
   // A selection may also refer to another review workspace. Ignore all
-  // workspace fields. Match the six public identities to this fixture only.
-  checkSix(choices.picks);
+  // workspace fields. Match only the public identities for this version.
+  if (extra) checkTen(choices.picks);
+  else checkSix(choices.picks);
   const jobs=demoJobs();
   const selected=selectedClips(jobs,choices,comparison,python,load);
   const originals=new Set([...prior.values()].map(row=>row.sha256));
@@ -53,16 +58,29 @@ function compose(baseBytes,choices,python,load) {
       seed,anchorSha256,lufs,estimatedTruePeakDb});
     return next;
   });
-  const manifest={...jobs,version:VERSION,demoModel:VERSION,reviewStatus:"synthetic-unreviewed",entries,
-    whole:{baseVersion:BASE,baseManifestSha256:digest(baseBytes),comparisonId:choices.comparisonId,replacements}};
-  const takes=inventory(manifest,true);
+  const manifest={...jobs,version,demoModel:version,reviewStatus:"synthetic-unreviewed",entries,
+    whole:{baseVersion:BASE,baseManifestSha256:digest(baseBytes),comparisonId:choices.comparisonId,
+      ...(extra ? EXTRA_INPUTS : {}),replacements}};
+  const takes=extra ? inventoryExtra(manifest) : inventory(manifest,true);
   return {manifest,prior,takes,selected};
 }
 
-async function build(options) {
+function compose(baseBytes,choices,python,load) {
+  return composePack(baseBytes,choices,python,load,false);
+}
+function composeExtra(baseBytes,choices,python,load) {
+  return composePack(baseBytes,choices,python,load,true);
+}
+
+async function build(options,extra) {
+  const source=extra ? EXTRA_SOURCE : SOURCE;
+  const files=extra ? EXTRA_INPUTS : inputs;
+  const comparison=path.join(root,files.comparison), selection=path.join(root,files.selection);
   if (!options.comparison || !options.selection || path.resolve(options.comparison)!==comparison ||
       path.resolve(options.selection)!==selection) throw new Error(usage);
-  if (fs.existsSync(SOURCE)) throw new Error("全句示範已存在。請用 --check 核對，保留現有版本。");
+  if (fs.existsSync(source)) {
+    throw new Error("全句示範已存在。請用 --check"+(extra ? " --extra" : "")+" 核對，保留現有版本。");
+  }
   physical(root);
   physical(original);
   physical(comparison);
@@ -70,12 +88,12 @@ async function build(options) {
   physical(input);
   const choices=JSON.parse(readBytes(selection,32768).toString("utf8").replace(/^\uFEFF/,""));
   const bytes=readBytes(path.join(original,"manifest.json"),8*1024*1024);
-  const {manifest,prior,takes,selected}=compose(bytes,choices,options.python);
-  return stageFolder(SOURCE,async folder=>{
+  const {manifest,prior,takes,selected}=composePack(bytes,choices,options.python,undefined,extra);
+  return stageFolder(source,async folder=>{
     const audio=path.join(folder,"audio");
     fs.mkdirSync(audio);
     for (const [id,row] of takes) {
-      // Check the *entire* baseline, including the six replaced files.
+      // Check the *entire* baseline, including all replaced files.
       const existing=readWav(input,prior.get(id));
       const content=selected.get(id)?.bytes ?? existing;
       const {sha256,segments,timingSource}=row;
@@ -86,21 +104,26 @@ async function build(options) {
     const raw=JSON.stringify(manifest);
     fs.writeFileSync(path.join(folder,"manifest.json"),raw,{flag:"wx"});
     fs.writeFileSync(path.join(folder,"synthetic.only"),digest(raw),{flag:"wx"});
-    return {version:VERSION,synthetic:true,channel:"roles",roles:manifest.roles.length,
+    return {version:manifest.version,synthetic:true,channel:"roles",roles:manifest.roles.length,
       entries:manifest.entries.length,assets:takes.size,replacements:selected.size,comparisonId:choices.comparisonId};
   });
 }
 
 async function main(argv) {
-  if (argv.length===1 && argv[0]==="--check") return preflightDemoWhole();
+  const extra=argv.includes("--extra");
+  if (extra) {
+    if (argv.indexOf("--extra")!==argv.lastIndexOf("--extra")) throw new Error(usage);
+    argv=argv.filter(arg=>arg!=="--extra");
+  }
+  if (argv.length===1 && argv[0]==="--check") return extra ? preflightDemoExtra() : preflightDemoWhole();
   if (argv[0]!=="build") throw new Error(usage);
   const {values}=parseArgs({args:argv.slice(1),options:{
     comparison:{type:"string"},selection:{type:"string"},python:{type:"string"}
   }});
-  return build(values);
+  return build(values,extra);
 }
 
 if (require.main===module) main(process.argv.slice(2)).then(result=>console.log(JSON.stringify(result)))
   .catch(error=>{console.error(error.message); process.exitCode=1;});
 
-module.exports={main,compose};
+module.exports={main,compose,composeExtra};
