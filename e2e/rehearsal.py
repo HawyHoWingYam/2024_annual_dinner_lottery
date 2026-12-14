@@ -471,8 +471,13 @@ class Show(StageCases):
                 self.geometry(10, "#winnerGrid", label="resized draw")
             assert self.api()["round"]["roundId"] == rid
         self.note("A02 reveal acknowledged")
+        # The next command comes from the other window. Observe the full
+        # round on that console, including its return to the draw controls.
+        # A completed API response alone does not update its show sequence.
+        self.admin.locator("#mc-dismiss").wait_for(state="visible", timeout=10000)
         self.assistant.locator("#mc-dismiss").click()
         end = self.until(lambda s: s["round"]["status"] == "completed", 10, "dismiss")
+        self.admin.locator("#mc-draw").wait_for(state="visible", timeout=10000)
         assert len(end["records"]) == 10
         if voice:
             assert end["avatar"]["voiceId"] == "male_host" and not end["director"]["pendingRole"]
@@ -537,7 +542,14 @@ class Show(StageCases):
 
     def awards(self, voice=True):
         self.note("A03 A04 A15 12-person award and handback")
-        self.admin.locator('[data-action=award-present][data-section-id=A1][data-skip-cover=true]:not([data-display-only])').click()
+        button = self.admin.locator(
+            '[data-action=award-present][data-section-id=A1][data-skip-cover=true]:not([data-display-only])')
+        with self.admin.expect_response(lambda r: r.request.method == "POST" and
+                urlsplit(r.url).path == "/api/admin/awards/present", timeout=10000) as request:
+            button.click()
+        response = request.value
+        reply = response.json()
+        assert response.status == 200 and reply.get("ok"), (response.status, reply.get("error"))
         self.stage.bring_to_front()
         if not voice:
             self.until(lambda s: s["stageMode"] == "award")
