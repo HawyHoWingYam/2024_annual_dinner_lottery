@@ -38,7 +38,7 @@ section{margin-top:34px}
 .n{font:800 13px system-ui;letter-spacing:.08em;color:#946435;border:1px solid #cba975;border-radius:7px;padding:3px 6px;margin-right:10px;vertical-align:4px}
 .wide{max-width:100%;overflow-x:auto;border:1px solid var(--edge);border-radius:12px;background:var(--white)}
 table{border-collapse:collapse;width:100%;font-size:14px;text-align:right;white-space:nowrap}
-th,td{padding:12px 13px;border-bottom:1px solid var(--edge)}th{font-weight:700}
+th,td{padding:12px 10px;border-bottom:1px solid var(--edge)}th{font-weight:700}
 tr:last-child td,tr:last-child th{border-bottom:none}
 thead th{font-size:13px;line-height:1.5;background:var(--pale);color:#485d53}
 tbody th,thead th:first-child{text-align:left;padding-left:18px}
@@ -63,7 +63,7 @@ footer{padding-block:20px 40px;border-top:1px solid var(--edge);margin-top:28px}
 [hidden]{display:none!important}
 @media(max-width:990px){.summary>div{padding:0 14px}.summary .value{font-size:31px}.tests{grid-template-columns:repeat(2,1fr)}.summary{align-items:start}.hero{display:block}#legend{margin-top:14px;text-align:left}}
 @media(max-width:770px){header,main,footer{padding-inline:16px}header,.line{align-items:start;flex-direction:column}.hero{margin:22px 0 16px}.summary{display:grid;grid-template-columns:1fr 1fr;gap:16px 0}.summary>div:first-child{grid-column:span 2}.summary>div:nth-child(even){border:none}.summary .value{font-size:28px}.note{display:block}.note b{display:block;margin-bottom:7px}.tools,.tabs{gap:7px}button,label.file{font-size:13px;padding:8px 12px}.tests{grid-template-columns:1fr}h2{font-size:21px}}
-@media print{@page{size:landscape;margin:9mm}body{background:white}header,main,footer{padding:0}.tools,.tabs,#notice{display:none}.summary{background:white;color:var(--ink);padding:10px 0;border-block:1px solid var(--edge);border-radius:0}.summary *{color:var(--ink)!important}.wide{overflow:visible}.wide table{font-size:12px;white-space:normal}th,td{padding:7px}.line,h2{break-after:avoid}section{margin-top:18px}.tests{grid-template-columns:repeat(3,1fr)}.tests li{padding:4px 0}.note,tr{break-inside:avoid}.hero{margin:14px 0}.pill{border:1px solid currentColor}}
+@media print{@page{size:landscape;margin:9mm}body{background:white}header,main,footer{padding:0}.tools,.tabs,#notice{display:none}.summary{background:white;color:var(--ink);padding:10px 0;border-block:1px solid var(--edge);border-radius:0}.summary *{color:var(--ink)!important}.wide{overflow:visible}.wide table{font-size:11px;white-space:normal}th,td{padding:6px 4px}.line,h2{break-after:avoid}section{margin-top:18px}.tests{grid-template-columns:repeat(3,1fr)}.tests li{padding:4px 0}.note,tr{break-inside:avoid}.hero{margin:14px 0}.pill{border:1px solid currentColor}}
 </style>
 </head>
 <body>
@@ -94,7 +94,7 @@ footer{padding-block:20px 40px;border-top:1px solid var(--edge);margin-top:28px}
   <section>
     <div class="line"><h2><span class="n">01</span>六種主持模式</h2><span class="keys">同時開兩個控制台、獨立投影及靜音預覽</span></div>
     <div id="soak" class="wide" role="region" aria-label="六種主持模式量測" tabindex="0"></div>
-    <p class="hint">每種模式最少 300 秒。目標 60 fps，平均低於 59.5 fps 需覆核。幀時間取投影及飯糰兩邊較慢嘅數值，P95 目標 20 毫秒內，最長不超過 100 毫秒。空格「—」代表未量度或不適用。</p>
+    <p class="hint">每種模式最少 300 秒。目標 60 fps，平均低於 59.5 fps 需覆核。幀時間取投影及飯糰兩邊較慢嘅數值，P95 目標 20 毫秒內，最長不超過 100 毫秒。聲音計數及最長斷聲只計變聲緩衝。CPU 同記憶體只統計綵排程序，GPU 取每次取樣最忙引擎嘅 P95。「—」代表未量度或不適用。</p>
   </section>
   <section>
     <div class="line"><h2><span class="n">02</span>固定人像追蹤</h2><span class="keys">每種取景同時跑變聲及十人頒獎</span></div>
@@ -180,7 +180,9 @@ const columns=[
   ["max","最長","ms",v=>v>100],
   ["glitches","斷聲","次",v=>v>0],
   ["drops","丟音","段",v=>v>0],
+  ["gapMs","最長斷聲","ms",v=>v>0],
   ["cpu95","CPU","P95 %"],
+  ["gpu95","GPU","P95 %"],
   ["rss95","記憶體","P95 MiB",null,0],
   ["togetherPct","同時有效","%",v=>v<95,2],
   ["maxSpacingMs","相隔最長","ms",v=>v>1000]
@@ -190,7 +192,7 @@ function value(x,bad,precision=1) {
   return x!==null && bad?.(x)?`<strong class="alert">${formatted}</strong>`:formatted;
 }
 function drawModes(kind) {
-  const fields=kind==="tracked"?columns:columns.slice(0,9);
+  const fields=kind==="tracked"?columns:columns.slice(0,-2);
   const head=fields.map(([,label,unit])=>`<th scope="col">${label}<br><small>${unit}</small></th>`).join("");
   const body=Object.keys(current[kind]).map(id=>{
     const row=data=>data[kind][id];
@@ -239,7 +241,7 @@ $("open").addEventListener("change",async e=>{
     if(file.size>65536)throw Error();
     const data=JSON.parse(await file.text());
     if(reading!==version)return;
-    if(data?.schema!==1 || !valid(data,current))throw Error();
+    if(data?.schema!==current.schema || !valid(data,current))throw Error();
     reference=data;
     $("notice").textContent="已加入參照電腦。原有綵排數據不變。";
     draw();

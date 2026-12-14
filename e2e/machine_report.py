@@ -16,7 +16,7 @@ TOKEN = "__MC_ANONYMOUS_ROWS__"
 STATUS = ("passed", "review", "failed", "blocked", "missing")
 MODES = ("face", "upper", "full", "live", "manual", "auto")
 FIELDS = ("seconds", "stageFps", "rigFps", "p95", "p99", "max", "cpu95", "rss95",
-          "glitches", "drops", "togetherPct", "maxSpacingMs")
+          "glitches", "drops", "togetherPct", "maxSpacingMs", "gpu95", "gapMs")
 LIMIT = 65536
 
 
@@ -36,7 +36,7 @@ def validate(report):
                 raise ValueError("量測欄位只接受有效數字或空值。")
 
     keys(report, ("schema", "cases", "soak", "tracked", "latency", "motion", "lipsync", "dress"))
-    if type(report["schema"]) is not int or report["schema"] != 1:
+    if type(report["schema"]) is not int or report["schema"] != 2:
         raise ValueError("不支援的報告版本。")
     keys(report["cases"], LOCAL_SHOW)
     if any(x not in STATUS for x in report["cases"].values()):

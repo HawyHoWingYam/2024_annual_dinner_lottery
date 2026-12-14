@@ -37,13 +37,13 @@ class MachineMetricsTests(unittest.TestCase):
         self.assertNotIn("PRIVATE-MARKER", text)
         self.assertNotIn(str(self.root), text)
         self.assertEqual(set(data), {"schema","cases","soak","tracked","latency","motion","lipsync","dress"})
-        self.assertEqual(data["schema"], 1)
+        self.assertEqual(data["schema"], 2)
         self.assertEqual(tuple(data["cases"]), metrics.programme.LOCAL_SHOW)
         self.assertTrue(set(data["cases"].values()) <= set(metrics.STATES))
         for group in ("soak", "tracked"):
             for row in data[group].values():
                 self.assertEqual(set(row), {"status","seconds","stageFps","rigFps","p95","p99","max","cpu95",
-                                            "rss95","glitches","drops","togetherPct","maxSpacingMs"})
+                                            "rss95","glitches","drops","togetherPct","maxSpacingMs","gpu95","gapMs"})
                 self.assertIn(row["status"], metrics.STATES)
                 self.assertTrue(all(type(v) in (int,float) or v is None for k,v in row.items() if k != "status"))
         return data
@@ -121,7 +121,7 @@ class MachineMetricsTests(unittest.TestCase):
         data = self.report()
         self.assertEqual(data["cases"]["soak"], "passed")
         self.assertEqual(data["soak"]["live"], dict(status="passed",seconds=300.25,stageFps=60.1,
-            rigFps=59.5,p95=20,p99=25,max=100,cpu95=18.3,rss95=2400,glitches=0,drops=0,
+            rigFps=59.5,p95=20,p99=25,max=100,cpu95=18.3,rss95=2400,glitches=0,drops=0,gpu95=None,gapMs=0,
             togetherPct=None,maxSpacingMs=None))
         for mode in ("manual","auto"):
             self.assertIsNone(data["soak"][mode]["glitches"])
@@ -137,6 +137,19 @@ class MachineMetricsTests(unittest.TestCase):
         data = self.report()
         self.assertEqual(data["cases"]["soak"], "review")
         self.assertEqual([k for k,v in data["soak"].items() if v["status"]=="passed"], ["auto"])
+
+    def test_optional_gpu_samples_and_actual_stream_gaps_are_separate(self):
+        self.plan(soak="passed")
+        modes = {m:self.mode(m) for m in metrics.MODES}
+        modes["face"]["load"]["gpuPeakEnginePercent"] = dict(n=5,p95=17.6)
+        modes["face"]["maxGapMs"] = 60
+        modes["manual"]["load"]["gpuPeakEnginePercent"] = dict(n=0,p95=0)
+        self.summary("soak", soak=modes)
+        rows = self.report()["soak"]
+        self.assertEqual((rows["face"]["status"], rows["face"]["gapMs"], rows["face"]["gpu95"]),
+                         ("review",60,17.6))
+        self.assertIsNone(rows["manual"]["gpu95"])
+        self.assertIsNone(rows["manual"]["gapMs"])
 
     def test_malformed_numbers_are_never_exported_or_treated_as_zero(self):
         self.plan(soak="passed")

@@ -9,7 +9,7 @@
 | 工作 | 環境 | 核對內容 |
 | --- | --- | --- |
 | Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
-| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列六組 Chromium 綵排 |
+| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列六組 Chromium 綵排 |
 
 單元測試只取出兩份非個人資料的獎項及配額樣本。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
 

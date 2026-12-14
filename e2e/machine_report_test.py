@@ -14,7 +14,7 @@ def blank():
     def rows(count):
         return {mode: dict(status="missing", **dict.fromkeys(report.FIELDS))
                 for mode in report.MODES[:count]}
-    return dict(schema=1, cases=dict.fromkeys(report.LOCAL_SHOW, "missing"),
+    return dict(schema=2, cases=dict.fromkeys(report.LOCAL_SHOW, "missing"),
                 soak=rows(6), tracked=rows(3),
                 latency={key:dict.fromkeys(("p95","glitches","missing","browserOutput"))
                          for key in ("female_lively","male_host")},
@@ -63,7 +63,7 @@ class MachineReportTest(unittest.TestCase):
     def test_rejects_changed_version_or_status_and_large_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             src=Path(tmp)/"test.json"
-            for wrong in (True,0,"1",None,2):
+            for wrong in (True,0,"2",None,1,3):
                 item=blank()
                 item["schema"]=wrong
                 src.write_text(json.dumps(item))

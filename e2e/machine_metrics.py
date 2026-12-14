@@ -16,14 +16,14 @@ else:
 __all__ = ("build_metrics",)
 MODES = ("face", "upper", "full", "live", "manual", "auto")
 ROW = ("seconds", "stageFps", "rigFps", "p95", "p99", "max", "cpu95", "rss95",
-       "glitches", "drops", "togetherPct", "maxSpacingMs")
+       "glitches", "drops", "togetherPct", "maxSpacingMs", "gpu95", "gapMs")
 STATES = ("passed", "review", "missing", "blocked", "failed")
 INVALID = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError,
            RecursionError, RuntimeError)
 
 
 def _blank():
-    return dict(schema=1, cases=dict.fromkeys(programme.LOCAL_SHOW, "missing"),
+    return dict(schema=2, cases=dict.fromkeys(programme.LOCAL_SHOW, "missing"),
                 soak={k: dict(status="missing", **dict.fromkeys(ROW)) for k in MODES},
                 tracked={k: dict(status="missing", **dict.fromkeys(ROW)) for k in programme.TARGETS},
                 latency={k: dict.fromkeys(("p95", "glitches", "missing", "browserOutput"))
@@ -114,13 +114,14 @@ def _mode(row, mode, out, tracked):
     stage, rig = (_mapping(row.get(k)) for k in ("stage", "rig"))
     load = _mapping(row.get("load"))
     out.update(seconds=_num(row, "elapsed"), stageFps=_num(stage, "fps"), rigFps=_num(rig, "fps"),
-               cpu95=_p95(load.get("cpuPercent")), rss95=_p95(load.get("rssMiB")))
+               cpu95=_p95(load.get("cpuPercent")), rss95=_p95(load.get("rssMiB")),
+               gpu95=_p95(load.get("gpuPeakEnginePercent")))
     for key in ("p95", "p99", "max"):
         pair = [_num(side, key) for side in (stage, rig)]
         out[key] = None if None in pair else max(pair)
     live = mode not in ("manual", "auto")
     if live:
-        out.update(glitches=_num(row, "glitches"), drops=_num(row, "queueDrops"))
+        out.update(glitches=_num(row, "glitches"), drops=_num(row, "queueDrops"), gapMs=_num(row, "maxGapMs"))
     if tracked:
         v = _mapping(row.get("visibility"))
         out.update(togetherPct=_num(v, "togetherPct"), maxSpacingMs=_num(v, "maxSpacingMs"))
@@ -135,7 +136,7 @@ def _mode(row, mode, out, tracked):
             or any(side.get("over100ms") or any((_num(side, k) or 0) > 100 for k in ("firstMs", "tailMs"))
                    for side in (stage, rig))
             or out["cpu95"] is None or out["rss95"] is None
-            or live and (out["glitches"] != 0 or out["drops"] != 0 or row.get("maxGapMs") != 0
+            or live and (out["glitches"] != 0 or out["drops"] != 0 or out["gapMs"] != 0
                          or _mapping(row.get("stream")).get("review"))
             or tracked and (v.get("rearm") or out["togetherPct"] < 95 or out["maxSpacingMs"] > 1000)):
         return "review"
