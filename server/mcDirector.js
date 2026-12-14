@@ -343,12 +343,16 @@ function createDirector({
     const wasLive = live !== "off" && !state.video.active && av().enabled;
     stop("", { hold: false, keepLive: wasLive });
     sequence = null;
-    if (!current || current.sectionId !== segment?.id) {
+    // Selecting another award, just like turning a page, keeps the MC for
+    // this presentation. Only the display-only preference is per section.
+    const continuing = current && segment?.kind === "award";
+    const sameSection = continuing && current.sectionId === segment.id;
+    if (!continuing) {
       segment = null;
       applyRole();
     }
     if (!current) return;
-    const onlyDisplay = displayOnly === undefined ? Boolean(segment?.displayOnly) : Boolean(displayOnly);
+    const onlyDisplay = displayOnly === undefined ? Boolean(sameSection && segment.displayOnly) : Boolean(displayOnly);
     segment = { kind: "award", id: current.sectionId, displayOnly: onlyDisplay };
     const section = sections.find(s => s.sectionId === current.sectionId);
     const items = current.step === "cover"
@@ -522,7 +526,12 @@ function createDirector({
       return ok({ waiting: true });
     }
     const previous = mode;
-    if (NO_RIG.has(next)) stop("請核對進度後手動繼續");
+    if (NO_RIG.has(next)) {
+      // A real move to a fallback also invalidates Shift+4 requests that
+      // were sent while idle. stop() already fences a queued or open mic.
+      if (!awaitingMic() && live === "off") liveRevision = randomUUID();
+      stop("請核對進度後手動繼續");
+    }
     if (next === "auto") pendingLive = false;
     mode = next;
     pendingMode = null;
@@ -673,8 +682,8 @@ function createDirector({
     // All mode changes can affect the active mic. Refuse a delayed request
     // that could open a mic or hand back a newer session. Legacy commands
     // can omit the checks. Panic and restore are handled independently above.
-    if ((action === "set-mode" || action === "takeover" || action === "return") &&
-        Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision) {
+    const staleMic = Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision;
+    if ((action === "set-mode" || action === "takeover" || action === "return") && staleMic) {
       return fail("接手狀態已改變，請核對後重試");
     }
     if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
@@ -725,6 +734,9 @@ function createDirector({
             (Object.hasOwn(cmd, "expectedPosition") && cmd.expectedPosition !== (sequence?.next ?? null))) {
           return fail("播報進度已改變，請核對最新位置");
         }
+        // A complete takeover and handback can leave the same page,
+        // cursor and failure untouched. Never release its hold with an old key.
+        if (staleMic) return fail("接手狀態已改變，請核對播報進度再試");
         if (sequence?.needsReview && action !== "read-from") return fail("名單已改變，請指定繼續位置");
         const retryItem = lastFailed?.item;
         if (action === "retry" && !retryItem) return fail("目前沒有待重試的播報");

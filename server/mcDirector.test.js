@@ -32,6 +32,8 @@ function setup(t, options = {}) {
     name: i < 2 ? "同名" : "示例" + i, department: "測試部", winnerId: "id-" + i
   }));
   const sections = [{ sectionId: "honours", title: "表揚", winners: names, perPage: 6 }];
+  if (options.anotherAward) sections.push({ sectionId: "service", title: "服務獎", perPage: 6,
+    winners: [{ name: "例子", department: "測試部", winnerId: "service-1" }] });
   let now = 100;
   const sent = [];
   const lookups = [];
@@ -74,8 +76,8 @@ function setup(t, options = {}) {
     director.report({ event, seq: item.seq, cueId: item.cueId, ...fields });
   const ack = (event, item, fields) => assert.equal(report(event, item, fields), true, event);
   const finish = (item = last()) => { ack("started", item); ack("ended", item); };
-  const page = (settings, cover = false) => {
-    state = show.presentAwardSection(state, sections, { sectionId: "honours", skipCover: !cover }).showState;
+  const page = (settings, cover = false, sectionId = "honours") => {
+    state = show.presentAwardSection(state, sections, { sectionId, skipCover: !cover }).showState;
     director.page(settings);
   };
   const navigate = action => {
@@ -314,6 +316,86 @@ function micSnapshot(h) {
   const { live, liveRevision } = h.view();
   return { expectedLive: live, expectedLiveRevision: liveRevision };
 }
+
+scenario("A17 an idle move into any fallback fences an older Shift+4 without blocking a new one", t => {
+  for (const mode of ["audio", "video", "human"]) {
+    const h = setup(t);
+    const old = micSnapshot(h);
+    h.control("set-mode", { mode, expectedLiveRevision: old.expectedLiveRevision });
+    const current = micSnapshot(h);
+    assert.equal(current.expectedLive, "off");
+    assert.notEqual(current.expectedLiveRevision, old.expectedLiveRevision);
+    const before = h.view();
+    const stale = h.cmd("set-mode", { mode: "live", ...old });
+    assert.equal(stale.ok, false);
+    assert.match(stale.error, /接手狀態已改變/);
+    assert.deepEqual(h.view(), before);
+    assert.equal(h.events("live-start").length, 0);
+    h.control("set-mode", { mode: "live", ...current });
+    assert.equal(h.events("live-start").length, 1);
+    h.ack("live-started", h.last("live-start"));
+    h.control("return", micSnapshot(h));
+    h.ack("live-ended", h.last("live-end"));
+    assert.equal(h.view().live, "off");
+    h.director.close();
+  }
+});
+
+scenario("A17 a delayed Shift+4 cannot queue behind a newly started backup name", t => {
+  const h = setup(t);
+  h.mode("human");
+  const old = micSnapshot(h);
+  h.mode("audio");
+  h.page();
+  h.ack("started");
+  const reading = h.view();
+  assert.equal(h.cmd("set-mode", { ...old, mode: "live" }).ok, false);
+  assert.deepEqual(h.view(), reading);
+  h.ack("ended");
+  h.tick(150);
+  assert.equal(h.last().noRig, true);
+  assert.equal(h.view().progress.next, 1);
+  assert.equal(h.events("live-start").length, 0);
+});
+
+scenario("A03 A15 old name controls cannot cross a full mic session at the same cursor", t => {
+  for (const action of ["resume", "read-from", "skip", "retry"]) {
+    const h = setup(t);
+    const failure = action === "skip" || action === "retry";
+    h.page({ displayOnly: !failure });
+    if (failure) h.ack("failed");
+    const before = h.view();
+    const command = {
+      revision: before.progress.revision, expectedPosition: before.progress.next,
+      expectedFailure: before.failed?.id ?? null, expectedLiveRevision: before.liveRevision,
+      ...(action === "read-from" && { index: 2 })
+    };
+    h.control("takeover", micSnapshot(h));
+    h.ack("live-started", h.last("live-start"));
+    h.control("return", micSnapshot(h));
+    h.ack("live-ended", h.last("live-end"));
+    const held = h.view();
+    assert.equal(held.live, "off");
+    assert.equal(held.paused, true);
+    assert.notEqual(held.liveRevision, before.liveRevision);
+    assert.deepEqual(held.progress, before.progress);
+    assert.deepEqual(held.failed, before.failed);
+    const sent = h.sent.length;
+    for (const bad of [before.liveRevision, null]) {
+      const rejected = h.cmd(action, { ...command, expectedLiveRevision: bad });
+      assert.equal(rejected.ok, false);
+      assert.match(rejected.error, /接手狀態已改變/);
+      assert.deepEqual(h.view(), held);
+      assert.equal(h.sent.length, sent);
+    }
+    h.control(action, { ...command, expectedLiveRevision: held.liveRevision });
+    const expected = action === "read-from" ? 2 : action === "skip" ? 1 : 0;
+    assert.equal(h.view().progress.next, expected);
+    assert.equal(h.view().active.kind, "name");
+    assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + expected);
+    h.director.close();
+  }
+});
 
 scenario("A03 A13 a delayed mode key cannot hand back another operator's mic", t => {
   const h = setup(t);
@@ -873,6 +955,36 @@ scenario("A04 role choices merge until both draw exit and its last audible line,
   assert.deepEqual(h.director.role(), { voiceId: "male_host", personality: "calm", emotion: "excited" });
   assert.equal(h.view().pendingRole, null);
   assert.equal(h.events("config").filter(c => c.config.voiceId === "male_host").length, 1);
+});
+
+scenario("A04 changing awards without exiting keeps the original MC, even after returning a live mic", t => {
+  const h = setup(t, { anotherAward:true });
+  h.page({ displayOnly:true });
+  h.control("set-role", { voiceId:"male_host", personality:"calm" });
+  const queued = h.view().pendingRoleId;
+  h.control("takeover");
+  h.ack("live-started", h.last("live-start"));
+  h.control("return");
+  h.ack("live-ended", h.last("live-end"));
+  assert.equal(h.view().progress.displayOnly, true);
+  h.page({}, true, "service");
+  assert.equal(h.view().pendingRoleId, queued);
+  assert.equal(h.view().progress.displayOnly, false);
+  assert.equal(h.view().active.kind, "cover");
+  assert.equal(h.last().voiceId, "female_lively");
+  h.control("set-role", { personality:"formal" });
+  h.finish();
+  h.navigate("next");
+  assert.equal(h.last().voiceId, "female_lively");
+  h.finish();
+  h.page({ displayOnly:true }, false, "honours");
+  assert.equal(h.avatar().voiceId, "female_lively");
+  assert.equal(h.view().progress.displayOnly, true);
+  assert.deepEqual(h.view().pendingRole, { voiceId:"male_host", personality:"formal" });
+  h.leave();
+  assert.equal(h.view().pendingRole, null);
+  assert.equal(h.avatar().voiceId, "male_host");
+  assert.equal(h.view().personality, "formal");
 });
 
 scenario("A04 preserve role from award cover through photos and takeover, without changing a name in progress", t => {

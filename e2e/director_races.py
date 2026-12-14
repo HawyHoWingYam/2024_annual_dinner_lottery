@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
 
-from continuity import AUDIO, CONTROL, SPEAK, posted
+from continuity import AUDIO, CONTROL, READ_FROM, SPEAK, posted
 
 
 def exercise(show):
@@ -382,6 +382,7 @@ def exercise(show):
         show.spin("Shift+M", stage)
         # Socket order is irrelevant. Wait for an acknowledged control after
         # the ignored key and separately exercise a late takeover over HTTP.
+        b.locator('[data-direct="set-mode"][data-mode="audio"][aria-pressed="true"]').wait_for()
         _, duplicate = posted(b, CONTROL, lambda: show.spin("Shift+7", b))
         now = duplicate["state"]["director"]
         assert now["active"]["id"] == cue and not now["paused"] and not now["pendingMode"]
@@ -411,6 +412,75 @@ def exercise(show):
                 and e.get("cueId") == name] == ["started", "ended"]
     assert not any(e.get("type") == "live-start" for e in backup)
     stats["backupNames"] = back["progress"]["completedIndexes"]
+
+    show.note("A17 an older Shift+4 cannot open a microphone after a fallback choice")
+    mark = len(show.get_log())
+    devices = show.get_log("media")
+    stats["staleLiveBackups"] = []
+    previous = "auto"
+    for key, mode, sender in (("Shift+7", "audio", b), ("Shift+8", "video", stage), ("Shift+9", "human", b)):
+        wait_projection(2, previous)
+        for panel in (a, b):
+            panel.locator(f'[data-direct="set-mode"][data-mode="{previous}"][aria-pressed="true"]').wait_for()
+        before = show.api()["director"]
+        assert before["live"] == "off" and not before["active"]
+        defer_key(sender, "Shift+4", "set-mode")
+        cmd, changed = posted(a, CONTROL, lambda: show.spin(key, a))
+        assert cmd["mode"] == mode and cmd["expectedLiveRevision"] == before["liveRevision"]
+        stale, reason = reject_key(sender, "set-mode")
+        now = show.api()["director"]
+        assert stale["mode"] == "live" and stale["expectedLive"] == "off" and "接手狀態已改變" in reason
+        assert stale["expectedLiveRevision"] == before["liveRevision"] != now["liveRevision"]
+        assert changed["state"]["director"]["liveRevision"] == now["liveRevision"]
+        assert now["mode"] == mode and now["live"] == "off" and not now["pendingMode"]
+        assert not now["active"] and not now["pendingLive"] and now["progress"] == back["progress"]
+        stats["staleLiveBackups"].append(mode)
+        previous = mode
+    assert show.get_log("media") == devices
+    assert not any(e.get("type") in ("play", "live-start") for e in show.get_log()[mark:])
+
+    show.note("A03 A15 an old name or resume request must not outlive the whole handoff")
+    a.locator('[data-direct="set-mode"][data-mode="human"][aria-pressed="true"]').wait_for()
+    posted(a, CONTROL, lambda: show.spin("Shift+6", a))
+    show.wait_mc(lambda d: d["mode"] == "auto" and d["stage"]["rigReady"], 25, "restored rig")
+    show.fake_mic()
+    held = show.present("B1", displayOnly=True)["director"]
+    progress = held["progress"]
+    revision = progress["revision"]
+    assert progress["total"] == 1 and progress["displayOnly"] and progress["next"] == 0
+    wait_projection(0, "auto")
+    for panel in (a, b):
+        panel.wait_for_function("document.querySelector('#mc-step').textContent.includes('已完成 0 / 1')")
+    b.select_option("#mc-position", "0")
+    defer_key(b, action="read-from", click=READ_FROM)
+    defer_key(stage)
+    mark = len(show.get_log())
+    fresh, _ = posted(a, CONTROL, lambda: show.spin("Shift+4", a))
+    assert fresh["mode"] == "live" and fresh["expectedLiveRevision"] == held["liveRevision"]
+    live = show.wait_mc(lambda d: d["live"] == "on", 12, "fresh Shift+4")
+    a.wait_for_function("document.querySelector('#mc-controls .mc-bus').dataset.state==='live'")
+    returned, _ = posted(a, CONTROL, lambda: show.spin("Shift+B", a))
+    assert returned["expectedLiveRevision"] == live["liveRevision"]
+    stopped = show.wait_idle()
+    assert stopped["mode"] == "auto" and stopped["paused"] and stopped["progress"] == progress
+    stats["staleReadsAfterReturn"] = []
+    for sender, action in ((b, "read-from"), (stage, "resume")):
+        stale, reason = reject_key(sender, action)
+        assert "接手狀態已改變" in reason
+        assert stale["expectedLiveRevision"] == held["liveRevision"] != stopped["liveRevision"]
+        assert stale["revision"] == revision and stale["expectedPosition"] == 0 and stale["expectedFailure"] is None
+        now = show.api()["director"]
+        assert now["paused"] and not now["active"] and now["progress"] == progress
+        stats["staleReadsAfterReturn"].append(action)
+    log = show.get_log()[mark:]
+    assert not any(e.get("type") == "play" for e in log)
+    assert sum(e.get("type") == "live-start" for e in log) == 1
+    a.locator('#mc-controls [data-direct="resume"]:enabled').wait_for()
+    cmd, _ = posted(a, CONTROL, lambda: show.spin("Shift+R", a))
+    assert cmd["expectedLiveRevision"] == stopped["liveRevision"]
+    show.wait_mc(lambda d: not d["active"] and d["progress"]["completedIndexes"] == [0], 12, "fresh name")
+    names = [e for e in show.get_log()[mark:] if e.get("type") == "play"]
+    assert len(names) == 1 and names[0]["name"]
     final = show.clean_exit()
     assert final["records"] == initial["records"] and final["round"] == initial["round"]
     assert final["nextRoundId"] == initial["nextRoundId"]

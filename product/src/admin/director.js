@@ -472,6 +472,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       cmd.expectedLive = s.director.live;
     }
     if (["skip", "resume", "retry", "read-from"].includes(action)) {
+      cmd.expectedLiveRevision = s.director.liveRevision ?? null;
       cmd.expectedFailure = s.director.failed?.id || null;
       cmd.expectedPosition = p?.next ?? null;
       cmd.revision = p?.revision ?? null;

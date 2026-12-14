@@ -165,6 +165,12 @@ def run_continuity(show):
     for page in (a, b):
         picker(page, 0)
     b.select_option("#mc-position", "3")
+    # An award transition without an explicit exit must preserve this request,
+    # even across a live handback, a console reload and a failed name.
+    posted(a, CONTROL, lambda: a.select_option("#aimc-voice-select", "male_host"))
+    queued = show.wait_mc(lambda d:d["pendingRole"] and d["pendingRole"]["voiceId"]=="male_host")
+    queued_id = queued["pendingRoleId"]
+    assert queued_id and show.api()["avatar"]["voiceId"] == "female_lively"
     for key in ("4", "M"):
         posted(a, CONTROL, lambda: show.spin("Shift+" + key, a))
         show.wait_mc(lambda d: d["live"] == "on", 12, "converted input")
@@ -233,18 +239,29 @@ def run_continuity(show):
     finished(10, [7, 8, 9])
     expected.append(("name", "ended"))
     show.shot("continuity-distinct", a)
-    show.clean_exit()
+    assert show.api()["director"]["pendingRoleId"] == queued_id
 
-    show.note("A03 failing a name makes the skip button target that exact position")
+    show.note("A03 A04 change awards before exit, skip exactly the failed name")
     fail_next_audio()
     present("B2")
     failed = failure("name", True)
-    progress(2, 0, [])
+    current = progress(2, 0, [])
+    assert current["pendingRoleId"] == queued_id and current["personality"] == "lively"
+    assert show.api()["avatar"]["voiceId"] == "female_lively"
+    posted(b, CONTROL, lambda: b.select_option("#mc-personality", "warm"))
+    latest = show.wait_mc(lambda d:d["pendingRole"] and d["pendingRole"]["personality"]=="warm")
+    assert latest["pendingRole"]["voiceId"] == "male_host" and latest["pendingRoleId"] != queued_id
     cmd, _ = posted(a, CONTROL, lambda: a.locator("#mc-skip").click())
     assert cmd["expectedFailure"] == failed and cmd["expectedPosition"] == 0
     finished(2, [1])
     expected.extend([("name", "failed"), ("name", "ended")])
-    show.clean_exit()
+    assert show.api()["avatar"]["voiceId"] == "female_lively"
+    assert all(e["voiceId"]=="female_lively" for e in show.get_log() if e.get("type")=="play")
+    after = show.clean_exit()
+    assert after["avatar"]["voiceId"] == "male_host" and after["director"]["personality"] == "warm"
+    assert not after["director"]["pendingRole"]
+    stats["roleHeldAcrossSections"] = True
+    show.control("set-role", voiceId="female_lively", personality="lively")
 
     show.note("A05 delayed restore from second operator cannot clear the newer stop")
     first = panic()
