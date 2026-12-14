@@ -148,7 +148,10 @@ def playback(page, dest, entries, paths, opening):
         page.locator(button).click()
         wait_local(page, "()=>!document.getElementById('reveal').disabled", timeout=50000)
         page.locator("#reveal").click()
-        assert page.locator("#reveal").is_disabled()
+        if name == room.DELIVERY:
+            assert page.locator("#reveal").get_attribute("aria-expanded") == "true"
+        else:
+            assert page.locator("#reveal").is_disabled()
         report["players"].append(name)
         back()
     for i in range(0,len(paths),25):
