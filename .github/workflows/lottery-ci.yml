@@ -81,6 +81,7 @@ jobs:
             /server/scripts/whole_handoff.html
             /server/scripts/test_whole_handoff.py
             /server/scripts/meanvc*.py
+            /server/scripts/meanvc_compare.html
             /server/scripts/test_meanvc*.py
             /server/scripts/pilot_mix.py
             /server/scripts/requirements-audition.txt
