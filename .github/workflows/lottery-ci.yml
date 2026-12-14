@@ -2,7 +2,7 @@ name: Lottery checks
 
 on:
   push:
-    branches: [feat/issue-5-onigiri-mc-v2]
+    branches: [master, feat/issue-5-onigiri-mc-v2]
   pull_request:
 
 permissions:

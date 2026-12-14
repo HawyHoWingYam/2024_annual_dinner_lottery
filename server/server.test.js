@@ -152,9 +152,47 @@ test("static routes return text/html, /admin redirects, and /api handles CORS cl
   assert.match(adminPageRes.headers.get("content-type") || "", /text\/html/i);
   assert.match(await adminPageRes.text(), /Admin/);
 
-  const corsPreflight = await fetch(`${srv.baseUrl}/api/state`, { method: "OPTIONS" });
-  assert.equal(corsPreflight.status, 204);
-  assert.equal(corsPreflight.headers.get("access-control-allow-origin"), "*");
+  const noOriginPreflight = await fetch(`${srv.baseUrl}/api/state`, { method: "OPTIONS" });
+  assert.equal(noOriginPreflight.status, 204);
+  assert.equal(noOriginPreflight.headers.get("access-control-allow-origin"), null);
+  assert.match(noOriginPreflight.headers.get("vary") || "", /Origin/i);
+
+  for (const allowedOrigin of [
+    "http://127.0.0.1:5173",
+    "http://localhost:8888",
+    "http://[::1]:5173"
+  ]) {
+    const preflight = await fetch(`${srv.baseUrl}/api/state`, {
+      method: "OPTIONS",
+      headers: { Origin: allowedOrigin }
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), allowedOrigin);
+    assert.match(preflight.headers.get("vary") || "", /Origin/i);
+  }
+
+  for (const blockedOrigin of ["https://evil.example", "null"]) {
+    const blockedPreflight = await fetch(`${srv.baseUrl}/api/state`, {
+      method: "OPTIONS",
+      headers: { Origin: blockedOrigin }
+    });
+    assert.equal(blockedPreflight.status, 403);
+    assert.equal(blockedPreflight.headers.get("access-control-allow-origin"), null);
+
+    const blockedPost = await fetch(`${srv.baseUrl}/api/mc/panic`, {
+      method: "POST",
+      headers: { Origin: blockedOrigin }
+    });
+    assert.equal(blockedPost.status, 403);
+    assert.equal(blockedPost.headers.get("access-control-allow-origin"), null);
+  }
+
+  const { isAllowedCorsOrigin, resolveBindHost } = require("./server");
+  assert.equal(resolveBindHost(""), "127.0.0.1");
+  assert.equal(resolveBindHost("0.0.0.0"), "0.0.0.0");
+  assert.equal(isAllowedCorsOrigin("http://192.168.1.50:18888", "192.168.1.50:18888"), true);
+  assert.equal(isAllowedCorsOrigin("http://192.168.1.50:18888", "127.0.0.1:18888"), false);
+  assert.equal(isAllowedCorsOrigin("http://evil.example:18888", "evil.example:18888"), false);
 });
 
 test("GET /api/state?view=stage leaks zero internal fields and view=admin returns full 700/250/7 health", async t => {

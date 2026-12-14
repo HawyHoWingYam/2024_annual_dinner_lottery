@@ -3,6 +3,7 @@ const bodyParser = require("body-parser");
 const path = require("path");
 const fs = require("fs");
 const os = require("os");
+const net = require("node:net");
 const chokidar = require("chokidar");
 const opn = require("opn");
 const { createStageChannel } = require("./stageChannel");
@@ -40,6 +41,38 @@ function getLocalIP() {
     }
   }
   return "127.0.0.1";
+}
+
+function resolveBindHost(rawHost = process.env.HOST) {
+  const trimmed = String(rawHost || "").trim();
+  return trimmed || "127.0.0.1";
+}
+
+function isAllowedCorsOrigin(origin, hostHeader) {
+  if (typeof origin !== "string" || !origin.trim()) return false;
+  let parsed;
+  try {
+    parsed = new URL(origin);
+  } catch (_) {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    hostname === "127.0.0.1" ||
+    hostname === "localhost" ||
+    hostname === "[::1]" ||
+    hostname === "::1"
+  ) {
+    return true;
+  }
+  const normalizedHost = String(hostHeader || "").trim().toLowerCase();
+  const bareHost = hostname.replace(/^\[|\]$/g, "");
+  return Boolean(
+    normalizedHost &&
+    net.isIP(bareHost) !== 0 &&
+    parsed.host.toLowerCase() === normalizedHost
+  );
 }
 
 function sortRecordsNewestFirst(records = []) {
@@ -743,11 +776,18 @@ function createApp({
     return next(err);
   });
 
-  // Scoped CORS headers for /api routes ONLY (never force Content-Type globally)
+  // Scoped CORS & cross-origin guard for /api routes ONLY (loopback & same-origin only)
   app.use("/api", (req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+    const origin = req.headers.origin;
+    res.setHeader("Vary", "Origin");
+    if (origin !== undefined) {
+      if (!isAllowedCorsOrigin(origin, req.headers.host)) {
+        return res.status(403).json({ ok: false, error: "不允許的跨來源請求" });
+      }
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
+    }
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
@@ -1761,7 +1801,7 @@ function createApp({
   return app;
 }
 
-function run(devPort, noOpen) {
+function run(devPort, noOpen, hostOverride) {
   let port = process.env.PORT || 18888;
   if (devPort !== undefined && devPort !== null && String(devPort).trim() !== "") {
     port = devPort;
@@ -1779,14 +1819,17 @@ function run(devPort, noOpen) {
     openBrowser = false;
   }
 
+  const host = resolveBindHost(hostOverride);
   const app = createApp({ watchFiles: true });
-  const server = app.listen(port, () => {
+  const server = app.listen(port, host, () => {
     const address = server.address();
     const listeningPort = typeof address === "object" && address ? address.port : port;
-    const localIP = getLocalIP();
-    console.log(`lottery server listening at http://127.0.0.1:${listeningPort} (LAN http://${localIP}:${listeningPort})`);
+    const isWildcard = host === "0.0.0.0" || host === "::";
+    const displayHost = isWildcard ? "127.0.0.1" : (host.includes(":") && !host.startsWith("[") ? `[${host}]` : host);
+    const lanNote = isWildcard ? ` (LAN http://${getLocalIP()}:${listeningPort})` : "";
+    console.log(`lottery server listening at http://${displayHost}:${listeningPort}${lanNote}`);
     if (openBrowser) {
-      Promise.resolve(opn(`http://127.0.0.1:${listeningPort}`)).catch(() => {});
+      Promise.resolve(opn(`http://${displayHost}:${listeningPort}`)).catch(() => {});
     }
   });
 
@@ -1803,5 +1846,7 @@ if (require.main === module) {
 
 module.exports = {
   createApp,
-  run
+  run,
+  isAllowedCorsOrigin,
+  resolveBindHost
 };
