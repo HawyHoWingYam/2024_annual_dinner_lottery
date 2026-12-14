@@ -24,6 +24,124 @@ function mp3() {
 function read(file) { return JSON.parse(fs.readFileSync(file,"utf8")); }
 function write(file,value) { fs.writeFileSync(file,JSON.stringify(value)); }
 
+// No render engine in the Node suite. The Python test can also produce these
+// receipts through the real CLI contract using its temporary fake engine.
+function directFixture(work) {
+  const marker=path.join(work,"render-origin.json");
+  const jobs=read(path.join(work,"jobs.json"));
+  const rows=read(path.join(work,"render.json"));
+  const anchors=path.join(work,"anchors"),receipts=path.join(work,"render-receipts");
+  const audio=row=>path.join(work,"takes",row.takeId+".wav");
+  const receipt=row=>path.join(receipts,row.takeId+".json");
+  function wav(id) {
+    const buf=Buffer.alloc(8044);
+    buf.write("RIFF",0); buf.writeUInt32LE(buf.length-8,4); buf.write("WAVEfmt ",8);
+    buf.writeUInt32LE(16,16); buf.writeUInt16LE(1,20); buf.writeUInt16LE(1,22);
+    buf.writeUInt32LE(16000,24); buf.writeUInt32LE(32000,28);
+    buf.writeUInt16LE(2,32); buf.writeUInt16LE(16,34);
+    buf.write("data",36); buf.writeUInt32LE(buf.length-44,40);
+    Buffer.from(digest(id),"hex").copy(buf,44);
+    return buf;
+  }
+  fs.mkdirSync(anchors);
+  fs.mkdirSync(receipts);
+  const batch={seed:42,splitLanguages:false,configSha256:digest("fixture"),anchors:{}};
+  for (const voice of new Set(rows.map(row=>row.voiceId))) {
+    const bytes=wav(voice);
+    fs.writeFileSync(path.join(anchors,voice+".wav"),bytes);
+    batch.anchors[voice]=digest(bytes);
+  }
+  write(marker,{...read(marker),batch});
+  const batchSha256=digest(fs.readFileSync(marker));
+  for (const row of rows) {
+    const {takeId,voiceId,personality,emotion}=row;
+    const bytes=wav(takeId);
+    fs.writeFileSync(audio(row),bytes);
+    write(receipt(row),{format:"voice-take-1",batchSha256,takeId,voiceId,personality,emotion,
+      textSha256:digest(row.text),instructionSha256:digest(row.instruction),
+      anchorSha256:batch.anchors[voiceId],sha256:digest(bytes)});
+  }
+  return {jobs,marker,anchors,rows,audio,receipt};
+}
+
+test("direct renderer checks each take against its original role, language plan and batch",async t=>{
+  const file=temporary(t),work=file("render"),other=file("second");
+  const prepare=out=>cli(["prepare","--fixture","--version","test","--emotions","neutral,happy",
+    "--model","local-fixture","--out",out]);
+  await prepare(work);
+  await prepare(other);
+  const {jobs,rows,audio,receipt,marker,anchors}=directFixture(work);
+  const second=directFixture(other);
+  assert.notEqual(jobs.renderId,second.jobs.renderId);
+  const coverage=()=>cli(["coverage","--work",work]);
+  const initial=await coverage();
+  assert.equal(initial.totals.sourceMatched,rows.length);
+  assert.equal(initial.totals.approved,0);
+  assert.equal(initial.roles.length,4);
+  assert(initial.roles.every(r=>r.readyForReview));
+  // Each voice's two name cues are indexed once, then covered by both moods.
+  assert.deepEqual(initial.layers.filter(r=>r.layer==="names").map(r=>r.takes),[2,2]);
+  assert.equal(initial.roles.reduce((n,r)=>n+r.cues,0),initial.totalCues+4);
+  const first=rows[0],otherVoice=rows.find(r=>r.voiceId!==first.voiceId);
+  const sameVoice=rows.find(r=>r.voiceId===first.voiceId && r.emotion!==first.emotion);
+  const original=fs.readFileSync(audio(first)),proof=read(receipt(first));
+  for (const [source,why] of [[otherVoice,"wrong-voice"],[sameVoice,"wrong-take"]]) {
+    fs.copyFileSync(audio(source),audio(first));
+    assert.deepEqual((await coverage()).issues.map(i=>i.reason),[why]);
+    await assert.rejects(cli(["review","--work",work]),/聲線|原始 WAV/);
+    assert(!fs.existsSync(path.join(work,"review.html")));
+  }
+  fs.writeFileSync(audio(first),original);
+  for (const update of [{anchorSha256:digest("other")},{personality:"calm"},{emotion:"touched"},
+    {textSha256:digest("changed")},{instructionSha256:digest("changed")},read(second.receipt(first))]) {
+    write(receipt(first),{...proof,...update});
+    assert.deepEqual((await coverage()).issues.map(i=>i.reason),["origin-mismatch"]);
+  }
+  fs.unlinkSync(receipt(first));
+  assert.equal((await coverage()).issues[0].reason,"origin-missing");
+  await assert.rejects(cli(["review","--work",work]),/製作紀錄/);
+  write(receipt(first),proof);
+  const plan=path.join(work,"render.json");
+  for (const [target,replacement] of [[plan,Buffer.from("[]")],[marker,fs.readFileSync(second.marker)],
+    [path.join(anchors,first.voiceId+".wav"),original]]) {
+    const saved=fs.readFileSync(target);
+    fs.writeFileSync(target,replacement);
+    await assert.rejects(coverage(),/整句製作來源/);
+    fs.writeFileSync(target,saved);
+  }
+  assert.equal((await coverage()).totals.unavailable,0);
+  assert.equal((await cli(["review","--work",work])).cards,rows.length);
+  const pending=file("pending.json");
+  write(pending,{schema:2,approved:[],scopes:{}});
+  await assert.rejects(cli(["build","--fixture","--work",work,"--review",pending,"--out",file("pack")]),/未核准/);
+  assert(!fs.existsSync(file("pack")));
+});
+
+test("direct renderer keeps unrendered manual and legacy work eligible for review without claiming provenance",async t=>{
+  const file=temporary(t),work=file("manual");
+  await cli(["prepare","--fixture","--version","local","--model","external","--out",work]);
+  const jobs=read(path.join(work,"jobs.json"));
+  const rows=uniqueTakes(jobs.entries);
+  rows.forEach((row,i)=>{
+    const clip=mp3();
+    clip[10]=i;
+    fs.writeFileSync(path.join(work,"takes",row.takeId+".mp3"),clip);
+  });
+  const coverage=()=>cli(["coverage","--work",work]);
+  for (const legacy of [false,true]) {
+    if (legacy) {
+      fs.unlinkSync(path.join(work,"render-origin.json"));
+      await assert.rejects(coverage(),/整句製作來源/);
+      delete jobs.renderId;
+      write(path.join(work,"jobs.json"),jobs);
+    }
+    const report=await coverage();
+    assert.equal(report.totals.sourceMatched,0);
+    assert.equal(report.totals.unavailable,0);
+    assert.equal(report.totals.pending,rows.length);
+  }
+});
+
 test("offline public beat reuse preserves intended role settings, without a single fallback synthesis",async t=>{
   const file=temporary(t);
   const prep=["prepare","--fixture","--version","offline","--edge-beats","--out"];

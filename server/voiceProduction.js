@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
+const {randomBytes} = require("node:crypto");
 const {parseAwardsCsv, parsePrizesCsv} = require("./csvData");
 const {digest, computeClipHash, selectRole, scriptHash, DEFAULT_PERSONALITY, DEFAULT_EMOTION, splitMultilingualSegments} = require("./speechPlan");
 const {audioInfo, timedSegments, validateSegments, languageChunks} = require("./audioFormat");
@@ -73,6 +74,11 @@ function edgeFile(cacheDir, entry) {
   return audio;
 }
 
+function renderRow({takeId, voiceId, personality, emotion, instruction, spokenText}) {
+  return {takeId, voiceId, personality, emotion, instruction,
+    text:splitMultilingualSegments(spokenText).map(p => p.text).join(" "), chunks:languageChunks(spokenText)};
+}
+
 async function prepare(options) {
   const {out, version, model, edge, pilot, fixture, cache} = options;
   if (pilot && edge) throw new Error("試音需同時比較兩個方案，請移除 --edge。");
@@ -112,15 +118,16 @@ async function prepare(options) {
         }
       }
     }
-    fs.writeFileSync(path.join(dir, "jobs.json"), JSON.stringify(jobs), {flag: "wx"});
-    // The offline renderer never needs the original spelling of corrected names.
+    // The renderer only hashes jobs.json. Corrected names are spoken from render.json.
     if (!edge && !beats) {
-      const render = unique.map(({takeId, voiceId, instruction, spokenText}) => ({
-        takeId, voiceId, instruction, text: splitMultilingualSegments(spokenText).map(p => p.text).join(" "),
-        chunks: languageChunks(spokenText)
-      }));
-      fs.writeFileSync(path.join(dir, "render.json"), JSON.stringify(render, null, 2), {flag: "wx"});
+      const render = JSON.stringify(unique.map(renderRow), null, 2);
+      jobs.renderId = randomBytes(16).toString("hex");
+      const origin = {format:"voice-render-1", renderId:jobs.renderId, model:jobs.model,
+        jobsSha256:digest(JSON.stringify(jobs)), renderSha256:digest(render), batch:null};
+      fs.writeFileSync(path.join(dir,"render-origin.json"),JSON.stringify(origin),{flag:"wx"});
+      fs.writeFileSync(path.join(dir,"render.json"),render,{flag:"wx"});
     }
+    fs.writeFileSync(path.join(dir, "jobs.json"), JSON.stringify(jobs), {flag: "wx"});
     return {version, entries: jobs.entries.length, takes: unique.length, copied,
       missing: unique.length - (edge || beats ? copied : 0)};
   });
@@ -203,6 +210,66 @@ function usages(entries) {
   return uses;
 }
 
+// Only direct model workspaces use this ledger. A null batch still permits
+// hand-supplied files with the usual unverified-source warning. Once rendering
+// starts, every raw take needs a receipt, even across incremental --limit runs.
+function renderOrigins(work, jobs, remember) {
+  const file = path.join(work,"render-origin.json");
+  const receipts = path.join(work,"render-receipts");
+  const requireOrigin = ok => {
+    if (!ok) throw new Error("整句製作來源與工作不符，請核對工作版本、發聲稿及參考聲線。");
+  };
+  if (!Object.hasOwn(jobs,"renderId")) {
+    requireOrigin(!fs.existsSync(file) && !fs.existsSync(receipts));
+    return null;
+  }
+  requireOrigin(jobs.channel==="roles" && jobs.style!=="edge-beats" && !jobs.candidate &&
+    /^[a-f0-9]{32}$/.test(jobs.renderId) && fs.existsSync(file));
+  const bytes = readBytes(file,32768);
+  const origin = JSON.parse(bytes.toString("utf8"));
+  const rows = uniqueTakes(jobs.entries).map(renderRow);
+  requireOrigin(origin.format==="voice-render-1" && origin.renderId===jobs.renderId && origin.model===jobs.model &&
+    origin.jobsSha256===digest(JSON.stringify(jobs)) &&
+    origin.renderSha256===digest(JSON.stringify(rows,null,2)) &&
+    origin.renderSha256===digest(readBytes(path.join(work,"render.json"),64*1024*1024)));
+  const {batch} = origin;
+  if (batch===null) {
+    requireOrigin(!fs.existsSync(receipts));
+    return null;
+  }
+  const anchors = path.join(work,"anchors");
+  const voices = new Set(rows.map(row=>row.voiceId));
+  requireOrigin(batch && Number.isSafeInteger(batch.seed) && typeof batch.splitLanguages==="boolean" &&
+    ID.test(batch.configSha256) && batch.anchors && Object.keys(batch.anchors).length===voices.size &&
+    new Set(Object.values(batch.anchors)).size===voices.size);
+  for (const dir of [anchors,receipts]) {
+    const stat = fs.lstatSync(dir);
+    requireOrigin(stat.isDirectory() && !stat.isSymbolicLink());
+  }
+  for (const voice of voices) {
+    requireOrigin(batch.anchors[voice]===digest(readBytes(path.join(anchors,voice+".wav"))));
+  }
+  const batchSha256 = digest(bytes), invalid = new Map();
+  for (const row of rows) {
+    const receipt = path.join(receipts,row.takeId+".json");
+    if (!fs.existsSync(receipt)) {
+      invalid.set(row.takeId,"origin-missing");
+      continue;
+    }
+    try {
+      const r = JSON.parse(readBytes(receipt,4096).toString("utf8"));
+      requireOrigin(r.format==="voice-take-1" && r.batchSha256===batchSha256 && r.takeId===row.takeId &&
+        ID.test(r.sha256) && r.voiceId===row.voiceId && r.personality===row.personality && r.emotion===row.emotion &&
+        r.textSha256===digest(row.text) && r.instructionSha256===digest(row.instruction) &&
+        r.anchorSha256===batch.anchors[row.voiceId]);
+      remember(r);
+    } catch {
+      invalid.set(row.takeId,"origin-mismatch");
+    }
+  }
+  return invalid;
+}
+
 // Metadata from the renderer and local cache copies is production-only. A
 // replacement with a new digest needs a new review. A known different take
 // (including an intact swapped audio+timing pair) must not be approved.
@@ -219,6 +286,7 @@ function takeReader(work,jobs,cache) {
   }
   for (const m of [...(jobs.origins || []),...metrics]) remember(m);
   if (jobs.candidate) require("./voiceCandidate").register(jobs,byTake,byHash,remember);
+  const direct = renderOrigins(work,jobs,remember);
   // Older work predates the copy ledger. Only when explicitly requested, look
   // up the exact expected local MP3s. Never scan a cache or check overrides.
   if (!jobs.pilot && !jobs.publicOnly) {
@@ -234,6 +302,18 @@ function takeReader(work,jobs,cache) {
   }
   function read(row,baseline=false) {
     const result=readTake(work,row,baseline,jobs.pilot);
+    if (direct && !baseline) {
+      const problem = direct.get(row.takeId);
+      if (problem) throw issue(problem,"整句製作紀錄缺失或不符。編號 "+row.takeId);
+      // A pilot can have a separate matched-trial copy. Verify the original
+      // against the renderer and leave the pilot mixer's own checks in place.
+      const raw = jobs.pilot ? readTake(work,row).metadata : result.metadata;
+      const known = byHash.get(raw.sha256);
+      if (known && !known.has(row.voiceId)) throw issue("wrong-voice","整句錄音與已知聲線不符。編號 "+row.takeId);
+      if (raw.ext!=="wav" || byTake.get(row.takeId)?.sha256!==raw.sha256) {
+        throw issue("wrong-take","整句錄音與原始 WAV 摘要不符。編號 "+row.takeId);
+      }
+    }
     if (jobs.pilot || (jobs.publicOnly && !metrics.length)) return result;
     const {sha256,ext}=result.metadata;
     if (jobs.channel==="edge" && ext!=="mp3") throw issue("edge-format","Edge 備援只接受 MP3。");
@@ -455,6 +535,7 @@ async function build(options) {
     const manifest = {...jobs, reviewScopes:Object.fromEntries(scopes),
       entries: jobs.entries.map(e => ({...e, ...reviewed.get(e.takeId)}))};
     delete manifest.origins;
+    delete manifest.renderId;
     validateManifest(manifest, data);
     fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest), {flag:"wx"});
     return {version: jobs.version, assets: files.size, entries: manifest.entries.length};

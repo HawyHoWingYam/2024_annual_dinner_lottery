@@ -325,6 +325,116 @@ test("running service defers CLI import until the active segment finishes", asyn
   assert.equal(svc.getPackStatus().activeVersion,"v1");
 });
 
+test("fixture CLI refuses custom event CSV neighbours and linked caches before writing anything", async t => {
+  const file = temporary(t);
+  const job = await prepared(file);
+  await job.build();
+  for (const csv of ["prizes.csv","participants.csv","pool_quotas.csv","awards.csv"]) {
+    const dir = file("event-" + csv);
+    const cache = path.join(dir,"audio_cache");
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir,csv),"not a real CSV");
+    await assert.rejects(cli(["install","--fixture","--pack",job.pack,"--cache",cache]), /獨立排練快取/);
+    await assert.rejects(cli(["rollback","--fixture","--edge","--cache",cache]), /獨立排練快取/);
+    assert.deepEqual(fs.readdirSync(dir), [csv]);
+  }
+  fs.mkdirSync(file("other"));
+  fs.symlinkSync(file("other"),job.cache,"junction");
+  await assert.rejects(cli(["install","--fixture","--pack",job.pack,"--cache",job.cache]), /獨立排練快取/);
+  assert.deepEqual(fs.readdirSync(file("other")), []);
+});
+
+test("fixture CLI keeps standalone install and rollback, rejects event imports both ways even with matching scripts", async t => {
+  const file = temporary(t);
+  const one = await prepared(file);
+  const two = await prepared(file,"v2");
+  await one.build();
+  await two.build();
+  const args = ["--fixture","--cache",one.cache];
+  await cli(["install",...args,"--pack",one.pack]);
+  await cli(["install",...args,"--pack",two.pack]);
+  assert.equal((await cli(["rollback",...args])).activeVersion,"v1");
+  assert.equal((await cli(["verify",...args])).version,"v1");
+
+  // Exercise the event path solely with matching, fictional fixture CSVs.
+  const dir = file("custom");
+  fs.mkdirSync(dir);
+  const {prizes,awardsSections:[section]} = fixture();
+  fs.writeFileSync(path.join(dir,"prizes.csv"),"prize_id,label,item_name,tier,count,draw_count\n" +
+    [prizes[0].prizeId,"Demo",prizes[0].itemName,"Small",1,1].join(","));
+  fs.writeFileSync(path.join(dir,"awards.csv"),"section_id,section_title,subtitle,name,department,winner_id,pronunciation\n" +
+    section.winners.map(w=>[section.sectionId,section.title,section.subtitle,w.name,w.department,w.winnerId,w.pronunciation].join(",")).join("\n"));
+  const cache = file("standalone");
+  const event = ["--data",dir,"--cache",cache];
+  await assert.rejects(cli(["install",...event,"--pack",one.pack]), /獨立排練快取/);
+  assert.equal(fs.existsSync(cache),false);
+  const manifestFile = path.join(two.pack,"manifest.json");
+  const manifest = load(manifestFile);
+  delete manifest.fixture; // Legacy event package with no explicit fixture flag.
+  save(manifestFile,manifest);
+  await assert.rejects(cli(["install","--fixture","--cache",cache,"--pack",two.pack]), /獨立排練快取/);
+  assert.equal((await cli(["install",...event,"--pack",two.pack])).activeVersion,"v2");
+  const pointer = path.join(cache,"packs","roles.json");
+  const before = fs.readFileSync(pointer);
+  await assert.rejects(cli(["install","--fixture","--cache",cache,"--pack",one.pack]), /獨立排練快取/);
+  assert.equal(fs.existsSync(path.join(cache,"packs","roles-v1")),false);
+  assert.deepEqual(fs.readFileSync(pointer),before);
+  // Simulate an old mixed cache. Neither rollback path may cross purposes.
+  const mixed = ["--cache",file("mixed")];
+  await cli(["install","--fixture",...mixed,"--pack",one.pack]);
+  await cli(["install","--data",dir,...mixed,"--pack",two.pack]);
+  await assert.rejects(cli(["rollback","--data",dir,...mixed]), /獨立排練快取/);
+  await assert.rejects(cli(["rollback","--fixture",...mixed]), /獨立排練快取/);
+  assert.equal((await cli(["status",...mixed])).activeVersion,"v2");
+});
+
+test("fixture writers recheck the destination under the channel lock and reject stale event revisions", async t => {
+  const {createPackStore} = require("./audioPacks");
+  const file = temporary(t);
+  const one = await prepared(file), two = await prepared(file,"v2");
+  await one.build();
+  await two.build();
+  const cache = file("isolated");
+  const stale = createPackStore(cache);
+  const event = createPackStore(cache);
+  const suite = {...fixture(),fixture:true};
+  const real = {...fixture(),fixture:false};
+  const target = path.join(two.pack,"manifest.json");
+  save(target,{...load(target),fixture:false});
+  await event.importPack(two.pack,real);
+  const pointer = path.join(cache,"packs","roles.json");
+  const before = fs.readFileSync(pointer);
+  assert.equal(stale.getPackStatus().activeVersion,null);
+  await assert.rejects(stale.importPack(one.pack,suite),/獨立排練快取/);
+  await assert.rejects(stale.rollbackPack(suite),/獨立排練快取/);
+  await assert.rejects(stale.exportPack(file("wrong-purpose"),suite),/獨立排練快取/);
+  assert.equal(fs.existsSync(file("wrong-purpose")),false);
+  assert.equal(fs.existsSync(path.join(cache,"packs","roles-v1")),false);
+  assert.deepEqual(fs.readFileSync(pointer),before);
+  assert.equal((await event.verifyPack(real)).version,"v2");
+});
+
+test("fixture CLI checks the other channel and an earlier event revision before touching a standalone cache", async t => {
+  const file = temporary(t);
+  const one = await prepared(file);
+  const two = await prepared(file,"v2");
+  const backup = await prepared(file,"e1",true);
+  for (const job of [one,two,backup]) await job.build();
+  const {createPackStore} = require("./audioPacks");
+  for (const [job,edgeOnly] of [[two,false],[backup,true]]) {
+    const source = path.join(job.pack,"manifest.json");
+    save(source,{...load(source),fixture:false});
+    const cache = file("old-" + job.jobs.version);
+    const store = createPackStore(cache);
+    await store.importPack(job.pack,{...fixture(),edgeOnly});
+    if (!edgeOnly) await store.importPack(one.pack,fixture());
+    const before = store.getPackStatus();
+    await assert.rejects(cli(["install","--fixture","--cache",cache,"--pack",one.pack]), /獨立排練快取/);
+    await assert.rejects(cli(["rollback","--fixture","--cache",cache]), /獨立排練快取/);
+    assert.deepEqual(store.refreshPacks(), before);
+  }
+});
+
 test("six-pair blind audition only uses the exact three public scripts", async t => {
   const file = temporary(t);
   const cache = file("baseline");

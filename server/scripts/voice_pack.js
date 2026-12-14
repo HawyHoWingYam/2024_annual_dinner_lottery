@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 "use strict";
 
+const fs = require("node:fs");
 const path = require("node:path");
 const {parseArgs} = require("node:util");
-const {createPackStore} = require("../audioPacks");
+const {createPackStore, readBytes} = require("../audioPacks");
 const production = require("../voiceProduction");
 
 const usage = [
@@ -22,6 +23,53 @@ const usage = [
   "  status    --cache DIR",
   "詳見 docs/voice-production.md。"
 ].join("\n");
+
+const isolated = "請使用獨立排練快取。";
+
+// The server also supports a custom data directory. Never open its packs
+// for a fixture write, even before its first voice pack has been installed.
+function checkFixtureLocation(cache) {
+  const reserved = path.resolve(__dirname, "..", "data", "audio_cache").toLowerCase();
+  const parent = path.dirname(cache);
+  const stat = file => fs.lstatSync(file, {throwIfNoEntry:false});
+  if (cache.toLowerCase() === reserved) throw new Error(isolated);
+  for (const dir of [parent, cache, path.join(cache, "packs")]) {
+    const info = stat(dir);
+    if (info && !info.isDirectory()) throw new Error(isolated);
+  }
+  if (stat(parent) && path.join(fs.realpathSync.native(parent), path.basename(cache)).toLowerCase() === reserved) {
+    throw new Error(isolated);
+  }
+  for (const dir of [parent, cache]) {
+    if (["participants.csv", "prizes.csv", "pool_quotas.csv", "awards.csv"].some(name => stat(path.join(dir, name)))) {
+      throw new Error(isolated);
+    }
+  }
+}
+
+// CLI packs retain the build's fixture flag. Earlier event packs can lack
+// that field. The separate rehearsal launcher uses synthetic instead.
+function testPack(folder) {
+  if (!fs.lstatSync(folder).isDirectory()) throw new Error("音庫只接受本機實體資料夾。");
+  const manifest = JSON.parse(readBytes(path.join(folder, "manifest.json"), 64 * 1024 * 1024));
+  return manifest.fixture === true || manifest.synthetic === true;
+}
+
+function checkInstalled(store, args, command) {
+  const s = store.getPackStatus();
+  if (args.fixture && s.error) throw new Error(isolated);
+  for (const [channel, active, previous] of [
+    ["roles", s.activeVersion, s.previousVersion], ["edge", s.edgeVersion, s.previousEdgeVersion]
+  ]) {
+    const restoring = command === "rollback" && channel === (args.edge ? "edge" : "roles");
+    const versions = args.fixture ? [active, previous] : restoring ? [previous] : [];
+    for (const version of versions) {
+      if (version && testPack(path.join(store.root, channel + "-" + version)) !== Boolean(args.fixture)) {
+        throw new Error(isolated);
+      }
+    }
+  }
+}
 
 async function main(argv) {
   const extra = ["comparison", "selection", "python"];
@@ -54,12 +102,14 @@ async function main(argv) {
   if (args.pilot && command !== "prepare") throw new Error("--pilot 只適用於 prepare。");
   if (["prepare", "review", "coverage", "build"].includes(command)) return production[command](args);
   const cache = path.resolve(args.cache);
-  if (args.fixture && ["install","rollback"].includes(command) &&
-      cache.toLowerCase() === path.resolve(__dirname,"..","data","audio_cache").toLowerCase()) {
-    throw new Error("請使用獨立排練快取。");
+  const writing = ["install", "rollback"].includes(command);
+  if (args.fixture && writing) checkFixtureLocation(cache);
+  if (command === "install" && testPack(args.pack) !== Boolean(args.fixture)) {
+    throw new Error("音庫來源與 --fixture 或 --data 不符。" + isolated);
   }
   const store = createPackStore(cache);
   if (command === "status") return store.getPackStatus();
+  if (writing) checkInstalled(store, args, command);
   const options = {...production.loadShow(args), edgeOnly: Boolean(args.edge), fixture: Boolean(args.fixture)};
   switch (command) {
     case "install": return store.importPack(args.pack, options);

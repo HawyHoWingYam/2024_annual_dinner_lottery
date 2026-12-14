@@ -125,6 +125,11 @@ function verifyEntry(entry) {
 function validateManifest(manifest, data) {
   requireThat(manifest?.schema === SCHEMA && !manifest.pilot, "未支援的音庫格式或試音包。");
   requireThat(!manifest.synthetic || data.synthetic === true, "測試音庫不可用作正式音庫。");
+  // The CLI states the intended use explicitly. Older event packages omit
+  // the fixture marker. Check the same rule during verify, export and rollback.
+  if (typeof data.fixture === "boolean") {
+    requireThat((manifest.fixture === true) === data.fixture, "音庫用途不符。請使用獨立排練快取。");
+  }
   const expected = prepareJobs(data, manifest);
   requireThat(manifest.channel === expected.channel && expected.model === manifest.model &&
     expected.style === manifest.style && expected.planHash === manifest.planHash, "名單、讀音或稿件已改動，請重新製作受影響的台詞。");
@@ -404,6 +409,17 @@ function createPackStore(cacheDir) {
     }
   }
 
+  function checkFixtureWrite(data, channel, current) {
+    if (data.fixture !== true) return;
+    // Recheck after acquiring the channel lock. Another instance may have
+    // installed an event pack since the command's initial inspection.
+    const reason = "請使用獨立排練快取。";
+    requireThat(!current.error, reason);
+    for (const version of [current.active, current.previous]) {
+      if (version) requireThat(installedManifest(channel, version).fixture === true, reason);
+    }
+  }
+
   async function importPack(source, data = {}) {
     const channel = channelFor(data);
     const manifest = readManifest(source);
@@ -411,6 +427,7 @@ function createPackStore(cacheDir) {
     const unique = validateManifest(manifest, data);
     const bytes = JSON.stringify(manifest);
     return change(channel, async current => {
+      checkFixtureWrite(data, channel, current);
       const target = directory(channel, manifest.version);
       await stageFolder(target, async folder => {
         await verifyAudio(source, unique.values(), folder);
@@ -437,6 +454,7 @@ function createPackStore(cacheDir) {
   async function rollbackPack(data = {}) {
     const channel = channelFor(data);
     return change(channel, async current => {
+      checkFixtureWrite(data, channel, current);
       const previous = current.previous;
       requireThat(previous, "未有可回退版本。");
       const source = directory(channel, previous.version);
