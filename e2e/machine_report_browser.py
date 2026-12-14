@@ -43,7 +43,7 @@ def check(browser, page_file, out=None, synthetic=False):
         for bad in ({"x":"forbidden text"}, {**old,"schema":8}, {**old,"motion":{"p95":"<article>bad</article>","missed":0}}):
             page.evaluate("document.getElementById('notice').textContent=''")
             upload(bad)
-            page.wait_for_function("document.getElementById('notice').textContent.includes('未能讀取')")
+            page.locator("#notice").filter(has_text="未能讀取").wait_for(state="visible")
             assert "46.48" in page.locator("#soak tr[data-mode=upper]").inner_text()
             assert not page.locator("article").count()
         page.locator("#clear").click()
