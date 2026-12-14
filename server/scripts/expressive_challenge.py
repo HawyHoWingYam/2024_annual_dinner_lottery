@@ -47,27 +47,43 @@ SCENES = {
     "department": (SPEECH, "award_winner_9fcf446ea940a68c1c7049219499fda6", "award-winner",
                    "跨區市場營運及品牌體驗測試部，可可！"),
 }
-LINES = {"welcome_open":OPEN, "welcome_close":CLOSE, "award":SCENES["award"][3], "department":SCENES["department"][3]}
+# Public shared scripts in edgeScripts.js, never an event-specific prize title.
+# Each key below is a representative of a group that must use identical text.
+AUTOMATIC = {
+    "auto_open": (SPEECH, "lottery_open_P3", "lottery-open", "開獎喇！邊位咁好彩呢？"),
+    "auto_multi": (SPEECH, "lottery_congrats_multi_P3", "lottery-congrats", "恭喜晒各位！大家畀啲掌聲佢哋啦！"),
+    "auto_single": (SPEECH, "lottery_congrats_single_P1", "lottery-congrats", "恭喜晒！份禮物係你㗎喇！"),
+    "auto_redraw": (SPEECH, "lottery_redraw_P3", "lottery-redraw", "補抽喇！今次會係邊位呢？"),
+    "auto_cover": (SPEECH, "award_cover_A1", "award-cover", "到頒獎環節喇！一齊為得獎嘅同事，送上最熱烈嘅掌聲！"),
+}
+SCRIPTS = {**SCENES, **AUTOMATIC}
+LINES = {"welcome_open":OPEN, "welcome_close":CLOSE, **{s:r[3] for s,r in SCRIPTS.items() if s != "welcome"}}
 DIRECTIONS = {
     "welcome_open": "笑住同全場打招呼，哈囉後停一停，招呼嘉賓時親切有起伏，晚上好輕輕揚聲",
     "welcome_close": "延續歡迎嘅笑意，食得開心讀得輕快，稍停，滿載而歸溫暖收尾",
     "award": "從容介紹獎項，兩個英文名用自然英文清楚讀出，前後略停，轉返粵語熱情邀請拍掌",
     "department": "清晰平穩讀出完整部門名，按詞組自然分拍，稍停，再清楚讀出兩個可字，唔好拖音",
+    "auto_open": "帶笑宣布開獎，開獎喇讀得爽快，稍停，神秘咁問台下邊位咁好彩呢，留位等回應",
+    "auto_multi": "見到成班同事一齊得獎，開心帶笑恭喜各位，稍停，邀請台下拍掌，掌聲兩字有力",
+    "auto_single": "真心笑住恭喜一位同事，稍停，第二句好似望住得獎者直接同佢講，重音落喺你",
+    "auto_redraw": "有少少意外，多咗次機會，補抽喇講得清楚，稍停，帶住期待問台下今次會係邊位呢",
+    "auto_cover": "開心又隆重咁宣布頒獎，稍停，講到得獎嘅同事時溫暖親切，送上最熱烈嘅掌聲逐步加強",
 }
 
 
 # Fixed pronunciation respellings for synthetic trials. Never applied to names,
 # the displayed transcript, a baseline or a production speech plan.
 READINGS = {**LINES, "welcome_open":OPEN.replace("晚上好","晚尚好"),
-            "award":LINES["award"].replace("頒獎","班獎")}
+            "award":LINES["award"].replace("頒獎","班獎"),
+            "auto_cover":LINES["auto_cover"].replace("頒獎","班獎")}
 
 
 def options(voice=None, scene=None, seed=42, threads=3, maxTokens=160, timeout=1800, respell=False):
-    require((voice is None or voice in ANCHORS) and (scene is None or scene in SCENES), "只接受固定示範聲線及稿件")
+    require((voice is None or voice in ANCHORS) and (scene is None or scene in SCRIPTS), "只接受固定示範聲線及稿件")
     require(all(type(n) is int for n in (seed, threads, maxTokens, timeout)) and
             0 <= seed <= 2147483647 and threads in (3, 4) and 4 <= maxTokens <= 256 and 1 <= timeout <= 86400,
             "請核對 seed、threads、max-tokens 及 timeout")
-    require(type(respell) is bool and not (respell and scene == "department"), "只可為公開開場及頒獎稿調整讀音")
+    require(type(respell) is bool and (not respell or scene in (None, "welcome", "award", "auto_cover")), "只可為公開開場及頒獎稿調整讀音")
     result = dict(voice=voice, scene=scene, seed=seed, threads=threads, maxTokens=maxTokens, timeout=timeout)
     if respell:
         result["respell"] = True
@@ -100,9 +116,10 @@ def bank(version):
 
 
 def source(rows, voice, scene):
-    version, key, category, script = SCENES[scene]
+    version, key, category, script = SCRIPTS[scene]
+    emotion = "excited" if scene in AUTOMATIC else "neutral"
     selected = [r for r in rows if (r["voiceId"], r["key"], r["personality"], r["emotion"])
-                == (voice, key, "lively", "neutral")]
+                == (voice, key, "lively", emotion)]
     require(len(selected) == 1, "缺少唯一示範錄音 · "+voice+"/"+scene)
     r = selected[0]
     ext = "wav" if version == SPEECH else "mp3"
@@ -125,12 +142,12 @@ def prepare(settings):
     """Validate all selected roots and baseline identities before starting a model."""
     voices = [settings["voice"]] if settings["voice"] else list(ANCHORS)
     scenes = [settings["scene"]] if settings["scene"] else list(SCENES)
-    banks = {v:bank(v) for v in dict.fromkeys(SCENES[s][0] for s in scenes)}
+    banks = {v:bank(v) for v in dict.fromkeys(SCRIPTS[s][0] for s in scenes)}
     pairs = []
     for voice in voices:
         anchor = verified_anchor(voice)
         for scene in scenes:
-            version = SCENES[scene][0]
+            version = SCRIPTS[scene][0]
             row, body = source(banks[version], voice, scene)
             jobs = []
             for part in (("welcome_open","welcome_close") if scene == "welcome" else (scene,)):
@@ -253,7 +270,7 @@ def build(folder, settings, pairs, *, create):
     groups, hashes, generated = [], set(), set()
     for (scene, row, _, anchor, jobs), old in zip(pairs, baselines):
         voice = row["voiceId"]
-        source_version, key, _, spoken = SCENES[scene]
+        source_version, key, _, spoken = SCRIPTS[scene]
         first = version(folder, voice, scene, "baseline", old, create, sourceVersion=source_version,
                         manifestSha256=MANIFESTS[source_version], sourceSha256=row["sha256"],
                         timingSource=row["timingSource"], segments=row["segments"])
@@ -294,10 +311,10 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=compare.ARTIFACTS/"expressive-challenge-01")
     parser.add_argument("--dry-run", action="store_true", help="Verify sources and plan only. No model or audio libraries")
     parser.add_argument("--voice", choices=ANCHORS)
-    parser.add_argument("--scene", choices=SCENES)
+    parser.add_argument("--scene", choices=SCRIPTS, help="Select one line. By default only the three mixed language and name trials run")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--threads", type=int, choices=(3,4), default=3)
-    parser.add_argument("--respell", action="store_true", help="Try fixed HK sound-alikes in the two public lines only")
+    parser.add_argument("--respell", action="store_true", help="Try fixed HK sound-alikes in the welcome or award announcements")
     parser.add_argument("--max-tokens", type=int, default=160)
     parser.add_argument("--timeout", type=int, default=1800)
     args = parser.parse_args(argv)

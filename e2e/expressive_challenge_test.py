@@ -91,7 +91,7 @@ class ChallengeTest(unittest.TestCase):
             (bank/"audio").mkdir(parents=True)
             entries = []
             for voice in challenge.ANCHORS:
-                for scene, (v,key,category,script) in challenge.SCENES.items():
+                for scene, (v,key,category,script) in challenge.SCRIPTS.items():
                     if version != v:
                         continue
                     welcome = scene == "welcome"
@@ -103,7 +103,8 @@ class ChallengeTest(unittest.TestCase):
                     segments = [dict(lang="yue", text=challenge.OPEN, startMs=50, endMs=600),
                                 dict(lang="ja", text=challenge.JA, startMs=700, endMs=1000),
                                 dict(lang="yue", text=challenge.CLOSE, startMs=1140, endMs=1700)] if welcome else []
-                    entries.append(dict(voiceId=voice, key=key, category=category, personality="lively", emotion="neutral",
+                    emotion = "excited" if scene in challenge.AUTOMATIC else "neutral"
+                    entries.append(dict(voiceId=voice, key=key, category=category, personality="lively", emotion=emotion,
                                         spokenText=script, ext=ext, sha256=digest, durationMs=duration,
                                         timingSource="measured" if welcome else "estimated", segments=segments))
             data = dict(synthetic=True, schema=1, version=version, demoModel=version, entries=entries,
@@ -111,6 +112,26 @@ class ChallengeTest(unittest.TestCase):
             raw = json.dumps(data).encode()
             challenge.MANIFESTS[version] = challenge.sha(raw)
             (bank/"manifest.json").write_bytes(raw)
+
+    def test_automatic_cues_use_only_the_selected_public_line_and_its_excited_control(self):
+        for scene, (_,key,category,line) in challenge.AUTOMATIC.items():
+            with self.subTest(scene=scene):
+                pairs = challenge.prepare(challenge.options(scene=scene))
+                self.assertEqual([p[1]["voiceId"] for p in pairs], list(challenge.ANCHORS))
+                for s, row, _, _, jobs in pairs:
+                    self.assertEqual((s,row["key"],row["category"],row["emotion"]),
+                                     (scene,key,category,"excited"))
+                    self.assertEqual([j["text"] for j in jobs], [line])
+                    self.assertNotIn("下午茶", jobs[0]["text"])
+                    self.assertEqual(jobs[0]["anchorSha256"],challenge.ANCHORS[row["voiceId"]][1])
+        with self.assertRaises(ValueError):
+            challenge.options(scene="auto_multi",respell=True)
+        self.assertEqual(self.invoke("--scene","auto_cover","--respell"),0,self.stderr.getvalue())
+        doc = challenge.load_verified(self.out)
+        self.assertEqual(len(doc["groups"]),2)
+        for group in doc["groups"]:
+            self.assertIn("頒獎",group["spokenText"])
+            self.assertIn("班獎",group["versions"][1]["parts"][0]["text"])
 
     def invoke(self, *options):
         return challenge.main(["--out",str(self.out),*options])

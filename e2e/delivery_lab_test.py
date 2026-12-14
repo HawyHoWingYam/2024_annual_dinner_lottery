@@ -147,7 +147,10 @@ class DeliveryLab(unittest.TestCase):
     def test_multiple_take_flags_extend_in_order(self):
         with patch.object(lab, "build") as build:
             lab.main(["--out","out","--cosy","a","b","--challenge","c","--cosy","x","--challenge","y","z"])
-        build.assert_called_once_with(Path("out"), list(map(Path, "abx")), list(map(Path, "cyz")))
+        build.assert_called_once_with(Path("out"), list(map(Path, "abx")), list(map(Path, "cyz")), None)
+        with patch.object(lab, "build") as build:
+            lab.main(["--out","out","--automatic","a","b","--automatic","y","z"])
+        build.assert_called_once_with(Path("out"), None, None, list(map(Path, "abyz")))
 
     def test_lab_pairs_never_pass_the_three_version_review_or_inject_markup(self):
         self.assertEqual(lab.collect(None, lab.synthetic_pairs, base.LINES), {})

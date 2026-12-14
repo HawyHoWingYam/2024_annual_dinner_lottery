@@ -7,6 +7,7 @@ const path = require("node:path");
 const {execFileSync} = require("node:child_process");
 const {readBytes, stageFolder} = require("./audioPacks");
 const {audioInfo} = require("./audioFormat");
+const {automaticPhrase} = require("./edgeScripts");
 const {digest, performance, planSignature, scriptHash, selectRole, SOUNDBOARD_PRESETS} = require("./speechPlan");
 
 const ROOT = path.resolve(__dirname, "../artifacts");
@@ -14,6 +15,9 @@ const ID = /^[a-f0-9]{64}$/;
 const VERSION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ANCHORED = new Set(["claim_remind","void_redraw"]);
 const SCENES = new Set(["countdown","congrats","bonus_hype",...ANCHORED]);
+const AUTO = new Set(["auto_open","auto_redraw","auto_multi","auto_single","auto_cover"]);
+const KIND = new Map([["lottery-open","opening"],["lottery-redraw","opening"],
+                      ["lottery-congrats","congrats"],["award-cover","cover"]]);
 const HEX = value => typeof value==="string" && ID.test(value);
 const sameRole = (a,b) => a.voiceId===b.voiceId && a.personality===b.personality && a.emotion===b.emotion;
 const roleKey = r => [r.voiceId,r.personality,r.emotion].join("/");
@@ -74,10 +78,27 @@ function validateWork(jobs) {
         planSignature(plan.map(g=>g.row))===jobs.planHash,"工作表缺少用途或配搭。");
 }
 
-function target(jobs,pick) {
+// Several prizes can use one public recording. Require an explicit count and
+// prove that every use of that take is the same fixed line and role.
+function sharedTarget(jobs,pick,role) {
+  check(role.personality==="lively" && role.emotion==="excited" &&
+        Number.isSafeInteger(pick.useCount) && pick.useCount>0,
+        "自動對白只可用於元氣、興奮，並須填寫全部共用位置數目。");
+  const rows=jobs.entries.filter(row=>sameRole(row,role) &&
+    automaticPhrase({kind:KIND.get(row.category),clipKey:row.key},row.spokenText)===pick.scene);
+  const first=rows[0];
+  check(rows.length===pick.useCount && rows.every(row=>row.takeId===first.takeId &&
+        row.spokenText===first.spokenText && row.category===first.category) &&
+        jobs.entries.filter(row=>row.takeId===first.takeId).length===rows.length,
+        "共用數目、原稿或用途已改變，請重新核對公開對白。");
+  return first;
+}
+
+function target(jobs,pick,automatic=false) {
   const role=selectRole(pick);
   check(sameRole(role,pick) && ["female_lively","male_host"].includes(role.voiceId) &&
-        SCENES.has(pick.scene) && HEX(pick.sha256),"請明確指定聲線、性格、情緒、公開場景及配平音檔摘要。");
+        (automatic ? AUTO : SCENES).has(pick.scene) && HEX(pick.sha256),"請明確指定聲線、性格、情緒、公開場景及配平音檔摘要。");
+  if (automatic) return sharedTarget(jobs,pick,role);
   const key="soundboard_"+pick.scene;
   const matches=jobs.entries.filter(row=>row.key===key && sameRole(row,role));
   const row=matches[0], text=SOUNDBOARD_PRESETS.find(c=>c.id===pick.scene).text;
@@ -101,9 +122,20 @@ function loadVerified(comparison,request,python="python") {
   }
 }
 
+// Python rechecks all sources against this fixed public page. It receives
+// neither the selected schedule nor any private path.
+function loadAutomatic(python="python") {
+  check(python && !/^(\\\\|\/\/)/.test(python),"請選用本機 Python。");
+  const data=execFileSync(python,["-B","-X","utf8",path.join(__dirname,"scripts/delivery_lab.py"),
+    "--export-automatic"],{encoding:"utf8",windowsHide:true,timeout:120000,maxBuffer:20*1024*1024,
+                           stdio:["ignore","pipe","pipe"]});
+  return JSON.parse(data);
+}
+
 function validateClip(clip) {
   check(HEX(clip.sha256) && HEX(clip.sourceSha256) && HEX(clip.jobSha256) &&
-    (HEX(clip.anchorSha256) || (clip.anchorSha256===null && !ANCHORED.has(clip.scene))) &&
+    (HEX(clip.anchorSha256) || (clip.anchorSha256===null && !ANCHORED.has(clip.scene) && !AUTO.has(clip.scene))) &&
+    (!AUTO.has(clip.scene) || HEX(clip.batchSha256)) &&
     Number.isSafeInteger(clip.seed) && clip.seed>=0 && clip.seed<=2147483647 &&
     Number.isInteger(clip.durationMs) && clip.durationMs>=450 && clip.durationMs<=20000 &&
     Number.isFinite(clip.estimatedTruePeakDb) && clip.estimatedTruePeakDb<=-1.5 &&
@@ -115,12 +147,19 @@ function validateClip(clip) {
 function register(jobs,byTake,byHash,remember) {
   const record=jobs.candidate;
   const {checksum,...body}=record;
-  check(record.schema===1 && record.version===jobs.version && record.planHash===jobs.planHash &&
-    HEX(record.comparisonId) && checksum===digest(JSON.stringify(body)) &&
+  check([1,2].includes(record.schema) && record.version===jobs.version && record.planHash===jobs.planHash &&
+    checksum===digest(JSON.stringify(body)) &&
     Array.isArray(record.replacements) && record.replacements.length>0,"全句候選來源紀錄不完整。");
+  const automatic=record.replacements.filter(p=>AUTO.has(p.scene));
+  const manual=automatic.length!==record.replacements.length;
+  check((automatic.length ? record.schema===2 && HEX(record.automaticId) :
+                           record.schema===1 && record.automaticId===undefined) &&
+    (manual ? HEX(record.comparisonId) : record.comparisonId===null) &&
+    new Set(record.replacements.map(r=>r.sourceSha256)).size===record.replacements.length,
+    "全句候選來源紀錄不完整。");
   for (const item of record.replacements) {
     validateClip(item);
-    const row=target(jobs,item);
+    const row=target(jobs,item,AUTO.has(item.scene));
     const old=byTake.get(item.takeId);
     check(old && !old.previousSha256 && old.sha256===item.previousSha256 &&
       old.voiceId===item.voiceId && item.takeId===row.takeId && !byHash.has(item.sha256),
@@ -132,8 +171,8 @@ function register(jobs,byTake,byHash,remember) {
 // Shared offline verification for an already checked selection. Callers own
 // the source policy: production workspaces and synthetic rehearsals must
 // never open one another's jobs, recordings or review receipts.
-function selectedClips(jobs,choices,comparison,python,load=loadVerified) {
-  const rows=choices.picks.map(pick=>target(jobs,pick));
+function selectedClips(jobs,choices,comparison,python,load=loadVerified,automatic=false) {
+  const rows=choices.picks.map(pick=>target(jobs,pick,automatic));
   check(new Set(rows.map(r=>r.takeId)).size===rows.length &&
         new Set(choices.picks.map(p=>p.sha256)).size===rows.length,"不可重複選取同一用途或音檔。");
   // Only public identifiers go to Python. Never pass the private work path,
@@ -151,27 +190,62 @@ function selectedClips(jobs,choices,comparison,python,load=loadVerified) {
     check(clip.voiceId===row.voiceId && clip.scene===pick.scene && clip.text===row.spokenText &&
       clip.sha256===pick.sha256 && digest(bytes)===clip.sha256 && info.durationMs===clip.durationMs &&
       info.rate===24000 && info.channels===1,"配平音檔、原稿或聲線不符。");
-    selected.set(row.takeId,{bytes,clip});
+    selected.set(row.takeId,{bytes,clip,...(automatic ? {useCount:choices.picks[i].useCount} : {})});
   });
   return selected;
 }
 
-async function candidate(options, {root=ROOT, load=loadVerified}={}) {
+function selectSources(jobs,choices,comparison,automatic,python,load,readAuto) {
+  const autoPicks=choices.picks.filter(p=>AUTO.has(p.scene));
+  const manual=choices.picks.filter(p=>!AUTO.has(p.scene));
+  check((autoPicks.length ? choices.schema===2 && automatic && HEX(choices.automaticId) :
+          choices.schema===1 && !automatic && choices.automaticId===undefined) &&
+        (manual.length ? comparison && HEX(choices.comparisonId) : !comparison && choices.comparisonId===null),
+        "請只指定清單所需的聲卡比較頁或自動主持比較頁和相應摘要。");
+  const targets=choices.picks.map(p=>target(jobs,p,AUTO.has(p.scene)));
+  check(new Set(targets.map(r=>r.takeId)).size===targets.length &&
+        new Set(choices.picks.map(p=>p.sha256)).size===targets.length,"不可重複選取同一用途或音檔。");
+  const chosen=manual.length ? selectedClips(jobs,{...choices,picks:manual},comparison,python,load) : new Map();
+  if (autoPicks.length) {
+    const index=readBytes(path.join(automatic,"index.html"),32*1024*1024);
+    check(digest(index)===choices.automaticId,"自動主持比較頁已改變。");
+    const reply=readAuto(python);
+    check(reply.comparisonId===choices.automaticId && reply.clips?.length===10,
+      "請重新核對自動主持試音及完整製作紀錄。");
+    const clips=autoPicks.map(p=>{
+      const hits=reply.clips.filter(c=>c.voiceId===p.voiceId && c.scene===p.scene);
+      check(hits.length===1,"自動主持對白缺漏或重複。");
+      return hits[0];
+    });
+    const picks={comparisonId:choices.automaticId,picks:autoPicks};
+    const checked=selectedClips(jobs,picks,automatic,python,()=>({comparisonId:reply.comparisonId,clips}),true);
+    for (const [id,record] of checked) chosen.set(id,record);
+  }
+  check(new Set([...chosen.values()].map(item=>item.clip.sourceSha256)).size===chosen.size,
+        "不可重複使用同一份全句原錄音。");
+  return chosen;
+}
+
+async function candidate(options, {root=ROOT, load=loadVerified, readAuto=loadAutomatic}={}) {
   const production=require("./voiceProduction");
-  const work=local(root,options.work), comparison=local(root,options.comparison);
+  const work=local(root,options.work);
+  const comparison=options.comparison===undefined ? null : local(root,options.comparison);
+  const autoDir=options["automatic-comparison"];
+  const automatic=autoDir===undefined ? null : local(root,autoDir);
+  check(!automatic || automatic===path.join(root,"delivery-lab-02"),"只接受本機 delivery-lab-02 自動主持試音。");
   const selection=local(root,options.selection), out=local(root,options.out,true);
   check((path.dirname(out)===root || path.dirname(out)===path.dirname(work)) &&
-        !inside(work,out) && !inside(comparison,out) && path.extname(selection)===".json" &&
+        ![work,comparison,automatic].some(src=>src && inside(src,out)) && path.extname(selection)===".json" &&
         !fs.existsSync(path.join(work,"manifest.json")),"請另開獨立候選目錄，並指定原始工作及 JSON 選擇清單。");
   const choices=json(selection,32768), jobs=json(path.join(work,"jobs.json"));
   validateWork(jobs);
   check(typeof options.version==="string" && VERSION.test(options.version) &&
     options.version.toLowerCase()!==jobs.version.toLowerCase(),
     "請指定不同的新版本。");
-  check(choices.schema===1 && choices.baseVersion===jobs.version && choices.planHash===jobs.planHash &&
-    HEX(choices.comparisonId) && Array.isArray(choices.picks) && choices.picks.length>0 &&
+  check(choices.baseVersion===jobs.version && choices.planHash===jobs.planHash &&
+    Array.isArray(choices.picks) && choices.picks.length>0 &&
     choices.picks.length<=24,"底稿版本、排程摘要、試音批次或數量不符。");
-  const selected=selectedClips(jobs,choices,comparison,options.python,load);
+  const selected=selectSources(jobs,choices,comparison,automatic,options.python,load,readAuto);
 
   const reader=production.takeReader(work,jobs);
   return stageFolder(out,async folder=>{
@@ -193,12 +267,14 @@ async function candidate(options, {root=ROOT, load=loadVerified}={}) {
       const {clip,bytes}=replacement;
       write(takes,row.takeId+".wav",bytes); // No stale sidecar. readTake computes fresh estimated timings.
       replacements.push({takeId:row.takeId,...selectRole(row),scene:clip.scene,previousSha256:sha256,
+        ...(replacement.useCount ? {useCount:replacement.useCount,batchSha256:clip.batchSha256} : {}),
         engine:"VoxCPM2",sha256:clip.sha256,sourceSha256:clip.sourceSha256,jobSha256:clip.jobSha256,
         anchorSha256:clip.anchorSha256,seed:clip.seed,durationMs:clip.durationMs,lufs:clip.lufs,
         previousLufs:original.measured.lufs ?? null,estimatedTruePeakDb:clip.estimatedTruePeakDb});
     }
-    const ledger={schema:1,baseVersion:jobs.version,version:options.version,planHash:jobs.planHash,
-      comparisonId:choices.comparisonId,replacements};
+    const source={comparisonId:choices.comparisonId,...(automatic ? {automaticId:choices.automaticId} : {})};
+    const ledger={schema:choices.schema,baseVersion:jobs.version,version:options.version,planHash:jobs.planHash,
+      ...source,replacements};
     const next={...jobs,version:options.version,candidate:{...ledger,checksum:digest(JSON.stringify(ledger))}};
     write(folder,"jobs.json",JSON.stringify(next));
     write(folder,"metrics.json",JSON.stringify(reader.metrics));
@@ -207,11 +283,11 @@ async function candidate(options, {root=ROOT, load=loadVerified}={}) {
           report.roles.every(role=>role.readyForReview),"候選覆蓋不完整。");
     write(folder,"coverage.json",JSON.stringify(report,null,2));
     production.review({work:folder,out:path.join(folder,"review-scoped.html")});
-    return {version:next.version,baseVersion:jobs.version,planHash:next.planHash,comparisonId:choices.comparisonId,
+    return {version:next.version,baseVersion:jobs.version,planHash:next.planHash,...source,
       pending:report.totals.pending,changed:replacements.length,review:"review-scoped.html",
-      selected:replacements.map(({takeId,voiceId,personality,emotion,scene,lufs,previousLufs})=>
-        ({takeId,voiceId,personality,emotion,scene,lufs,previousLufs}))};
+      selected:replacements.map(({takeId,voiceId,personality,emotion,scene,lufs,previousLufs,useCount})=>
+        ({takeId,voiceId,personality,emotion,scene,lufs,previousLufs,...(useCount ? {useCount} : {})}))};
   });
 }
 
-module.exports = {candidate,register,selectedClips};
+module.exports = {candidate,register,selectedClips,loadAutomatic};

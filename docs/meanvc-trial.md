@@ -72,4 +72,4 @@ python -B -X utf8 e2e/voice_match_browser.py --source artifacts/voice-match-01 -
 
 LLVC 有一次加碼配對出現三段超時，到結尾已追上。跨聲線的六組中，五組與另一角色的編碼相似度更高，應優先覆聽。男聲在不同聲線輸入時聽到機械感。MeanVC2 的跨聲線編碼指標較好，但在這次負載下不能即時接話。上方只測倒數的較快一輪也沒有達到即時運算。保留兩次結果，未改現場路由或放寬目標。
 
-真人測試請使用[私人試咪台](host-audition.md)及會場雙軌錄音。若更換演出機，保留相同模型、輸入、運算設定和完整負載重跑，再用[電腦比較頁](machine-report.md)對照整機表現。[Beatrice](https://prj-beatrice.com/) 是另一條需要相容音訊宿主的路線，[VCClient 說明](https://github.com/w-okada/voice-changer/blob/master/docs_i18n/README_en.md)另列支援的模型及環境。這一輪沒有安裝或量度兩者，選用前要另外核對角色模型、軟件及公司活動使用條件。
+真人測試請使用[私人試咪台](host-audition.md)及會場雙軌錄音。若更換演出機，保留相同模型、輸入、運算設定和完整負載重跑，再用[電腦比較頁](machine-report.md)對照整機表現。[Beatrice](https://prj-beatrice.com/) 是另一條需要相容音訊宿主的路線，[VCClient 說明](https://github.com/w-okada/voice-changer/blob/master/docs_i18n/README_en.md)另列支援的模型及環境。這一輪沒有安裝或量度兩者。Beatrice 的外掛需要音訊宿主，直接整合推理程式庫要另向項目方查詢。使用前先核對[官方模型條款](https://prj-beatrice.com/2.0.0-rc.0-official-model-1-terms.html)和所選聲線的使用條件。若另接外部變聲宿主，必須確認後台急停可以切斷該音路，現場喇叭不會同時收到原咪、外掛及主投影。

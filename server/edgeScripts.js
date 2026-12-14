@@ -68,6 +68,25 @@ function partsFor({category, key}) {
   return publicPhrases[code];
 }
 
+// A rhythm identifier can only leave the server for a complete fixed line.
+// Never expose the prize key, uploaded text or a participant in this hint.
+function automaticPhrase(item, spokenText) {
+  if (!spokenText || item.silent || typeof item.clipKey !== "string") return;
+  const {kind,clipKey:key} = item;
+  let code, category;
+  if (kind === "opening" && key.startsWith("lottery_open_")) {
+    code = "auto_open"; category = "lottery-open";
+  } else if (kind === "opening" && key.startsWith("lottery_redraw_")) {
+    code = "auto_redraw"; category = "lottery-redraw";
+  } else if (kind === "congrats" && /^lottery_congrats_(single|multi)_/.test(key)) {
+    code = key.startsWith("lottery_congrats_single_") ? "auto_single" : "auto_multi";
+    category = "lottery-congrats";
+  } else if (kind === "cover" && key.startsWith("award_cover_")) {
+    code = "auto_cover"; category = "award-cover";
+  }
+  if (code && spokenText === publicText({category,key})) return code;
+}
+
 function publicText(item) {
   const parts = partsFor(item);
   return parts && parts.map(([text,,,,,lang]) => lang === "ja" ? "[JA]" + text + "[/JA]" : text).join("");
@@ -95,4 +114,4 @@ function score(row) {
   }));
 }
 
-module.exports = {phrases, publicText, score};
+module.exports = {phrases, publicText, score, automaticPhrase};

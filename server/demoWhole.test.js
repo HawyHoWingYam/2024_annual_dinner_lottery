@@ -12,8 +12,9 @@ const {timedSegments}=require("./audioFormat");
 const {reviewToken,validateManifest}=require("./audioPacks");
 const {exampleShow,demoJobs}=require("./testing/demoSpeech");
 const {VERSION,SOURCE,checkSix,inventory,preflightDemoWhole,installDemoWhole,
-  EXTRA_VERSION,EXTRA_SOURCE,checkTen,inventoryExtra,preflightDemoExtra,installDemoExtra}=require("./testing/demoWhole");
-const {main,compose,composeExtra}=require("./scripts/demo_whole.cjs");
+  EXTRA_VERSION,EXTRA_SOURCE,checkTen,inventoryExtra,preflightDemoExtra,installDemoExtra,
+  AUTO_VERSION,automaticUses,inventoryAutomatic}=require("./testing/demoWhole");
+const {main,compose,composeExtra,composeAutomatic}=require("./scripts/demo_whole.cjs");
 
 function mockAudio(n) {
   const b=Buffer.alloc(44+24000);
@@ -58,6 +59,122 @@ function setup(extra=false) {
   }
   return {base,baseBytes,choices,reply:{comparisonId,clips}};
 }
+
+function automaticSource() {
+  const {baseBytes, choices, reply} = setup(true);
+  const v2=composeExtra(baseBytes,choices,"offline",()=>reply).manifest;
+  const payload={comparisonId:digest("automatic-page"),clips:[]};
+  for (const {scene,row} of automaticUses(v2.entries).values()) {
+    const bytes=mockAudio(800+payload.clips.length);
+    const anchor=reply.clips.find(p=>p.voiceId===row.voiceId && p.anchorSha256===null);
+    const sha256=digest(bytes);
+    payload.clips.push({scene,voiceId:row.voiceId,text:row.spokenText,seed:76,anchorSha256:anchor.sourceSha256,
+      sha256,audio:bytes.toString("base64"),durationMs:500,lufs:-23,estimatedTruePeakDb:-3,
+      sourceSha256:digest("raw "+sha256),jobSha256:digest("job "+sha256),batchSha256:digest("fixture "+scene)});
+  }
+  return {v2,bytes:Buffer.from(JSON.stringify(v2)),payload,baseBytes};
+}
+
+test("the ten automatic takes are shared only across the 32 intended draw and award keys",()=>{
+  const {v2,bytes,payload,baseBytes}=automaticSource();
+  const {manifest,takes,selected}=composeAutomatic(bytes,payload,baseBytes);
+  assert.equal(manifest.automatic.comparison,"delivery-lab-02");
+  assert.equal(manifest.version,"demo-whole-v3");
+  assert.equal(manifest.version,AUTO_VERSION);
+  assert.equal(manifest.roles.length,70);
+  assert.equal(manifest.entries.length,1580);
+  assert.equal(takes.size,802);
+  assert.equal(selected.size,10);
+  assert.equal(manifest.automatic.comparisonId,payload.comparisonId);
+  assert.equal(manifest.automatic.baseManifestSha256,digest(bytes));
+  assert.deepEqual(manifest.whole,v2.whole);
+  assert.equal(manifest.reviewStatus,"synthetic-unreviewed");
+  assert.throws(()=>inventoryExtra(manifest));
+  assert.throws(()=>validateManifest(manifest,exampleShow()),/不可用作正式/);
+  const counts=new Map();
+  for (const [i,row] of manifest.entries.entries()) {
+    const old=v2.entries[i];
+    const intended=["female_lively","male_host"].includes(row.voiceId) &&
+      row.personality==="lively" && row.emotion==="excited" && /^(award_cover_|lottery_)/.test(row.key);
+    if (!intended) {
+      assert.deepEqual(row,old);
+      continue;
+    }
+    assert.equal(row.takeId,old.takeId);
+    assert.equal(row.spokenText,old.spokenText);
+    assert.equal(row.text,old.text);
+    assert.notEqual(row.sha256,old.sha256);
+    assert.equal(row.approval,reviewToken(row));
+    assert.deepEqual(row.segments,timedSegments(old.spokenText,500));
+    assert.equal(row.timingSource,"estimated");
+    assert.equal(row.sha256,digest(selected.get(row.takeId).bytes));
+    counts.set(row.sha256,(counts.get(row.sha256)||0)+1);
+  }
+  assert.deepEqual([...counts.values()].sort(),[3,3,3,3,3,3,3,3,4,4]);
+});
+
+test("automatic rehearsal rejects the wrong speaker, group, script, audio and unsafe level",()=>{
+  const {bytes,payload,baseBytes}=automaticSource();
+  for (const change of [
+    p=>p.clips.pop(),
+    p=>p.clips[1]=p.clips[0],
+    p=>p.clips[0].text="限定專用獎項，不可共用",
+    p=>p.clips[0].scene="auto_other",
+    p=>p.clips[0].audio=p.clips[1].audio,
+    p=>p.clips[0].anchorSha256=p.clips.at(-1).anchorSha256,
+    p=>p.clips[0].durationMs=2000,
+    p=>p.clips[0].estimatedTruePeakDb=0
+  ]) {
+    const changed=structuredClone(payload);
+    change(changed);
+    assert.throws(()=>composeAutomatic(bytes,changed,baseBytes));
+  }
+  const {manifest}=composeAutomatic(bytes,payload,baseBytes);
+  for (const change of [
+    a=>a.replacements[0].keys.pop(),
+    a=>a.replacements[0].voiceId="unknown",
+    a=>a.replacements[0].jobSha256=a.replacements[1].jobSha256,
+    a=>a.replacements[0].previousSha256=a.replacements[0].sha256,
+    a=>a.comparisonId=null
+  ]) {
+    const broken=structuredClone(manifest);
+    change(broken.automatic);
+    assert.throws(()=>inventoryAutomatic(broken));
+  }
+});
+
+test("a resealed exchange of two names or timings in the ten-line baseline cannot enter v3",()=>{
+  const {v2,baseBytes,payload,bytes}=automaticSource();
+  assert.throws(()=>composeAutomatic(bytes,payload,Buffer.from("different")),/原粵語示範來源/);
+  const names=v2.entries.filter(r=>r.category==="award-winner" && r.voiceId==="female_lively");
+  const one=names[0], two=names.find(r=>r.takeId!==one.takeId);
+  assert.ok(one && two);
+  for (const row of names) {
+    if (![one.takeId,two.takeId].includes(row.takeId)) continue;
+    row.sha256=digest("TEST ONLY "+(row.takeId===one.takeId ? two.takeId : one.takeId));
+    row.approval=reviewToken(row);
+  }
+  assert.doesNotThrow(()=>inventoryExtra(v2));
+  assert.throws(()=>composeAutomatic(Buffer.from(JSON.stringify(v2)),payload,baseBytes),/讀名或時間軸/);
+  const altered=JSON.parse(bytes);
+  for (const row of altered.entries.filter(r=>r.takeId===one.takeId)) {
+    row.durationMs+=10;
+    row.segments=timedSegments(row.spokenText,row.durationMs);
+    row.approval=reviewToken(row);
+  }
+  assert.doesNotThrow(()=>inventoryExtra(altered));
+  assert.throws(()=>composeAutomatic(Buffer.from(JSON.stringify(altered)),payload,baseBytes),/讀名或時間軸/);
+});
+
+test("automatic packaging does not take an event, arbitrary source folder, incompatible edition or destination",async()=>{
+  for (const argv of [["build","--auto"],["build","--auto","--comparison","artifacts/delivery-lab-03"],
+    ["build","--auto","--comparison","artifacts/delivery-lab-02","--python","https://invalid.test"],
+    ["build","--auto","--extra"], ["--check","--auto","--data","a"],
+    ["build","--auto","--selection","anything"],["build","--auto","--python","https://invalid.test/example"],
+    ["build","--auto","--out","elsewhere"],["--auto","--check"]]) {
+    await assert.rejects(main(argv),/demo_whole\.cjs build/);
+  }
+});
 
 test("only the six public whole lines change, every other mapping and name keeps its original timing",()=>{
   const {base,baseBytes,choices,reply}=setup();

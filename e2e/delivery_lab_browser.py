@@ -24,6 +24,7 @@ EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
 VOICES = ("female_lively", "male_host")
 CORE = ("countdown", "congrats", "bonus_hype")
 EXTRA = ("department", "welcome", "award")
+AUTOMATIC = ("auto_open", "auto_multi", "auto_single", "auto_redraw", "auto_cover")
 SIZES = ((1440, 960), (960, 900), (390, 844))
 
 
@@ -68,10 +69,11 @@ def verify(source, out):
     assert set(payload) == {"report", "audio"} and payload["report"] == report
     assert payload["report"]["synthetic"] is True and isinstance(payload["audio"], dict)
     rows = report["groups"]
-    assert isinstance(rows, list) and len(rows) in (6, 12)
+    assert isinstance(rows, list) and len(rows) in (6, 10, 12, 16, 22)
     index = {(g["voiceId"], g["scene"]): g for g in rows}
     assert len(index) == len(rows)
-    assert set(index) in [{(v, s) for v in VOICES for s in subset} for subset in (CORE, EXTRA, CORE+EXTRA)]
+    assert set(index) in [{(v, s) for v in VOICES for s in subset} for subset in (
+        CORE, EXTRA, CORE+EXTRA, AUTOMATIC, CORE+AUTOMATIC, EXTRA+AUTOMATIC, CORE+EXTRA+AUTOMATIC)]
     seen = set()
     for group in rows:
         assert isinstance(group["text"], str) and group["text"].strip()
@@ -208,7 +210,7 @@ def layouts(page, out, state):
 
 def exercise(page, out, index):
     total = len(index)
-    scenes = [scene for scene in CORE+EXTRA if (VOICES[0], scene) in index]
+    scenes = [scene for scene in CORE+EXTRA+AUTOMATIC if (VOICES[0], scene) in index]
     fresh(page, total)
     assert page.locator("#scenes button").count() == len(scenes)
     assert page.locator("#voices button").count() == 2

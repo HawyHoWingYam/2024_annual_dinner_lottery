@@ -14,7 +14,7 @@ const usage = [
   "            [--voices LIST] [--personalities LIST] [--emotions LIST] [--original]",
   "  review    --work WORK [--data DIR] [--cache DIR] [--out HTML] [--public-preview | --inline-local]",
   "  coverage  --work WORK [--data DIR] [--cache DIR] [--review JSON] [--voices LIST] [--personalities LIST] [--emotions LIST]",
-  "  candidate --work WORK --comparison DIR --selection JSON --version ID --out NEW_WORK [--python EXE]",
+  "  candidate --work WORK [--comparison DIR] [--automatic-comparison DIR] --selection JSON --version ID --out NEW_WORK [--python EXE]",
   "  build     --work WORK --review JSON --out PACK (--data DIR | --fixture) [--cache DIR]",
   "  install   --pack PACK --cache DIR (--data DIR | --fixture) [--edge]",
   "  verify    --cache DIR (--data DIR | --fixture) [--edge]",
@@ -72,7 +72,7 @@ function checkInstalled(store, args, command) {
 }
 
 async function main(argv) {
-  const extra = ["comparison", "selection", "python"];
+  const extra = ["comparison", "automatic-comparison", "selection", "python"];
   const strings = ["model", "version", "cache", "data", "work", "out", "review", "pack", "voices", "personalities", "emotions", ...extra];
   const flags = ["fixture", "edge", "edge-beats", "public-only", "public-preview", "inline-local", "pilot", "original", "help"];
   const {values: args, positionals} = parseArgs({
@@ -85,16 +85,17 @@ async function main(argv) {
   const [command] = positionals;
   if (args.help || !command) return usage;
   const required = {
-    candidate: ["work", "comparison", "selection", "version", "out"],
+    candidate: ["work", "selection", "version", "out"],
     prepare: ["version", "out"], coverage: ["work"], review: ["work"], build: ["work", "review", "out"],
     install: ["pack", "cache"], export: ["out", "cache"], verify: ["cache"], rollback: ["cache"], status: ["cache"]
   };
   if (positionals.length !== 1 || !Object.hasOwn(required, command)) throw new Error(usage);
   for (const key of required[command]) if (!args[key]) throw new Error("欠缺 --" + key);
   if (command==="candidate") {
-    if (Object.keys(args).some(key=>![...required.candidate,"python"].includes(key))) {
+    if (Object.keys(args).some(key=>![...required.candidate,...extra].includes(key))) {
       throw new Error("候選工作只接受來源工作、比較目錄、選擇清單、新版本、輸出及 Python。");
     }
+    if (!args.comparison && !args["automatic-comparison"]) throw new Error("欠缺 --comparison 或 --automatic-comparison");
     return require("../voiceCandidate").candidate(args);
   }
   if (extra.some(key=>Object.hasOwn(args,key))) throw new Error("只有 candidate 可使用比較資料及 Python 選項。");

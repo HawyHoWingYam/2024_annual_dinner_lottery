@@ -15,15 +15,18 @@ const SOURCE = path.resolve(__dirname, "../../artifacts", VERSION);
 const SCENES = Object.freeze(["countdown","congrats","bonus_hype"]);
 const EXTRA_VERSION = "demo-whole-v2";
 const EXTRA_SOURCE = path.resolve(__dirname, "../../artifacts", EXTRA_VERSION);
+const AUTO_VERSION = "demo-whole-v3";
+const AUTO_COMPARISON = "delivery-lab-02";
+const AUTO_SOURCE = path.resolve(__dirname, "../../artifacts", AUTO_VERSION);
 const EXTRA_SCENES = Object.freeze([...SCENES,"claim_remind","void_redraw"]);
 const EXTRA_INPUTS = Object.freeze({comparison:"expressive-compare-02",selection:"voice-picks-02.json"});
 const hex = s => typeof s==="string" && /^[a-f0-9]{64}$/.test(s);
 const eligible = r => VOICES.includes(r.voiceId) && r.personality==="lively" && r.emotion==="excited";
 
-function folderFor(source, root, extra) {
+function folderFor(source, root, extra, automatic=false) {
   const folder=path.resolve(source), parent=path.dirname(folder);
-  if (folder!==(extra ? EXTRA_SOURCE : SOURCE)) {
-    if (path.basename(folder)!==(extra ? EXTRA_VERSION : VERSION) || (root && root!==parent)) {
+  if (folder!==(automatic ? AUTO_SOURCE : extra ? EXTRA_SOURCE : SOURCE)) {
+    if (path.basename(folder)!==(automatic ? AUTO_VERSION : extra ? EXTRA_VERSION : VERSION) || (root && root!==parent)) {
       throw new Error("只接受指定的全句綵排音庫。");
     }
     checkCache(path.join(parent,"data","audio_cache"));
@@ -69,10 +72,72 @@ function checkExtraRecord(record) {
   }
 }
 
+// A fixed public line can serve several fictional prizes. Require the entire
+// reuse group, including keys that this particular dress rehearsal won't play.
+function automaticUses(entries) {
+  const groups = new Map();
+  for (const row of entries) {
+    if (!eligible(row)) continue;
+    const scene = row.category==="award-cover" ? "auto_cover" :
+      row.category==="lottery-open" ? "auto_open" :
+      row.category==="lottery-redraw" ? "auto_redraw" :
+      row.category==="lottery-congrats" ?
+        (row.key.startsWith("lottery_congrats_single_") ? "auto_single" : "auto_multi") : null;
+    if (!scene) continue;
+    const key = row.voiceId+"/"+scene;
+    const group = groups.get(key) || {scene, row, keys:[]};
+    if (group.row.takeId!==row.takeId || group.row.spokenText!==row.spokenText) {
+      throw new Error("自動對白有不同版本，不可共用同一段示範。");
+    }
+    group.keys.push(row.key);
+    groups.set(key,group);
+  }
+  if (groups.size!==10 || new Set([...groups.values()].map(g=>g.row.takeId)).size!==10 ||
+      [...groups.values()].some(g=>g.keys.length!==(g.scene==="auto_cover" ? 4 : 3))) {
+    throw new Error("自動主持只接受三個抽獎及四頁頒獎的固定對白。");
+  }
+  return groups;
+}
+
+function checkAutomatic(manifest, hashes, changed) {
+  const record = manifest.automatic;
+  const picks = record?.replacements;
+  const groups = automaticUses(manifest.entries);
+  const roots = new Map(manifest.whole.replacements.filter(p=>SCENES.includes(p.scene) && p.anchorSha256===null)
+    .map(p=>[p.sourceSha256,p.voiceId]));
+  if (record?.baseVersion!==EXTRA_VERSION || record?.comparison!==AUTO_COMPARISON ||
+      !hex(record?.baseManifestSha256) ||
+      !hex(record?.comparisonId) || !Array.isArray(picks) || picks.length!==groups.size ||
+      ["jobSha256","previousSha256","sourceSha256"].some(k=>new Set(picks.map(p=>p?.[k])).size!==groups.size)) {
+    throw new Error("自動主持的合成批次、版本或錄音數目不符。");
+  }
+  for (const p of picks) {
+    const key = p?.voiceId+"/"+p?.scene;
+    const group = groups.get(key), row = group?.row;
+    if (!row || !eligible(p) || !hex(p.anchorSha256) || roots.get(p.anchorSha256)!==row.voiceId ||
+        p.engine!=="VoxCPM2" || !hex(p.jobSha256) || !hex(p.sourceSha256) ||
+        !hex(p.previousSha256) || !hex(p.batchSha256) || hashes.has(p.previousSha256) ||
+        !Number.isSafeInteger(p.seed) || p.seed<0 || p.seed>2147483647 ||
+        !Number.isFinite(p.lufs) || p.lufs < -28 || p.lufs > -14 ||
+        !Number.isFinite(p.estimatedTruePeakDb) || p.estimatedTruePeakDb > -1.499 ||
+        row.takeId!==p.takeId || changed.has(p.takeId) || row.sha256!==p.sha256 ||
+        row.durationMs!==p.durationMs || row.timingSource!=="estimated" ||
+        JSON.stringify(group.keys)!==JSON.stringify(p.keys) ||
+        JSON.stringify(row.segments)!==JSON.stringify(timedSegments(row.spokenText,row.durationMs))) {
+      throw new Error("自動主持的聲線、共用用途、合成來源或時序不符。");
+    }
+    groups.delete(key);
+    changed.add(row.takeId);
+  }
+}
+
 // Validate the complete fixed fixture, including every original name and cue.
 // The new durations have their own estimated language timeline.
-function validateInventory(manifest, whole, extra) {
-  const expected=demoJobs(), version=whole ? (extra ? EXTRA_VERSION : VERSION) : BASE;
+function validateInventory(manifest, whole, extra, automatic=false) {
+  const expected=demoJobs(), version=automatic ? AUTO_VERSION : extra ? EXTRA_VERSION : whole ? VERSION : BASE;
+  if ((!automatic && manifest?.automatic!==undefined) || (automatic && !(whole && extra))) {
+    throw new Error("不可混用自動主持及聲卡試演版本。");
+  }
   if (!manifest || manifest.version!==version || manifest.demoModel!==version || manifest.synthetic!==true ||
       manifest.channel!=="roles" || manifest.style!==expected.style || manifest.model!==expected.model ||
       manifest.planHash!==expected.planHash || JSON.stringify(manifest.roles)!==JSON.stringify(expected.roles) ||
@@ -102,6 +167,7 @@ function validateInventory(manifest, whole, extra) {
       changed.add(row.takeId);
     }
   }
+  if (automatic) checkAutomatic(manifest,hashes,changed);
   for (const row of takes.values()) {
     const estimated=row.category==="award-winner" || changed.has(row.takeId);
     if (row.ext!=="wav" || row.timingSource!==(estimated?"estimated":"measured")) {
@@ -113,6 +179,7 @@ function validateInventory(manifest, whole, extra) {
 
 function inventory(manifest,whole) { return validateInventory(manifest,whole,false); }
 function inventoryExtra(manifest) { return validateInventory(manifest,true,true); }
+function inventoryAutomatic(manifest) { return validateInventory(manifest,true,true,true); }
 
 function readWav(audio,row) {
   const bytes=readBytes(path.join(audio,audioFileName(row)));
@@ -123,7 +190,7 @@ function readWav(audio,row) {
   return bytes;
 }
 
-function readWhole(folder,extra) {
+function readWhole(folder,extra,automatic=false) {
   physical(folder);
   physical(path.join(folder,"audio"));
   const bytes=readBytes(path.join(folder,"manifest.json"),8*1024*1024);
@@ -131,28 +198,32 @@ function readWhole(folder,extra) {
     throw new Error("全句示範索引已改動。");
   }
   const manifest=JSON.parse(bytes.toString("utf8"));
-  return {manifest,takes:validateInventory(manifest,true,extra)};
+  return {manifest,takes:validateInventory(manifest,true,extra,automatic)};
 }
 
-function preflight(source,extra) {
-  const folder=folderFor(source,undefined,extra);
-  const {manifest,takes}=readWhole(folder,extra);
+function preflight(source,extra,automatic=false) {
+  const folder=folderFor(source,undefined,extra,automatic);
+  const {manifest,takes}=readWhole(folder,extra,automatic);
   for (const row of takes.values()) readWav(path.join(folder,"audio"),row);
   return {version:manifest.version,synthetic:true,channel:"roles",roles:manifest.roles.length,
-    entries:manifest.entries.length,assets:takes.size,replacements:manifest.whole.replacements.length,
+    entries:manifest.entries.length,assets:takes.size,
+    replacements:manifest.whole.replacements.length+(manifest.automatic?.replacements.length || 0),
+    ...(automatic ? {comparison:AUTO_COMPARISON,automaticId:manifest.automatic.comparisonId} : {}),
     comparisonId:manifest.whole.comparisonId};
 }
 
 function preflightDemoWhole(source=SOURCE) { return preflight(source,false); }
 function preflightDemoExtra(source=EXTRA_SOURCE) { return preflight(source,true); }
 
-async function install(cacheDir,{awardsSections,prizes},source,extra) {
-  const folder=folderFor(source,checkCache(cacheDir),extra);
+function preflightDemoAutomatic(source=AUTO_SOURCE) { return preflight(source,true,true); }
+
+async function install(cacheDir,{awardsSections,prizes},source,extra,automatic=false) {
+  const folder=folderFor(source,checkCache(cacheDir),extra,automatic);
   const data={awardsSections,prizes,synthetic:true};
   if (planSignature(buildExpectedClipPlan(data))!==demoJobs().planHash) {
     throw new Error("全句示範只適用於內建虛構名單和三件示範獎品。");
   }
-  readWhole(folder,extra);
+  readWhole(folder,extra,automatic);
   // The isolated import checks every actual WAV before switching only roles.
   return createPackStore(cacheDir).importPack(folder,data);
 }
@@ -160,5 +231,8 @@ async function install(cacheDir,{awardsSections,prizes},source,extra) {
 async function installDemoWhole(cacheDir,data,source=SOURCE) { return install(cacheDir,data,source,false); }
 async function installDemoExtra(cacheDir,data,source=EXTRA_SOURCE) { return install(cacheDir,data,source,true); }
 
+async function installDemoAutomatic(cacheDir,data,source=AUTO_SOURCE) { return install(cacheDir,data,source,true,true); }
+
 module.exports={VERSION,SOURCE,checkSix,inventory,readWav,preflightDemoWhole,installDemoWhole,
+  AUTO_VERSION,AUTO_SOURCE,AUTO_COMPARISON,automaticUses,inventoryAutomatic,preflightDemoAutomatic,installDemoAutomatic,
   EXTRA_VERSION,EXTRA_SOURCE,EXTRA_INPUTS,checkTen,inventoryExtra,preflightDemoExtra,installDemoExtra};
