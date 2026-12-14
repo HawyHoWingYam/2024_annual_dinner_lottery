@@ -60,6 +60,28 @@ test("applause, thanks and the audience invitation keep different pauses", () =>
   }
 });
 
+test("a photo invitation and a sympathetic redraw use the main phrase break, never the interjections", () => {
+  const cases = [
+    ["claim_remind", "greet_wave", "photo", [[100,2120],[2460,4680]], 2460],
+    ["void_redraw", "void_shrug", "redraw", [[80,360],[860,3000],[3380,5460],[6000,6900]], 3380]
+  ];
+  for (const [card,motionPreset,mark,runs,at] of cases) {
+    const {frames,marks,question} = decodedMotion({card,motionPreset},signal(24000,runs));
+    assert.deepEqual(question, mark === "redraw" ? { untilMs: at, prop: "prop_void_sweat" } : undefined);
+    assert.equal(marks[mark],at);
+    assert.ok(frames.length >= 10);
+    assert.ok(frames.some(p => Math.abs(p.t * 1000 - at) < 50 &&
+      p.params.ParamArmL > .9 && p.params.ParamAngleY > 7));
+    for (const frame of frames) {
+      assert.equal(frame.params.ParamArmR, .18);
+      assert.ok(!Object.keys(frame.params).some(k => /Mouth|Leg/.test(k)));
+    }
+    assert.equal(phraseMotion(card,motionPreset,levels([[100,500],[1300,5200]])),undefined);
+    assert.equal(phraseMotion(card,motionPreset,levels([[100,2400],[2520,5260],[5700,6100]])).marks[mark],2520);
+    assert.equal(decodedMotion({card,motionPreset:"introduce"},signal(24000,runs)),undefined);
+  }
+});
+
 test("speech without distinct pauses keeps the existing movement", () => {
   for (const data of [null,[],Array(240).fill(0),Array(240).fill(50),
       [NaN,...levels(question)],levels([[0,580],[780,1280],[2100,3400]])]) {

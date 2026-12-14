@@ -29,6 +29,7 @@ const cueKeys = new Map(Object.entries(SPEECH_KEYS).map(([preset, key]) => ["Key
 const gestureKeys = new Map(Object.entries(REACTIONS).map(([motion, options]) => ["Key"+options.key, motion]));
 
 function cueAllowed(state, cmd) {
+  if (cmd.action === "takeover" && ["audio", "video", "human"].includes(state?.director?.mode)) return false;
   if (cmd.action !== "speak-preset" && cmd.action !== "set-expression") return true;
   const d = state?.director;
   if (!d || !state.avatar?.enabled || state.avatar.suppressedByVideo || state.video?.active ||

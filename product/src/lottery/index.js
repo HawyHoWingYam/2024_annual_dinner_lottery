@@ -1545,7 +1545,10 @@ function bindEvents() {
       event.preventDefault();
       if (!cueAllowed(state.machine.stageState, shortcut)) return;
       if (shortcut.action === "speak-preset") {
-        void postJson("/api/admin/avatar/speak", { presetId:shortcut.presetId }).catch(() => {});
+        void postJson("/api/admin/avatar/speak", {
+          presetId: shortcut.presetId,
+          expectedLiveRevision: state.machine.stageState?.director?.liveRevision ?? null
+        }).catch(() => {});
         return;
       }
       if (shortcut.action === "draw") return void runDraw();
@@ -1557,10 +1560,11 @@ function bindEvents() {
         shortcut.expectedPosition = view?.director?.position ?? null;
         shortcut.expectedFailure = view?.director?.failureId ?? null;
       }
-      if (shortcut.action === "return") shortcut.expectedLiveRevision = view?.director?.liveRevision;
+      if (["return", "set-mode", "takeover"].includes(shortcut.action)) {
+        shortcut.expectedLiveRevision = view?.director?.liveRevision ?? null;
+      }
       if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
         shortcut.expectedLive = view?.director?.live;
-        shortcut.expectedLiveRevision = view?.director?.liveRevision;
       }
       void postJson("/api/admin/avatar/control", shortcut).catch(() => {});
       return;

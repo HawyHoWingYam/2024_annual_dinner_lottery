@@ -53,6 +53,12 @@ test("silent modes, panic, film and live conversion keep shortcuts within the cu
     assert.ok(!cueAllowed(s,pose));
     assert.ok(cueAllowed(s,press("KeyX")));
   }
+  for (const mode of ["audio", "video", "human"]) {
+    const s = {...stage,director:{mode,noRig:true}};
+    assert.equal(cueAllowed(s,press("KeyM")),false);
+    assert.ok(cueAllowed(s,press("Digit4")) && cueAllowed(s,press("KeyX")));
+  }
+  assert.ok(cueAllowed(stage,press("KeyM")));
   const fallback = {...stage,director:{mode:"audio",noRig:true}};
   assert.ok(cueAllowed(fallback,card) && !cueAllowed(fallback,pose));
 });

@@ -105,7 +105,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   function directedFrames(visual) {
     return presentationKeyframes(visual, iframe, CAMERA_MODES.has(visual.mode || latest?.director?.mode));
   }
-  function frame(cue, status, timeMs, durationMs, level, phraseFrames) {
+  function frame(cue, status, timeMs, durationMs, level, phrase) {
     if (cue === rejoinCue && status !== "playing") rejoinCue = null;
     if (!rigReady || !owns() || cue.noRig) return;
     // A lost WebGL context or stalled visual feed clears Studio's cue.
@@ -123,7 +123,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       segments: cue.segments,
       ...(rejoin ? { rejoin: true } : {
         personality: cue.personality, emotion: cue.emotion,
-        expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props, keyframes: phraseFrames || directedFrames(cue)
+        expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props,
+        keyframes: phrase?.frames || directedFrames(cue), question: phrase?.question
       })
     } : {};
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });

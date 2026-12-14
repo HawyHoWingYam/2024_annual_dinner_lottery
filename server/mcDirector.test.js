@@ -183,6 +183,55 @@ function micSnapshot(h) {
   return { expectedLive: live, expectedLiveRevision: liveRevision };
 }
 
+scenario("A03 A13 a delayed mode key cannot hand back another operator's mic", t => {
+  const h = setup(t);
+  const old = micSnapshot(h);
+  h.control("takeover", old);
+  h.ack("live-started", h.last("live-start"));
+  const current = h.view();
+  assert.notEqual(current.liveRevision, old.expectedLiveRevision);
+  const sent = h.sent.length;
+  for (const mode of ["manual", "auto", "face", "upper", "full", "human", "audio", "video"]) {
+    const stale = h.cmd("set-mode", { mode, expectedLiveRevision: old.expectedLiveRevision });
+    assert.equal(stale.ok, false);
+    assert.match(stale.error, /接手狀態已改變/);
+    assert.equal(h.sent.length, sent);
+    assert.equal(h.view().live, "on");
+    assert.equal(h.view().pendingMode, null);
+  }
+  h.control("set-mode", { mode: "manual", expectedLiveRevision: current.liveRevision });
+  assert.equal(h.view().live, "returning");
+  assert.equal(h.director.handoffPending(), true);
+  h.ack("live-ended", h.last("live-end"));
+  assert.equal(h.director.handoffPending(), false);
+  assert.equal(h.view().mode, "manual");
+});
+
+scenario("A04 cancellation targets the current pending choice even after reselecting the same voice", t => {
+  const h = setup(t);
+  h.director.round("saved", draw);
+  h.control("set-role", { voiceId: "male_host", personality: "calm" });
+  const first = h.view();
+  assert.ok(first.pendingRoleId);
+  h.control("set-role", { personality: "warm" });
+  const second = h.view();
+  h.control("set-role", { personality: "calm" });
+  const third = h.view();
+  assert.deepEqual(third.pendingRole, first.pendingRole);
+  for (const expectedRoleId of [null, first.pendingRoleId, second.pendingRoleId]) {
+    assert.equal(h.cmd("cancel-role", { expectedRoleId }).ok, false);
+    assert.deepEqual(h.view().pendingRole, third.pendingRole);
+    assert.equal(h.view().pendingRoleId, third.pendingRoleId);
+  }
+  h.control("cancel-role", { expectedRoleId: third.pendingRoleId });
+  assert.equal(h.view().pendingRole, null);
+  assert.equal(h.view().pendingRoleId, null);
+  h.control("set-voice", { voiceId: "male_host" });
+  h.director.round("completed", draw);
+  assert.equal(h.avatar().voiceId, "male_host");
+  assert.equal(h.view().pendingRoleId, null);
+});
+
 scenario("A03 a new takeover request during handback is rejected and awaits a deliberate silent retry", t => {
   for (const action of ["takeover", "set-mode"]) {
     for (const recovery of ["takeover", "resume", "auto"]) {
@@ -993,6 +1042,55 @@ scenario("A13 a failed live start or missing end confirmation never silently res
     assert.equal(h.view().progress.next, 1);
     assert.equal(h.events("play").length, 1);
     assert.equal(h.report("live-started", mic), false);
+  }
+});
+
+scenario("A17 a rejected takeover or duplicate 3A selection preserves the current name and next insert", t => {
+  for (const action of ["takeover", "set-mode"]) {
+    const h = setup(t);
+    h.mode("audio");
+    h.page();
+    h.ack("started");
+    h.control("set-role", { voiceId: "male_host", personality: "calm" });
+    assert.equal(h.director.speak(insert).waiting, true);
+    const before = h.view();
+    assert.equal(before.paused, false);
+    assert.ok(before.pendingRoleId);
+    const result = h.cmd(action, action === "set-mode" ? { mode: "audio" } : micSnapshot(h));
+    assert.equal(result.ok, action === "set-mode");
+    assert.deepEqual(h.view(), before);
+    h.ack("ended");
+    h.tick(150);
+    assert.equal(h.view().active.kind, "insert");
+    h.finish();
+    h.tick(100);
+    assert.equal(h.view().active.kind, "name");
+    assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
+    assert.equal(h.events("live-start").length, 0);
+    assert.deepEqual(h.view().progress.completedIndexes, [0]);
+  }
+});
+
+scenario("A17 keeping 3A while returning to the rig cancels just that request", t => {
+  for (const mode of ["manual", "auto", "live", "face", "upper", "full"]) {
+    const h = setup(t);
+    h.mode("audio");
+    h.page();
+    h.ack("started");
+    const cue = h.view().active;
+    h.mode(mode);
+    const queued = h.view();
+    assert.equal(queued.pendingMode, mode);
+    h.mode("audio");
+    assert.deepEqual(h.view().active, cue);
+    assert.equal(h.view().pendingMode, null);
+    if (mode === "live") assert.notEqual(h.view().liveRevision, queued.liveRevision);
+    h.ack("ended");
+    h.tick(150);
+    assert.equal(h.last().noRig, true);
+    assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
+    assert.equal(h.view().mode, "audio");
+    assert.equal(h.events("live-start").length, 0);
   }
 });
 

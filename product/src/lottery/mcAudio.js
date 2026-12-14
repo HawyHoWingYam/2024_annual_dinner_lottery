@@ -165,7 +165,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
         item.source.start(item.start);
       }
       update({ silent: !!cue.silent, warning: "" });
-      frame(cue, "started", 0, item.durationMs, 0, item.motion?.frames);
+      frame(cue, "started", 0, item.durationMs, 0, item.motion);
       item.started = report(cue, "started", { durationMs: item.durationMs });
       void item.started.then(ok => { if (!ok && isCurrent(item)) cut(); });
       tick(item);

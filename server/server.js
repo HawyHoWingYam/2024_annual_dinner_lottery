@@ -186,14 +186,19 @@ function createApp({
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
+  if (rehearsal?.demoExtra && rehearsal.demoWhole !== true) {
+    throw new Error("The extended demo needs its whole-phrase rehearsal");
+  }
   if (rehearsal?.demoWhole) {
     // Only the temporary, versioned fixture may advertise the whole-phrase
     // trial, including when a caller starts createApp without the launcher.
     const root = require("./testing/demoSpeech").checkCache(resolvedAudioCacheDir);
     const marker = path.join(root, "demo-voices");
+    const packs = require("./testing/demoWhole");
+    const expected = rehearsal.demoExtra ? packs.EXTRA_VERSION : packs.VERSION;
     if (rehearsal.demoVoices !== true || resolvedCacheDir !== path.join(root, "results") ||
         !fs.lstatSync(marker, {throwIfNoEntry:false})?.isFile() ||
-        fs.readFileSync(marker, "utf8") !== require("./testing/demoWhole").VERSION) {
+        fs.readFileSync(marker, "utf8") !== expected) {
       throw new Error("Whole-phrase playback requires its isolated demo rehearsal");
     }
   }
@@ -377,7 +382,8 @@ function createApp({
       serverEpoch,
       nextRoundId: state.nextRoundId,
       round: lotteryRounds.summary(lotteryStore.latest()),
-      drawBlocked: !health.ok || lotteryStore.active() || lotteryRounds.blockedByShow(showState)
+      drawBlocked: !health.ok || lotteryStore.active() || lotteryRounds.blockedByShow(showState) ||
+        director.handoffPending()
     };
   }
 
@@ -790,6 +796,7 @@ function createApp({
     getDataset: () => dataset,
     readDataset: () => csvData.loadDataFiles(resolvedDataDir),
     getShow: () => showState,
+    handoffPending: director.handoffPending,
     buildStageState,
     buildAdminState,
     computeCurrentHealth,
@@ -1114,8 +1121,9 @@ function createApp({
       res.status(409).json({ ok: false, error: "正在等候接手，請先完成或取消接手再切換頒獎頁面" });
       return false;
     }
-    if (pendingMode === "manual") {
-      res.status(409).json({ ok: false, error: "正在切換手動聲卡，請待當句結束或交還咪後再切換頒獎頁面" });
+    if (pendingMode) {
+      const target = pendingMode === "manual" ? "手動聲卡" : "演出模式";
+      res.status(409).json({ ok: false, error: "正在切換" + target + "，請待當句結束或交還咪後再切換頒獎頁面" });
       return false;
     }
     if (!stale) return true;
@@ -1444,6 +1452,12 @@ function createApp({
       return res.status(409).json({ ok: false, error: "緊急停止中，請先按獨立恢復鍵" });
     }
 
+    // New consoles send the live session seen at key-down. Panic and
+    // restore each change it, even when the mic remained closed.
+    if (Object.hasOwn(body, "expectedLiveRevision") &&
+        body.expectedLiveRevision !== director.view().liveRevision) {
+      return res.status(409).json({ ok: false, code: "STALE_SPEECH", error: "播音狀態已改變，請核對後再播" });
+    }
     const presetId = typeof body.presetId === "string" ? body.presetId.trim() : "";
     let clipKey = "";
     let text = "";

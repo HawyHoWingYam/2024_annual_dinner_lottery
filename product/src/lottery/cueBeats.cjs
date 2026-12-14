@@ -1,12 +1,14 @@
 "use strict";
 
-// Match just three scripted cards to their own pauses. Times are measured on
+// Match five Cantonese cards to their own pauses. Times are measured on
 // the decoded buffer, before playback starts. Labels and names never enter
 // this analysis. If we cannot identify the phrasing, keep the authored move.
 const PRESETS = Object.freeze({
   countdown: "roof_open_hype",
   congrats: "greet_wave",
-  bonus_hype: "roof_open_hype"
+  bonus_hype: "roof_open_hype",
+  claim_remind: "greet_wave",
+  void_redraw: "void_shrug"
 });
 
 function levels20ms(buffer) {
@@ -60,6 +62,15 @@ function phrasing(scene, levels) {
       g.length >= 120 && end - g.at > 1450);
     if (applause) return { start, end, applause: applause.at };
   }
+  if (scene === "claim_remind" || scene === "void_redraw") {
+    // The second clause invites colleagues into the photo, or passes
+    // the chance to the next person. Ignore an early interjection (哎呀)
+    // and the shorter final pause before 準備補抽.
+    const gap = gaps.find(g => g.length >= 120 && g.before - start >= 1000 &&
+      g.at - start >= (end-start) * .29 && g.at - start <= (end-start) * .65 &&
+      end - g.at >= 1350);
+    if (gap) return { start, end, [scene === "claim_remind" ? "photo" : "redraw"]: gap.at };
+  }
   if (scene === "bonus_hype") {
     const crowd = gaps.find(g => g.at - start > 1400 && g.at - start < (end - start) * .7 &&
       g.length >= 140 && end - g.at > 1380);
@@ -73,7 +84,7 @@ function phraseMotion(scene, preset, levels) {
   if (!Object.hasOwn(PRESETS, scene) || PRESETS[scene] !== preset) return;
   const marks = phrasing(scene, levels);
   if (!marks) return;
-  const {start, end, numbers, reveal, thanks, crowd, applause} = marks;
+  const {start, end, numbers, reveal, thanks, crowd, applause, photo, redraw} = marks;
   const frames = [];
   // Keep the microphone steady. The free arm is mapped to the visible
   // hand/prop travel by Studio, and the audio clock alone owns the mouth.
@@ -98,6 +109,31 @@ function phraseMotion(scene, preset, levels) {
     pose(reveal - 142, .04, -1, -.19, -2);
     pose(reveal + 30, .96, 14, .57, 4, .8, .22);
     pose(Math.max(reveal + 182, end - 165), .85, 10, .21, 5, .53, .05);
+  } else if (photo) {
+    // A beckoning hand, then a small pause and a camera-facing smile.
+    const ask = photo - start, rest = end - photo;
+    pose(start + ask * .28, .64, 3, .08, -4, .12);
+    pose(start + ask * .52, .38, -1, -.03, 2);
+    pose(start + ask * .71, .72, 3, .07, -2, .09);
+    pose(photo - 150, .21, -3, -.06, -4);
+    pose(photo + 12, .98, 9, .19, 5, .2);
+    pose(photo + rest * .27, .74, 5, .06, 3, .1);
+    pose(photo + rest * .46, .46, 0, 0, 1);
+    pose(photo + rest * .71, .84, 4, .09, -5, .07);
+    pose(end - 120, .76, 2, .06, -4);
+  } else if (redraw) {
+    // Keep the first half small and sympathetic. Brighten on the next
+    // chance, with a final nod to the operator. No draw command is sent.
+    const wait = redraw - start, rest = end - redraw;
+    pose(start + wait * .15, .51, -1, .03, -7, -.12, .22);
+    pose(start + wait * .34, .4, -2, -.04, 5, -.1, .07);
+    pose(start + wait * .59, .28, 2, .03, 3, .16);
+    pose(redraw - 175, .11, -5, -.12, -4);
+    pose(redraw + 35, .93, 9, .21, 3, .22, .1);
+    pose(redraw + rest * .25, .7, 5, .07, 1);
+    pose(redraw + rest * .49, .32, 0, 0, -1);
+    pose(redraw + rest * .68, .56, -3, -.07, -3);
+    pose(end - 128, .8, 7, .18, 4, .12);
   } else if (applause) {
     const gap = applause - start;
     pose(start + gap * .28, .38, -7, -.15, -3, 0, .18);
@@ -120,6 +156,7 @@ function phraseMotion(scene, preset, levels) {
   }
   pose(Math.min(end + 170, levels.length * 20 - 20), .08, 0, 0);
   if (frames.some((frame,i) => i && frame.t - frames[i-1].t < .089)) return;
+  if (redraw) return { frames, marks, question: { untilMs: redraw, prop: "prop_void_sweat" } };
   return { frames, marks };
 }
 

@@ -97,6 +97,82 @@ def distribution(values):
             "p95": values[math.ceil(len(values)*.95)-1], "max": values[-1]}
 
 
+def shoulder_steps(rig):
+    """Two rises with fixed ankles. Hold the first, interrupt the second."""
+    rig.evaluate("""async () => {
+        const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+        const mark = (name, label) => {
+            const id = motionPath.trigger(name);
+            motionPath.pulses[id].shoulders = label;
+            return id;
+        };
+        mark('rise', 'first');
+        await wait(950);
+        mark('rest', 'rest');
+        await wait(650);
+        const id = mark('rise', 'second');
+        const until = performance.now() + 750;
+        while (performance.now() < until &&
+               motionPath.frames.filter(f => f.id === id && f.legR >= .10 && f.body > .2).length < 4)
+            await wait(16);
+        mark('blank', 'lost');
+        await wait(520);
+        mark('rise', 'return');
+        await wait(700);
+        mark('rest', 'done');
+        await wait(500);
+        // Close the upper-only interval before the set-mode POST. Frames
+        // captured during the switch may legitimately include both ankles.
+        motionPath.trigger('rest');
+    }""")
+
+
+def shoulder_results(trace, errors):
+    # Separate from the timed landmark pulses. These are short visual accents,
+    # never positive detections of a foot or estimates of ankle response time.
+    pulses = [p for p in trace["pulses"] if "shoulders" in p]
+    if [p["shoulders"] for p in pulses] != ["first", "rest", "second", "lost", "return", "done"]:
+        errors.append([0, "missing upper-body shoulder sequence"])
+        return []
+    results = []
+    for pulse in pulses:
+        label, ident = pulse["shoulders"], pulse["id"]
+        draws = [f for f in trace["frames"] if f["id"] == ident]
+        poses = [s for s in trace["samples"] if s["id"] == ident and s["detector"] == "pose"]
+        if (not poses or len(draws) < 3 or any(p["pose"] != (label != "lost") for p in poses)
+                or any(p.get("leg"+side) is not None for p in poses for side in "LR")):
+            errors.append([ident, "missing shoulder input or measured ankles in upper mode"])
+            continue
+        if any(f["mouth"] > .02 or max(f["legL"], f["legR"]) > .35 for f in draws):
+            errors.append([ident, "upper step exceeded its range or affected the mouth"])
+        if label in ("first", "second"):
+            side, other = ("L","R") if label == "first" else ("R","L")
+            base = next((f for f in reversed(trace["frames"]) if f["at"] < pulse["at"]), None)
+            if not base:
+                errors.append([ident, "missing posture before shoulder rise"])
+                continue
+            def lift(frame, leg):
+                return base["foot"+leg]["y"] - frame["foot"+leg]["y"]
+            visible = [f for f in draws if f["at"] >= poses[0]["received"] and f["leg"+side] >= .10
+                       and f["body"] > .15 and f["foot"+side]["opacity"] > .8
+                       and lift(f, side) - lift(f, other) > 1.5]
+            if len(visible) < 2 or any(f["leg"+other] > .04 for f in draws):
+                errors.append([ident, "missing shoulder step or lifted the wrong shoe"])
+            results.append(dict(side=side, id=ident, visible=len(visible),
+                                peak=max(f["leg"+side] for f in draws)))
+        if label != "second":
+            tail = [f for f in draws if f["at"] - pulse["at"] >= (650 if label == "first" else 350)]
+            if len(tail) < 3 or any(max(f["legL"], f["legR"]) > .025 for f in tail):
+                errors.append([ident, "repeated or held shoe on steady, missing or returning pose"])
+        if label in ("first", "return") and draws[-1]["body"] <= .6:
+            errors.append([ident, "shoulders did not remain raised"])
+        if label == "return" and any(max(f["legL"], f["legR"]) > .025 for f in draws):
+            errors.append([ident, "pose re-entry replayed the last step"])
+    if any(s["mode"] == "upper" and (s.get("leftFoot") or s.get("rightFoot")) for s in trace["tracking"]):
+        errors.append([0, "upper step reported as a tracked ankle"])
+    return results
+
+
 def analyse(trace):
     frames = trace["frames"]
     rows, errors = [], []
@@ -125,7 +201,7 @@ def analyse(trace):
             errors.append([ident, "synthetic jaw escaped external audio control"])
         if mode != "full" and (any(f["legL"] > .02 or f["legR"] > .02 for f in draws) or
                                any(s.get("legL") is not None or s.get("legR") is not None for s in model)):
-            errors.append([ident, "feet activated outside full-body mode"])
+            errors.append([ident, "non-shoulder input moved the feet outside full-body mode"])
         if mode == "face" and any(abs(f["armL"]) > .16 or abs(f["armR"]) > .16 for f in draws):
             errors.append([ident, "face-only arm takeover"])
         if name in GUARDS:
@@ -160,6 +236,7 @@ def analyse(trace):
     missing = expected - times["signalMs"]["count"]
     target = not missing and bool(expected) and times["signalMs"]["p95"] <= TARGET
     return dict(times=times, byMode=by_mode, targetMs=TARGET, meetsTarget=target,
+                shoulderSteps=shoulder_results(trace, errors),
                 expected=expected, missed=missing, errors=errors, pulses=rows)
 
 
@@ -225,6 +302,8 @@ def exercise(show):
             show.stage.wait_for_function(upright, arg="#avatarIframe")
             rig.wait_for_function(upright, arg="canvas")
             rig.evaluate("args=>motionPath.run(...args)", [mode, names, show.args.rounds])
+            if mode == "upper":
+                shoulder_steps(rig)
             d = show.api()["director"]
             assert d["mode"] == mode and d["live"] == "off" and not d["pendingMode"]
             assert show.stage.evaluate("!trackSeries.some(s=>s.rearm.length)")

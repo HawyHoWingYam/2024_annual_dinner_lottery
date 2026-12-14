@@ -26,6 +26,7 @@ function createDirector({
   let personality = initial?.personality ?? "lively";
   let emotion = initial?.emotion ?? "neutral";
   let pendingRole = null;
+  let pendingRoleId = null;
   // An interrupted draw still owns its role. Never reconstruct a cue, a
   // microphone request or a previous pending change from disk.
   let segment = interruptedRoundId ? { kind: "draw", id: interruptedRoundId, cancelled: true } : null;
@@ -61,7 +62,7 @@ function createDirector({
   const awaitingMic = () => pendingLive || pendingMode === "live";
   const failureAtPosition = () => Boolean(lastFailed && sequence?.items[sequence.next] === lastFailed.item);
   const view = () => ({
-    mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole,
+    mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole, pendingRoleId,
     live, liveRevision, pendingLive, pendingMode, paused, revision, message,
     segment: segment?.kind || null, mute: mute.status, panicRevision, lastEnded,
     active: active ? { id: active.id, kind: active.item.kind, status: active.status, text: active.item.text } : null,
@@ -105,6 +106,7 @@ function createDirector({
     if (!pendingRole || segment || active || live !== "off" || pendingLive) return;
     const next = pendingRole;
     pendingRole = null;
+    pendingRoleId = null;
     personality = next.personality;
     if (next.voiceId !== av().voiceId) updateAvatar({ action: "set-voice", voiceId: next.voiceId });
     if (sendConfig) configure();
@@ -118,6 +120,7 @@ function createDirector({
     if (!Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
         !tts.PERSONALITIES?.some(p => p.id === next.personality)) return fail("無效聲線或性格");
     pendingRole = next.voiceId === av().voiceId && next.personality === personality ? null : next;
+    pendingRoleId = pendingRole && randomUUID();
     applyRole();
     notify("mc-role");
     return ok();
@@ -200,7 +203,7 @@ function createDirector({
     const preset = item.motionPreset || clip?.motionPreset;
     const isName = item.kind === "name";
     const card = item.kind === "insert" &&
-      /^soundboard_(countdown|congrats|bonus_hype)$/.exec(item.clipKey || "")?.[1];
+      /^soundboard_(countdown|congrats|bonus_hype|claim_remind|void_redraw)$/.exec(item.clipKey || "")?.[1];
     const expression = isName ? "focused" : emotionFaces[emotion] || item.expression || "happy";
     return {
       expression: bridge.mapLogicalExpressionToStudio(expression),
@@ -312,7 +315,8 @@ function createDirector({
       sequence.completed.add(sequence.next);
       sequence.next++;
       if (item.kind === "name" && !NO_RIG.has(mode)) {
-        configure({ expression: "happy", keyframes: bridge.MOTION_PRESETS.name_nod, durationMs: 430 });
+        configure({ expression: "happy", motionPreset: "name_nod",
+          keyframes: bridge.MOTION_PRESETS.name_nod, durationMs: 430 });
       }
     }
     if (pendingMode) {
@@ -481,6 +485,16 @@ function createDirector({
   function switchMode(next, afterCue = false) {
     if (!MODES.includes(next)) return fail("無效演出模式");
     if (!av().enabled) return fail("請先解除緊急停止");
+    // Reselecting the backup already on air must not stop a name, drop a
+    // queued card or reset the cursor. Only cancel a pending return to the rig.
+    if (next === mode && NO_RIG.has(next)) {
+      if (pendingMode) {
+        if (pendingMode === "live") liveRevision = randomUUID();
+        pendingMode = null;
+        notify("mc-mode");
+      }
+      return ok();
+    }
     const leaveLive = !CAMERA.has(next) && next !== "live";
     if (live !== "off" && leaveLive && !NO_RIG.has(next)) {
       pendingMode = next;
@@ -608,6 +622,7 @@ function createDirector({
     const action = String(cmd.action || "").trim().toLowerCase();
     if (action === "panic-hide") {
       panicRevision = randomUUID();
+      if (pendingRole) pendingRoleId = randomUUID();
       // Preserve the cursor and completed positions, but fence off commands
       // sent before the stop or while the stage was disabled.
       if (sequence) sequence.revision = randomUUID();
@@ -634,11 +649,15 @@ function createDirector({
       return ok();
     }
     if (!av().enabled && action !== "dismiss") return fail("緊急停止中，請先按獨立恢復鍵");
+    // All mode changes can affect the active mic. Refuse a delayed request
+    // that could open a mic or hand back a newer session. Legacy commands
+    // can omit the checks. Panic and restore are handled independently above.
+    if ((action === "set-mode" || action === "takeover" || action === "return") &&
+        Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision) {
+      return fail("接手狀態已改變，請核對後重試");
+    }
     if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
-      // A delayed key press from an earlier session must not interrupt a
-      // handback or open a new mic. Legacy commands omit both conditions.
-      if ((Object.hasOwn(cmd, "expectedLive") && cmd.expectedLive !== live) ||
-          (Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision)) {
+      if (Object.hasOwn(cmd, "expectedLive") && cmd.expectedLive !== live) {
         return fail("接手狀態已改變，請核對後重試");
       }
       if (live === "returning") {
@@ -650,16 +669,19 @@ function createDirector({
     }
     switch (action) {
       case "set-mode": return switchMode(cmd.mode);
-      case "takeover": return startLive();
-      case "return":
-        if (Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision) {
-          return fail("接手狀態已改變，請核對後再交還");
-        }
-        return returnLive();
+      case "takeover":
+        // A late key from the projector must leave 3A playback untouched.
+        if (NO_RIG.has(mode)) return fail("無角色模式下無法接手，請先選擇飯糰主持模式");
+        return startLive();
+      case "return": return returnLive();
       case "set-voice":
       case "set-role": return setRole(cmd);
       case "cancel-role":
+        if (Object.hasOwn(cmd, "expectedRoleId") && cmd.expectedRoleId !== pendingRoleId) {
+          return fail("待切角色已更新，請先核對最新選擇");
+        }
         pendingRole = null;
+        pendingRoleId = null;
         break;
       case "set-emotion":
         if (!tts.EMOTIONS?.some(v => v.id === cmd.emotion)) return fail("無效情緒");
@@ -786,7 +808,11 @@ function createDirector({
     generation++;
     active = null;
   }
-  return { view, role, control, report, observeOutput, round, page, exitAward, speak, onVoid, lost, stop, close };
+  // A new draw or redisplay would call stop() and discard a queued handoff.
+  // Once a human is already on air, draw controls remain available.
+  const handoffPending = () => pendingLive || pendingMode !== null;
+  return { view, role, control, report, observeOutput, round, page, exitAward, speak, handoffPending,
+    onVoid, lost, stop, close };
 }
 
 module.exports = { createDirector, MODES };

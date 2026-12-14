@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
 
-from continuity import AUDIO, CONTROL, posted
+from continuity import AUDIO, CONTROL, SPEAK, posted
 
 
 def exercise(show):
@@ -18,30 +18,35 @@ def exercise(show):
     show.extra_pages()
     show.fake_mic()
     a, b, stage = show.admin, show.assistant, show.stage
-    stats = show.measurements["directorRaces"] = dict(rejectedResumes=[], blockedPages=[], handbacks=[])
-    first_event = len(show.get_log())
+    stats = show.measurements["directorRaces"] = dict(
+        rejectedResumes=[], blockedPages=[], blockedDraws=[], handbacks=[])
 
-    def defer_key(page, key="Shift+R", action="resume"):
-        # Keep the original browser request and its promise pending until
-        # we explicitly release it. Avoid holding a Playwright Route over
-        # other one-shot routes for the audio GET and response ACK.
-        page.evaluate("""([path, action]) => {
+    def defer_key(page, key="Shift+R", action="resume", *, click=None):
+        # Hold the original request and promise. Audio and control use
+        # separate releases so both may be in flight at the same time.
+        speech = action == "speak"
+        slot = "deferredSpeech" if speech else "deferredControl"
+        page.evaluate("""([path, action, slot]) => {
           const fetch = window.fetch;
-          window.deferredControl = null;
+          window[slot] = null;
           window.fetch = function(url, options) {
-            if (url !== path || options?.method !== 'POST' || JSON.parse(options.body).action !== action)
+            if (url !== path || options?.method !== 'POST' ||
+                (action !== 'speak' && JSON.parse(options.body).action !== action))
               return fetch.apply(this, arguments);
             window.fetch = fetch;
             return new Promise((resolve, reject) => {
-              window.deferredControl = () => {
-                window.deferredControl = null;
+              window[slot] = () => {
+                window[slot] = null;
                 fetch.call(window,url,options).then(resolve,reject);
               };
             });
           };
-        }""", [CONTROL, action])
-        show.spin(key, page)
-        page.wait_for_function("typeof window.deferredControl==='function'", timeout=4000)
+        }""", [SPEAK if speech else CONTROL, action, slot])
+        if click:
+            page.locator(click).click()
+        else:
+            show.spin(key, page)
+        page.wait_for_function("slot => typeof window[slot] === 'function'", arg=slot, timeout=4000)
 
     def reject_key(page, action):
         cmd, reply = posted(page, CONTROL, lambda: page.evaluate("window.deferredControl()"), 400)
@@ -54,7 +59,7 @@ def exercise(show):
         assert cmd["expectedFailure"] is None and "進度" in error
         stats["rejectedResumes"].append(dict(source="stage" if page == stage else "console", index=index))
 
-    def wait_projection(index):
+    def wait_projection(index, mode=None):
         # A live-ended SSE may precede the stage's state refresh. Observe the
         # actual public snapshot before pressing a key on that same window.
         for _ in range(3):
@@ -62,13 +67,14 @@ def exercise(show):
                 pass
             view = poll.value.json()
             if (view["awardRevision"] == revision and view["director"]["position"] == index
-                    and view["director"]["live"] == "off"):
+                    and view["director"]["live"] == "off"
+                    and (mode is None or view["director"]["mode"] == mode)):
                 return
         raise AssertionError("Stage did not receive the current name position")
 
-    def block_page_changes(cue_id, manual=False):
-        direction = "next" if manual else "prev"
-        key = "ArrowRight" if manual else "ArrowLeft"
+    def block_page_changes(cue_id, target="live"):
+        direction = "next" if target == "manual" else "prev"
+        key = "ArrowRight" if direction == "next" else "ArrowLeft"
         for page, path, press in (
             (b, "/api/admin/awards/navigate",
              lambda: b.locator(f'[data-action="award-nav"][data-nav-action="{direction}"]:visible').first.click()),
@@ -76,11 +82,11 @@ def exercise(show):
         ):
             cmd, reply = posted(page, path, press, 409)
             assert cmd["expectedAwardRevision"] == revision
-            assert ("手動聲卡" if manual else "接手") in reply["error"]
+            assert {"manual": "手動聲卡", "live": "接手", "auto": "切換演出模式"}[target] in reply["error"]
             d = show.api()["director"]
             assert d["active"]["id"] == cue_id and d["progress"]["revision"] == revision
-            if manual:
-                assert d["pendingMode"] == "manual"
+            if target != "live":
+                assert d["pendingMode"] == target
             else:
                 assert d["pendingLive"] or d["pendingMode"] == "live"
             stats["blockedPages"].append(path)
@@ -115,6 +121,104 @@ def exercise(show):
         stats["handbacks"].append(dict(stale=bool(old_request), paused=d["paused"], error=intercepted[0][2]))
         return d
 
+    def wait_draw_controls(blocked):
+        for page in (a, b):
+            page.locator("#mc-draw:" + ("disabled" if blocked else "enabled")).wait_for(state="visible")
+        # Wait for a real poll by the projection, not a separate API call by
+        # the runner. A response already in flight may precede the command.
+        for _ in range(2):
+            with stage.expect_response(lambda r: r.url.endswith("/api/state?view=stage")) as poll:
+                pass
+            view = poll.value.json()
+            if view["drawBlocked"] is blocked and view["stageMode"] == "lottery":
+                assert view["nextRoundId"] == initial["nextRoundId"] and view["round"] == initial["round"]
+                return
+        raise AssertionError(("Projection did not receive drawBlocked", blocked))
+
+    def blocked_draw(card, key, pending):
+        show.note("A03 A13 pending handoff protects the current cue from a new draw", key=key)
+        before = show.api()
+        assert not before["drawBlocked"] and before["selectedPrizeId"] and before["director"]["mode"] == "auto"
+        mark = len(show.get_log())
+        media = []
+        stage.route(AUDIO, lambda route: media.append(route), times=1)
+        _, start = posted(a, SPEAK, lambda: show.spin(card, a))
+        cue = start["cueId"]
+        show.until(lambda _: bool(media), 4, "held sound card before draw")
+        sources = {"admin": a, "second": b, "stage": stage}
+
+        def unchanged(state):
+            for field in ("records", "round", "nextRoundId", "selectedPrizeId", "version"):
+                assert state[field] == before[field], (key, field)
+
+        def waiting(state):
+            unchanged(state)
+            d = state["director"]
+            assert state["drawBlocked"] and d["active"]["id"] == cue and d["active"]["status"] == "sent"
+            assert d["mode"] == "auto" and d["live"] == "off" and not d["failed"]
+            assert d["pendingLive"] == (pending == "pendingLive")
+            assert d["pendingMode"] == (None if pending == "pendingLive" else pending)
+
+        try:
+            _, response = posted(a, CONTROL, lambda: show.spin(key, a))
+            waiting(response["state"])
+            wait_draw_controls(True)
+            for source, page in sources.items():
+                index = len(show.get_log(page=page))
+                show.spin("Shift+D", page)
+                events = show.get_log(page=page)[index:]
+                assert any(e.get("key") == "KeyD" for e in events), (key, source)
+                assert not any(e.get("url") == "/api/draw" for e in events), (key, source)
+            state = show.api()
+            waiting(state)
+            # Bypass only the disabled UI. The API gets the exact current
+            # prize, round and versions, so a stale request cannot pass here.
+            rejected = show.api("/draw", {
+                "prizeId": state["selectedPrizeId"], "roundId": state["nextRoundId"],
+                "expectedVersion": state["version"], "expectedShowSeq": state["showSeq"],
+                "requestId": "races-draw-" + pending
+            }, 409)
+            assert not rejected["ok"] and rejected["code"] == "HANDOFF_PENDING", (key, rejected.get("code"))
+            waiting(show.api())
+            if pending != "manual":
+                _, returned = posted(b, CONTROL, lambda: show.spin("Shift+B", b))
+                cancelled = returned["state"]
+                unchanged(cancelled)
+                assert not cancelled["drawBlocked"] and cancelled["director"]["active"]["id"] == cue
+                assert not cancelled["director"]["pendingLive"] and not cancelled["director"]["pendingMode"]
+        finally:
+            media[0].continue_()
+        done = show.wait_idle()
+        assert done["mode"] == ("manual" if pending == "manual" else "auto")
+        assert not done["failed"] and not done["pendingLive"] and not done["pendingMode"]
+        wait_draw_controls(False)
+        released = show.api()
+        unchanged(released)
+        assert not released["drawBlocked"] and not draw_posts, (key, draw_posts)
+        events = show.get_log()[mark:]
+        assert [e.get("cueId") for e in events if e.get("type") in ("play", "live-start")] == [cue]
+        assert [e["event"] for e in events if e.get("event") and e.get("cueId") == cue
+                and not e.get("retry")] == ["started", "ended"]
+        stats["blockedDraws"].append(dict(
+            key=key, pending=pending, sources=list(sources), code=rejected["code"],
+            released="completed" if pending == "manual" else "cancelled"))
+
+    draw_posts = []
+
+    def observe_draw(request):
+        if request.method == "POST" and urlsplit(request.url).path == "/api/draw":
+            draw_posts.append(request.post_data_json.get("requestId"))
+
+    show.ctx.on("request", observe_draw)
+    try:
+        wait_draw_controls(False)
+        blocked_draw("Shift+W", "Shift+M", "pendingLive")
+        blocked_draw("Shift+C", "Shift+4", "live")
+        blocked_draw("Shift+H", "Shift+5", "manual")
+    finally:
+        show.ctx.remove_listener("request", observe_draw)
+    show.change_mode("auto")
+    first_event = len(show.get_log())
     show.note("A03 A15 standby requests cannot release a later display-only page")
     show.control("pause")
     b.locator('#mc-controls [data-direct="resume"]:enabled').wait_for(state="visible")
@@ -132,10 +236,28 @@ def exercise(show):
         console.wait_for_function("document.querySelector('#mc-step').textContent.includes('已完成 0 / 2')")
     stage.wait_for_function("document.querySelectorAll('#awardGrid .winner-card').length===2")
 
-    show.note("A05 same-page resume and microphone requests must not cross a panic and restore")
+    show.note("A04 a late cancellation cannot erase the other console's new role")
+    _, first_role = posted(a, CONTROL, lambda: a.locator("#mc-personality").select_option("calm"))
+    role_id = first_role["state"]["director"]["pendingRoleId"]
+    assert role_id
+    b.wait_for_function("document.getElementById('mc-personality').value==='calm'")
+    defer_key(b, action="cancel-role", click="#mc-cancel-role")
+    _, newer_role = posted(a, CONTROL, lambda: a.locator("#mc-personality").select_option("warm"))
+    current_id = newer_role["state"]["director"]["pendingRoleId"]
+    cancelled, reason = reject_key(b, "cancel-role")
+    assert cancelled["expectedRoleId"] == role_id != current_id and "待切角色" in reason
+    held = show.api()["director"]
+    assert held["pendingRoleId"] == current_id and held["pendingRole"]["personality"] == "warm"
+    undo, reply = posted(a, CONTROL, lambda: a.locator("#mc-cancel-role").click())
+    assert undo["expectedRoleId"] == current_id and reply["state"]["director"]["pendingRole"] is None
+    stats["staleCancelRejected"] = True
+
+    show.note("A05 same-page resume, sound cards and microphone requests cannot cross panic and restore")
     wait_projection(0)
     defer_key(stage)
     defer_key(b, "Shift+M", "takeover")
+    for source in (b, stage):
+        defer_key(source, "Shift+W", "speak")
     posted(a, CONTROL, lambda: show.spin("Shift+X", a))
     show.wait_mc(lambda d: d["mute"] == "confirmed" and d["panicRevision"])
     posted(a, CONTROL, lambda: a.locator("#mc-restore").click())
@@ -150,7 +272,16 @@ def exercise(show):
     revision = restarted["progress"]["revision"]
     assert show.api()["director"]["progress"] == restarted["progress"]
     stats["oldMicAfterRestoreRejected"] = True
+    stats["staleSoundCards"] = []
+    for source in (b, stage):
+        card, result = posted(source, SPEAK, lambda: source.evaluate("window.deferredSpeech()"), 409)
+        assert card["presetId"] == "welcome" and result["code"] == "STALE_SPEECH"
+        assert card["expectedLiveRevision"] == old_mic["expectedLiveRevision"]
+        stats["staleSoundCards"].append("console" if source == b else "stage")
+    silent = show.api()["director"]
+    assert silent["paused"] and not silent["queued"] and not silent["active"]
     show.fake_mic()
+    stats["staleModeChanges"] = []
 
     for index, key, source in ((0, "Shift+M", a), (1, "Shift+4", stage)):
         show.note("A03 A13 pending takeover protects the current cue", index=index, key=key)
@@ -165,12 +296,19 @@ def exercise(show):
         assert resume["revision"] == revision and resume["expectedPosition"] == index
         assert resume["expectedFailure"] is None
         show.until(lambda _: bool(media), 4, "name audio request")
+        delayed = b if not index else stage
+        defer_key(delayed, "Shift+6", "set-mode")
         request, waiting = posted(source, CONTROL, lambda: show.spin(key, source))
         assert request["expectedLive"] == "off" and request["expectedLiveRevision"]
         assert waiting["state"]["director"]["progress"]["next"] == index
         block_page_changes(start["state"]["director"]["active"]["id"])
         media[0].continue_()
         live = show.wait_mc(lambda d: d["live"] == "on", 12, "live after complete name")
+        mode, reason = reject_key(delayed, "set-mode")
+        assert mode["mode"] == "auto" and "接手狀態已改變" in reason
+        assert mode["expectedLiveRevision"] == request["expectedLiveRevision"] != live["liveRevision"]
+        assert show.api()["director"]["live"] == "on"
+        stats["staleModeChanges"].append("console" if delayed == b else "stage")
         assert live["progress"]["completedIndexes"] == list(range(index + 1))
         assert live["progress"]["next"] == index + 1 and live["active"] is None
         if not index:
@@ -212,7 +350,7 @@ def exercise(show):
     show.until(lambda _: bool(media), 4, "held name before manual mode")
     _, waiting = posted(a, CONTROL, lambda: show.spin("Shift+5", a))
     assert waiting["state"]["director"]["pendingMode"] == "manual"
-    block_page_changes(start["state"]["director"]["active"]["id"], manual=True)
+    block_page_changes(start["state"]["director"]["active"]["id"], "manual")
     media[0].continue_()
     show.wait_mc(lambda d: d["mode"] == "manual" and not d["active"] and d["progress"]["next"] == 1)
     fresh = show.api("/admin/awards/navigate", {
@@ -221,6 +359,58 @@ def exercise(show):
     assert fresh["mode"] == "manual" and not fresh["active"] and not fresh["progress"]["displayOnly"]
     assert fresh["progress"]["page"] == 1 and fresh["progress"]["next"] == 0
     stats["manualPageSilent"] = True
+
+    show.note("A17 backup names survive a wrong key, a repeated backup key and a second console paging")
+    revision = fresh["progress"]["revision"]
+    show.change_mode("audio")
+    wait_projection(0, "audio")
+    first_backup_event = len(show.get_log())
+    media = []
+    stage.route(AUDIO, lambda route: media.append(route), times=2)
+    _, start = posted(stage, CONTROL, lambda: show.spin("Shift+R", stage))
+    show.until(lambda _: bool(media), 4, "first backup name")
+    cue = start["state"]["director"]["active"]["id"]
+    takeovers = []
+
+    def observe_backup(request):
+        if request.method == "POST" and urlsplit(request.url).path == CONTROL:
+            if request.post_data_json["action"] == "takeover":
+                takeovers.append(True)
+
+    stage.on("request", observe_backup)
+    try:
+        show.spin("Shift+M", stage)
+        # Socket order is irrelevant. Wait for an acknowledged control after
+        # the ignored key and separately exercise a late takeover over HTTP.
+        _, duplicate = posted(b, CONTROL, lambda: show.spin("Shift+7", b))
+        now = duplicate["state"]["director"]
+        assert now["active"]["id"] == cue and not now["paused"] and not now["pendingMode"]
+        rejected = show.api("/admin/avatar/control", {"action": "takeover"}, 400)
+        assert "無角色" in rejected["error"]
+        media[0].continue_()
+        show.until(lambda _: len(media) == 2, 9, "automatic continuation to second backup name")
+    finally:
+        stage.remove_listener("request", observe_backup)
+    assert not takeovers
+    second = show.api()["director"]
+    assert second["progress"]["next"] == 1 and second["progress"]["completedIndexes"] == [0]
+    assert second["mode"] == "audio" and second["live"] == "off" and not second["paused"]
+    for console in (a, b):
+        console.wait_for_function("document.querySelector('#mc-step').textContent.includes('已完成 1 / 2')")
+    _, queued = posted(a, CONTROL, lambda: show.spin("Shift+6", a))
+    assert queued["state"]["director"]["pendingMode"] == "auto"
+    block_page_changes(second["active"]["id"], "auto")
+    media[1].continue_()
+    back = show.wait_mc(lambda d: d["mode"] == "auto" and not d["active"] and not d["pendingMode"]
+                        and d["progress"]["completedIndexes"] == [0, 1], 15, "return after both 3A names")
+    assert back["progress"]["revision"] == revision and back["paused"] and back["live"] == "off"
+    backup = show.get_log()[first_backup_event:]
+    assert [e["cueId"] for e in backup if e.get("type") == "play"] == [cue, second["active"]["id"]]
+    for name in (cue, second["active"]["id"]):
+        assert [e["event"] for e in backup if e.get("event") and not e.get("retry")
+                and e.get("cueId") == name] == ["started", "ended"]
+    assert not any(e.get("type") == "live-start" for e in backup)
+    stats["backupNames"] = back["progress"]["completedIndexes"]
     final = show.clean_exit()
     assert final["records"] == initial["records"] and final["round"] == initial["round"]
     assert final["nextRoundId"] == initial["nextRoundId"]

@@ -3411,7 +3411,10 @@ async function handleAvatarControl(payload) {
 async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null } = {}) {
   const { httpOk, data, networkError } = await apiRequest("/api/admin/avatar/speak", {
     method: "POST",
-    body: JSON.stringify(presetId ? { presetId } : { text })
+    body: JSON.stringify({
+      ...(presetId ? { presetId } : { text }),
+      expectedLiveRevision: ui.state?.director?.liveRevision ?? null
+    })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "AI MC 語音播報失敗", "error");

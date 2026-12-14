@@ -107,6 +107,8 @@ python -B -X utf8 e2e/motion_path.py --dist $dist --rounds 2 --out "artifacts/mo
 
 最後送入空白偵測結果及重新入鏡的動作。角色須等候操作員重連才跟隨新動作。按「關閉鏡頭」後，串流須結束，模式仍為全身。
 
+上半身模式另驗兩個肩膊帶動的小踏步。先讓肩膊回到靜止位置，再分別提起左右兩邊，檢查實際繪製結果、回落及失去軀幹訊號後的收束。這項檢查與全身模式直接量度腳踝的結果分開，純面捕不使用肩膊代替腳步。維持原有 34 個正向動作和 6 個反向或限制動作作對照。
+
 ### 讀取動作延遲
 
 查看 `summary.json` 的 `metrics.motion`。先確認 `errors` 為空、`missed` 為零，再檢查全部正向動作的 `times.signalMs.p95` 是否在 **200 毫秒以內**。預設兩輪，`--rounds` 可用 1 至 5。可按 `pulses` 裏的 `id` 對照 `motion-trace.json` 的指令、模型回覆和逐幀網格。
@@ -133,6 +135,8 @@ python -B -X utf8 e2e/tracked_soak.py --dist $dist --mode full --seconds 30 --ou
 # 依次跑三種模式，每種量度 300 秒
 python -B -X utf8 e2e/tracked_soak.py --dist $dist --role female_lively --seconds 300 --out "artifacts/tracked-$run"
 ```
+
+如要分辨每段變聲運算和瀏覽器往返，單獨覆測時加 `--trace-converter`。取樣只包括時間，不記錄聲音內容。比較兩台電腦必須使用相同人像、取景、角色、音訊和追蹤設定。詳見[演出電腦比較](machine-report.md)。
 
 預設使用女聲，可選 `--role male_host`。每種模式最少量度 10 秒。兩秒的靜態人像循環播放，全程沒有預設黑畫面。主投影、兩個控台和只讀預覽同時開啟，使用合成咪高峰輸入及實際 CPU 變聲，期間按既有長測程序翻頁和切換表情。先確認 `tracked.json` 的 `fixture` 和 `role`，再逐個查看 `runs` 下的 `status`、`errors`、`review`、`visibility`。
 

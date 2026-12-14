@@ -59,9 +59,39 @@ WATCH_RIG = """() => {
     }
     if(m?.type==='AVATAR_STAGE_STOP') speaking=null;
     if(m?.type==='AVATAR_STAGE_CONFIG' && m.keyframes?.length)
-      keyMotions.push({seq:m.seq,frames:m.keyframes,speaking});
+      keyMotions.push({seq:m.seq,preset:m.motionPreset,frames:m.keyframes,speaking});
   });
 }"""
+
+
+# All three shortcut matrices run before the first award or draw. In this
+# scene the actor aims at the viewport centre. The introduce suite separately
+# measures aiming at real labels, covers and highlighted names.
+STANDBY_BOX = """() => {
+  const actor = document.querySelector('#avatarIframe');
+  if (document.querySelector('#awardMoment[aria-hidden="false"],#drawMoment[aria-hidden="false"]') ||
+      !actor.checkVisibility({opacityProperty:true,visibilityProperty:true}))
+    throw Error('Expected a visible avatar and no award or draw target');
+  const r = actor.getBoundingClientRect();
+  return [innerWidth, innerHeight, r.left, r.top, r.width, r.height];
+}"""
+
+
+def standby_introduction(frames, box):
+    width, height, left, top, w, h = box
+    assert min(width, height, w, h) > 0, box
+    x = max(-1, min(1, (width / 2 - (left + w / 2)) / (width * .45)))
+    y = max(-1, min(1, (top + h * .45 - height / 2) / (height * .45))) * .7
+    expected = []
+    for frame in frames:
+        source = frame["params"]
+        params = dict(source)
+        for key in ("ParamAngleX", "ParamEyeBallX", "ParamAngleZ", "ParamBodyAngleX", "ParamBodyAngleZ"):
+            params[key] = source[key] * x
+        params["ParamAngleY"] = source["ParamAngleX"] * y
+        params["ParamEyeBallY"] = source["ParamEyeBallX"] * y
+        expected.append({**frame, "params": params})
+    return expected
 
 
 def run_shortcuts(show):
@@ -106,6 +136,8 @@ def run_shortcuts(show):
         intact()
 
     def send(page, key, *, trigger=None, queued=False):
+        revision = show.api()["director"]["liveRevision"]
+        assert isinstance(revision, str) and revision
         with page.expect_response(lambda r: urlsplit(r.url).path == SPEAK and r.request.method == "POST" and
                                   r.request.post_data_json.get("presetId") == SPEECH[key] and r.ok) as reply:
             if trigger:
@@ -114,7 +146,7 @@ def run_shortcuts(show):
                 show.spin("Shift+" + key, page)
         data = reply.value.json()
         assert data["ok"] and bool(data.get("waiting")) == queued
-        assert reply.value.request.post_data_json == {"presetId": SPEECH[key]}
+        assert reply.value.request.post_data_json == {"presetId": SPEECH[key], "expectedLiveRevision": revision}
         return data.get("cueId")
 
     def playing(kind, text, *, position=None, expect=None):
@@ -134,6 +166,10 @@ def run_shortcuts(show):
         preset, expression, props = GESTURES[key]
         rig = show.rig()
         n = rig.evaluate("keyMotions.length")
+        expected = motions[preset]
+        if preset == "introduce":
+            box = stage.evaluate(STANDBY_BOX)
+            expected = standby_introduction(expected, box)
         with page.expect_response(lambda r: urlsplit(r.url).path == CONTROL and r.request.method == "POST"
                                   and r.request.post_data_json.get("motionPreset") == preset) as reply:
             show.spin("Shift+" + key, page)
@@ -141,17 +177,12 @@ def run_shortcuts(show):
         cmd = reply.value.request.post_data_json
         assert (cmd["action"], cmd["expression"], cmd["props"]) == ("set-expression", expression, props), cmd
         motion = rig.wait_for_function("n=>keyMotions[n]", arg=n).json_value()
-        assert motion["speaking"] == cue, (key, preset)
+        assert (motion["speaking"], motion["preset"]) == (cue, preset), (key, preset)
         if preset == "introduce":
-            # The projection aims at the actual card on this viewport.
-            # Direction is checked separately in the introduce suite.
-            def fixed(frames):
-                directions = {"ParamAngleX", "ParamEyeBallX", "ParamAngleY", "ParamEyeBallY", "ParamBodyAngleZ"}
-                return [{**frame, "params": {k: v for k, v in frame["params"].items() if k not in directions}}
-                        for frame in frames]
-            assert fixed(motion["frames"]) == fixed(motions[preset]), (key, preset)
-        else:
-            assert motion["frames"] == motions[preset], (key, preset)
+            assert stage.evaluate(STANDBY_BOX) == box, "Actor moved during the standby shortcut"
+        assert len(motion["frames"]) == len(expected), (key, preset)
+        for i, (actual, wanted) in enumerate(zip(motion["frames"], expected)):
+            assert actual == wanted, (key, preset, i, actual, wanted)
         stage.wait_for_function("seq=>measurements.visuals.some(v=>v.status==='configured' && v.seq===seq)",
                                 arg=motion["seq"])
         stats["gesturesDuringSpeech"] += 1

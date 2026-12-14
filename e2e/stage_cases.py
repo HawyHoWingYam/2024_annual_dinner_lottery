@@ -469,7 +469,10 @@ class StageCases:
         else:
             button = self.assistant.locator('[data-direct="set-mode"][data-mode="'+mode+'"]')
             button.evaluate("el=>el.scrollIntoView({behavior:'instant',block:'center'})")
-            button.click()
+            # This is a form-free SPA control. Its acknowledgement is the
+            # matching POST and live state, never an unrelated navigation
+            # in a background frame. Keep the normal actionability checks.
+            button.click(no_wait_after=True)
         camera = mode in names[:3]
         goal = self.wait_mc(lambda d:d["mode"]==mode and not d["pendingMode"] and
                 ((d["live"]=="on") if mode=="live" else (camera or d["live"]=="off")), 12, "mode "+mode)
@@ -479,11 +482,14 @@ class StageCases:
         if source:
             # Playwright waits for stable geometry before clicking a background
             # button. Separate that interval from the operator's actual request.
-            pressed, sent = origin.evaluate("""offset => {
+            inputs, requests = origin.evaluate("""offset => {
                 const log=measurements.events.slice(offset);
-                return [log.find(e=>e.modePress || e.key?.startsWith('Digit'))?.ms,
-                  log.find(e=>e.action==='set-mode' && e.url==='/api/admin/avatar/control')?.ms];
+                return [log.filter(e=>e.modePress || e.key?.startsWith('Digit')).map(e=>e.ms),
+                  log.filter(e=>e.action==='set-mode' && e.url==='/api/admin/avatar/control')];
             }""", offset)
+            assert len(inputs) == len(requests) == 1 and requests[0]["mode"] == mode, (source, mode, inputs, requests)
+            pressed, sent = inputs[0], requests[0]["ms"]
+            assert sent >= pressed, (source, mode, pressed, sent)
             if sent:
                 timing["afterDispatchMs"] = max(0, int(time.time()*1000)-sent)
             if pressed and sent:

@@ -184,6 +184,121 @@ test("interrupted draw remains the owner of the voice across a restart and manua
   assert.deepEqual(done.records, before.records);
 });
 
+test("draw and redisplay preserve a queued handoff without blocking retries or a live host", async t => {
+  const f = fixture(t);
+  await f.start({ ttsService: {
+    cacheDir: f.cacheDir, inspectCacheCoverage: () => ({}),
+    resolveCachedClip: () => ({ filePath: path.join(f.cacheDir, "synthetic.wav"), durationMs: 6000 })
+  } });
+  await f.primary();
+  const control = (action, props) => f.request("/admin/avatar/control", { action, ...props });
+  const speak = () => f.request("/admin/avatar/speak", { presetId: "countdown" });
+  const initial = await f.admin();
+  const first = await f.drawRequest();
+  const card = await speak();
+  for (const cmd of [{ action: "takeover" }, { action: "set-mode", mode: "live" },
+    { action: "set-mode", mode: "manual" }]) {
+    await f.request("/admin/avatar/control", cmd);
+    assert.equal((await f.stage()).drawBlocked, true);
+    const rejected = await f.request("/draw", first, 409);
+    assert.equal(rejected.code, "HANDOFF_PENDING");
+    const waiting = await f.admin();
+    assert.equal(waiting.drawBlocked, true);
+    assert.equal(waiting.director.active.id, card.cueId);
+    assert.equal(waiting.nextRoundId, first.roundId);
+    assert.deepEqual(waiting.records, initial.records);
+    assert.equal(f.samples(), 0);
+    if (cmd.mode === "manual") await control("set-mode", { mode: "auto" });
+    else await control("return");
+    assert.equal((await f.stage()).drawBlocked, false);
+  }
+  await control("pause");
+  const saved = await f.request("/draw", first);
+  await f.complete(saved.round);
+  const after = await f.admin();
+  const second = await f.drawRequest("second");
+  const next = await speak();
+  await control("takeover");
+  const duplicate = await f.request("/draw", first);
+  assert.equal(duplicate.replayed, true);
+  assert.deepEqual(duplicate.winners, saved.winners);
+  const p = await f.request("/admin/rounds/" + first.roundId + "/redisplay",
+    { attempt: 1, expectedVersion: after.version }, 409);
+  assert.equal(p.code, "HANDOFF_PENDING");
+  assert.equal((await f.request("/draw", second, 409)).code, "HANDOFF_PENDING");
+  const protectedView = await f.admin();
+  assert.equal(protectedView.director.active.id, next.cueId);
+  assert.equal(protectedView.director.pendingLive, true);
+  assert.deepEqual(protectedView.records, after.records);
+  assert.deepEqual(protectedView.round, after.round);
+  assert.equal(f.samples(), saved.winners.length);
+  await control("pause");
+  await control("takeover");
+  const live = (await f.admin()).director;
+  assert.equal(live.live, "starting");
+  assert.equal((await f.stage()).drawBlocked, false);
+  const resumed = await f.request("/draw", second);
+  assert.equal(resumed.replayed, false);
+  assert.equal((await f.admin()).director.liveRevision, live.liveRevision);
+});
+
+test("speech requests before a panic or during the stop cannot play after restore", async t => {
+  const f = fixture(t);
+  await f.start({ ttsService: {
+    cacheDir: f.cacheDir, inspectCacheCoverage: () => ({}),
+    resolveCachedClip: () => ({ filePath: path.join(f.cacheDir, "synthetic.wav"), durationMs: 6000 })
+  } });
+  await f.primary();
+  const first = (await f.stage()).director.liveRevision;
+  const control = (action, props) => f.request("/admin/avatar/control", { action, ...props });
+  const panic = (await control("panic-hide")).state.director;
+  const restored = (await control("restore", { panicRevision: panic.panicRevision })).state.director;
+  const endpoint = "/admin/avatar/speak";
+  for (const expectedLiveRevision of [first, panic.liveRevision, null]) {
+    for (const card of [{ presetId: "countdown" }, { text: "測試復原" }]) {
+      const old = await f.request(endpoint, { ...card, expectedLiveRevision }, 409);
+      assert.equal(old.code, "STALE_SPEECH");
+    }
+  }
+  const idle = (await f.admin()).director;
+  assert.equal(idle.active, null);
+  assert.equal(idle.queued, "");
+  assert.equal(idle.paused, true);
+  const fresh = await f.request(endpoint, { presetId: "countdown", expectedLiveRevision: restored.liveRevision });
+  assert.ok(fresh.cueId);
+  assert.equal(fresh.state.director.active.id, fresh.cueId);
+});
+
+test("3A returns to automatic and tracked modes survive award changes from a second console", async t => {
+  const f = fixture(t);
+  await f.start({ ttsService: {
+    cacheDir: f.cacheDir, inspectCacheCoverage: () => ({}),
+    resolveCachedClip: () => ({ filePath: path.join(f.cacheDir, "synthetic.wav"), verified: true, durationMs: 6000 })
+  } });
+  await f.primary();
+  const mode = value => f.request("/admin/avatar/control", { action: "set-mode", mode: value });
+  await mode("audio");
+  const { state: start } = await f.request("/admin/awards/present", { sectionId: "A1", skipCover: true });
+  assert.equal(start.director.active.kind, "name");
+  const page = { expectedAwardRevision: start.director.progress.revision };
+  for (const next of ["auto", "face", "upper", "full"]) {
+    await mode(next);
+    for (const [endpoint, props] of [
+      ["/admin/awards/navigate", { action: "next" }],
+      ["/stage/awards/navigate", { action: "next", stageId: "main" }],
+      ["/admin/awards/present", { sectionId: "A1" }],
+      ["/admin/awards/exit", {}]
+    ]) {
+      const reply = await f.request(endpoint, { ...page, ...props }, 409);
+      assert.match(reply.error, /切換演出模式/);
+    }
+    const waiting = (await f.admin()).director;
+    assert.equal(waiting.pendingMode, next);
+    assert.equal(waiting.active.id, start.director.active.id);
+    assert.deepEqual(waiting.progress, start.director.progress);
+  }
+});
+
 test("award changes on either console cannot drop a pending microphone or manual switch", async t => {
   const f = fixture(t);
   await f.start({ ttsService: {

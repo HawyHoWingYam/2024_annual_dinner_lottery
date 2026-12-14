@@ -192,7 +192,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       "隔離綵排",
       d.rehearsal.demoBackup ? "男女聲 70 組試聽，3A 粵語備播" :
         d.rehearsal.demoVoices ? "男女聲 70 組試聽，備援為測試音" : "所有對白為測試音",
-      ...(d.rehearsal.demoWhole ? ["全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼"] : []),
+      ...(d.rehearsal.demoWhole ? ["全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼" +
+        (d.rehearsal.demoExtra ? "／合照／補抽" : "")] : []),
       devicesBlocked ? "咪及鏡頭已鎖定。試用裝置請加 -EnableDevices 重開" : "按需要手動啟用裝置"
     ].join("　·　"));
     const backup = root.querySelector('[data-direct="set-mode"][data-mode="audio"]');
@@ -355,7 +356,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       "panic-hide": true, restore: disabled, "cancel-role": true,
       draw: st.connected && !s.drawBlocked && !!prize && !rounds.busy && !blocked(),
       dismiss: r?.status === "started" && !!r.revealedAt && st.phase === "holding",
-      redisplay: !!opened && !rounds.busy && !!st.connected, repair: !!s.auditPending,
+      redisplay: !!opened && !rounds.busy && !!st.connected && !pendingMic && !d.pendingMode,
+      repair: !!s.auditPending,
       "set-mode": !disabled, "stop-camera": !!st.connected && camera,
       "preload-tracking": active && !busy && !camera && !d.noRig && st.rigReady && !st.cameraActive &&
         !s.videos?.active?.active && !d.studioDisabled && st.trackerPreload !== "loading",
@@ -417,10 +419,12 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       cmd.index = Number($("mc-position").value);
     }
     if (action === "restore") cmd.panicRevision = s.director.panicRevision;
-    if (action === "return") cmd.expectedLiveRevision = s.director.liveRevision;
+    if (action === "cancel-role") cmd.expectedRoleId = s.director.pendingRoleId ?? null;
+    if (["return", "set-mode", "takeover"].includes(action)) {
+      cmd.expectedLiveRevision = s.director.liveRevision ?? null;
+    }
     if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
       cmd.expectedLive = s.director.live;
-      cmd.expectedLiveRevision = s.director.liveRevision;
     }
     if (["skip", "resume", "retry", "read-from"].includes(action)) {
       cmd.expectedFailure = s.director.failed?.id || null;
