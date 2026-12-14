@@ -4,15 +4,15 @@
 
 ## 新版先試三個位置
 
-1. 看[投影示範](showcase.md)。按「睇 10 句粵語 A/B 試演」，先選女聲加碼，聽開場那聲「嘩」和尾句。再試男聲補抽，由失望轉為鼓勵大家。合照及補抽也可在[整句比較](expressive-comparison.md)分開聽兩種情緒的節奏版和全句版。
+1. 看[投影示範](showcase.md)。有四個選片鍵時，可揀「即時變聲」聽兩次合成接咪，或對調女聲和男聲的開獎次序。揀片會停播，再按播放。另按「睇 10 句粵語 A/B 試演」，試聽女聲加碼的「嘩」和男聲補抽由失望轉為鼓勵的語氣。合照及補抽也可在[整句比較](expressive-comparison.md)分開聽兩種情緒的節奏版和全句版。
 2. 選「聽同一句經兩款模型變聲」，比較[兩種變聲](meanvc-trial.md)及合成預製聲。實際接手仍用 LLVC。五人獨立盲聽另用 `listening-whole` 六句核心對白，不混合舊評審輪次。
-3. 如果已有 `delivery-lab-01/index.html`，按「盲聽 12 組同稿演繹」。女聲和男聲各有三組比較 VoxCPM2 和 CosyVoice 3，另有粵日雙語、英文長獎名、虛構部門及姓名三組比較原版和全句演繹。每組兩段都聽完才可睇稿及揭曉。這些合成試音未經核音，沒有評分或匯出，重開即清空進度。五席盲評要獨立進行，完成前請勿向評審展示比較頁。
+3. 如果已有 `delivery-lab-02/index.html`，按「盲聽 22 組同稿演繹」。新增自動開獎、單人及多人祝賀、補抽和頒獎開場各兩把聲。女聲和男聲各有三組比較 VoxCPM2 和 CosyVoice 3，另有粵日雙語、英文長獎名、虛構部門及姓名三組比較原版和全句演繹。每組兩段都聽完才可睇稿及揭曉。這些合成試音未經核音，沒有評分或匯出，重開即清空進度。五席盲評要獨立進行，完成前請勿向評審展示比較頁。
 
 十句版的動作盲測使用 `pose-panel-admin-01`。三個動作均由實際後台選取，沒有額外獎盃等辨識提示。建立入口前請按[姿勢盲測](pose-panel.md)的 `--require-controls` 步驟用同一輪九段片建頁。舊六句版保留原有的 `pose-panel-01`。
 
 ## 在同一部電腦練接手
 
-「揀主持聲卡」可選節奏版、六句或十句。十句會加入 `-DemoWhole -DemoExtra`。選項只更新下方的 PowerShell 指令。要換啟動選項，請先完成或停止播報，按[啟動器指引](start-show.md)關閉舊場次，再開新綵排。
+「揀主持聲卡」可選節奏版、六句或十句。十句會加入 `-DemoWhole -DemoExtra`。新版同稿比較齊備時可選 [20 句全句](automatic-host.md)，指令會加 `-DemoAuto`，需另備 `demo-whole-v3`。選項只更新下方的 PowerShell 指令。要換啟動選項，請先完成或停止播報，按[啟動器指引](start-show.md)關閉舊場次，再開新綵排。
 
 - **普通綵排**預設鎖住咪及鏡頭。開放裝置後，先戴耳機、關閉原咪直通及確認輸出。預載追蹤模型後，用 `Shift+1`、`Shift+2`、`Shift+3` 分別要求開鏡做面捕、上半身、全身。用 `Shift+M` 要求接咪。若用 `Shift+4` 切到無鏡頭變聲，已經直接要求接咪，毋須再按 M。等後台顯示「可以講嘢」才開口。
 - **新版十句入口的「只練應急」**會清除全句及裝置選項，指令加入 `-NoStudio -NoVoice -DemoVideo`。選 `Shift+7` 練 3A 備播，`Shift+8` 進入 3B 影片待選，再到後台手動選播 `3B-practice.webm`。核對六秒字卡、進度及輕聲提示音。用 `Shift+9` 練 3C 真人主持。這個選項不會自動開咪或開鏡。普通綵排和早期入口不會加入該短片。
@@ -53,10 +53,10 @@ python -B -X utf8 scripts/rehearsal_room.py --extra --showcase run-whole3 --name
 python -B -X utf8 e2e/room_browser.py --extra --page artifacts/rehearsal-room-ten-copy.html --out artifacts/room-check-ten-02
 ```
 
-新版入口測試按實際清單播放「比較整句演繹」的十組試音，檢查揭曉及重開，零評分及零匯出。不會進入五人席位。有十二組同稿頁時只核對其入口。要逐段檢查該頁的正常速度播放及標籤，請另行執行以下指令。
+新版入口測試按實際清單播放「比較整句演繹」的十組試音，檢查揭曉及重開，零評分及零匯出。不會進入五人席位。有 22 組同稿頁時只核對其入口。若已有[核對過的三條短片](showcase.md#換角和即時變聲短片)，會逐一切換並檢查暫停、正確片源及正常解碼。要逐段檢查該頁的正常速度播放及標籤，請另行執行以下指令。
 
 ```powershell
-python -B -X utf8 e2e/delivery_lab_browser.py --source artifacts/delivery-lab-01 --out artifacts/delivery-lab-check-01
+python -B -X utf8 e2e/delivery_lab_browser.py --source artifacts/delivery-lab-02 --out artifacts/delivery-lab-check-02
 ```
 
 缺檔時請先補齊清單所列的本機素材。連結存在只代表找到檔案，並不驗證有人聽過或已投票。
@@ -67,7 +67,7 @@ python -B -X utf8 e2e/delivery_lab_browser.py --source artifacts/delivery-lab-01
 
 重新打包時，先備齊已測試的十句版、示範影片、試音及匿名電腦報告。打包程式由本機模板和指定的合成素材重新產生包內的 `rehearsal-room-03.html`，即使磁碟上沒有入口或仍保留舊入口也可操作。它只讀指定的檔案，核對每份聲卡的 SHA-256、原節奏 A 對照、十句版標記及壓縮檔內容。已有同名 ZIP 時請改用新檔名。程式不會掃描其他目錄、加入投票、原圖資料夾、模型權重、正式名單或活動狀態。
 
-完整入口通常有 23 個連結。若有 `delivery-lab-01/index.html`，打包程式會核對試音頁模板、合成標記、十二組配搭及 24 段內嵌錄音摘要，再加入第 24 個連結。該資料夾只收錄 `index.html`。解壓後的 `SHA256SUMS.txt` 會列出 455 或 456 個檔案的摘要，另加總表本身即為 456 或 457 個檔案。
+基本十句版連同試音和匿名報告有 23 個連結。若有 `delivery-lab-02/index.html`，程式另核對模板、合成標記、22 組配搭及 44 段內嵌錄音的摘要。該資料夾只收錄 `index.html`。把[接咪及兩段換角片](showcase.md#換角和即時變聲短片)備妥後再多三個連結。完整入口有 27 個連結。解壓後的 `SHA256SUMS.txt` 列出 459 個檔案的摘要，另加總表本身共 460 個檔案。
 
 ```powershell
 python -B -X utf8 scripts/rehearsal_preview.py --showcase run-whole3 --out onigiri-preview-03.zip

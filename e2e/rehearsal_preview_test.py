@@ -12,6 +12,7 @@ from zipfile import ZipFile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 try:
     import rehearsal_preview as preview
+    import rehearsal_films as films
 finally:
     sys.path.pop(0)
 
@@ -113,15 +114,83 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(n, 456)
         with ZipFile(path) as bundle:
             self.assertEqual(len(bundle.namelist()), 457)
-            self.assertEqual([p for p in bundle.namelist() if p.startswith("delivery-lab-01/")], [room.DELIVERY])
+            self.assertEqual([p for p in bundle.namelist() if p.startswith("delivery-lab-02/")], [room.DELIVERY])
             self.assertEqual(bundle.read(room.DELIVERY), lab.read_bytes())
             menu = bundle.read(room.EXTRA_NAME).decode()
-            self.assertIn('href="delivery-lab-01/index.html"', menu)
+            self.assertIn('href="delivery-lab-02/index.html"', menu)
             self.assertIn("-NoStudio -NoVoice -DemoVideo", menu)
             sums = bundle.read("SHA256SUMS.txt").decode().splitlines()
             self.assertEqual(len(sums), n)
             self.assertIn(f"{sha256(lab.read_bytes()).hexdigest()}  {room.DELIVERY}", sums)
         self.assertFalse(self.page.exists())
+
+    def films(self):
+        # Build separate handoff and reciprocal award fixtures, never an input from the user.
+        for i, first in enumerate((None, *preview.VOICES)):
+            d = self.root / "automatic-01" / first if first else self.root / "handoff-run-01"
+            d.mkdir(parents=True)
+            data = b"TESTftyp ONLY projection " + bytes([i])
+            (d / "onigiri-rehearsal.mp4").write_bytes(data)
+            (d / "do-not-include.txt").write_bytes(b"TEST ONLY")
+            stats = dict(synthetic=True, sha256=sha256(data).hexdigest(), audibleGaps=0,
+                         width=1440, height=810, channels=1, rate=48000, seconds=34)
+            (d / "recording.json").write_text(json.dumps(stats), encoding="utf-8")
+            report = dict(success=True, errors=[], metrics={}, events=[])
+            if first:
+                other, = set(preview.VOICES)-{first}
+                rows = [dict(key=k, voice=first if index < 2 else other) for index, k in enumerate(films.AUTO)]
+                rows.append(dict(key="example", motion="name_read", voice=other))
+                report["metrics"]["autoCues"] = rows
+                report["events"].append(dict(step="Automatic trial", devices=0, filmed=True))
+            else:
+                rows = [dict(voice=v, inputVoice=alt, graph=dict(peak=1, workerSamples=16))
+                        for v, alt in zip(preview.VOICES, preview.VOICES[::-1])]
+                report["metrics"]["handoffs"] = dict(synthetic=True, sha256=list("abcd"), segments=rows)
+            (d / "summary.json").write_text(json.dumps(report), encoding="utf-8")
+
+    def test_projection_movies_verified_then_allowlisted_in_archive(self):
+        self.films()
+        hashes = films.stage(self.root, "handoff-run-01", "automatic-01")
+        self.assertEqual(room.film_hashes(self.root), hashes)
+        with self.assertRaises(FileExistsError):
+            films.stage(self.root, "handoff-run-01", "automatic-01")
+        menu, count = room.render(self.folders, self.root, extra=True)
+        self.assertEqual(count, 26)
+        self.assertIn("按播放", menu)
+        self.assertNotIn("films.json", menu)
+        self.assertNotIn("demo-whole-v3", menu)
+        self.assertNotIn("mc-films", room.render_html(room.TEMPLATE.read_text("utf-8"), room.DEFAULTS, films=True))
+        lab = self.root / room.DELIVERY
+        lab.parent.mkdir()
+        lab.write_bytes(delivery_page())
+        total, path = preview.build(self.root, self.show, self.out)
+        self.assertEqual(total, 459)
+        with ZipFile(path) as bundle:
+            self.assertEqual(set(n for n in bundle.namelist() if n.startswith("mc-films")), set(room.FILMS))
+            self.assertFalse(any(n.endswith(("do-not-include.txt", ".json")) for n in bundle.namelist()))
+            for film in room.FILMS:
+                self.assertIn('href="' + film + '"', bundle.read(room.EXTRA_NAME).decode())
+                self.assertEqual(sha256(bundle.read(film)).hexdigest(), hashes[film])
+        (self.root / room.FILMS[0]).write_bytes(b"TEST ONLY after staging")
+        with self.assertRaisesRegex(ValueError, "影片無法核對"):
+            preview.build(self.root, self.show, "onigiri-preview-modified.zip")
+
+    def test_wrong_projection_rejected_before_staging(self):
+        self.films()
+        with self.assertRaises(ValueError):
+            films.stage(self.root, "handoff-run-01/..", "automatic-01")
+        folder = self.root / "automatic-01" / preview.VOICES[0]
+        data = (folder / "summary.json").read_bytes()
+        report = json.loads(data)
+        report["metrics"]["autoCues"][-1]["voice"] = preview.VOICES[0]
+        (folder / "summary.json").write_text(json.dumps(report), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "換角"):
+            films.stage(self.root, "handoff-run-01", "automatic-01")
+        (folder / "summary.json").write_bytes(data)
+        (folder / "onigiri-rehearsal.mp4").write_bytes(b"TESTftyp different")
+        with self.assertRaisesRegex(ValueError, "錄製結果"):
+            films.stage(self.root, "handoff-run-01", "automatic-01")
+        self.assertFalse((self.root / room.FILM_DIR).exists())
 
     def test_optional_lab_does_not_replace_a_required_report(self):
         lab = self.root / room.DELIVERY
@@ -135,7 +204,8 @@ class PreviewTest(unittest.TestCase):
 
 def delivery_page():
     groups, audio = [], {}
-    for v, s in product(preview.VOICES, ("countdown", "congrats", "bonus_hype", "department", "award", "welcome")):
+    for v, s in product(preview.VOICES, ("countdown", "congrats", "bonus_hype", "department", "award", "welcome",
+                                           "auto_open", "auto_multi", "auto_single", "auto_redraw", "auto_cover")):
         versions = []
         for label in "AB":
             raw = ("TEST ONLY " + v + s + label).encode()

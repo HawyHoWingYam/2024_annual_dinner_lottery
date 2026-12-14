@@ -59,12 +59,12 @@ def take_files(html, whole):
 
 
 def check_delivery(content):
-    """Only the twelve synthetic pairs embedded in the local player are portable."""
+    """Only the 22 synthetic pairs embedded in the local player are portable."""
     template = DELIVERY_TEMPLATE.read_text(encoding="utf-8")
     before, after = template.split("{{PAYLOAD}}")
     html = content.decode("utf-8").replace("\r\n", "\n")
     if not html.startswith(before) or not html.endswith(after):
-        raise ValueError("十二組同稿試音頁與本機模板不符")
+        raise ValueError("同稿試音頁與本機模板不符")
     raw = html[len(before):-len(after)]
     if "<" in raw:
         raise ValueError("同稿試音資料格式有誤")
@@ -72,15 +72,16 @@ def check_delivery(content):
     report, audio = payload["report"], payload["audio"]
     if (set(payload) != {"report", "audio"} or report["format"] != "delivery-lab-v1"
             or report["synthetic"] is not True or report["reviewStatus"] != "synthetic-unreviewed"
-            or not isinstance(audio, dict) or len(report["groups"]) != 12):
-        raise ValueError("只接受十二組未核音的合成同稿試音")
-    scenes = ("countdown", "congrats", "bonus_hype", "department", "award", "welcome")
+            or not isinstance(audio, dict) or len(report["groups"]) != 22):
+        raise ValueError("只接受22 組未核音的合成同稿試音")
+    scenes = ("countdown", "congrats", "bonus_hype", "department", "award", "welcome",
+              "auto_open", "auto_multi", "auto_single", "auto_redraw", "auto_cover")
     expected = set(itertools.product(VOICES, scenes))
     seen = set()
     for row in report["groups"]:
         key = row["voiceId"], row["scene"]
         if key not in expected or len(row["versions"]) != 2:
-            raise ValueError("十二組試音場景或聲線有誤")
+            raise ValueError("22 組試音場景或聲線有誤")
         expected.remove(key)
         for item in row["versions"]:
             sha = item["sha256"]
@@ -111,7 +112,9 @@ def build(root, showcase, destination):
     links.feed(html)
     links.close()
     delivery = room.DELIVERY in links.files
-    if count != 23 + int(delivery) or not {SPEECH, WHOLE, room.MATCH, room.REPORT} <= links.files:
+    films = room.film_hashes(root) if links.files.intersection(room.FILMS) else {}
+    if (count != 23 + int(delivery) + len(films) or
+            not {SPEECH, WHOLE, room.MATCH, room.REPORT, *films} <= links.files):
         raise ValueError("請備妥試音和電腦報告，再建立完整的十句版試演包")
     players = {name:source(root, name) for name in (SPEECH, WHOLE)}
     standard = take_files(players[SPEECH].decode(), False)
@@ -130,6 +133,8 @@ def build(root, showcase, destination):
         with ZipFile(tmp, "w", compression=ZIP_DEFLATED, compresslevel=1) as bundle:
             def add(name, content):
                 digest = sha256(content).hexdigest()
+                if name in films and digest != films[name]:
+                    raise ValueError(f"試演影片內容已變更 {name}")
                 if name.endswith(".wav") and Path(name).stem != digest:
                     raise ValueError(f"錯誤音檔 {name}")
                 digests[name] = digest

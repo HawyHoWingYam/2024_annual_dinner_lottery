@@ -25,7 +25,14 @@ i.dot{display:inline-block;width:8px;height:8px;background:var(--green);border-r
 figure{margin:0;display:grid;align-content:center;position:relative;background:#0b221d}
 video{display:block;width:100%;height:auto;aspect-ratio:16/9;background:#0b221d}
 .caption{padding:11px 5%;font-size:13px;color:#dceadf;letter-spacing:.035em;font-variant-numeric:tabular-nums}
-.hero section{padding:clamp(24px,3.2vw,52px);align-self:center}
+{% if films %}.films{padding:0 5% 16px}
+.films div{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}
+.films a{border:1px solid #568173;border-radius:8px;padding:9px 4px;text-align:center;font-weight:700;font-size:15px}
+.films a[aria-current]{color:var(--deep);background:#f5d490;border-color:#f5d490}
+.films small{display:block;color:#c3d9d0;margin-top:9px}
+.caption a{white-space:nowrap}
+@media(max-width:660px){.films div{grid-template-columns:repeat(2,1fr)}}
+{% endif %}.hero section{padding:clamp(24px,3.2vw,52px);align-self:center}
 .eyebrow{font-size:13px;letter-spacing:.12em;color:#f5d490;font-weight:700;margin:0 0 12px}
 h1,h2,h3,p{margin:0}
 h1,h2{font-family:"PMingLiU","Noto Serif TC",serif;line-height:1.25}
@@ -91,7 +98,16 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
 <main>
 <div class="hero" id="show">
  <figure><video id="demo" controls preload="none" playsinline poster="{{showcase}}/frames/00093.jpg" src="{{showcase}}/onigiri-rehearsal.mp4">請在 Edge 開啟影片。</video>
- <figcaption class="caption"><span>女聲倒數　／　十人抽獎　／　男聲讀名</span><a href="{{showcase}}/onigiri-rehearsal.mp4">完整影片 ↗</a></figcaption></figure>
+ <figcaption class="caption"><span>女聲倒數　／　十人抽獎　／　男聲讀名</span><a href="{{showcase}}/onigiri-rehearsal.mp4">完整影片 ↗</a></figcaption>{% if films %}
+ <div class="films">
+  <div role="group" aria-label="揀片試睇">
+   <a href="{{showcase}}/onigiri-rehearsal.mp4" aria-current="true" data-label="女聲倒數　／　十人抽獎　／　男聲讀名">一場抽獎</a>
+   <a href="{{film0}}" data-label="女聲、男聲輪流　／　接咪變聲　／　交回飯糰">即時變聲</a>
+   <a href="{{film1}}" data-label="女聲開獎　／　男聲補抽、頒獎、讀名">女聲先主持</a>
+   <a href="{{film2}}" data-label="男聲開獎　／　女聲補抽、頒獎、讀名">男聲先主持</a>
+  </div>
+  <small id="film-note" role="status">揀片後按播放。全部用虛構名單，接咪片用合成聲經現場變聲器處理。</small>
+ </div>{% endif %}</figure>
  <section>
   <p class="eyebrow">年會 · 香港粵語</p>
   <h1>今晚，飯糰做司儀</h1>
@@ -120,8 +136,8 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <article class="route">
  <b>咬字核對</b><h3>長獎名同句尾清唔清楚？</h3>
  <p>聽長獎名、混語同虛構姓名。唔肯定可以重聽尾兩秒，寫低聽到嘅字，再揭稿核對。</p>
-{% if delivery %} <a class="go" href="{{delivery}}">盲聽 12 組同稿演繹 ↗</a>
- <small>男女聲各有三組比較兩款 AI，再試粵日混語、英文長獎名同虛構部門人名。兩段都聽完先可以睇稿同揭曉。合成試音未經核音，唔計入五席投票。</small>
+{% if delivery %} <a class="go" href="{{delivery}}">盲聽 22 組同稿演繹 ↗</a>
+ <small>試埋自動開獎、單人同多人祝賀、補抽同頒獎開場。另有兩款 AI、粵日混語、英文長獎名同虛構部門人名。兩段都聽完先可以睇稿同揭曉。合成試音未經核音，唔計入五席投票。</small>
 {% endif %} <a class="go" href="demo-speech-v1/demo-listening.html">聽 18 段試音 ↗</a></article>
  <article class="route">
  <b>主持交接</b><h3>接手前後似唔似同一角色？</h3>
@@ -167,7 +183,8 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
 {% if extra %} <fieldset><legend>揀主持聲卡</legend>
  <label><input type="radio" name="takes" id="standard" checked>原組 · 節奏版</label>
  <label><input type="radio" name="takes" id="whole">6 句全句 · 倒數、祝賀、加碼</label>
- <label><input type="radio" name="takes" id="extra">10 句全句 · 加埋合照、補抽</label>
+ <label><input type="radio" name="takes" id="extra">10 句全句 · 加埋合照、補抽</label>{% if automatic %}
+  <label><input type="radio" name="takes" id="auto">20 句全句 · 加埋自動抽獎、補抽同頒獎開場</label>{% endif %}
  </fieldset>
 {% else %} <label><input type="checkbox" id="whole">試用 6 句 AI 全句演繹</label>
 {% endif %} <label><input type="checkbox" id="devices">容許之後人手開咪及電腦鏡頭</label>
@@ -204,21 +221,23 @@ const el = id => document.getElementById(id);
     el('standard').checked=true;
     el('devices').checked=false;
   }
-  for(const id of ['standard','whole','extra','devices'])el(id).disabled=bare;
-  const ten=el('extra').checked, whole=ten||el('whole').checked, use=el('devices').checked;
-  const voices=ten?' -DemoWhole -DemoExtra':whole?' -DemoWhole':'';
+  for(const id of ['standard','whole','extra',{% if automatic %}'auto',{% endif %}'devices'])el(id).disabled=bare;
+{% if automatic %}  const auto=el('auto').checked;
+{% endif %}  const ten={% if automatic %}auto||{% endif %}el('extra').checked, whole=ten||el('whole').checked, use=el('devices').checked;
+  const voices={% if automatic %}auto?' -DemoAuto':{% endif %}ten?' -DemoWhole -DemoExtra':whole?' -DemoWhole':'';
   const options=bare?' -NoStudio -NoVoice{% if guide %} -DemoVideo{% endif %}':voices+(use?' -EnableDevices':'');
   const launch='.\\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup'+options;
   el('command').textContent=launch+' -CheckOnly\nif ($LASTEXITCODE -eq 0) { '+launch+' }';
   el('result').textContent='';
   const guide=whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀、A 加碼'+
-    (ten?'、F 邀請合照、V 補抽提示':'')+'。讀名同備播維持原組。':'';
+    (ten?'、F 邀請合照、V 補抽提示':'')+'。讀名同備播維持原組。'{% if automatic %}+
+    (auto?'喺隔離綵排後台揀 Shift + 6 自動主持。試十人抽獎，申請換角，結果退場後再補抽或開頒獎頁。':''){% endif %}:'';
 {% if guide %}  el('hint').textContent=bare?'呢場唔開角色、咪同鏡頭。按 Shift + 7 揀 3A 備播、8 揀 3B 影片待選、9 揀 3C 真人主持。揀咗 3B，請喺後台手動選播 3B-practice.webm，核對 6 秒字卡、進度同輕聲提示音。':
     guide+(use?'戴耳機，關閉原咪直通。由 0 dB 試接咪。用鏡頭就先預載模型，Shift + 1、2、3 會要求開鏡。按 Shift + M 接咪，或者按 Shift + 4 切換到無鏡頭變聲兼直接要求接咪。等到「可以講嘢」先講，尾音播完先按 Shift + B。':'咪同鏡頭預設鎖定，只用現成對白同動作。');
 {% else %}  el('hint').textContent=bare?'已關閉角色、咪同鏡頭。按 Shift + 7 揀 3A 備播、8 揀 3B 影片待選、9 揀 3C 真人主持。':
     guide+(use?'戴耳機，關閉原咪直通。由 0 dB 試接咪。用鏡頭就先預載追蹤模型，再手動開鏡。按 Shift + M，等到「可以講嘢」先講，尾音播完先按 Shift + B。':'咪同鏡頭預設鎖定，只用現成對白同動作。');
 {% endif %}}
-for(const id of ['standard','whole','extra','devices','noRig'])el(id).onchange=command;
+for(const id of ['standard','whole','extra',{% if automatic %}'auto',{% endif %}'devices','noRig'])el(id).onchange=command;
 {% else %}function command(){
   const bare=el('noRig').checked;
   for(const id of ['devices','whole']){
@@ -237,7 +256,26 @@ el('whole').onchange=el('devices').onchange=el('noRig').onchange=command;
  try{ await navigator.clipboard.writeText(el('command').textContent);el('result').textContent='已複製'; }
  catch { const selection=getSelection();selection.removeAllRanges();selection.selectAllChildren(el('command'));el('result').textContent='已選取，請按 Ctrl + C'; }
 };
-document.addEventListener('visibilitychange',()=>{if(document.hidden)el('demo').pause()});
+{% if films %}const films = document.querySelectorAll('.films a');
+const player=el('demo'), poster=player.poster;
+for(const link of films)link.addEventListener('click',e=>{
+  if(e.ctrlKey||e.altKey||e.shiftKey||e.metaKey)return;
+  e.preventDefault();
+  if(link.hasAttribute('aria-current'))return;
+  player.pause();
+  for(const item of films)item.removeAttribute('aria-current');
+  link.setAttribute('aria-current','true');
+  document.querySelector('.caption span').textContent=link.dataset.label;
+  document.querySelector('.caption a').href=link.href;
+  if(link===films[0])player.poster=poster;
+  else player.removeAttribute('poster');
+  player.preload='metadata';
+  player.src=link.href;
+  player.load();
+  el('film-note').textContent='已揀「'+link.textContent+'」。按播放開始。全部用合成聲同虛構名單。';
+});
+player.addEventListener('error',()=>{el('film-note').textContent='開唔到呢段影片。請完整解壓，保留影片資料夾，再重新開啟。'});
+{% endif %}document.addEventListener('visibilitychange',()=>{if(document.hidden)el('demo').pause()});
 for(const a of document.links) a.addEventListener('click',()=>{ if(!a.getAttribute('href').startsWith('#'))el('demo').pause(); });
 command();
 </script>

@@ -145,14 +145,15 @@ class RehearsalRoomTest(unittest.TestCase):
             page.write_bytes(b"fixture")
         latest, size = room.render(room.EXTRA, extra=True)
         self.assertEqual(size, 24)
-        self.assertEqual(latest.count('href="delivery-lab-01/index.html"'), 1)
-        for item in ("12 組", "唔計入五席投票", "直接要求接咪", "要求開鏡", "手動選播 3B-practice.webm"):
+        self.assertEqual(latest.count('href="delivery-lab-02/index.html"'), 1)
+        for item in ("22 組", "唔計入五席投票", "id=\"auto\"", " -DemoAuto", "Shift + 6", "直接要求接咪", "要求開鏡", "手動選播 3B-practice.webm"):
             self.assertIn(item, latest)
         self.assertIn("bare?' -NoStudio -NoVoice -DemoVideo':voices+", latest)
         self.assertEqual(latest.count("-DemoVideo"), 1)
         before, size = room.render(room.EXTRA, extra=True, delivery=False)
         self.assertEqual(size, 23)
         self.assertNotIn("delivery-lab", before)
+        self.assertNotIn("-DemoAuto", before)
         legacy, size = room.render(room.DEFAULTS, delivery=True)
         self.assertEqual(size, 21)
         self.assertNotIn("delivery-lab", legacy)

@@ -28,6 +28,8 @@ python -B -X utf8 e2e/programme.py --full
 
 ## 開跑前準備
 
+換機前先用 `--check-only` 檢查同一組參數。`--dry-run` 只列出命令。兩者互斥，均不開啟瀏覽器或產生結果目錄。檢查通過回傳 0，缺項回傳 1，參數或路徑錯誤回傳 2。檢查結果的 `missing` 列出各項問題及受影響的案例，`blocked` 列出有缺項的全部案例。通過預檢後，實際執行仍會在各項開始時重新檢查。請保留完整的 [41 項比較](machine-report.md)。
+
 - 實跑沿用 [CI 所列環境](ci.md) 的 Node.js、Python、Playwright 和本機 Edge 或已安裝 Chromium。套件須事先備妥。要單獨測試這個入口，可用 `python -B -X utf8 e2e/programme_test.py`。這項只使用假執行器，不會啟動瀏覽器、服務或模型。
 - 投影測試須先安裝伺服器依賴及備妥 `artifacts/e2e-static/` 內的 `index.html`、`admin.html` 和 `mc-voice-worklet.js`。程式只檢查必要前端檔是否存在，不會判斷建置是否最新。前端改動後請先自行建置，例子使用全新輸出路徑，再以 `--dist` 指向該路徑。
 - 需要 Studio 的項目預設使用相鄰的 `../langcore-live2d-studio`，須備妥 Vite、設定及飯糰角色素材。可用 `--studio` 指定本機專案。瀏覽器預設 `--gpu default`，投影偵測預設 `--inference cpu`。可明確選 `--gpu software`、`--gpu d3d11` 或 `--inference auto`，比較效能時應沿用相同設定。
@@ -114,6 +116,7 @@ python -B -X utf8 e2e/programme.py --extended --dist artifacts/e2e-static --out 
 
 ```powershell
 python -B -X utf8 e2e/programme.py --local-show --dry-run
+python -B -X utf8 e2e/programme.py --local-show --check-only --voice-preview artifacts/onigiri-voice-v2.html
 python -B -X utf8 e2e/programme.py --case whole_preview whole_handoff_browser room_browser --out artifacts/local-pages-01
 python -B -X utf8 e2e/programme.py --case voice_trim --dist artifacts/e2e-static --out artifacts/trim-programme-01
 python -B -X utf8 e2e/programme.py --case standing motion_path whole whole_preview whole_handoff_browser room_browser voice_trim tracked_soak --out artifacts/local-eight-01
@@ -131,6 +134,31 @@ python -B -X utf8 e2e/programme.py --local-show --dist artifacts/e2e-static --ro
 - 追蹤長測要求三種模式完整、各達 300 秒、量度與原始取樣相符。只有一種模式或較短的試跑不能當作完整結果。各部位同時有效的回報比例低於 95%、有效回報間距超過 1 秒、曾要求重連，或[畫面及聲音指標](soak-test.md)未達標，均須覆核。子程序退碼 3 仍會檢查報告，資料齊全才列入 `review`。
 
 若本機保留了個別試跑，可在 `artifacts/` 參照 `standing-03/`、`motion-path-02/summary.json`、`whole-07/summary.json`、`whole-preview-01/result.json`、`handoff-check-02/result.json`、`trim-01/summary.json` 及 `tracked-02/tracked.json` 的欄位。最後一份只涵蓋全身模式 120 秒。舊 `room-check-04/result.json` 只有 20 個連結，現版已加接咪比較頁。每次驗收均以當次新目錄的報告為準。
+
+## 心跳、快捷鍵及第二個後台
+
+兩項均使用隔離主投影，不需 Studio、實體咪或相機。第一項模擬耗時超過心跳租約的量度，另故意阻塞測試端請求驗證投影切斷輸出。第二項測試操作欄位擁有焦點時的保護、兩台同步和本機草稿。視窗前後切換另見[焦點測試](console-load.md)。
+
+~~~powershell
+python -B -X utf8 e2e/meter_continuity.py --dist artifacts/e2e-static --out artifacts/meter-01
+python -B -X utf8 e2e/control_focus.py --dist artifacts/e2e-static --out artifacts/focus-01
+~~~
+
+## 角色重連、道具及待播表情
+
+以下兩項使用隔離虛構場次、配對 Studio 及前端。首項另需 LLVC 及已核對的合成咪聲。它延遲頒獎封面、切換表情，再於發聲後接咪，量度收起扇子、WebGL 中斷、恢復原本嘴形、略過離線手勢和保護姓名的行為，並逐項核對開始與結束確認。第二項使用[二十句自動主持綵排版](automatic-host.md)，核對兩個換角方向、作廢後搶先開抽、完整祝賀及穩定讀名。加 `--film` 可另存已驗收的合成綵排過程。
+
+~~~powershell
+python -B -X utf8 e2e/visual_order.py --dist artifacts/e2e-static --out artifacts/visual-order-01
+python -B -X utf8 e2e/automatic_rehearsal.py --dist artifacts/e2e-static --out artifacts/automatic-01
+~~~
+
+## 另外核對全句語音、過場及讀名起點
+
+- [二十句自動主持](automatic-host.md#端對端核對)用兩次新場，分別測女聲、男聲先開獎。兩段均完整走十人抽獎、待換角色、補抽、頒獎及穩定讀名。
+- [接咪影片](showcase.md#換角和即時變聲短片)核對兩次合成輸入即時變聲後交回。另用[私人試咪台](host-audition.md)驗證主觀聽感。
+- [離線綵排室](rehearsal-room.md)的 `--extra` 版本檢查四段影片切換、啟動指令和十句 A/B，另測[22 組同稿比較](delivery-lab.md)。不會開啟真實評分或輸入裝置。
+- `continuity` 也核對兩個控台在讀名頁末和換頁後的起點選擇，防止空白選項重讀第一個姓名。
 
 ## 追加一輪無鏡頭主持
 

@@ -1,6 +1,8 @@
 """Link existing local rehearsal assets without reading ballots, starting services or modifying inputs."""
 import argparse
+from hashlib import sha256
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
 
@@ -13,7 +15,10 @@ EXTRA = {**DEFAULTS, "comparison":"expressive-compare-02", "listening":"listenin
          "gestures":"pose-panel-admin-01"}
 REPORT = "report-live-03/index.html"
 MATCH = "voice-match-01/index.html"
-DELIVERY = "delivery-lab-01/index.html"
+DELIVERY = "delivery-lab-02/index.html"
+FILM_DIR = "mc-films-01"
+FILMS = tuple(f"{FILM_DIR}/{title}.mp4" for title in ("handoff", "auto-first-female", "auto-first-male"))
+FILM_INDEX = f"{FILM_DIR}/films.json"
 EXTRA_NAME = "rehearsal-room-03.html"
 
 
@@ -36,20 +41,42 @@ def check_relative(name):
     return name
 
 
-def render_html(template, folders, *, extra=False, hardware=False, audition=False, delivery=False, guide=True):
+def film_hashes(root):
+    """Only three attested projection exports. No arbitrary source files or recordings."""
+    path = root / FILM_INDEX
+    if path.resolve() != path or not path.is_file() or path.stat().st_size > 2048:
+        raise ValueError("欠缺合成試演影片清單。")
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(saved, dict) or set(saved) != {"synthetic", "films"}
+            or saved["synthetic"] is not True or not isinstance(saved["films"], dict)
+            or set(saved["films"]) != set(FILMS) or len(set(saved["films"].values())) != len(FILMS)):
+        raise ValueError("合成試演影片清單不符。")
+    for name, expected in saved["films"].items():
+        item = root / name
+        if (item.resolve() != item or not item.is_file() or not 16 < item.stat().st_size < 128 * 1024**2
+                or sha256(item.read_bytes()).hexdigest() != expected):
+            raise ValueError("試演影片無法核對 " + name)
+    return saved["films"]
+
+
+def render_html(template, folders, *, extra=False, hardware=False, audition=False, delivery=False,
+                films=False, guide=True):
     """Expand the selected local variant before checking individual assets."""
     if set(folders) != set(DEFAULTS):
         raise ValueError("欠缺綵排目錄。")
     flags = {"extra":extra, "hardware":extra and hardware, "audition":extra and audition,
-             "delivery":extra and delivery, "guide":extra and guide}
+             "delivery":extra and delivery, "guide":extra and guide,
+             "automatic":extra and delivery and guide, "films":extra and films}
     def variant(match):
         on, _, off = match[2].partition("{% else %}")
         return on if flags[match[1]] else off
     # Expand the new command inside the ten-line block first. The earlier
     # 21/23-link templates remain reproducible for offline verification.
-    html = re.sub(r"{% if (guide) %}(.*?){% endif %}", variant, template, flags=re.S)
+    html = re.sub(r"{% if (guide|automatic|films) %}(.*?){% endif %}", variant, template, flags=re.S)
     html = re.sub(r"{% if (extra|hardware|audition|delivery) %}(.*?){% endif %}", variant, html, flags=re.S)
     html = html.replace("{{report}}", REPORT).replace("{{match}}", MATCH).replace("{{delivery}}", DELIVERY)
+    for i, name in enumerate(FILMS):
+        html = html.replace("{{film"+str(i)+"}}", name)
     for key, name in folders.items():
         html = html.replace("{{"+key+"}}", check_relative(name))
     if "{{" in html or "{%" in html:
@@ -57,7 +84,7 @@ def render_html(template, folders, *, extra=False, hardware=False, audition=Fals
     return html
 
 
-def render(folders, root=None, *, extra=False, hardware=None, audition=None, delivery=None, guide=True):
+def render(folders, root=None, *, extra=False, hardware=None, audition=None, delivery=None, films=None, guide=True):
     root = (OUTPUT if root is None else root).absolute()
     # Optional report is decided at build time. A later report must not change
     # the expected contents of an existing file during browser verification.
@@ -67,8 +94,12 @@ def render(folders, root=None, *, extra=False, hardware=None, audition=None, del
         audition = extra and (root / MATCH).exists()
     if delivery is None:
         delivery = extra and (root / DELIVERY).exists()
+    if films is None:
+        films = extra and (root / FILM_DIR).exists()
+    if films and extra:
+        film_hashes(root)
     html = render_html(TEMPLATE.read_text(encoding="utf-8"), folders, extra=extra,
-                       hardware=hardware, audition=audition, delivery=delivery, guide=guide)
+                       hardware=hardware, audition=audition, delivery=delivery, films=films, guide=guide)
     parser = LocalLinks()
     parser.feed(html)
     parser.close()

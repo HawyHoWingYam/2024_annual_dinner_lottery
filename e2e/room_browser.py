@@ -62,14 +62,14 @@ def inputs(page, out, extended=False):
     # A custom filename must not cause the ten-line page to enter the
     # six-line TEST ONLY notes workflow. Still verify the entire template.
     extended = extended or "onigiri-whole-v2.html" in links.files
-    showcase, = {name.rsplit("/", 1)[0] for name in links.files if name.endswith(".mp4")}
+    showcase, = {name.rsplit("/", 1)[0] for name in links.files if name.endswith("/onigiri-rehearsal.mp4")}
     assert showcase in ("run-clip6", "showcase-01") or (extended and re.fullmatch(r"run-whole[1-9][0-9]*", showcase))
     folders = room.EXTRA if extended else room.DEFAULTS
     # Validate the version that was built. New optional materials should
     # never change the expected contents of an already self-contained menu.
     expected, count = room.render({**folders, "showcase":showcase}, extra=extended,
                                   hardware=room.REPORT in links.files, audition=room.MATCH in links.files,
-                                  delivery=room.DELIVERY in links.files,
+                                  delivery=room.DELIVERY in links.files, films=bool(links.files.intersection(room.FILMS)),
                                   guide=room.DELIVERY in links.files or 'id="practice-note"' in html)
     assert html == expected and count == len(links.files), "Rebuild this room with the current template"
     return page, out, links.files
@@ -205,6 +205,7 @@ def layouts(page, out, name):
 
 def launch_text(page, extended=False):
     practice_video = extended and bool(page.locator("#practice-note").count())
+    auto = page.locator("#auto")
     whole = page.locator("#whole")
     assert not whole.is_checked() and whole.is_enabled()
     devices = page.locator("#devices")
@@ -240,6 +241,13 @@ def launch_text(page, extended=False):
         assert not standard.is_checked() and not whole.is_checked()
         hint = page.locator("#hint").text_content()
         assert "F 邀請合照" in hint and "V 補抽提示" in hint
+        if auto.count():
+            auto.check()
+            check(" -DemoAuto")
+            assert "Shift + 6" in page.locator("#hint").inner_text() and not ten.is_checked()
+            devices.check()
+            check(" -DemoAuto -EnableDevices")
+            devices.uncheck()
         standard.check()
         check()
         assert not ten.is_checked() and not whole.is_checked()
@@ -247,7 +255,12 @@ def launch_text(page, extended=False):
     devices.check()
     if extended:
         check(" -DemoWhole -DemoExtra -EnableDevices")
+    if auto.count():
+        auto.check()
+        check(" -DemoAuto -EnableDevices")
     bare.check()
+    if auto.count():
+        assert auto.is_disabled() and not auto.is_checked()
     assert whole.is_disabled() and not whole.is_checked()
     assert devices.is_disabled() and not devices.is_checked()
     check(" -NoStudio -NoVoice" + (" -DemoVideo" if practice_video else ""))
@@ -283,13 +296,16 @@ def check_room(page, root, out, files, extended=False):
     whole = "onigiri-whole-v2.html" if extended else "onigiri-whole.html"
     folders = room.EXTRA if extended else room.DEFAULTS
     assert set(elements)==files and {whole, "whole-handoff-02/review.html", folders["listening"]+"/index.html"} <= files
-    assert len(files)==21+sum(int(extended and item in files) for item in (room.REPORT, room.MATCH, room.DELIVERY))
+    films = files.intersection(room.FILMS)
+    assert len(files)==21+len(films)+sum(int(extended and item in files) for item in (room.REPORT, room.MATCH, room.DELIVERY))
+    assert page.locator("#auto").count()==int(room.DELIVERY in files)
+    assert page.locator(".films").count()==int(bool(films))
     assert page.locator(f'a[href="{room.MATCH}"]').count()==int(room.MATCH in files)
     assert page.locator("a.report").count()==int(room.REPORT in files)
     lab = page.locator(f'a[href="{room.DELIVERY}"]')
     assert lab.count()==int(room.DELIVERY in files)
     if room.DELIVERY in files:
-        assert extended and "12 組" in lab.inner_text() and "唔計入五席投票" in lab.locator("..").inner_text()
+        assert extended and "22 組" in lab.inner_text() and "唔計入五席投票" in lab.locator("..").inner_text()
     if page.locator("#practice-note").count():
         note = page.locator("#practice-note").inner_text()
         assert extended and "只練應急" in note and "一般綵排唔會加入示範片" in note
@@ -326,6 +342,27 @@ def check_room(page, root, out, files, extended=False):
     wait_local(page,"""()=>{const v=document.querySelector('#demo');
        return v.videoWidth>0 && v.videoHeight>0 && !v.paused && v.currentTime>.15;}""")
     dimensions=video.evaluate("v=>[v.videoWidth,v.videoHeight]")
+    if films:
+        assert extended and films==set(room.FILMS)
+        first=video.get_attribute("src")
+        switches=page.locator(".films a")
+        assert switches.count()==4
+        for i,wanted in zip((1,2,3,0),(*room.FILMS,first)):
+            item=switches.nth(i)
+            assert item.get_attribute("href")==wanted
+            item.click()
+            assert page.url==root.as_uri() and video.evaluate("v=>v.paused && !v.autoplay")
+            assert page.locator(".films a[aria-current]").count()==1 and item.get_attribute("aria-current")=="true"
+            assert item.get_attribute("data-label")==page.locator(".caption span").inner_text()
+            assert item.inner_text() in page.locator("#film-note").inner_text()
+            assert video.evaluate("v=>v.src===document.querySelector('.caption a').href")
+            assert bool(video.get_attribute("poster")) == (i==0)
+            video.evaluate("v=>v.play()")
+            wait_local(page,"() => {const v=document.querySelector('#demo'); return v.currentTime>.25 && !v.paused}")
+            assert video.evaluate("v=>[v.videoWidth,v.videoHeight]")==[1440,810]
+            assert video.evaluate("v=>v.duration>10 && v.duration<86 && !v.error")
+            if i==1:
+                page.screenshot(path=out/"handoff.png")
     # Keep the first click on-page so the real listener can be observed
     # before navigation destroys the existing player. Do not call pause().
     link.evaluate("a=>a.addEventListener('click',e=>e.preventDefault(),{once:true})")

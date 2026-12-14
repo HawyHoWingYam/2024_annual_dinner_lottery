@@ -68,6 +68,7 @@ jobs:
             /scripts/test_pa_latency.py
             /scripts/pose_panel.py
             /scripts/pose_panel.html
+            /scripts/rehearsal_films.py
             /scripts/rehearsal_preview.py
             /scripts/rehearsal_room.py
             /scripts/rehearsal_room.html
@@ -84,6 +85,8 @@ jobs:
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py
             /server/scripts/demo_listening.py
+            /server/scripts/timbre_probe.py
+            /server/scripts/test_timbre_probe.py
             /server/scripts/llvc_blocks.py
             /server/scripts/llvc_state.py
             /server/scripts/test_llvc_state.py
@@ -122,6 +125,7 @@ jobs:
           node --test e2e/host_*.test.cjs
           ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
           python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
+          python -B server/scripts/test_timbre_probe.py
           python -B server/scripts/test_llvc_state.py
           python -B server/scripts/test_whole_handoff.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
@@ -136,5 +140,9 @@ jobs:
           python e2e/rehearsal.py --suite video --normal --out artifacts/ci-video
           python e2e/rehearsal.py --suite recovery --out artifacts/ci-recovery
           python e2e/rehearsal.py --suite concurrency --out artifacts/ci-concurrency
+      - name: Verify local routing during a slow meter and a deliberate heartbeat interruption
+        run: python -B -X utf8 e2e/meter_continuity.py --out artifacts/ci-meter
+      - name: Verify two operator consoles keep local drafts and guard focused controls
+        run: python -B -X utf8 e2e/control_focus.py --out artifacts/ci-control-focus
       - name: Verify the projection popup and isolated single and dual operator actions
         run: python -B -X utf8 e2e/console_load.py --stage-only --out artifacts/ci-console
