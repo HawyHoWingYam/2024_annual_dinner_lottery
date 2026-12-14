@@ -1,6 +1,10 @@
 """Isolated playback of the six selected full-sentence takes and three controls."""
 
 import argparse
+from array import array
+import io
+import sys
+import wave
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -74,10 +78,12 @@ ACTOR = """async () => {
     if (m.status==='started') {
       if (cue && !cue.closed) log.overlap=true;
       cue={id:m.cueId, seq:m.seq, motion:m.motionPreset, frames:0, open:0,
+           keys:m.keyframes?.length??0, positions:[], ms:0,
            armMin:1, armMax:-1, jawMax:0, elevated:0, fan:0, ended:false, closed:false};
       log.cues.push(cue);
     }
     if (!cue || cue.id!==m.cueId || cue.seq!==m.seq) return;
+    if (m.status==='playing') cue.ms=Math.round(m.timeMs);
     if (['ended','error','interrupted'].includes(m.status)) cue.ended=m.status;
   },true);
   proto.render = function(p, opts) {
@@ -86,6 +92,7 @@ ACTOR = """async () => {
     log.draws++;
     if (cue && !cue.ended) {
       cue.frames++;
+      cue.positions.push([cue.ms, p.ParamAngleY, p.ParamArmL]);
       if (this.fOpenAlpha>=.5) cue.open++;
       cue.jawMax=Math.max(cue.jawMax,p.ParamMouthOpenY);
       cue.armMin=Math.min(cue.armMin,p.ParamArmL);
@@ -164,6 +171,48 @@ def library(show, comparison, expected):
     return whole, edge
 
 
+def check_rhythm(kind, wav, actor):
+    # Independent of Studio's keyframes: measure where speech begins after
+    # each silence in the selected synthetic WAV, and sample actual draws.
+    with wave.open(io.BytesIO(wav), "rb") as src:
+        assert (src.getnchannels(),src.getsampwidth(),src.getframerate()) == (1,2,24000)
+        pcm = array("h",src.readframes(src.getnframes()))
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    spans = []
+    for i in range(0,len(pcm),480):
+        block = pcm[i:i+480]
+        if sum(x*x for x in block) <= len(block)*(.015*32768)**2:
+            continue
+        ms = i//24
+        if spans and ms-spans[-1][1] < 80:
+            spans[-1][1] = ms+20
+        else:
+            spans.append([ms,ms+20])
+    spans = [p for p in spans if p[1]-p[0]>=60]
+    samples = actor.pop("positions")
+    assert len(samples) >= 24 and actor["keys"] >= 10
+    accents = []
+    def hit(label, at, accept, low=False):
+        values = [(t,y) for t,y,arm in samples if at-100<=t<=at+310 and accept(y,arm)]
+        assert values, (label, at, spans, [(t, round(y,2),round(a,2)) for t,y,a in samples if abs(t-at)<200])
+        time = min(values,key=lambda x:x[1])[0] if low else values[0][0]
+        accents.append(dict(label=label,voice=at,visual=time,deltaMs=time-at))
+    if kind == "countdown":
+        assert len(spans) == 5, spans
+        for n, (at, _) in zip([3,2,1],spans[1:4]):
+            hit("number-"+str(n),at,lambda y,arm: y < -1,low=True)
+        hit("reveal",spans[-1][0],lambda y,arm: y>7 and arm>.30)
+    elif kind == "bonus_hype":
+        main = max(((b[0]-a[1],b[0]) for a,b in zip(spans,spans[1:]) if b[0]>1500))[1]
+        hit("invite",main,lambda y,arm:y>7 and arm>.30)
+    else:
+        assert kind=="congrats"
+        # The full travel of this open palm is .68, not 1.
+        hit("applause",spans[1][0],lambda y,arm:y>3 and arm>.68*.7)
+    return accents
+
+
 def play(show, row, label, *, reading=False, backup=False):
     stage = show.stage
     button = ('[data-action=award-present][data-section-id=B1][data-skip-cover=true]:not([data-display-only])'
@@ -225,6 +274,10 @@ def play(show, row, label, *, reading=False, backup=False):
                 assert .31 < rendered["armMax"] <= .411 and travel > .15, rendered
             else:
                 assert rendered["armMax"] > .42 and travel > .25, rendered
+        if index < 6:
+            result["accents"] = check_rhythm(row["key"].removeprefix("soundboard_"),response.body(),rendered)
+        else:
+            rendered.pop("positions")
         result["actor"] = rendered
     show.measurements["whole"]["played"].append(result)
 
@@ -287,7 +340,11 @@ def run_whole(show):
     assert not show.get_log("levels", show.admin) and not show.admin.evaluate("!!window.masterMonitor")
     assert not any(show.get_log("media", page) for page in show.pages.values())
     assert not show.api()["records"] and not show.api()["round"]
-    show.note("Six selected takes, other role, name and spoken backup complete", clips=len(results["played"]))
+    deltas = [abs(a["deltaMs"]) for p in results["played"] for a in p.get("accents",[])]
+    assert len(deltas)==12, deltas
+    show.note("Six selected takes, other role, name and spoken backup complete", clips=len(results["played"]),
+              accents=len(deltas), slowestAccentMs=max(deltas))
+    assert max(deltas)<=150, deltas
 
 
 def main():

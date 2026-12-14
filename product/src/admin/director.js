@@ -10,6 +10,11 @@ const text = (id, label) => {
 };
 const display = (id, visible) => { if ($(id)) $(id).hidden = !visible; };
 const format = n => Number.isFinite(n) ? String(Math.round(n * 10) / 10) : "—";
+const dbLabel = db => `${db > 0 ? "+" : ""}${db} dB`;
+const trimSteps = Array.from({length: 25}, (_, i) => {
+  const db = (i - 12) / 2;
+  return [String(db), dbLabel(db)];
+});
 const micStates = { starting: "準備變聲中", on: "可以講嘢", returning: "交回中" };
 const muteStates = { pending: "已發急停，等候確認", confirmed: "投影已確認靜音", unknown: "未能確認靜音，請核對輸出" };
 const voice = { male_host: "男聲 · 雲龍", female_warm: "女聲 · 曉曼", female_lively: "女聲 · 曉佳" };
@@ -112,6 +117,12 @@ function mount(root) {
           ${action("retry-rig", "重試角色")}
         </div>
         <p id="mc-device-report" class="cell-sub"></p>
+        <div class="mc-routes mc-calibration">
+          <label>接咪音量調整<select id="mc-trim" class="inline-select" aria-describedby="mc-trim-report"></select></label>
+          <div class="mc-actions">${action("set-live-trim", "套用接咪音量")}</div>
+          <p class="mc-next" id="mc-trim-report" role="status"></p>
+        </div>
+        <p class="cell-sub">只調整目前聲線下次接咪的變聲音量。先由 0 dB 試聲，每格 0.5 dB。更換咪、輸出或重開主投影後要重新校準。</p>
         <div class="mc-telemetry">
           <div><b>投影畫面</b><span id="mc-stage-fps"></span></div>
           <div><b>角色畫面</b><span id="mc-actor-fps"></span></div>
@@ -161,6 +172,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   let lastRevision = "";
   let deviceSignature = "";
   let previousDevices = "";
+  let trimSignature = "";
   let lastPress = 0;
   function render(s = state()) {
     if (!s?.director) return;
@@ -281,6 +293,20 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       deviceSignature = fingerprint;
       previousDevices = devices;
     }
+    const applied = st.voiceTrim?.[a.voiceId] ?? 0;
+    const signature = JSON.stringify([a.voiceId, st.trimRevision, applied]);
+    if (signature !== trimSignature) {
+      trimSignature = signature;
+      setOptions("mc-trim", trimSteps, String(applied), signature);
+    }
+    const routeMatches = () => ["input","output"].every(k => $("mc-" + k).value === (selected[k] || ""));
+    const trimEnabled = active && !devicesBlocked && !busy && !pendingMic && !d.voiceDisabled &&
+      !!selected.input && !!st.trimRevision && routeMatches();
+    const draft = Number($("mc-trim").value);
+    $("mc-trim").disabled = !trimEnabled;
+    const hint = !selected.input || !routeMatches() ? "請先套用裝置" : busy || pendingMic ? "停聲後可調整"
+      : draft !== applied ? "未套用 " + dbLabel(draft) : "已套用";
+    text("mc-trim-report", `${voice[a.voiceId]}　${dbLabel(applied)}　·　${hint}`);
     const fps = (f, pct, peak) => `${format(f)} fps · P95 ${format(pct)} ms · 最長 ${format(peak)} ms`;
     text("mc-stage-fps", fps(st.stageFps, st.stageP95, st.stageMax));
     text("mc-actor-fps", fps(st.fps, st.p95, st.maxFrame));
@@ -335,6 +361,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         !s.videos?.active?.active && !d.studioDisabled && st.trackerPreload !== "loading",
       calibrate: !!st.cameraActive && camera, "reconnect-camera": camera && active && !d.studioDisabled,
       "refresh-pack": !busy && !d.segment, "retry-rig": active && !d.noRig && !d.studioDisabled,
+      "set-live-trim": trimEnabled && applied !== draft,
       "refresh-devices": active && !busy, "set-devices": active && !busy, "sound-check": active && !busy && !!selected.input && !d.voiceDisabled,
       takeover: active && !d.noRig && d.live === "off" && !pendingMic && !d.voiceDisabled,
       return: active && (pendingMic || ["on", "starting"].includes(d.live)),
@@ -400,6 +427,12 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       cmd.expectedPosition = p?.next ?? null;
       if (action !== "read-from") cmd.revision = p?.revision ?? null;
     }
+    if (action === "set-live-trim") {
+      const stage = s.director.stage, voiceId = s.avatar.voiceId;
+      const applied = stage.voiceTrim?.[voiceId] ?? 0;
+      if (trimSignature !== JSON.stringify([voiceId, stage.trimRevision, applied])) return render(s);
+      Object.assign(cmd, { voiceId, trimRevision: stage.trimRevision, trimDb: Number($("mc-trim").value) });
+    }
     if (action === "set-devices") {
       for (const id of ["input", "output", "camera"]) cmd[id] = $("mc-" + id).value;
     }
@@ -415,6 +448,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   });
   root.addEventListener("change", event => {
     const { id, value } = event.target;
+    if (["mc-trim","mc-input","mc-output"].includes(id)) return render();
     if (id === "mc-personality") void apply({ action: "set-role", personality: value });
     if (id === "mc-emotion") void apply({ action: "set-emotion", emotion: value });
   });

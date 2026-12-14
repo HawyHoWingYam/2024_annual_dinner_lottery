@@ -1,4 +1,9 @@
 const { randomUUID } = require("node:crypto");
+const { VOICE_PROFILES } = require("./speechPlan");
+
+function validTrim(db) {
+  return Number.isFinite(db) && Math.abs(db) <= 6 && Number.isInteger(db * 2);
+}
 
 // One output lease per show. A newly opened second page can watch, never preempt.
 // This is a routing identifier, not a user credential.
@@ -69,7 +74,15 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
     })) : [];
     next.selected = {};
     for (const key of ["input", "output", "camera"]) next.selected[key] = String(data.selected?.[key] || "").slice(0, 180);
+    next.trimRevision = typeof data.trimRevision === "string" ? data.trimRevision.slice(0, 80) : "";
+    next.voiceTrim = {};
+    for (const id of Object.keys(VOICE_PROFILES)) {
+      const db = data.voiceTrim?.[id];
+      if (next.selected.input && next.trimRevision && validTrim(db)) next.voiceTrim[id] = db;
+    }
     const flagged = LEASE_FIELDS.concat(TEXT_FIELDS).some(key => next[key] !== stats[key]) ||
+      next.trimRevision !== stats.trimRevision ||
+      JSON.stringify(next.voiceTrim) !== JSON.stringify(stats.voiceTrim) ||
       JSON.stringify(next.devices) !== JSON.stringify(stats.devices) ||
       JSON.stringify(next.selected) !== JSON.stringify(stats.selected);
     stats = next;
@@ -95,4 +108,4 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
   return { presence, owns, send, view, close: () => clearInterval(timer) };
 }
 
-module.exports = { createStageChannel };
+module.exports = { createStageChannel, validTrim };

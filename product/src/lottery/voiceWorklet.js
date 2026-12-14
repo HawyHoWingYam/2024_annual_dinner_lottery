@@ -6,6 +6,10 @@ class OnigiriVoice extends AudioWorkletProcessor {
     super();
     this.blockSize = options.blockSize;
     this.sessionId = options.sessionId;
+    // Freeze the trim at handover. Only converted samples sent to the
+    // existing compressor are adjusted. The dry stream is never audible.
+    const db = options.trimDb;
+    this.gain = Number.isFinite(db) && Math.abs(db) <= 6 && Number.isInteger(db * 2) ? 10 ** (db / 20) : 1;
     this.block = new Float32Array(this.blockSize);
     this.pos = 0;
     this.factor = sampleRate / 16000;
@@ -174,7 +178,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
         this.quietSamples = 0;
         this.playing = false;
         this.last *= 0.9;
-        dest[i] = this.last;
+        dest[i] = this.last * this.gain;
         continue;
       }
       if (!this.playing) {
@@ -190,7 +194,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
         this.gap = 0;
       }
       const next = this.queue[0][this.outPos];
-      dest[i] = this.last + (next - this.last) * ((this.outPhase + 1) / this.factor);
+      dest[i] = (this.last + (next - this.last) * ((this.outPhase + 1) / this.factor)) * this.gain;
       if (++this.outPhase === this.factor) {
         this.last = next;
         this.outPhase = 0;

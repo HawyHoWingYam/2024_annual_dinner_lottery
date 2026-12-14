@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function harness(blockSize = 832) {
+function harness(blockSize = 832, trimDb) {
   const messages = [];
   const playout = [];
   const blocks = [];
@@ -20,7 +20,7 @@ function harness(blockSize = 832) {
     }
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "voiceWorklet.js"), "utf8"), context);
-  const worklet = new Processor({ processorOptions: {blockSize,sessionId:12} });
+  const worklet = new Processor({ processorOptions: {blockSize,sessionId:12,trimDb} });
   const channel = { postMessage: m => blocks.push(m), close() { this.closed = true; } };
   worklet.port.onmessage({ data: {port:channel} });
   function render(frames) {
@@ -37,6 +37,38 @@ function harness(blockSize = 832) {
   const stop = () => worklet.port.onmessage?.({data:"stop"});
   return { run, render, wet, messages, blocks, stop, worklet, playout, channel };
 }
+
+test("fixed trim scales only converted playout, including interpolation and gap decay", () => {
+  const original = harness(416);
+  const adjusted = [-6, -1.5, 0, 4, 4.5, 6].map(db => [db,harness(416,db)]);
+  const before = [original, ...adjusted.map(([,s]) => s)];
+  for (const h of before) {
+    assert.ok(h.run(26).dst.every(x => x === 0));
+    assert.ok(new Float32Array(h.blocks[0].buffer).every(x => x === .375));
+    h.wet(-.4);
+  }
+  const base = original.run(98).dst;
+  assert.ok(base.some(x => x < -.39));
+  assert.ok(base.at(-1) < 0 && base.at(-1) > -.001);
+  for (const [db,h] of adjusted) {
+    const out = h.run(98).dst;
+    const gain = 10 ** (db / 20);
+    assert.ok(out.every((x,i) => Math.abs(x-base[i]*gain) < 1e-6));
+    assert.equal(h.worklet.underruns, 1);
+    assert.equal(h.worklet.last, original.worklet.last);
+    h.stop();
+    assert.ok(h.run(12).dst.every(x => x === 0));
+  }
+});
+
+test("unsupported trims leave the live gain unchanged", () => {
+  for (const bad of ["4", .2, 6.5, -6.5, NaN, Infinity, null, undefined, {}, true]) {
+    const h = harness(416, bad);
+    h.run(26);
+    h.wet(-.25);
+    assert.equal(h.run(72).dst.at(-1), -.25);
+  }
+});
 
 test("mic input never feeds speakers, even while warming up, on starvation or after stopping", () => {
   const s = harness();

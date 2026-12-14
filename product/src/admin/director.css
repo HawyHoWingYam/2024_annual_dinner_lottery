@@ -84,6 +84,9 @@ html { scroll-padding-block:80px 150px; }
 #mc-perf { float:right; color:var(--ink-soft); font:600 12px/1.75 system-ui,sans-serif; }
 .mc-setup-body { display:grid; gap:12px; padding:4px 16px 16px; }
 .mc-setup-body p { margin:0; overflow-wrap:anywhere; }
+.mc-calibration { padding:10px 12px; align-items:end; background:#f4f6f1; border-radius:10px; }
+.mc-calibration .mc-actions { margin:0; }
+.mc-calibration #mc-trim-report { align-self:center; }
 .mc-telemetry { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
 .mc-telemetry > div { display:grid; gap:3px; padding:11px 14px; background:var(--teal-soft); color:var(--teal-deep); font-size:13px; border-radius:10px; font-variant-numeric:tabular-nums; }
 .mc-packs { font-size:13px; font-weight:700; }

@@ -104,6 +104,7 @@ test("cut is synchronous and stale worker callbacks cannot update the next sessi
   class AudioWorkletNode {
     constructor(ctx,name,options) {
       this.sessionId=options.processorOptions.sessionId;
+      this.trim=options.processorOptions.trimDb;
       this.port={postMessage:m=>{if(m==="stop")this.stopped=true;}};
     }
     disconnect() { this.disconnected=true; }
@@ -118,11 +119,12 @@ test("cut is synchronous and stale worker callbacks cannot update the next sessi
     }}}
   };
   vm.runInNewContext(source("voiceInput").replace("export async function","async function"),context);
-  const open = () => context.openConvertedInput({
-    ctx, cue:{voiceId}, input:"default", signal:new AbortController().signal,
+  const open = voiceTrim => context.openConvertedInput({
+    ctx, cue:{voiceId}, voiceTrim, input:"default", signal:new AbortController().signal,
     onMetrics:m=>metrics.push(m), onError:assert.fail
   });
-  const a=await open();
+  const a=await open({[voiceId]:4.5,unknown:6});
+  assert.equal(a.converted.trim,4.5);
   const stale=workers[0].onmessage;
   const stats={data:{type:"metrics",sessionId:a.converted.sessionId,glitches:2}};
   stale(stats);
@@ -131,7 +133,8 @@ test("cut is synchronous and stale worker callbacks cannot update the next sessi
   assert.ok(a.converted.stopped && a.converted.disconnected && workers[0].stopped);
   assert.equal(a.converted.port.onmessage,null);
   assert.equal(await a.primed,false);
-  const b=await open();
+  const b=await open({another:6});
+  assert.equal(b.converted.trim,0);
   assert.notEqual(a.converted.sessionId,b.converted.sessionId);
   stale(stats);
   workers[1].onmessage(stats);

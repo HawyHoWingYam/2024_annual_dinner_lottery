@@ -1398,14 +1398,14 @@ function createApp({
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
     if (rehearsal && !rehearsal.enableDevices && (
-      ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
+      ["takeover", "sound-check", "refresh-devices", "set-devices", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
       (command === "set-mode" && ["live", "face", "upper", "full"].includes(body.mode)))) {
       return res.status(409).json({ok:false, error:"隔離綵排未開放裝置，請用 -Rehearsal -EnableDevices 重新啟動"});
     }
     if (rehearsal?.demoVoices && body.voiceId === "female_warm") {
       return res.status(409).json({ok:false, error:"試聽包只提供活潑女聲及男聲，性格與情緒可獨立選擇"});
     }
-    if (voiceDisabled && (["takeover", "sound-check"].includes(command) ||
+    if (voiceDisabled && (["takeover", "sound-check", "set-live-trim"].includes(command) ||
         (command === "set-mode" && body.mode === "live"))) {
       return res.status(409).json({ ok: false, error: "本場未啟用即時變聲" });
     }

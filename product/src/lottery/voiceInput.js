@@ -4,7 +4,7 @@ const deviceError = () => new Error("變聲器未連接，請先啟動本機 LLV
 let nextSession = 0;
 
 export async function openConvertedInput({
-  ctx, cue, input, port, signal, checkOnly, onError, onMetrics
+  ctx, cue, input, port, signal, checkOnly, onError, onMetrics, voiceTrim
 }) {
   if (port === null) throw new Error("本場未啟用即時變聲");
   if (ctx.sampleRate !== 48000 || !navigator.mediaDevices?.getUserMedia) {
@@ -96,7 +96,8 @@ export async function openConvertedInput({
     mic = ctx.createMediaStreamSource(stream);
     node = new AudioWorkletNode(ctx, "onigiri-converter", {
       numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
-      channelCount: 1, channelCountMode: "explicit", processorOptions: { blockSize, sessionId }
+      channelCount: 1, channelCountMode: "explicit",
+      processorOptions: { blockSize, sessionId, trimDb: voiceTrim?.[cue.voiceId] ?? 0 }
     });
     node.onprocessorerror = () => fault(new Error("音訊處理停止"));
     const channel = new MessageChannel();

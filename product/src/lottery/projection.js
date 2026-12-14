@@ -50,11 +50,18 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let deviceWarning = "";
   let activeVisual;
   let rejoinCue;
-  const stats = { audioReady: false, liveReady: false, silent: true, cameraActive: false };
+  const newRevision = () => crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
+  const stats = { audioReady: false, liveReady: false, silent: true, cameraActive: false,
+    voiceTrim: {}, trimRevision: newRevision() };
+  function resetTrim() {
+    stats.voiceTrim = {};
+    stats.trimRevision = newRevision();
+    audio.invalidateCheck();
+  }
   const owns = () => primary && performance.now() < leaseDeadline && online;
   const audio = createMcAudio({
     report, frame, isOutput: owns,
-    selected: () => ({ ...selected, port: latest?.director?.vcPort }),
+    selected: () => ({ ...selected, port: latest?.director?.vcPort, voiceTrim: stats.voiceTrim }),
     status: info => { Object.assign(stats, info); announce(); }
   });
   frameMeter(stats, announce);
@@ -98,7 +105,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   function directedFrames(visual) {
     return presentationKeyframes(visual, iframe, CAMERA_MODES.has(visual.mode || latest?.director?.mode));
   }
-  function frame(cue, status, timeMs, durationMs, level) {
+  function frame(cue, status, timeMs, durationMs, level, phraseFrames) {
     if (cue === rejoinCue && status !== "playing") rejoinCue = null;
     if (!rigReady || !owns() || cue.noRig) return;
     // A lost WebGL context or stalled visual feed clears Studio's cue.
@@ -116,7 +123,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       segments: cue.segments,
       ...(rejoin ? { rejoin: true } : {
         personality: cue.personality, emotion: cue.emotion,
-        expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props, keyframes: directedFrames(cue)
+        expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props, keyframes: phraseFrames || directedFrames(cue)
       })
     } : {};
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });
@@ -294,6 +301,17 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         test.getTracks().forEach(t => t.stop());
       }
       const list = await navigator.mediaDevices.enumerateDevices();
+      // The OS default microphone/output can change without a different
+      // selected id. Invalidate the next takeover, never scale an open one.
+      if (selected.input && stats.devices) {
+        const route = devices => ["audioinput", "audiooutput"].map(kind => {
+          const id = (kind === "audioinput" ? selected.input : selected.output) || "default";
+          const match = devices.find(d => d.kind === kind && d.deviceId === id);
+          return match ? [match.deviceId, match.label] : null;
+        });
+        const before = stats.devices.map(d => ({...d, deviceId: d.id}));
+        if (JSON.stringify(route(before)) !== JSON.stringify(route(list))) resetTrim();
+      }
       stats.devices = list.filter(d => d.deviceId && d.kind !== "videoinput").map(d => ({
         id: d.deviceId, kind: d.kind, label: d.label
       })).concat((stats.devices || []).filter(d => d.kind === "videoinput"));
@@ -313,6 +331,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   function lose() {
     primary = false;
     audio.hide();
+    resetTrim();
     stopVisual(true);
     embed("");
     onOwner(false);
@@ -423,7 +442,23 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       case "refresh-devices":
         await devices(latest?.director?.vcPort !== null);
         break;
+      case "set-live-trim":
+        // Two consoles can submit before the next presence heartbeat.
+        // An older confirmation must never overwrite the newer setting.
+        if (!selected.input || cue.trimRevision !== stats.trimRevision ||
+            audio.active() || !Number.isFinite(cue.trimDb) || Math.abs(cue.trimDb) > 6 ||
+            !Number.isInteger(cue.trimDb * 2)) {
+          deviceWarning = "接咪音量未套用，請停聲並核對最新設定";
+        } else {
+          stats.voiceTrim = { ...stats.voiceTrim, [cue.voiceId]: cue.trimDb };
+          stats.trimRevision = newRevision();
+          audio.invalidateCheck();
+          deviceWarning = "";
+        }
+        announce();
+        break;
       case "set-devices":
+        if (cue.input !== selected.input || cue.output !== selected.output) resetTrim();
         selected = { input: cue.input, output: cue.output, camera: cue.camera };
         stats.voiceDevice = stats.devices?.find(d => d.id === cue.input)?.label || "";
         stats.output = stats.devices?.find(d => d.id === cue.output)?.label || "";

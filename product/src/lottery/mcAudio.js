@@ -1,4 +1,5 @@
 import { openConvertedInput } from "./voiceInput";
+const { decodedMotion } = require("./cueBeats.cjs");
 
 // Every audible MC source terminates at one gain. Video and venue music
 // deliberately do not use this graph. An iframe never opens a speaker.
@@ -12,8 +13,8 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
   let workletLoaded = null;
   let testedRoute = "";
   const routeId = voiceId => {
-    const { port, input, output } = selected();
-    return JSON.stringify([voiceId, port, input, output]);
+    const { port, input, output, voiceTrim } = selected();
+    return JSON.stringify([voiceId, port, input, output, voiceTrim?.[voiceId] ?? 0]);
   };
   let raf = 0;
   let timer = 0;
@@ -138,6 +139,9 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
         item.source.buffer = buffer;
         item.source.connect(master.input);
         item.durationMs = Math.round(buffer.duration * 1000);
+        // Plan once on the decoded signal, before the audio clock starts.
+        // An unrecognised cadence keeps the usual authored gesture.
+        item.motion = decodedMotion(cue, buffer);
       } else item.durationMs = Math.max(100, Math.min(cue.durationMs || 800, 15000));
       const finish = async () => {
         if (!isCurrent(item)) return;
@@ -161,7 +165,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
         item.source.start(item.start);
       }
       update({ silent: !!cue.silent, warning: "" });
-      frame(cue, "started", 0, item.durationMs, 0);
+      frame(cue, "started", 0, item.durationMs, 0, item.motion?.frames);
       item.started = report(cue, "started", { durationMs: item.durationMs });
       void item.started.then(ok => { if (!ok && isCurrent(item)) cut(); });
       tick(item);

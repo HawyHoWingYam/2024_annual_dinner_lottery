@@ -94,6 +94,39 @@ function setup(t, options = {}) {
   };
 }
 
+scenario("A07 trim requires an idle stage and a fresh confirmation for this microphone and current voice", t => {
+  const h = setup(t);
+  const cmd = {voiceId: h.avatar().voiceId, trimDb: 4, trimRevision: "route-A"};
+  const action = "set-live-trim";
+  const rejected = params => assert.equal(h.cmd(action, {...cmd, ...params}).ok, false);
+  rejected({});
+  const stats = {selected:{input:"usb-test"}, trimRevision:cmd.trimRevision,
+    voiceTrim:{female_lively:4, female_warm:22, male_host:-1.5, bogus:1}};
+  h.channel.presence({stageId:"main", stats});
+  assert.deepEqual(h.channel.view().voiceTrim, {female_lively:4, male_host:-1.5});
+  for (const trimDb of [true, "4", null, NaN, .3, 6.5, -6.5, Infinity, [], {}]) rejected({trimDb});
+  rejected({voiceId:"male_host"});
+  rejected({trimRevision:"other"});
+  assert.equal(h.events("operator").length,0);
+  for (const trimDb of [-6, 0, 4.5, 6]) {
+    h.control(action, {...cmd, trimDb});
+    assert.equal(h.last("operator").trimDb,trimDb);
+    assert.equal(h.last("operator").voiceId,cmd.voiceId);
+    assert.equal(h.last("operator").trimRevision,cmd.trimRevision);
+  }
+  h.channel.presence({stageId:"main", stats:{...stats,trimRevision:"route-B"}});
+  rejected({});
+  cmd.trimRevision = "route-B";
+  h.video(true);
+  rejected({});
+  h.video(false);
+  h.control("takeover");
+  rejected({});
+  h.ack("live-started", h.last("live-start"));
+  rejected({});
+  assert.equal(h.events("operator").length,4);
+});
+
 scenario("tracker preload is a device-free operator request only on the idle primary", t => {
   const h = setup(t);
   assert.equal(h.cmd("preload-tracking").ok, false);

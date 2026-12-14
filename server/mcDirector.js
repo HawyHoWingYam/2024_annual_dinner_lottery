@@ -3,6 +3,7 @@ const path = require("node:path");
 const bridge = require("./avatarBridge");
 const show = require("./showController");
 const tts = require("./ttsService");
+const { validTrim } = require("./stageChannel");
 
 const MODES = ["auto", "manual", "live", "face", "upper", "full", "audio", "video", "human"];
 const CAMERA = new Set(["face", "upper", "full"]);
@@ -198,10 +199,13 @@ function createDirector({
   function visual(item, clip) {
     const preset = item.motionPreset || clip?.motionPreset;
     const isName = item.kind === "name";
+    const card = item.kind === "insert" &&
+      /^soundboard_(countdown|congrats|bonus_hype)$/.exec(item.clipKey || "")?.[1];
     const expression = isName ? "focused" : emotionFaces[emotion] || item.expression || "happy";
     return {
       expression: bridge.mapLogicalExpressionToStudio(expression),
       motionPreset: preset, keyframes: bridge.MOTION_PRESETS[preset] || [],
+      ...(card ? { card } : {}),
       props: bridge.buildAvatarPartsPatch(item.props || []),
       nameReading: isName,
       segments: Array.isArray(clip?.segments)
@@ -713,6 +717,17 @@ function createDirector({
             stage.trackerPreload === "loading")
           return fail("請在停聲及未開啟鏡頭時預載追蹤模型");
         channel.send("operator", { action });
+        return ok();
+      }
+      case "set-live-trim": {
+        const stage = channel.view();
+        if (!stage.connected || !stage.selected?.input) return fail("請先在主投影套用咪高峰");
+        if (active || pendingLive || live !== "off" || getShow().video.active) return fail("請先停聲再校準接咪音量");
+        if (!stage.trimRevision || cmd.trimRevision !== stage.trimRevision || cmd.voiceId !== av().voiceId) {
+          return fail("聲線或裝置設定已更新，請重新核對接咪音量");
+        }
+        if (!validTrim(cmd.trimDb)) return fail("接咪音量須介乎 −6 至 +6 dB，每次 0.5 dB");
+        channel.send("operator", {action, voiceId: cmd.voiceId, trimDb: cmd.trimDb, trimRevision: stage.trimRevision});
         return ok();
       }
       case "retry-rig":
