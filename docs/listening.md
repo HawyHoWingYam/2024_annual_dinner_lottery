@@ -4,7 +4,14 @@
 
 ## 主持人快速開始
 
-在本機開啟 `artifacts/listening-panel/index.html`。頁頂的八個字元是輪次識別碼。現有頁面可直接用 Edge 或 Chrome 開啟，毋須啟動伺服器、變聲服務、鏡頭或咪高峰。
+先選一批試音。要評估最新六句 AI 全句，請用**整句版**。若未見頁面，先按下文「製作和重算」建立該批。兩批各有獨立輪次及席位，請分開保存紀錄。
+
+| 批次 | 主持人開啟的頁面 | 第一輪對照 | 第二輪對照 |
+| --- | --- | --- | --- |
+| 整句版 | `artifacts/listening-whole/index.html` | 原版與 VoxCPM2 全句 | 全句預製與同聲輸入的 LLVC 416 變聲 |
+| 節奏版 | `artifacts/listening-panel/index.html` | 原版與分段節奏版 | 早期 AI 試音與對應的離線變聲 |
+
+頁頂的八個字元是輪次識別碼。用 Edge 或 Chrome 直接打開本機頁面，毋須啟動伺服器、變聲服務、鏡頭或咪高峰。同一輪只使用該目錄內的以下檔案。
 
 | 檔案 | 用途 |
 | --- | --- |
@@ -47,19 +54,39 @@
 
 ## 製作和重算
 
-製作只讀取 `artifacts/voice-pilot-v1/` 的六組固定公開試音和 `artifacts/vc-audition-02/` 的六段變聲輸出，先核對輸入與輸出的 SHA-256。原版與新版沿用原有 24 kHz 配平檔。角色對照使用相同的 16 kHz 取樣流程，再以固定增益配平。每段輸出都會重新量度，要求約 −23 LUFS（容差 0.1 LU）及四倍取樣估算真峰值低於 −1 dB。試聽不含演出名單或私人錄音。
+以下命令在專案根目錄的 PowerShell 執行。準備 Node.js 22 或以上及 Python 3.11，使用已備有 NumPy、SciPy、SoundFile 和 pyloudnorm 的製作環境。本機如已備有 `artifacts/voice-tools` 會直接使用。每段輸出都會重新量度，要求約 −23 LUFS（容差 0.1 LU）及四倍取樣估算真峰值低於 −1 dB。試聽不含演出名單或私人錄音。每組命令首次建立只跑第一行，另開輪次才用第二行。現有輪次不會被覆寫。
 
-以下命令在專案根目錄的 PowerShell 執行。準備 Node.js 22 或以上及 Python 3.11，使用已備有 NumPy、SciPy、SoundFile 和 pyloudnorm 的製作環境。本機如已備有 `artifacts/voice-tools` 會直接使用。首次建立使用第一行，另開輪次才使用第二行。現有輪次不會被覆寫。
+### 整句版
+
+~~~powershell
+node server/scripts/listening.cjs build --whole --out artifacts/listening-whole
+node server/scripts/listening.cjs build --whole --out artifacts/listening-whole/round-02
+~~~
+
+`--whole` 預設輸出到 `artifacts/listening-whole/`。主持人可在該輪 `panel.json` 查到 `source` 為 `whole-handoff-02`。聽眾頁不含來源標籤。製作只用已核對的固定批次，本機須保留以下資料。
+
+- `artifacts/voice-pilot-v1/matched/` 的六段原版 WAV。
+- [接咪對照](whole-handoff.md)的 `artifacts/whole-handoff-02/metrics.json`、`stage48/` 六段全句及 `wet16/` 六段同聲輸入轉同一角色的 WAV。
+
+工具會核對合成批次、原稿、聲線、模型、六句原始全句的來源摘要及上述十八個 WAV 的 SHA-256。稿件、檔案或批次不符時會停止。請保留該批原件，勿把其他輪次改名放入。
+
+第一輪將全句轉至 24 kHz，與同稿原版比較。第二輪把同一全句依舞台收音流程每三個樣本取平均至 16 kHz，與對應的 16 kHz 變聲直出比較。各段只按整段響度配平，不套用角色補償或舞台壓縮。要評估接手的實際音量落差，請另用接咪對照頁。這批也不能代替真人收音驗證。
+
+### 節奏版
+
+保留原有製作方法。只讀取 `artifacts/voice-pilot-v1/` 的六組固定公開試音和 `artifacts/vc-audition-02/` 的六段變聲輸出，先核對輸入與輸出的 SHA-256。第一輪沿用原有 24 kHz 配平檔，角色對照採用 16 kHz 配平。
 
 ```powershell
 node server/scripts/listening.cjs build
 node server/scripts/listening.cjs build --out artifacts/listening-panel/round-02
 ```
 
-如已收齊五份 JSON，也可不用主持人頁，直接以命令列重算。同一輪的五份紀錄放在獨立的本機目錄，另選新的輸出檔。若有缺席、衝突或格式錯誤，程式不會寫出正式匯總。
+### 重算指定輪次
+
+如已收齊五份 JSON，也可不用主持人頁，直接以命令列重算。同一輪的五份紀錄放在該輪的 `received/` 目錄，另選新的輸出檔。下例使用整句版，節奏版請改用 `artifacts/listening-panel`。其他輪次請指定實際含有 `panel.json` 的目錄。若有缺席、衝突或格式錯誤，程式不會寫出正式匯總。
 
 ```powershell
-$panel = "artifacts/listening-panel"
+$panel = "artifacts/listening-whole"
 $files = @(Get-ChildItem -LiteralPath "$panel/received" -File -Filter "listening-*.json" | Select-Object -ExpandProperty FullName)
 node server/scripts/listening.cjs report --panel $panel --out "$panel/results-01.json" @files
 ```
@@ -70,7 +97,8 @@ node server/scripts/listening.cjs report --panel $panel --out "$panel/results-01
 
 ```powershell
 node --test --test-concurrency=1 server/listening.test.js
+python -B -X utf8 e2e/listening_whole_test.py
 python -B e2e/listening_test.py
 ```
 
-第一行以記憶體內的測試資料檢查計分和拒絕條件。第二行需要現有 Playwright 環境，以靜音瀏覽器測試播放、匯出及五席匯入。所有自動測試紀錄都有 `testOnly: true` 標記，瀏覽器測試只在臨時目錄建立合成音、測試頁和測試紀錄，結束後清除。正式頁面拒絕所有測試票。
+第一行以記憶體內的測試資料檢查計分、分批及拒絕條件，毋須 Python。第二行只用 Python 標準庫及虛構資料，檢查整句來源、題目及聲線配對。第三行需要現有 Playwright 環境，以靜音瀏覽器測試播放、匯出及五席匯入。所有自動測試票都有 `testOnly: true` 標記，瀏覽器測試只在臨時目錄建立合成音、測試頁和測試紀錄，結束後清除。正式頁面拒絕所有測試票。

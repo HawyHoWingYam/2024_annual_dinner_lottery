@@ -3,12 +3,13 @@
 const test=require("node:test");
 const assert=require("node:assert/strict");
 const crypto=require("node:crypto");
-const {createPanel}=require("./scripts/listening.cjs");
+const path=require("node:path");
+const {createPanel,buildPlan}=require("./scripts/listening.cjs");
 const score=require("./scripts/listeningScores.cjs");
 const page=require("./scripts/listeningPage.cjs");
 
 // In-memory fixtures only. No production panel file or listener data is opened.
-function fixture() {
+function fixture(whole=false) {
   let n=0;
   function clip() {
     const data=Buffer.from("TEST ONLY "+(++n));
@@ -20,7 +21,7 @@ function fixture() {
       pairs.push({voice,cue,kind,clips:[clip(),clip()]});
     }
   }
-  const {panel,seat}=createPanel(pairs,true);
+  const {panel,seat}=createPanel(pairs,true,whole);
   const votes=panel.seats.map((ticket,i)=>({
     format:"onigiri-listening-1",testOnly:true,panel:panel.id,seat:ticket,session:String(i+1).padStart(32,"0"),
     attested:true,answers:panel.pairs.map((p,j)=>{
@@ -41,6 +42,41 @@ function fixture() {
   };
   return {panel,seat,votes,trial};
 }
+
+test("whole-line build has a dedicated new folder and source without invoking Python",()=>{
+  const base=path.resolve(__dirname,"../artifacts");
+  const whole=path.join(base,"listening-whole"), legacy=path.join(base,"listening-panel");
+  assert.deepEqual(buildPlan(true),{out:whole,script:"e2e/listening_whole.py"});
+  assert.deepEqual(buildPlan(false),{out:legacy,script:"e2e/listening_audio.py"});
+  const second=path.join(whole,"round-02");
+  assert.equal(buildPlan(true,second).out,second);
+  assert.throws(()=>buildPlan(true,legacy));
+  assert.throws(()=>buildPlan(false,second));
+  assert.throws(()=>buildPlan(true,path.join(second,"extra")));
+});
+
+test("whole-line seats are blind, use joint preference and mood, and reject legacy ballots",()=>{
+  const {panel,seat,votes,trial}=fixture(true);
+  assert.equal(panel.source,"whole-handoff-02");
+  for (let i=0;i<5;i++) {
+    const listener=seat(i);
+    assert.equal(Object.keys(listener.media).length,24);
+    assert.equal(listener.pairs.length,12);
+    assert.doesNotMatch(page(listener),/whole-handoff|VoxCPM|LLVC|voice-pilot|female_lively|male_host|"target"/);
+  }
+  const result=score(panel,votes);
+  assert(result.testOnly && result.complete && result.allMet);
+  assert.equal(result.delivery.length,6);
+  assert.equal(result.character.length,6);
+  assert.equal(result.realMicrophoneTested,false);
+  trial(0).mood="unsure";
+  assert.equal(score(panel,votes).delivery[0].trial.joint,3);
+  assert.equal(score(panel,votes).allMet,false);
+  const previous=fixture();
+  assert.equal(previous.panel.source,undefined);
+  assert.equal(score(panel,previous.votes).accepted,0);
+  assert.equal(score(previous.panel,votes).accepted,0);
+});
 
 test("joint preference AND recognition, median across five, separate voice evidence",()=>{
   const {panel,votes,trial}=fixture();
