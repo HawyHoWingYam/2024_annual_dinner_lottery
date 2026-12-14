@@ -103,6 +103,32 @@ class ExpressivePilotTest(unittest.TestCase):
             self.assertEqual((p["seed"], p["threads"]), (42, 3))
         self.assertFalse(self.out.exists())
 
+    def test_only_requested_extra_scenes_and_anchor_requirement(self):
+        requested = ("--voice", "male_host", "--scene", "claim_remind", "--scene", "void_redraw")
+        plans = self.invoke("--dry-run", *requested, "--scene", "claim_remind")
+        self.assertEqual([r["scene"] for r in plans], ["claim_remind", "void_redraw"])
+        self.assertIn("影張靚相", plans[0]["text"])
+        self.assertIn("親切", plans[0]["instruction"])
+        self.assertIn("惋惜", plans[1]["instruction"])
+        self.assertIn("振奮", plans[1]["instruction"])
+        self.assertEqual(tuple(pilot.SCENES), ("countdown","congrats","bonus_hype"))
+        self.assertEqual(set(pilot.public_lines()), set(pilot.SCENES))
+        self.assertFalse(self.out.exists())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            pilot.parse_args(requested)
+
+    def test_both_extra_scenes_share_the_verified_same_role_anchor(self):
+        first = self.invoke(*SINGLE)[-1]
+        source = self.out / first["take"] / "raw.wav"
+        args = ("--scene", "claim_remind", "--scene", "void_redraw", "--anchor", source)
+        self.invoke("--voice","male_host",*args,expected=1)
+        records = self.invoke("--voice","female_lively",*args)
+        takes = [self.record(row) for row in records if row["status"]=="ok"]
+        self.assertEqual(len(takes), 2)
+        for take in takes:
+            self.assertEqual(take["anchorSha256"], first["sha256"])
+            self.assertIn("--tts-speaker-file",take["flags"])
+
     def test_seed_batch_utf8_pins_and_no_overwrite(self):
         args = (*SINGLE, "--seed", 2, "--seed", 3, "--seed", 3, "--instruction", "（香港粵語，女聲）",
                 "--threads", 4, "--max-tokens", 72)

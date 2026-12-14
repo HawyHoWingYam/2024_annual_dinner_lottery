@@ -12,7 +12,8 @@ const {digest, performance, planSignature, scriptHash, selectRole, SOUNDBOARD_PR
 const ROOT = path.resolve(__dirname, "../artifacts");
 const ID = /^[a-f0-9]{64}$/;
 const VERSION = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const SCENES = new Set(["countdown","congrats","bonus_hype"]);
+const ANCHORED = new Set(["claim_remind","void_redraw"]);
+const SCENES = new Set(["countdown","congrats","bonus_hype",...ANCHORED]);
 const HEX = value => typeof value==="string" && ID.test(value);
 const sameRole = (a,b) => a.voiceId===b.voiceId && a.personality===b.personality && a.emotion===b.emotion;
 const roleKey = r => [r.voiceId,r.personality,r.emotion].join("/");
@@ -102,7 +103,7 @@ function loadVerified(comparison,request,python="python") {
 
 function validateClip(clip) {
   check(HEX(clip.sha256) && HEX(clip.sourceSha256) && HEX(clip.jobSha256) &&
-    (clip.anchorSha256===null || HEX(clip.anchorSha256)) &&
+    (HEX(clip.anchorSha256) || (clip.anchorSha256===null && !ANCHORED.has(clip.scene))) &&
     Number.isSafeInteger(clip.seed) && clip.seed>=0 && clip.seed<=2147483647 &&
     Number.isInteger(clip.durationMs) && clip.durationMs>=450 && clip.durationMs<=20000 &&
     Number.isFinite(clip.estimatedTruePeakDb) && clip.estimatedTruePeakDb<=-1.5 &&
@@ -140,6 +141,7 @@ function selectedClips(jobs,choices,comparison,python,load=loadVerified) {
   const picks=choices.picks.map(({voiceId,scene,sha256})=>({voiceId,scene,sha256}));
   const verified=load(comparison,{comparisonId:choices.comparisonId,picks},python);
   check(verified.comparisonId===choices.comparisonId && verified.clips.length===rows.length);
+  check(new Set(verified.clips.map(c=>c.sourceSha256)).size===rows.length,"不可重複使用同一份全句原錄音。");
   const selected=new Map();
   rows.forEach((row,i)=>{
     const clip=verified.clips[i], pick=picks[i];

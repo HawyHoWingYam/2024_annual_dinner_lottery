@@ -4,7 +4,7 @@
 
 ## 最快開始
 
-在專案根目錄開啟 PowerShell。沿用 [pilot_mix.py](../server/scripts/pilot_mix.py) 的 Python 3.11、NumPy、SciPy、SoundFile、pyloudnorm 環境。本機已有 `artifacts/voice-tools/` 時工具會自動使用。製作需要 Node.js 讀取既有三句公開稿，不用開伺服器、咪高峰、攝影機或 AI 模型。所有檔案都留在本機，不會安裝套件或下載素材。
+在專案根目錄開啟 PowerShell。沿用 [pilot_mix.py](../server/scripts/pilot_mix.py) 的 Python 3.11、NumPy、SciPy、SoundFile、pyloudnorm 環境。本機已有 `artifacts/voice-tools/` 時工具會自動使用。製作需要 Node.js 讀取選定的公開稿，不用開伺服器、咪高峰、攝影機或 AI 模型。所有檔案都留在本機，不會安裝套件或下載素材。
 
 先從[全句試音成功紀錄](expressive-pilot.md)取得一個或多個 `take` 目錄名，以真正名稱取代例中的 `TAKE_ID`。一條全句試音已可建立三版本對照。
 
@@ -29,6 +29,18 @@ python -B -X utf8 $tool --take "全句 42=$one" --take "全句 43=$two" --take "
 ```
 
 `--take` 預設從 `artifacts/voice-pilot-v1` 取同一組的 `matched` 原版和 `takes` 節奏版。可加 `--pilot artifacts/其他公開節奏試音目錄`，目錄須保留兩把聲共六組的 `jobs.json`、`metrics.json`。工具會核對全句錄音的完成狀態、提示稿、模型版本紀錄、錄音摘要及同組兩個比較檔的 SHA-256。參考聲版本會記錄 `anchorSha256`。這些資料能找出錯檔，無法判斷實際咬字、聲線一致性或權利歸屬。
+
+## 新增合照和補抽
+
+`--take` 可同時指定五句各兩把聲，最多十組。前三句繼續與原版及節奏版對照。`claim_remind` 和 `void_redraw` 沒有同稿原版，另取 `demo-speech-v1` 中同一聲線、同一「元氣」性格的「自然」和「興奮」兩個節奏版。頁面揭曉時會標明兩種情緒。這兩句會核對固定示範音庫的 SHA-256、稿件、聲線、用途、音檔及全句參考來源，不接受 `--pilot` 替換這些示範檔。自備清單仍只支援原有三句。
+
+```powershell
+# 同一聲線的兩個擴充場景示例。要建立十句版，另加其餘八組 --take
+python -B -X utf8 server/scripts/expressive_compare.py --take "邀請=artifacts/expressive-pilot/PHOTO_TAKE/raw.wav" --take "轉折=artifacts/expressive-pilot/REDRAW_TAKE/raw.wav" --out artifacts/photo-comparison
+python -B -X utf8 server/scripts/expressive_compare.py --verify artifacts/photo-comparison
+```
+
+同一場景有多個版本時，請使用不同的短標籤。比較頁及選擇清單都留在本機。`--verify` 會再次量度成品。製作人明確選取的全句才可放入[待核工作](voice-candidate.md)。
 
 ## 怎樣聽
 

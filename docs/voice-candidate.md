@@ -11,7 +11,7 @@
 | 原工作 `--work` | 一個已有的完整節奏版角色工作，例如 `artifacts/hk-show-review-01/roles` 或 `roles-70`。需有 `jobs.json`、`takes/` 以及能核對所選原錄音的 `metrics.json`。純試音、公開預覽、舊版 Edge 備援、已封裝的音庫及另一份候選均不可作底稿 |
 | 全句來源 `--comparison` | 由 `expressive_compare.py --take` 產生的本機 `review.html` 和 `metrics.json`。只接受有製作紀錄的 `kind=whole`。自備 `--manifest`、原版與節奏版只可作比較 |
 | 聲線 | 明亮女聲 `female_lively` 或男聲 `male_host`。不會推斷聲線或跨聲線移植 |
-| 聲卡 | 倒數 `countdown`、祝賀 `congrats`、加碼 `bonus_hype`。只替換同名公開聲卡。動態開獎、補抽、獎品祝賀、頒獎和讀名均不變 |
+| 聲卡 | 倒數 `countdown`、祝賀 `congrats`、加碼 `bonus_hype`、上台合照 `claim_remind`、補抽提示 `void_redraw`。只替換同名公開聲卡，動態開獎、真正補抽流程及獎品專屬台詞、頒獎和讀名均不變 |
 | 配搭 | 必須明確選擇原工作已有的 `personality` 和 `emotion`。同一個配搭的同一聲卡只可指定一次，同一個錄音只可選用一次。每批 1 至 24 項，來自同一比較頁 |
 | 輸出 | `--version` 用全新版本名，最多 64 個英數、連字號或底線字元，以英數開頭。`--out` 指向 `artifacts/` 直下或原工作同層的全新目錄，保留足夠空間存放完整副本。請用實體目錄和檔案，勿用連結 |
 

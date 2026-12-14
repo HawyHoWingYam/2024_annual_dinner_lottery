@@ -8,9 +8,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const cli = require("./scripts/voice_pack");
-const {candidate} = require("./voiceCandidate");
+const {candidate,selectedClips} = require("./voiceCandidate");
 const {readTake,uniqueTakes} = require("./voiceProduction");
-const {digest} = require("./speechPlan");
+const {digest,SOUNDBOARD_PRESETS} = require("./speechPlan");
 
 const json=file=>JSON.parse(fs.readFileSync(file,"utf8"));
 const save=(file,value)=>fs.writeFileSync(file,JSON.stringify(value));
@@ -36,6 +36,38 @@ function snapshot(dir) {
   return Object.fromEntries(fs.readdirSync(dir,{recursive:true}).map(x=>path.join(dir,x))
     .filter(file=>fs.statSync(file).isFile()).map(file=>[file,digest(fs.readFileSync(file))]));
 }
+
+test("ten public whole takes can be selected together, without admitting unanchored extras or reused sources",()=>{
+  const jobs={entries:[]}, comparisonId=digest("TEST ONLY - ten public lines");
+  const choices={comparisonId,picks:[]};
+  const clips=[];
+  for (const voiceId of ["female_lively","male_host"]) {
+    const role={voiceId,personality:"lively",emotion:"excited"};
+    for (const scene of ["countdown","congrats","bonus_hype","claim_remind","void_redraw"]) {
+      const text=SOUNDBOARD_PRESETS.find(r=>r.id===scene).text;
+      const index=clips.length, bytes=wav(200+index), sha256=digest(bytes);
+      jobs.entries.push({...role,takeId:digest("public take "+index),key:"soundboard_"+scene,
+        category:"soundboard",text,spokenText:text});
+      choices.picks.push({...role,scene,sha256});
+      clips.push({voiceId,scene,text,sha256,sourceSha256:digest("source "+voiceId+scene),
+        anchorSha256:scene==="countdown"?null:digest("source "+voiceId+"countdown"),
+        jobSha256:digest("job "+index),seed:42,durationMs:500,lufs:-23,estimatedTruePeakDb:-6,
+        audio:bytes.toString("base64")});
+    }
+  }
+  const read=()=>selectedClips(jobs,choices,"TEST ONLY",null,()=>({comparisonId,clips}));
+  const selected=read();
+  assert.equal(selected.size,10);
+  assert.deepEqual([...selected.keys()],jobs.entries.map(r=>r.takeId));
+  const saved=clips[9];
+  clips[9]={...saved,anchorSha256:null};
+  assert.throws(read,/來源/);
+  clips[9]={...saved,sourceSha256:clips[3].sourceSha256};
+  assert.throws(read,/重複/);
+  clips[9]=saved;
+  choices.picks[9].scene="welcome";
+  assert.throws(read);
+});
 async function setup(t) {
   const parent=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),"candidate-TEST-")));
   t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));

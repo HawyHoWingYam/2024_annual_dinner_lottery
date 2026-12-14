@@ -22,6 +22,9 @@ HEX = re.compile("[0-9a-f]{64}")
 MAX_SOURCE = 24 * 1024 * 1024
 MAX_MEDIA = 16 * 1024 * 1024
 KINDS = ("baseline", "rhythm", "whole")
+DEMO = "demo-speech-v1"
+DEMO_SHA = "e46a57bda9b84422a32c59af9216459834cc98672b468575d85ca2e0d74bc06a"
+DEMO_LABELS = {"neutral": "節奏版 · 元氣／自然", "excited": "節奏版 · 元氣／興奮"}
 THREADS = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
 
@@ -89,7 +92,7 @@ def manual_groups(path, lines):
     groups = {}
     for row in config["groups"]:
         key = row["voiceId"], row["scene"]
-        require(key not in groups and key[0] in pilot.VOICES and row["text"] == lines[key[1]],
+        require(key not in groups and key[0] in pilot.VOICES and key[1] in pilot.SCENES and row["text"] == lines[key[1]],
                 "重複組合、聲線或公開原稿不符")
         clips = groups[key] = []
         for item in row["clips"]:
@@ -101,15 +104,49 @@ def manual_groups(path, lines):
     return groups
 
 
-def pilot_groups(base, choices, lines):
-    """Use only the selected raw.wav runs and the corresponding public matched pair."""
+def core_pairs(base):
+    """Keep the original six-item pilot contract independent of extra presets."""
     base = local(base)
     jobs, metrics = read_json(base / "jobs.json"), read_json(base / "metrics.json")
-    expected = {(v, "soundboard_" + s) for v in pilot.VOICES for s in lines}
+    expected = {(v, "soundboard_" + s) for v in pilot.VOICES for s in pilot.SCENES}
     entries = {(r["voiceId"], r["key"]): r for r in jobs["entries"]}
     levels = {(r["voiceId"], r["cue"]): r for r in metrics}
     require(jobs.get("pilot") is True and entries.keys() == levels.keys() == expected
             and len(jobs["entries"]) == len(metrics) == len(expected), "請使用六組公開節奏試音工作目錄")
+    return entries, levels
+
+
+def demo_pairs(lines):
+    """Index only the eight fixed, public rhythm clips. Never accept a caller's manifest."""
+    folder = ARTIFACTS / DEMO
+    raw = bounded(folder / "manifest.json", 4*1024*1024)
+    require(sha(raw) == DEMO_SHA, "指定綵排節奏版清單 SHA-256 不符")
+    doc = json.loads(raw)
+    require(doc["schema"] == 1 and doc["version"] == doc["demoModel"] == DEMO and
+            doc["synthetic"] is True and doc["channel"] == "roles" and doc["style"] == "edge-beats"
+            and doc["model"] == "edge-beats-1", "只接受指定隔離綵排版")
+    keys = {"soundboard_"+scene: scene for scene in pilot.EXTRA_SCENES}
+    rows = {}
+    for row in doc["entries"]:
+        if (row["key"] not in keys or row["voiceId"] not in pilot.VOICES or
+                row["personality"] != "lively" or row["emotion"] not in DEMO_LABELS):
+            continue
+        voice, scene, emotion = row["voiceId"], keys[row["key"]], row["emotion"]
+        digest = row["sha256"]
+        require((voice,scene,emotion) not in rows and row["ext"] == "wav" and
+                row["category"] == "soundboard" and row["text"] == row["spokenText"] == lines[scene] and
+                HEX.fullmatch(digest) and HEX.fullmatch(row["takeId"]), "綵排節奏版用途、原稿或身份不符")
+        rows[voice,scene,emotion] = take(
+            "rhythm", DEMO_LABELS[emotion], folder/"audio"/(digest+".wav"), digest,
+            demoVersion=DEMO, manifestSha256=DEMO_SHA, takeId=row["takeId"], personality="lively", emotion=emotion)
+    require(len(rows) == len({x["sourceSha256"] for x in rows.values()}) ==
+            len(pilot.VOICES)*len(pilot.EXTRA_SCENES)*len(DEMO_LABELS), "綵排節奏版缺項或重複")
+    return {(v,s): [rows[v,s,e] for e in DEMO_LABELS] for v in pilot.VOICES for s in pilot.EXTRA_SCENES}
+
+
+def pilot_groups(base, choices, lines):
+    """Choose references by scene. Each source is opened only when requested."""
+    core = demo = None
     groups = {}
     for item in choices:
         label, sep, path = item.partition("=")
@@ -121,7 +158,17 @@ def pilot_groups(base, choices, lines):
         job = {k: run[k] for k in pilot.JOB_FIELDS}
         require(job["anchorSha256"] is None or HEX.fullmatch(job["anchorSha256"]), "缺少有效的參考聲摘要")
         run = pilot.checked_record(raw.parent, lines, voice, expected=job)
-        if key not in groups:
+        if scene in pilot.EXTRA_SCENES:
+            require(job["anchorSha256"] is not None, "合照及補抽必須使用同聲線的合成參考")
+            if demo is None:
+                demo = demo_pairs(lines)
+            if key not in groups:
+                groups[key] = demo[key]
+        elif key not in groups:
+            if core is None:
+                base = local(base)
+                core = core_pairs(base)
+            entries, levels = core
             cue = (voice, "soundboard_" + scene)
             row = entries[cue]
             require(row["text"] == lines[scene] and HEX.fullmatch(row["takeId"]), "節奏版原稿或錄音編號不符")
@@ -163,11 +210,26 @@ def measure(body, target):
                 durationMs=round(1000*len(y)/sr))
 
 
-def match_group(key, text, clips, media):
+def check_versions(scene, clips):
     require(3 <= len(clips) <= 6 and len({c["label"] for c in clips}) == len(clips),
             "每組需有 3 至 6 個不同的版本標籤")
     kinds = [c["kind"] for c in clips]
-    require(kinds.count("baseline") == kinds.count("rhythm") == 1, "每組需有一份原版、一份節奏版及一至四份全句版")
+    if scene in pilot.EXTRA_SCENES:
+        controls = [c for c in clips if c["kind"] == "rhythm"]
+        require(len(controls) == 2 and kinds.count("whole") == len(clips)-2 and
+                {c.get("emotion") for c in controls} == set(DEMO_LABELS) and
+                all(c.get("personality") == "lively" and c.get("demoVersion") == DEMO and
+                    c.get("manifestSha256") == DEMO_SHA and c["label"] == DEMO_LABELS[c["emotion"]]
+                    and HEX.fullmatch(c.get("takeId","")) for c in controls) and
+                all(HEX.fullmatch(c.get("anchorSha256") or "") for c in clips if c["kind"] == "whole"),
+                "合照及補抽須使用元氣自然、元氣興奮兩個節奏版及同聲線參考的全句版")
+    else:
+        require(scene in pilot.SCENES and kinds.count("baseline") == kinds.count("rhythm") == 1
+                and kinds.count("whole") == len(clips)-2, "每組需有一份原版、一份節奏版及一至四份全句版")
+
+
+def match_group(key, text, clips, media):
+    check_versions(key[1], clips)
     decoded = [decode(c) for c in clips]
     peak = max(mix.true_peak(y) for y, _ in decoded)
     # Same attenuation for every take, with a small PCM rounding margin.
@@ -192,7 +254,7 @@ def match_group(key, text, clips, media):
 def build(groups, lines, out):
     out = local(out)
     require(not out.exists(), "輸出目錄已存在，請另選新名稱")
-    require(1 <= len(groups) <= 6, "請指定一至六組公開例句")
+    require(1 <= len(groups) <= len(pilot.VOICES)*len(pilot.DIRECTIONS), "請指定一至十組公開例句")
     media, rows = {}, []
     for key, clips in groups.items():
         rows.append(match_group(key, lines[key[1]], clips, media))
@@ -222,6 +284,7 @@ def verified_payload(folder):
             report["id"] == sha(encoded({k:v for k,v in report.items() if k != "id"})), "量度紀錄與頁面不符")
     media = payload["media"].copy()
     for group in report["groups"]:
+        check_versions(group["scene"], group["versions"])
         for version in group["versions"]:
             body = base64.b64decode(media.pop(version["sha256"]), validate=True)
             fresh = measure(body, group["matchedLufs"])
@@ -240,7 +303,7 @@ def candidate_audio(folder, request):
     picks = request["picks"]
     require(report["sampleRate"] == mix.SR and request["comparisonId"] == report["id"] and isinstance(picks, list)
             and 1 <= len(picks) <= 24, "試音批次或選取數量不符")
-    lines = pilot.public_lines()
+    lines = pilot.public_lines(include_extra=any(g["scene"] in pilot.EXTRA_SCENES for g in report["groups"]))
     found = {}
     for group in report["groups"]:
         voice, scene = group["voiceId"], group["scene"]
@@ -286,7 +349,7 @@ def main(argv=None):
         if args.verify:
             report = verify(args.verify)
         else:
-            lines = pilot.public_lines()
+            lines = pilot.public_lines(include_extra=bool(args.take))
             groups = (manual_groups(args.manifest, lines) if args.manifest else
                       pilot_groups(args.pilot or ARTIFACTS / "voice-pilot-v1", args.take, lines))
             report = build(groups, lines, args.out)
@@ -345,7 +408,7 @@ label{display:block;margin-top:12px;font-weight:700;font-size:15px}footer{margin
 const $ = id => document.getElementById(id);
 const {report,media}=JSON.parse($("payload").textContent);
 const voices={female_lively:"女聲",male_host:"男聲"};
-const scenes={countdown:"倒數",congrats:"祝賀",bonus_hype:"加碼"};
+const scenes={countdown:"倒數",congrats:"祝賀",bonus_hype:"加碼",claim_remind:"上台合照",void_redraw:"補抽"};
 const axes={intonation:"抑揚頓挫",emotion:"感情投入",naturalness:"粵語自然度",clarity:"咬字清晰度"};
 const letter=i=>String.fromCharCode(65+i);
 function shuffle(items){
@@ -452,6 +515,7 @@ function render(session){
     button($("voices"),name,()=>render(target),id===group.voiceId).disabled=!target;
   }
   for(const [id,name] of Object.entries(scenes)){
+    if(!sessions.some(s=>s.group.scene===id))continue;
     const target=sessions.find(s=>s.group.voiceId===group.voiceId&&s.group.scene===id);
     button($("scenes"),name,()=>render(target),id===group.scene).disabled=!target;
   }

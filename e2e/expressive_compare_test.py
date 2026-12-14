@@ -30,10 +30,91 @@ LINES = {
     "bonus_hype": "嘩！多謝特別加碼！全場掌聲同歡呼聲喺邊度呀？",
 }
 VOICE, SCENE = "female_lively", "countdown"
+ALL_LINES = {**LINES,
+    "claim_remind": "請得獎嘅同事上台領獎，同我哋一齊影張靚相留念啦！",
+    "void_redraw": "哎呀，得獎同事暫時唔喺現場？機會留俾下一位好運同事，準備補抽！"}
 
 
 def write_json(file, data):
     file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+def demo_manifest(make_digest):
+    entries = []
+    for voice in compare.pilot.VOICES:
+        for scene in compare.pilot.EXTRA_SCENES:
+            for emotion in ("neutral","excited"):
+                cue = "soundboard_"+scene
+                digest = make_digest(len(entries))
+                entries.append(dict(voiceId=voice, key=cue, text=ALL_LINES[scene], spokenText=ALL_LINES[scene],
+                                    category="soundboard", personality="lively", emotion=emotion, ext="wav",
+                                    sha256=digest, takeId=compare.sha((voice+cue+emotion).encode())))
+    return dict(schema=1,version="demo-speech-v1",demoModel="demo-speech-v1",channel="roles",
+                synthetic=True,style="edge-beats",model="edge-beats-1",entries=entries)
+
+
+@unittest.skipUnless(compare, "Optional comparison scripts absent")
+class PublicRoutingTests(unittest.TestCase):
+    """Metadata-only coverage with no audio libraries, models or real assets."""
+    def test_pinned_demo_and_labels(self):
+        doc = demo_manifest(lambda i: f"{i:064x}")
+        raw = compare.encoded(doc)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(compare,"ARTIFACTS",Path(tmp).resolve()), \
+                patch.object(compare,"bounded",return_value=raw), patch.object(compare,"DEMO_SHA",compare.sha(raw)):
+            pairs = compare.demo_pairs(ALL_LINES)
+            self.assertEqual(len(pairs),4)
+            for (voice,scene),controls in pairs.items():
+                self.assertIn(voice,compare.pilot.VOICES)
+                self.assertIn(scene,compare.pilot.EXTRA_SCENES)
+                self.assertEqual([c["kind"] for c in controls],["rhythm","rhythm"])
+                self.assertEqual([c["emotion"] for c in controls],["neutral","excited"])
+                self.assertTrue(all("節奏版" in c["label"] and "原版" not in c["label"] for c in controls))
+                whole = dict(kind="whole",label="試音",anchorSha256="a"*64)
+                compare.check_versions(scene,[*controls,whole])
+                for bad in (dict(controls[0],kind="baseline"),dict(controls[0],label="原版"),
+                            dict(controls[0],emotion="excited"),dict(controls[0],personality="warm")):
+                    with self.assertRaises(ValueError):
+                        compare.check_versions(scene,[bad,controls[1],whole])
+                with self.assertRaises(ValueError):
+                    compare.check_versions(scene,[*controls,dict(whole,anchorSha256=None)])
+            with patch.object(compare,"bounded",return_value=raw+b" "):
+                with self.assertRaisesRegex(ValueError,"SHA-256"):
+                    compare.demo_pairs(ALL_LINES)
+
+    def test_mixed_ten_and_independent_sources(self):
+        calls = []
+        def run_file(path):
+            voice,scene = path.parent.name.split("-")
+            job = dict.fromkeys(compare.pilot.JOB_FIELDS)
+            job.update(voiceId=voice,scene=scene,seed=42,anchorSha256="a"*64)
+            return dict(job,sha256=compare.sha(path.parent.name.encode()),jobSha256="b"*64)
+        def core(_):
+            calls.append("old")
+            entries, levels = {}, {}
+            for v in compare.pilot.VOICES:
+                for s in LINES:
+                    k = v,"soundboard_"+s
+                    entries[k] = dict(text=ALL_LINES[s],takeId="c"*64)
+                    levels[k] = dict(baseline={"sha256":"d"*64},trial={"sha256":"e"*64})
+            return entries,levels
+        def demo(_):
+            calls.append("extra")
+            return {(v,s):[dict(kind="rhythm"),dict(kind="rhythm")] for v in compare.pilot.VOICES
+                    for s in compare.pilot.EXTRA_SCENES}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with patch.object(compare,"ARTIFACTS",root), patch.object(compare,"read_json",side_effect=run_file), \
+                    patch.object(compare,"core_pairs",side_effect=core), patch.object(compare,"demo_pairs",side_effect=demo), \
+                    patch.object(compare.pilot,"checked_record",side_effect=lambda p,*a,**k:run_file(p/"run.json")):
+                choices = [f"全句={root / (v+'-'+s) / 'raw.wav'}" for v in compare.pilot.VOICES for s in ALL_LINES]
+                groups = compare.pilot_groups(root/"pilot",choices,ALL_LINES)
+                self.assertEqual((len(groups),calls),(10,["old","extra"]))
+                calls.clear()
+                compare.pilot_groups(root/"missing",choices[-2:],ALL_LINES)
+                self.assertEqual(calls,["extra"])
+                calls.clear()
+                compare.pilot_groups(root/"pilot",choices[:3],ALL_LINES)
+                self.assertEqual(calls,["old"])
 
 
 def tone(path, key, rate=24000, amp=.15, spike=False, stereo=False, extra=0):
@@ -179,8 +260,8 @@ class ComparisonTests(unittest.TestCase):
 
     def whole(self, voice=VOICE, scene=SCENE, seed=42, anchor=None, extra=0):
         p = compare.pilot
-        job = dict(voiceId=voice, scene=scene, text=LINES[scene], instruction="測試",
-                   prompt="(測試)"+LINES[scene], seed=seed, threads=3, maxTokens=96, anchorSha256=anchor,
+        job = dict(voiceId=voice, scene=scene, text=ALL_LINES[scene], instruction="測試",
+                   prompt="(測試)"+ALL_LINES[scene], seed=seed, threads=3, maxTokens=96, anchorSha256=anchor,
                    modelRevision=p.REVISION, build="TEST ONLY", cliSha256="c"*64)
         work = self.source / (p.prefix(job)+"fixture")
         work.mkdir()
@@ -191,6 +272,50 @@ class ComparisonTests(unittest.TestCase):
                    jobSha256=p.fingerprint(job), modelSha256={k:h for k, (_,h) in p.PINS.items()},
                    **p.audio_info(file)))
         return file
+
+    def test_ten_public_slots_in_one_comparison_and_selection(self):
+        self.pilot()
+        base = self.root / compare.DEMO
+        folder = base / "audio"
+        folder.mkdir(parents=True)
+        def add(i):
+            tmp = folder / "synthetic.wav"
+            digest = tone(tmp,20+i)
+            tmp.rename(folder/(digest+".wav"))
+            return digest
+        doc = demo_manifest(add)
+        manifest = base / "manifest.json"
+        write_json(manifest,doc)
+        options = ["--pilot", self.source]
+        for i,voice in enumerate(compare.pilot.VOICES):
+            anchor = None
+            for j,scene in enumerate(ALL_LINES):
+                raw = self.whole(voice,scene,42+i*5+j,anchor)
+                if anchor is None:
+                    anchor = compare.sha(raw.read_bytes())
+                options.extend(["--take","全句="+str(raw)])
+        with patch.object(compare.pilot,"public_lines",return_value=ALL_LINES), \
+                patch.object(compare,"DEMO_SHA",compare.sha(manifest.read_bytes())):
+            result = self.invoke(*options,"--out",self.out)
+            self.assertEqual((result["groups"],result["clips"]),(10,30))
+            record,html,_ = self.contents()
+            self.assertNotIn("approved",html)
+            picks = []
+            for row in record["groups"]:
+                versions = row["versions"]
+                if row["scene"] in compare.pilot.EXTRA_SCENES:
+                    self.assertEqual([v["kind"] for v in versions],["rhythm","rhythm","whole"])
+                picks.append(dict(voiceId=row["voiceId"],scene=row["scene"],sha256=versions[-1]["sha256"]))
+            selection = dict(comparisonId=record["id"],picks=picks)
+            chosen = compare.candidate_audio(self.out,selection)
+            self.assertEqual([v["sha256"] for v in chosen["clips"]],[p["sha256"] for p in picks])
+            picks[-1]["sha256"] = record["groups"][-1]["versions"][0]["sha256"]
+            with self.assertRaises(ValueError):
+                compare.candidate_audio(self.out,selection)
+            bad = folder / (doc["entries"][0]["sha256"]+".wav")
+            bad.write_bytes(b"TEST ONLY - changed audio")
+            self.assertIn("摘要",self.invoke(*options,"--out",self.root/"changed",expected=1))
+            self.assertFalse((self.root/"changed").exists())
 
     def test_direct_take_mode_matches_unconditional_and_anchored_runs_by_voice_and_text(self):
         self.pilot()

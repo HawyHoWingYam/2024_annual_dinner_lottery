@@ -10,13 +10,15 @@
 python -B server/scripts/expressive_pilot.py --dry-run
 ```
 
-工具從 `server/speechPlan.js` 的 `SOUNDBOARD_PRESETS` 讀取三句固定對白。預設每句各試 `female_lively` 和 `male_host`，合共六條。角色代號用於試音分組，聲線由提示及模型生成。同一代號的不同候選也可能聽起來像不同的人。
+工具只從 `server/speechPlan.js` 的 `SOUNDBOARD_PRESETS` 讀取固定對白。預設生成下表前三句，每句各試 `female_lively` 和 `male_host`，合共六條。角色代號用於試音分組，聲線由提示及模型生成。同一代號的不同候選也可能聽起來像不同的人。
 
 | `--scene` | 對白 |
 | --- | --- |
 | `countdown` | 大家準備好未？三、二、一，開獎！ |
 | `congrats` | 恭喜晒！掌聲鼓勵一下各位得獎同事！ |
 | `bonus_hype` | 嘩！多謝特別加碼！全場掌聲同歡呼聲喺邊度呀？ |
+| `claim_remind` | 請得獎嘅同事上台領獎，同我哋一齊影張靚相留念啦！ |
+| `void_redraw` | 哎呀，得獎同事暫時唔喺現場？機會留俾下一位好運同事，準備補抽！ |
 
 ## 準備本機資產
 
@@ -64,6 +66,21 @@ python -B server/scripts/expressive_pilot.py --voice female_lively --scene congr
 ```
 
 工具先核對 `run.json`、角色、對白、提示及生成狀態，再核對 WAV 雜湊值和格式。只接受同角色的完整原檔，不接受再次引用已用參考聲生成的候選。請勿放入真人錄音、活動素材或外來紀錄。來源核對依靠本機檔案，請只使用自己建立和保管的目錄。
+
+### 合照和補抽
+
+歡迎詞含有粵日語切換，沿用原來的分語言製作流程。新增兩段純粵語稿分別練習邀請和轉折。合照一句在「領獎」後留位，邀請同事企近啲。補抽一句先問、稍停，再由「機會」開始振奮。只播對白，不會作廢或補抽。
+
+可以重複 `--scene` 一次生成同一把聲的兩段。真正生成時必須提供同聲線、來自前三段試音的無引用合成 `--anchor`。預覽稿件可單獨加 `--dry-run`。用下例時把 `FEMALE_TAKE` 和 `MALE_TAKE` 改成已檢聽的原始錄音目錄。兩把聲的參考檔不可互換。
+
+```powershell
+$pilot = "server/scripts/expressive_pilot.py"
+$scenes = @("--scene", "claim_remind", "--scene", "void_redraw", "--max-tokens", "128")
+python -B -X utf8 $pilot @scenes --voice female_lively --anchor artifacts/expressive-pilot/FEMALE_TAKE/raw.wav --seed 76
+python -B -X utf8 $pilot @scenes --voice male_host --anchor artifacts/expressive-pilot/MALE_TAKE/raw.wav --seed 42
+```
+
+逐句對照台詞，注意「得獎嘅」「暫時唔喺」有沒有吞字。若錄音缺字、失去粵語字調或太快，先另試種子或導演語再加入[比較頁](expressive-comparison.md)。試演版本仍待真人核音。
 
 ## 續跑及檢查
 
