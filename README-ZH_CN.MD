@@ -44,7 +44,7 @@ npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
 .\start-show.ps1 -Rehearsal -DemoVoices
 ```
 
-示范音库有两把声音、五种性格、七种情绪。彩排中的 3A 备用音库默认使用测试音。准备好[独立的彩排 MP3](docs/demo-speech.md#示範備播)后，在以上两条命令同时加入 `-DemoBackup` 就可以听到备用人声。[离线试音室](docs/voice-preview.md)可以配合饭团动作试听 70 种组合。省略 `-DemoVoices` 后，彩排里的固定对白都会使用测试音。所有彩排均停用在线合成，默认锁定镜头及麦克风。请只使用虚构数据，并将示范音库、临时结果与正式活动目录分开存放。
+示范音库有两把声音、五种性格、七种情绪。在后方加 `-DemoWhole` 可试六句 [AI 粤语整句演绎](docs/demo-whole.md)，加 `-DemoWhole -DemoExtra` 可试含合照和补抽提示的十句版。在控制台选「元氣」「興奮」。亦可直接打开[本机彩排室](docs/rehearsal-room.md)比较预制音色、听语气和看投影示范。彩排中的 3A 备用音库默认使用测试音。准备好[独立的彩排 MP3](docs/demo-speech.md#示範備播)后，在以上两条命令同时加入 `-DemoBackup` 就可以听到备用人声。[离线试音室](docs/voice-preview.md)可以配合饭团动作试听 70 种组合。省略 `-DemoVoices` 后，彩排里的固定对白都会使用测试音。所有彩排均停用在线合成，默认锁定镜头及麦克风。请只使用虚构数据，并将示范音库、临时结果与正式活动目录分开存放。
 
 ### 可选的本机即时变声
 
@@ -85,7 +85,7 @@ $py = '.\artifacts\mc-onnx\Scripts\python.exe'
 
 ## 其他核对
 
-[快捷键测试](docs/shortcut-tests.md) · [角色恢复](docs/rig-recovery.md) · [完整彩排](docs/dress.md) · [隔离 CI 检查](docs/ci.md) · [容器彩排](docs/container-rehearsal.md)
+[完整测试矩阵](docs/e2e-matrix.md) · [演出电脑对比](docs/machine-report.md) · [两种变声模型试听](docs/meanvc-trial.md) · [快捷键测试](docs/shortcut-tests.md) · [角色恢复](docs/rig-recovery.md) · [完整彩排](docs/dress.md) · [隔离 CI 检查](docs/ci.md) · [容器彩排](docs/container-rehearsal.md)
 
 ## 来源与授权
 

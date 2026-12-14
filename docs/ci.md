@@ -9,7 +9,7 @@
 | 工作 | 環境 | 核對內容 |
 | --- | --- | --- |
 | Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
-| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列六組 Chromium 綵排 |
+| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)、[同稿語音比較](delivery-lab.md)、[試咪台、響度配平和私人盲聽](host-audition.md)、離線綵排包和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列六組 Chromium 綵排 |
 
 單元測試只取出兩份非個人資料的獎項及配額樣本。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
 
@@ -64,9 +64,16 @@
     ':(glob)server/package*.json' server/testing \
     ':(glob)server/scripts/listening*.cjs' ':(glob)server/scripts/expressive*.py' server/scripts/voice_pack.js \
     ':(glob)server/scripts/meanvc*.py' ':(glob)server/scripts/test_meanvc*.py' \
+    server/scripts/meanvc_compare.html server/scripts/whole_handoff.py server/scripts/whole_handoff.html \
+    server/scripts/test_whole_handoff.py server/scripts/llvc_state.py server/scripts/llvc_blocks.py \
+    server/scripts/render_voice.py server/scripts/test_render_voice.py \
+    server/scripts/test_llvc_state.py e2e/machine_report.html \
     server/scripts/demo_listening.py server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
     scripts/pa_latency.py scripts/test_pa_latency.py scripts/pose_panel.py scripts/pose_panel.html scripts/test_pose_panel.py \
-    scripts/rehearsal_room.py scripts/rehearsal_room.html \
+    scripts/rehearsal_room.py scripts/rehearsal_room.html scripts/rehearsal_preview.py \
+    server/scripts/cosy_pilot.py server/scripts/delivery_lab.py server/scripts/delivery_lab.html \
+    ':(glob)server/scripts/host_*.py' ':(glob)server/scripts/host_*.js' \
+    ':(glob)server/scripts/host_*.cjs' ':(glob)server/scripts/host_*.html' ':(glob)e2e/host_*.test.cjs' \
     ':(glob)e2e/*.py' \
     ':(glob)e2e/*.js' e2e/show-server.cjs e2e/console_load_server.cjs | tar -x -C "$work"
   cd "$work"
@@ -78,11 +85,17 @@
   python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt
   python -m playwright install chromium
   npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
-  python -B -m unittest discover -s e2e -p "*_test.py"
+  node --test e2e/host_*.test.cjs
+  ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
   python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
+  python -B server/scripts/test_llvc_state.py
+  python -B server/scripts/test_whole_handoff.py
+  ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
   python -B scripts/test_pa_latency.py
   python -B scripts/test_pose_panel.py
   python -B e2e/listening_test.py
+  python -B -X utf8 e2e/host_panel_smoke.py
+  python -B -X utf8 e2e/machine_report_browser.py
   python -B -X utf8 e2e/review_browser.py
   python e2e/rehearsal.py --suite stage --out artifacts/ci
   python e2e/rehearsal.py --suite stage --normal --out artifacts/ci-normal

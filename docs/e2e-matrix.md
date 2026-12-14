@@ -60,7 +60,7 @@ python -B -X utf8 e2e/programme.py --case latency resync --mic-wav $mic
 | `concurrency` | 兩個後台操作同一虛構場次 | 無 | 無 |
 | `listening_test` | 24 段測試音、五份假票和重複匯入 | 無 | 無 |
 | `review_browser` | 逐句核音、篩選、續審及舊用途失效 | 無 | 無 |
-| `races` | 雙人同時翻頁、待接手、交還、過期繼續及重新請求 | 有 | 有 |
+| `races` | 雙台翻頁、接手中開抽、延誤聲卡及換角、交還、過期重試和 3A 轉回自動 | 有 | 有 |
 | `continuity`、`resync` | 延遲操作、補讀、變聲中斷後口型重接 | 有 | 有 |
 | `introduce`、`shortcuts`、`rig` | 介紹方向、熱鍵、姿勢和渲染復原 | 有 | 無 |
 | `show` | 抽獎、補抽、變聲接手和連續頒獎 | 有 | 有 |
@@ -85,7 +85,7 @@ python -B -X utf8 e2e/programme.py --case latency resync --mic-wav $mic
 | `landmarks` | [三份人像及 FFmpeg](detector-fixtures.md) | 面部、雙手、身體及雙腳的有效訊號，消失、重現與手動重連 |
 | `crew` | [主版示範及 3A 備播](demo-speech.md#示範備播) | 單人女聲及雙人男聲，分別操作全部九模式、兩人讀名、備播、急停及恢復 |
 | `offline_preview` | [配對 Studio 產生的試音頁](voice-preview.md) | 420 個對白選項、8 次播放、主動停止、同句比較及重疊檢查 |
-| `pose_browser` | [九段無聲主投影](pose-panel.md) | 臨時批次逐段解碼、全屏、鎖票、重開及再次匯出。這一項不收真人評分 |
+| `pose_browser` | [九段無聲主投影](pose-panel.md) | 臨時批次逐段解碼、全屏、鎖票、重開及再次匯出。這一項不收真人評分。整套 `--local-show` 要求 `--require-controls` 及同輪 `pose-capture.json`，單獨驗解碼仍可用舊片 |
 
 在主庫根目錄執行，可用 `--voice-preview` 及 `--pose-clips` 改用其他本機成品。新六項使用測試程式自身指定的預設顯示卡、CPU 偵測及正常動態設定。
 
@@ -117,12 +117,12 @@ python -B -X utf8 e2e/programme.py --local-show --dry-run
 python -B -X utf8 e2e/programme.py --case whole_preview whole_handoff_browser room_browser --out artifacts/local-pages-01
 python -B -X utf8 e2e/programme.py --case voice_trim --dist artifacts/e2e-static --out artifacts/trim-programme-01
 python -B -X utf8 e2e/programme.py --case standing motion_path whole whole_preview whole_handoff_browser room_browser voice_trim tracked_soak --out artifacts/local-eight-01
-python -B -X utf8 e2e/programme.py --local-show --dist artifacts/e2e-static --room-page artifacts/rehearsal-room-02.html --whole-page artifacts/onigiri-whole.html --handoff-page artifacts/whole-handoff-02/review.html --pose-clips artifacts/pose-capture-01/clips --out artifacts/local-show-01
+python -B -X utf8 e2e/programme.py --local-show --dist artifacts/e2e-static --room-page artifacts/rehearsal-room-02.html --whole-page artifacts/onigiri-whole.html --handoff-page artifacts/whole-handoff-02/review.html --pose-clips artifacts/pose-capture-admin-01/clips --out artifacts/local-show-01
 ```
 
 - 上例的頁面及姿勢短片路徑均為預設值。綵排室和私人 A/B 頁須直接放在 `artifacts/`，綵排室檔名須以 `rehearsal-room` 開頭。預檢核對現行模板和 21 個非空白檔案。即使另選 `--whole-page` 或 `--handoff-page` 作獨立測試，綵排室仍須保留 `onigiri-whole.html` 和 `whole-handoff-02/review.html`。
 - `--handoff-page` 須指定 `artifacts/whole-handoff-編號/review.html`。舊批次 `whole-handoff-01` 缺少固定補償資料，只供參考。新版可比較原音量、配平及接咪固定補償。補償模式只調整變聲段，女聲加 4 dB、男聲加 4.5 dB，強制套用舞台壓縮器。數值僅供合成樣本試聽，不會改動現場增益。
-- `motion_path` 依次跑面捕、上半身和全身各兩輪，合共 34 次動作及 6 次應抑制動作的對照。由合成訊號至首次相符 WebGL 繪製的整體 P95 須不超過 200 毫秒。這段量度不包括攝影機取像、辨識或投影機顯示延遲。
+- `motion_path` 依次跑面捕、上半身和全身各兩輪，合共 34 次動作及 6 次應抑制動作的對照。另驗上半身取景時由肩膊帶動的兩個小踏步。由合成訊號至首次相符 WebGL 繪製的整體 P95 須不超過 200 毫秒。這段量度不包括攝影機取像、辨識或投影機顯示延遲。
 - `whole` 核對每把聲的倒數「三、二、一」、揭曉、鼓掌及加碼邀請共六處，兩把聲共十二處。查看 `metrics.whole.played[].accents` 的 `deltaMs`，正值代表畫面較聲音遲。逐處用動作時間減語音起點，可早最多 100 毫秒或遲最多 150 毫秒。
 - `voice_trim` 按次序核對女聲 0 dB 交回、女聲 +4 dB 交回、男聲 +4.5 dB 急停及女聲重設到 0 dB 後交回。每次對照變聲及輸出的工作階段編號，須有單一音路、可量度的輸出和完整首尾紀錄。漏失、錯配或重複階段會列作失敗，緩衝中斷、丟幀或首段超時則須覆核。另查未套用的選擇、直播中及過期要求被拒、更換輸入或輸出及投影重載後歸零。這項只核對實際套用的設定及軟件輸出，會場音量與聽感需另驗。
 - `standing` 和 `tracked_soak` 固定用 `artifacts/detector-fixtures/standing.png`。若另備一張 1024 × 1536 的合成人像，請用 `--standing-sha` 指定該圖的 64 位小寫 SHA-256。檔案上限為 8 MiB。全身須同時見面、軀幹、左右手和左右腳。上半身不計雙腳，面捕只計面部。
@@ -131,6 +131,16 @@ python -B -X utf8 e2e/programme.py --local-show --dist artifacts/e2e-static --ro
 - 追蹤長測要求三種模式完整、各達 300 秒、量度與原始取樣相符。只有一種模式或較短的試跑不能當作完整結果。各部位同時有效的回報比例低於 95%、有效回報間距超過 1 秒、曾要求重連，或[畫面及聲音指標](soak-test.md)未達標，均須覆核。子程序退碼 3 仍會檢查報告，資料齊全才列入 `review`。
 
 若本機保留了個別試跑，可在 `artifacts/` 參照 `standing-03/`、`motion-path-02/summary.json`、`whole-07/summary.json`、`whole-preview-01/result.json`、`handoff-check-02/result.json`、`trim-01/summary.json` 及 `tracked-02/tracked.json` 的欄位。最後一份只涵蓋全身模式 120 秒。舊 `room-check-04/result.json` 只有 20 個連結，現版已加接咪比較頁。每次驗收均以當次新目錄的報告為準。
+
+## 追加一輪無鏡頭主持
+
+完整矩陣的 `modes` 負責 30 個切換方向，`crew` 負責單人及雙人配合。另用下列指令，分別在沒有鏡頭的三種模式獨立開抽及完成一段頒獎。預設單人、雙人各開一個新的隔離場次，不改 41 項矩陣的範圍。
+
+```powershell
+python -B -X utf8 e2e/plan2_draws.py --demo-voices --dist artifacts/e2e-static --out artifacts/plan2-draws-01
+```
+
+使用 `demo-speech-v1`、已核對的合成咪高峰 WAV 及本機 LLVC。若只想單獨重測一種分工，可加 `--operators solo` 或 `--operators dual` 並改用新輸出目錄。檢查 `plan2.json` 及各場 `summary.json`，核對每場三輪、12 筆結果、六次讀名、交接、聲音來源、待切角色和重送開抽。退出碼 3 表示要查看該場音訊量度。
 
 ## 如何讀取結果
 

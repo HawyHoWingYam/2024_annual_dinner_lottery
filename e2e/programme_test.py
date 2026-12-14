@@ -166,6 +166,8 @@ class ProgrammeTests(unittest.TestCase):
                 self.assertEqual(len(commands), size)
                 if size == 33:
                     previous = commands
+        self.assertNotIn("--require-controls", previous["pose_browser"])
+        previous["pose_browser"].insert(previous["pose_browser"].index("--clips"), "--require-controls")
         self.assertEqual({k:v for k,v in commands.items() if k not in matrix.LOCAL}, previous)
         self.assertEqual(list(commands)[-3:], ["tracked_soak", "soak", "dress"])
         for name in matrix.LOCAL:
@@ -216,6 +218,19 @@ class ProgrammeTests(unittest.TestCase):
         self.assertIn("motion_path.js", self.text)
         self.assertIn("male_host-congrats-wet-female_lively.wav", self.text)
         self.assertTrue(all(row["status"] == "blocked" for row in self.report()["cases"]))
+
+    def test_room_preflight_expands_the_original_variant_and_rejects_a_mix(self):
+        self.local_inputs()
+        template = self.root / "scripts/rehearsal_room.html"
+        source = template.read_text(encoding="utf-8")
+        page = self.artifacts / "rehearsal-room-02.html"
+        extra = '<a href="voice-match-01/index.html">alternate</a>'
+        template.write_text("{% if audition %}" + extra + "{% endif %}"
+                            "{% if extra %}v2{% else %}" + source + "{% endif %}"
+                            "{% if hardware %}test{% endif %}", encoding="utf-8")
+        self.assertEqual(matrix.room_issues(self.artifacts, page, template), [])
+        page.write_text(extra + page.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertIn("21 個", " ".join(matrix.room_issues(self.artifacts, page, template)))
 
     def test_room_and_trim_dependencies_block_before_running(self):
         self.local_inputs()
@@ -414,6 +429,8 @@ class ProgrammeTests(unittest.TestCase):
             return dict(count=n, p50=50, p95=50, max=50)
 
         motion = dict(pulses=pulses, expected=34, targetMs=200, meetsTarget=True, missed=0, errors=[],
+                      shoulderSteps=[dict(side="L", id=44, visible=4, peak=.22),
+                                     dict(side="R", id=46, visible=5, peak=.23)],
                       times={k:stats(34) for k in clocks}, byMode=dict(face=stats(8), upper=stats(8), full=stats(18)))
 
         def check(status):
@@ -421,6 +438,14 @@ class ProgrammeTests(unittest.TestCase):
             (folder / "summary.json").write_text(json.dumps(report), encoding="utf-8")
             self.assertEqual(matrix.assess("motion_path", self.out)[0], status)
 
+        check("passed")
+        steps = motion.pop("shoulderSteps")
+        check("failed")
+        motion["shoulderSteps"] = [steps[0], steps[0]]
+        check("failed")
+        motion["shoulderSteps"] = [steps[0], {**steps[1], "visible":1}]
+        check("failed")
+        motion["shoulderSteps"] = steps
         check("passed")
         motion["times"]["signalMs"]["p95"] = 201
         check("failed")

@@ -9,6 +9,12 @@ OUTPUT = ROOT / "artifacts"
 TEMPLATE = Path(__file__).with_name("rehearsal_room.html")
 DEFAULTS = dict(showcase="showcase-01", comparison="expressive-compare-01",
                 listening="listening-panel", gestures="pose-panel-01")
+EXTRA = {**DEFAULTS, "comparison":"expressive-compare-02", "listening":"listening-whole",
+         "gestures":"pose-panel-admin-01"}
+REPORT = "report-live-03/index.html"
+MATCH = "voice-match-01/index.html"
+DELIVERY = "delivery-lab-01/index.html"
+EXTRA_NAME = "rehearsal-room-03.html"
 
 
 class LocalLinks(HTMLParser):
@@ -30,18 +36,42 @@ def check_relative(name):
     return name
 
 
-def render(folders, root=None):
+def render_html(template, folders, *, extra=False, hardware=False, audition=False, delivery=False, guide=True):
+    """Expand the selected local variant before checking individual assets."""
     if set(folders) != set(DEFAULTS):
         raise ValueError("欠缺綵排目錄。")
-    html = TEMPLATE.read_text(encoding="utf-8")
+    flags = {"extra":extra, "hardware":extra and hardware, "audition":extra and audition,
+             "delivery":extra and delivery, "guide":extra and guide}
+    def variant(match):
+        on, _, off = match[2].partition("{% else %}")
+        return on if flags[match[1]] else off
+    # Expand the new command inside the ten-line block first. The earlier
+    # 21/23-link templates remain reproducible for offline verification.
+    html = re.sub(r"{% if (guide) %}(.*?){% endif %}", variant, template, flags=re.S)
+    html = re.sub(r"{% if (extra|hardware|audition|delivery) %}(.*?){% endif %}", variant, html, flags=re.S)
+    html = html.replace("{{report}}", REPORT).replace("{{match}}", MATCH).replace("{{delivery}}", DELIVERY)
     for key, name in folders.items():
         html = html.replace("{{"+key+"}}", check_relative(name))
-    if "{{" in html:
+    if "{{" in html or "{%" in html:
         raise ValueError("仍有未設定的連結。")
+    return html
+
+
+def render(folders, root=None, *, extra=False, hardware=None, audition=None, delivery=None, guide=True):
+    root = (OUTPUT if root is None else root).absolute()
+    # Optional report is decided at build time. A later report must not change
+    # the expected contents of an existing file during browser verification.
+    if hardware is None:
+        hardware = extra and (root / REPORT).exists()
+    if audition is None:
+        audition = extra and (root / MATCH).exists()
+    if delivery is None:
+        delivery = extra and (root / DELIVERY).exists()
+    html = render_html(TEMPLATE.read_text(encoding="utf-8"), folders, extra=extra,
+                       hardware=hardware, audition=audition, delivery=delivery, guide=guide)
     parser = LocalLinks()
     parser.feed(html)
     parser.close()
-    root = (OUTPUT if root is None else root).absolute()
     missing = []
     for item in sorted(parser.files):
         p = root / check_relative(item)
@@ -54,20 +84,40 @@ def render(folders, root=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--extra", action="store_true", help="Ten public lines, whole-line seats and optional equipment report")
     for key, name in DEFAULTS.items():
-        parser.add_argument("--"+key, default=name, help="Folder under artifacts (default %(default)s)")
-    parser.add_argument("--name", default="rehearsal-room.html", help="New filename in artifacts")
-    parser.add_argument("--check", action="store_true", help="Check linked files without writing")
+        parser.add_argument("--"+key, help=f"Folder under artifacts (default {name}, --extra {EXTRA[key]})")
+    parser.add_argument("--name", help="New filename in artifacts (default rehearsal-room.html, --extra rehearsal-room-03.html)")
+    parser.add_argument("--check", action="store_true", help="Check inputs and compare an existing named page without writing")
     args = parser.parse_args(argv)
+    defaults = EXTRA if args.extra else DEFAULTS
+    folders = {key:name if getattr(args,key) is None else getattr(args,key) for key,name in defaults.items()}
+    if args.name is None:
+        args.name = EXTRA_NAME if args.extra else "rehearsal-room.html"
     try:
         if "/" in args.name or not args.name.startswith("rehearsal-room") or not args.name.endswith(".html"):
             raise ValueError("請指定 rehearsal-room 開頭的 HTML 檔名。")
         target = OUTPUT / check_relative(args.name)
-        html, count = render({key:getattr(args,key) for key in DEFAULTS})
-        if not args.check:
+        html, count = render(folders, extra=args.extra)
+        if args.check:
+            if target.exists() or target.is_symlink():
+                if target.resolve() != target or not target.is_file() or target.stat().st_size > 1024*1024:
+                    raise ValueError("只接受本機綵排室 HTML 檔。")
+                saved = target.read_text(encoding="utf-8-sig")
+                if saved != html and args.extra and DELIVERY not in html:
+                    # The original ten-line menu predates the equipment note.
+                    # Accept it only with exactly the same set of local files.
+                    html, count = render(folders, extra=True, guide=False)
+                if saved != html:
+                    raise ValueError(f"{target.name} 跟目前的模板或 {count} 個連結不符。請用 --name 另建新入口。"
+                                     "私人 ZIP 會直接由模板建立入口，原頁不受影響。")
+                print(f"Checked {count} local files and existing {target.name}")
+            else:
+                print(f"Checked {count} local files for a new page. {target.name} has not been created.")
+        else:
             with target.open("x", encoding="utf-8", newline="\n") as f:
                 f.write(html)
-        print(f"Checked {count} local files" + ("" if args.check else f", wrote {target.name}"))
+            print(f"Checked {count} local files, wrote {target.name}")
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

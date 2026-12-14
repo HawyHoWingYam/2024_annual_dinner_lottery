@@ -68,9 +68,19 @@ jobs:
             /scripts/test_pa_latency.py
             /scripts/pose_panel.py
             /scripts/pose_panel.html
+            /scripts/rehearsal_preview.py
             /scripts/rehearsal_room.py
             /scripts/rehearsal_room.html
             /scripts/test_pose_panel.py
+            /server/scripts/host_*.py
+            /server/scripts/host_*.js
+            /server/scripts/host_*.cjs
+            /server/scripts/host_*.html
+            /e2e/host_*.test.cjs
+            /server/scripts/cosy_pilot.py
+            /server/scripts/delivery_lab.py
+            /server/scripts/delivery_lab.html
+            /server/scripts/expressive_challenge.py
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py
             /server/scripts/demo_listening.py
@@ -85,6 +95,8 @@ jobs:
             /server/scripts/test_meanvc*.py
             /server/scripts/pilot_mix.py
             /server/scripts/requirements-audition.txt
+            /server/scripts/render_voice.py
+            /server/scripts/test_render_voice.py
             /server/scripts/voice_pack.js
             /e2e/*.py
             /e2e/machine_report.html
@@ -107,13 +119,16 @@ jobs:
       - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
       - name: Launch isolated synthetic show without Studio or voice models
         run: |
-          python -B -m unittest discover -s e2e -p "*_test.py"
+          node --test e2e/host_*.test.cjs
+          ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
           python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
           python -B server/scripts/test_llvc_state.py
           python -B server/scripts/test_whole_handoff.py
+          ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
           python -B scripts/test_pa_latency.py
           python -B scripts/test_pose_panel.py
           python -B e2e/listening_test.py
+          python -B -X utf8 e2e/host_panel_smoke.py
           python -B -X utf8 e2e/machine_report_browser.py
           python -B -X utf8 e2e/review_browser.py
           python e2e/rehearsal.py --suite stage --out artifacts/ci

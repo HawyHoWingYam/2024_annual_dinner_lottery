@@ -1,8 +1,25 @@
 # 飯糰主持綵排室
 
-用 Edge 或 Chrome 直接開啟本機綵排室。這批含全句試演的入口是 `artifacts/rehearsal-room-02.html`。這張本機入口頁串連示範錄影、聲線與動作預覽、聽眾頁及隔離綵排指令。連結依賴原有的相對目錄，請保留整套本機私人素材，不要把 `artifacts` 放上公開網站。
+用 Edge 或 Chrome 直接開啟本機綵排室。新版入口是 `artifacts/rehearsal-room-03.html`。舊版六句仍在 `artifacts/rehearsal-room-02.html`。這張本機入口頁串連示範錄影、聲線與動作預覽、聽眾頁及隔離綵排指令。連結依賴原有的相對目錄，請保留整套本機私人素材，不要把 `artifacts` 放上公開網站。
 
-## 建議試用順序
+## 新版先試三個位置
+
+1. 看[投影示範](showcase.md)。按「睇 10 句粵語 A/B 試演」，先選女聲加碼，聽開場那聲「嘩」和尾句。再試男聲補抽，由失望轉為鼓勵大家。合照及補抽也可在[整句比較](expressive-comparison.md)分開聽兩種情緒的節奏版和全句版。
+2. 選「聽同一句經兩款模型變聲」，比較[兩種變聲](meanvc-trial.md)及合成預製聲。實際接手仍用 LLVC。五人獨立盲聽另用 `listening-whole` 六句核心對白，不混合舊評審輪次。
+3. 如果已有 `delivery-lab-01/index.html`，按「盲聽 12 組同稿演繹」。女聲和男聲各有三組比較 VoxCPM2 和 CosyVoice 3，另有粵日雙語、英文長獎名、虛構部門及姓名三組比較原版和全句演繹。每組兩段都聽完才可睇稿及揭曉。這些合成試音未經核音，沒有評分或匯出，重開即清空進度。五席盲評要獨立進行，完成前請勿向評審展示比較頁。
+
+十句版的動作盲測使用 `pose-panel-admin-01`。三個動作均由實際後台選取，沒有額外獎盃等辨識提示。建立入口前請按[姿勢盲測](pose-panel.md)的 `--require-controls` 步驟用同一輪九段片建頁。舊六句版保留原有的 `pose-panel-01`。
+
+## 在同一部電腦練接手
+
+「揀主持聲卡」可選節奏版、六句或十句。十句會加入 `-DemoWhole -DemoExtra`。選項只更新下方的 PowerShell 指令。要換啟動選項，請先完成或停止播報，按[啟動器指引](start-show.md)關閉舊場次，再開新綵排。
+
+- **普通綵排**預設鎖住咪及鏡頭。開放裝置後，先戴耳機、關閉原咪直通及確認輸出。預載追蹤模型後，用 `Shift+1`、`Shift+2`、`Shift+3` 分別要求開鏡做面捕、上半身、全身。用 `Shift+M` 要求接咪。若用 `Shift+4` 切到無鏡頭變聲，已經直接要求接咪，毋須再按 M。等後台顯示「可以講嘢」才開口。
+- **新版十句入口的「只練應急」**會清除全句及裝置選項，指令加入 `-NoStudio -NoVoice -DemoVideo`。選 `Shift+7` 練 3A 備播，`Shift+8` 進入 3B 影片待選，再到後台手動選播 `3B-practice.webm`。核對六秒字卡、進度及輕聲提示音。用 `Shift+9` 練 3C 真人主持。這個選項不會自動開咪或開鏡。普通綵排和早期入口不會加入該短片。
+
+製作入口時若已有 `voice-match-01/index.html` 和 `report-live-03/index.html`，會分別連到試音和[電腦比較](machine-report.md)。就算在同一台電腦測了兩次，前後結果也不能當作已驗另一台電腦。
+
+## 六句版及共用操作
 
 1. 先睇示範影片，按「睇 6 句粵語 A/B 試演」比較[原節奏及 AI 全句](demo-whole.md)。再試 70 組聲線配搭及 15 段動作。前往另一個素材頁時，入口頁會暫停示範影片。
 2. 比較同一聲線嘅倒數、祝賀、加碼。整句演繹頁會將同稿版本打亂，先完整試聽再按抑揚頓挫、感情投入、粵語自然度和咬字清晰度評分。揭曉後會記錄曾顯示版本。切換場景會保留筆記，離開或重新整理前請匯出 JSON。重新開頁會開始新一輪，現有頁面不會匯入舊筆記。
@@ -18,10 +35,45 @@
 
 ```powershell
 python -B -X utf8 scripts/rehearsal_room.py --showcase run-clip6 --check
-python -B -X utf8 scripts/rehearsal_room.py --showcase run-clip6 --name rehearsal-room-03.html
+python -B -X utf8 scripts/rehearsal_room.py --showcase run-clip6 --name rehearsal-room-six-copy.html
+```
+
+十句版另需[聲畫試演](demo-whole.md)、新版 70 組[聲線頁](voice-preview.md)、[五席全句盲聽](listening.md)及指定示範影片。若已重拍，請把 `run-whole3` 改成新批次。第一行只檢查。未有入口才執行第二行。
+
+```powershell
+python -B -X utf8 scripts/rehearsal_room.py --extra --showcase run-whole3 --check
+python -B -X utf8 scripts/rehearsal_room.py --extra --showcase run-whole3
+python -B -X utf8 e2e/room_browser.py --extra --page artifacts/rehearsal-room-03.html --out artifacts/room-check-ten-01
+```
+
+`--check` 會檢查目前可用的連結。若指定檔名已存在，也會比對入口內容。假如後來才補齊試音或電腦報告，舊入口仍可使用，檢查會提示有差異。要在原機看到新連結，可另存新檔，保留舊入口。
+
+```powershell
+python -B -X utf8 scripts/rehearsal_room.py --extra --showcase run-whole3 --name rehearsal-room-ten-copy.html
+python -B -X utf8 e2e/room_browser.py --extra --page artifacts/rehearsal-room-ten-copy.html --out artifacts/room-check-ten-02
+```
+
+新版入口測試按實際清單播放「比較整句演繹」的十組試音，檢查揭曉及重開，零評分及零匯出。不會進入五人席位。有十二組同稿頁時只核對其入口。要逐段檢查該頁的正常速度播放及標籤，請另行執行以下指令。
+
+```powershell
+python -B -X utf8 e2e/delivery_lab_browser.py --source artifacts/delivery-lab-01 --out artifacts/delivery-lab-check-01
 ```
 
 缺檔時請先補齊清單所列的本機素材。連結存在只代表找到檔案，並不驗證有人聽過或已投票。
+
+## 帶到另一部電腦試演
+
+開啟 `artifacts/onigiri-preview-03.zip` 前先將整個檔案解壓縮。在新資料夾用 Edge 或 Chrome 開啟 `rehearsal-room-03.html`。這份私人試演可離線看影片、聽同稿演繹、試動作、做五席盲評及檢視原機的匿名報告。試演頁自行開啟，毋須安裝兩個專案，也不會啟動現場服務。只複製 HTML 會遺漏 420 份聲卡及十份 AI 全句的錄音。不要公開原檔、試演或聽眾回覆。
+
+重新打包時，先備齊已測試的十句版、示範影片、試音及匿名電腦報告。打包程式由本機模板和指定的合成素材重新產生包內的 `rehearsal-room-03.html`，即使磁碟上沒有入口或仍保留舊入口也可操作。它只讀指定的檔案，核對每份聲卡的 SHA-256、原節奏 A 對照、十句版標記及壓縮檔內容。已有同名 ZIP 時請改用新檔名。程式不會掃描其他目錄、加入投票、原圖資料夾、模型權重、正式名單或活動狀態。
+
+完整入口通常有 23 個連結。若有 `delivery-lab-01/index.html`，打包程式會核對試音頁模板、合成標記、十二組配搭及 24 段內嵌錄音摘要，再加入第 24 個連結。該資料夾只收錄 `index.html`。解壓後的 `SHA256SUMS.txt` 會列出 455 或 456 個檔案的摘要，另加總表本身即為 456 或 457 個檔案。
+
+```powershell
+python -B -X utf8 scripts/rehearsal_preview.py --showcase run-whole3 --out onigiri-preview-03.zip
+```
+
+**另一台電腦要實際開場**時仍需兩個專案、配對依賴、聲庫及設備。綵排室下方的 PowerShell 指令須在已安裝環境的抽獎專案根目錄執行。請先做[啟動器預檢](start-show.md)，另以[相同負載比較電腦](machine-report.md)，確定現場實體咪高峰、變聲、PA 及投影通過才用作演出。
 
 ## 離線端到端測試
 

@@ -58,7 +58,11 @@ summary::marker{color:var(--gold)}
 .seats a:hover,button:hover{background:var(--deep);border-color:var(--deep);color:#fff;text-decoration:none}
 .rehearse{display:grid;grid-template-columns:1fr 1.16fr;gap:30px;align-items:start}
 .setup{background:#efeada;border-radius:13px;padding:24px}
-.setup h3{font-size:20px}
+{% if extra %}.setup fieldset{margin:12px 0 14px;padding:8px 15px;border:1px solid #b8b9a7;border-radius:9px;min-width:0}
+.setup legend{font-weight:700;padding:0 6px}
+.setup label input{flex-shrink:0}
+.setup .report{display:block;margin-top:15px}
+{% endif %}.setup h3{font-size:20px}
 .setup p{margin:8px 0 15px;font-size:15px;color:var(--dim)}
 label{font-size:15px;display:flex;align-items:center;gap:6px;margin:7px 0}
 input{accent-color:var(--pine,#144a3d);width:17px;height:17px}
@@ -91,10 +95,12 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <section>
   <p class="eyebrow">年會 · 香港粵語</p>
   <h1>今晚，飯糰做司儀</h1>
-  <p>同一句倒數、祝賀同加碼，試聽男女聲嘅兩種演繹。睇埋口型同手勢，邊個版本最有現場感？</p>
-  <div class="links">
-   <a href="onigiri-whole.html">睇 6 句粵語 A/B 試演 <span class="arrow">↗</span></a>
-   <a href="onigiri-voice.html">試聽 70 組聲線配搭 <span class="arrow">↗</span></a>
+{% if extra %}  <p>倒數、祝賀、加碼、邀請合照同補抽，男女聲各有五句。對比節奏版同 AI 全句，睇埋口型同手勢夾唔夾。</p>
+{% else %}  <p>同一句倒數、祝賀同加碼，試聽男女聲嘅兩種演繹。睇埋口型同手勢，邊個版本最有現場感？</p>
+{% endif %}  <div class="links">
+{% if extra %}   <a href="onigiri-whole-v2.html">睇 10 句粵語 A/B 試演 <span class="arrow">↗</span></a>
+{% else %}   <a href="onigiri-whole.html">睇 6 句粵語 A/B 試演 <span class="arrow">↗</span></a>
+{% endif %}   <a href="{% if extra %}onigiri-voice-v2.html{% else %}onigiri-voice.html{% endif %}">試聽 70 組聲線配搭 <span class="arrow">↗</span></a>
    <a href="onigiri-poses.html">細睇 15 段動作 <span class="arrow">↗</span></a>
   </div>
  </section>
@@ -108,16 +114,20 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <a class="go" href="voice-pilot-v1/review.html">聽原版同分拍版 ↗</a></article>
  <article class="route">
  <b>整句演繹</b><h3>聽落似唔似真人司儀？</h3>
- <p>試聽本機 AI 生成嘅整句候選。逐個音節聽清楚，有冇錯讀、漏字、口音飄移或者太浮誇。</p>
- <a class="go" href="{{comparison}}/review.html">比較整句演繹 ↗</a></article>
+{% if extra %} <p>逐組聽齊十句。新加嘅合照同補抽各有兩款節奏版做對照，留意邀請嘅語氣，同埋由惋惜轉到振奮嘅一刻。</p>
+{% else %} <p>試聽本機 AI 生成嘅整句候選。逐個音節聽清楚，有冇錯讀、漏字、口音飄移或者太浮誇。</p>
+{% endif %} <a class="go" href="{{comparison}}/review.html">比較整句演繹 ↗</a></article>
  <article class="route">
  <b>咬字核對</b><h3>長獎名同句尾清唔清楚？</h3>
  <p>聽長獎名、混語同虛構姓名。唔肯定可以重聽尾兩秒，寫低聽到嘅字，再揭稿核對。</p>
- <a class="go" href="demo-speech-v1/demo-listening.html">聽 18 段試音 ↗</a></article>
+{% if delivery %} <a class="go" href="{{delivery}}">盲聽 12 組同稿演繹 ↗</a>
+ <small>男女聲各有三組比較兩款 AI，再試粵日混語、英文長獎名同虛構部門人名。兩段都聽完先可以睇稿同揭曉。合成試音未經核音，唔計入五席投票。</small>
+{% endif %} <a class="go" href="demo-speech-v1/demo-listening.html">聽 18 段試音 ↗</a></article>
  <article class="route">
  <b>主持交接</b><h3>接手前後似唔似同一角色？</h3>
  <p>先聽預製對白交畀變聲，再試固定音量補償。全部都係合成輸入，真人接咪要另外綵排。</p>
- <a class="go" href="whole-handoff-02/review.html">聽接咪前後三句 ↗</a>
+{% if audition %} <a class="go" href="{{match}}">聽同一句經兩款模型變聲 ↗</a>
+{% endif %} <a class="go" href="whole-handoff-02/review.html">聽接咪前後三句 ↗</a>
  <a class="go" href="vc-audition-02/review.html">比較原音同變聲 ↗</a></article>
 </section>
 
@@ -126,8 +136,9 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <details>
   <summary>粵語自然度與角色聲線</summary>
   <div class="notes">
-   <p>每位聽眾用自己嘅座位，按頁面指示播放，再匯出答案。未收齊評分前，唔好將參考版本講畀聽眾知。</p>
-   <div class="seats">
+{% if extra %}   <p>呢輪只評倒數、祝賀同加碼，男女聲合共六句。每人只開自己嘅席位，獨立聽完兩輪再匯出答案。未收齊評分前，請勿透露版本。</p>
+{% else %}   <p>每位聽眾用自己嘅座位，按頁面指示播放，再匯出答案。未收齊評分前，唔好將參考版本講畀聽眾知。</p>
+{% endif %}   <div class="seats">
    <a href="{{listening}}/listen-1.html">第 1 席</a>
    <a href="{{listening}}/listen-2.html">第 2 席</a>
    <a href="{{listening}}/listen-3.html">第 3 席</a>
@@ -153,14 +164,22 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <section class="setup">
  <h3>只開隔離綵排</h3>
  <p>喺抽獎專案根目錄開 PowerShell，先執行預檢，通過後再啟動。預設使用虛構名單、兩把聲同獨立備播音檔。</p>
- <label><input type="checkbox" id="whole">試用 6 句 AI 全句演繹</label>
- <label><input type="checkbox" id="devices">容許之後人手開咪及電腦鏡頭</label>
- <label><input type="checkbox" id="noRig">只練應急備播、影片同真人主持</label>
- <pre id="command"></pre>
+{% if extra %} <fieldset><legend>揀主持聲卡</legend>
+ <label><input type="radio" name="takes" id="standard" checked>原組 · 節奏版</label>
+ <label><input type="radio" name="takes" id="whole">6 句全句 · 倒數、祝賀、加碼</label>
+ <label><input type="radio" name="takes" id="extra">10 句全句 · 加埋合照、補抽</label>
+ </fieldset>
+{% else %} <label><input type="checkbox" id="whole">試用 6 句 AI 全句演繹</label>
+{% endif %} <label><input type="checkbox" id="devices">容許之後人手開咪及電腦鏡頭</label>
+{% if extra %} <label><input type="checkbox" id="noRig">只練應急 · 3A 備播、3B 影片、3C 真人主持</label>
+{% else %} <label><input type="checkbox" id="noRig">只練應急備播、影片同真人主持</label>
+{% endif %} <pre id="command"></pre>
  <div class="small-row"><button id="copy">複製指令</button><small id="result" role="status"></small></div>
  <p id="hint"></p>
- <small>本頁唔會開啟任何服務。啟動後用終端列出嘅網址開後台，確認「隔離綵排」，再按「開啟獨立投影」。投影要保持可見，喺空白角落按一下解鎖聲音。</small>
- </section>
+{% if guide %} <p id="practice-note">呢度只係改啟動指令。想試 3B 短片，請揀「只練應急」，再開新綵排。一般綵排唔會加入示範片。</p>
+{% endif %} <small>本頁唔會開啟任何服務。啟動後用終端列出嘅網址開後台，確認「隔離綵排」，再按「開啟獨立投影」。投影要保持可見，喺空白角落按一下解鎖聲音。</small>
+{% if hardware %} <a class="report go" href="{{report}}">查看演出電腦測試結果 ↗</a>
+{% endif %} </section>
  <section class="guide">
  <p>喺控制台或主投影按住 <kbd>Shift</kbd> 配合以下按鍵。輸入緊文字就先移走焦點。呢頁唔會接收舞台快捷鍵。</p>
  <dl>
@@ -179,7 +198,28 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
 </main>
 <script>
 const el = id => document.getElementById(id);
-function command(){
+{% if extra %}function command(){
+  const bare=el('noRig').checked;
+  if(bare){
+    el('standard').checked=true;
+    el('devices').checked=false;
+  }
+  for(const id of ['standard','whole','extra','devices'])el(id).disabled=bare;
+  const ten=el('extra').checked, whole=ten||el('whole').checked, use=el('devices').checked;
+  const voices=ten?' -DemoWhole -DemoExtra':whole?' -DemoWhole':'';
+  const options=bare?' -NoStudio -NoVoice{% if guide %} -DemoVideo{% endif %}':voices+(use?' -EnableDevices':'');
+  const launch='.\\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup'+options;
+  el('command').textContent=launch+' -CheckOnly\nif ($LASTEXITCODE -eq 0) { '+launch+' }';
+  el('result').textContent='';
+  const guide=whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀、A 加碼'+
+    (ten?'、F 邀請合照、V 補抽提示':'')+'。讀名同備播維持原組。':'';
+{% if guide %}  el('hint').textContent=bare?'呢場唔開角色、咪同鏡頭。按 Shift + 7 揀 3A 備播、8 揀 3B 影片待選、9 揀 3C 真人主持。揀咗 3B，請喺後台手動選播 3B-practice.webm，核對 6 秒字卡、進度同輕聲提示音。':
+    guide+(use?'戴耳機，關閉原咪直通。由 0 dB 試接咪。用鏡頭就先預載模型，Shift + 1、2、3 會要求開鏡。按 Shift + M 接咪，或者按 Shift + 4 切換到無鏡頭變聲兼直接要求接咪。等到「可以講嘢」先講，尾音播完先按 Shift + B。':'咪同鏡頭預設鎖定，只用現成對白同動作。');
+{% else %}  el('hint').textContent=bare?'已關閉角色、咪同鏡頭。按 Shift + 7 揀 3A 備播、8 揀 3B 影片待選、9 揀 3C 真人主持。':
+    guide+(use?'戴耳機，關閉原咪直通。由 0 dB 試接咪。用鏡頭就先預載追蹤模型，再手動開鏡。按 Shift + M，等到「可以講嘢」先講，尾音播完先按 Shift + B。':'咪同鏡頭預設鎖定，只用現成對白同動作。');
+{% endif %}}
+for(const id of ['standard','whole','extra','devices','noRig'])el(id).onchange=command;
+{% else %}function command(){
   const bare=el('noRig').checked;
   for(const id of ['devices','whole']){
     if(bare) el(id).checked=false;
@@ -193,7 +233,7 @@ function command(){
   el('hint').textContent=(whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀同 A 加碼。讀名同備播保留原聲。':'')+(bare?'用後台人手揀備播、影片或真人主持。':use?'戴耳機，關閉原咪直通。每把聲先由 0 dB 試接咪。用鏡頭就先預載追蹤模型，再手動開鏡。按 Shift + M，等到「可以講嘢」先講，尾音播完先按 Shift + B。':'只用現成對白及動作，咪同鏡頭預設鎖定。');
 }
 el('whole').onchange=el('devices').onchange=el('noRig').onchange=command;
-el('copy').onclick=async()=>{
+{% endif %}el('copy').onclick=async()=>{
  try{ await navigator.clipboard.writeText(el('command').textContent);el('result').textContent='已複製'; }
  catch { const selection=getSelection();selection.removeAllRanges();selection.selectAllChildren(el('command'));el('result').textContent='已選取，請按 Ctrl + C'; }
 };

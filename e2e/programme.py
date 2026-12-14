@@ -67,7 +67,7 @@ def arguments(argv, root):
     group.add_argument("--extended", action="store_true", help="Full programme plus six optional media and production checks")
     group.add_argument("--local-show", action="store_true", help="Extended plus eight local checks, about two hours")
     parser.add_argument("--voice-preview", type=Path, default=root / "artifacts/onigiri-voice.html")
-    parser.add_argument("--pose-clips", type=Path, default=root / "artifacts/pose-capture-01/clips")
+    parser.add_argument("--pose-clips", type=Path, default=root / "artifacts/pose-capture-admin-01/clips")
     parser.add_argument("--room-page", type=Path, default=root / "artifacts/rehearsal-room-02.html")
     parser.add_argument("--whole-page", type=Path, default=root / "artifacts/onigiri-whole.html")
     parser.add_argument("--handoff-page", type=Path, default=root / "artifacts/whole-handoff-02/review.html")
@@ -112,6 +112,8 @@ def command(root, args, case, mic):
                     "whole_handoff_browser": args.handoff_page}[case]
             return cmd + ["--page", str(page.absolute())]
         if case == "pose_browser":
+            if args.local_show:
+                cmd.append("--require-controls")
             return cmd + ["--clips", str(args.pose_clips.absolute())]
         cmd.extend(["--dist", str(args.dist.absolute()), "--studio", str(args.studio.absolute())])
         if case in VOICE:
@@ -197,11 +199,13 @@ def room_issues(assets, page, template):
         if template.resolve() != template or page.stat().st_size > 1024*1024:
             raise ValueError("無法核對本機模板或綵排頁")
         html = page.read_text(encoding="utf-8-sig")
-        expected = template.read_text(encoding="utf-8")
+        # Run only the fixed renderer in this checkout, independent of the
+        # supplied asset directory. Do not open any of the five seats here.
+        spec = importlib.util.spec_from_file_location("rehearsal_room", ROOT / "scripts/rehearsal_room.py")
+        room = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(room)
         showcase = "run-clip6" if "run-clip6/onigiri-rehearsal.mp4" in html else "showcase-01"
-        for key, name in dict(showcase=showcase, comparison="expressive-compare-01",
-                              listening="listening-panel", gestures="pose-panel-01").items():
-            expected = expected.replace("{{" + key + "}}", name)
+        expected = room.render_html(template.read_text(encoding="utf-8"), {**room.DEFAULTS, "showcase": showcase})
         links = set(re.findall(r'\b(?:href|src|poster)="(?!#)([^"]+)"', expected))
         if (expected != html or len(links) != 21 or "whole-handoff-02/review.html" not in links
                 or any(not re.fullmatch(r"[A-Za-z0-9][\w.-]*", part) or part.endswith(".")
@@ -315,6 +319,8 @@ def prerequisites(root, args, case, mic):
     if case == "offline_preview":
         files += [args.voice_preview, args.voice_preview.parent / "demo-speech-v1/manifest.json"]
     if case == "pose_browser":
+        if args.local_show:
+            files.append(args.pose_clips / "pose-capture.json")
         files += [root / "scripts/pose_panel.py", root / "scripts/pose_panel.html"]
         files += [args.pose_clips / f"{layout}-{motion}.mp4" for layout in ("single","ten","next")
                   for motion in ("listening","look","congrats")]
@@ -463,6 +469,12 @@ def assess_motion(folder):
             or {(r["mode"], r["signal"], r["round"]) for r in pulses} != expected
             or any(r["draws"] < 5 for r in pulses)):
         return "failed", ["未完成兩輪三模式動作、遮擋及 WebGL 回應檢查"]
+
+    shoulders = motion.get("shoulderSteps", [])
+    if ([s["side"] for s in shoulders] != ["L", "R"]
+            or len({s["id"] for s in shoulders}) != 2
+            or any(s["visible"] < 2 or not .10 <= s["peak"] <= .35 for s in shoulders)):
+        return "failed", ["上半身提肩時未確認左右腳的獨立短動作"]
 
     # Six negative controls must not count as successful movements.
     guards = {"limbs", "feet", "maskedL"}
