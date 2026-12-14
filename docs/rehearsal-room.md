@@ -75,6 +75,16 @@ python -B -X utf8 scripts/rehearsal_preview.py --showcase run-whole3 --out onigi
 
 **另一台電腦要實際開場**時仍需兩個專案、配對依賴、聲庫及設備。綵排室下方的 PowerShell 指令須在已安裝環境的抽獎專案根目錄執行。請先做[啟動器預檢](start-show.md)，另以[相同負載比較電腦](machine-report.md)，確定現場實體咪高峰、變聲、PA 及投影通過才用作演出。
 
+## 附加開獎試音
+
+完成[同一句開獎的七十種演繹](opening-readings.md)後，可以在建立綵排室及私人 ZIP 時分別加 `--opening opening-lab-01`。只加入選定批次的單一試聽頁，不會加入合成過程或改動現場聲庫。打包時會重算該批次，原始合成檔和本機音訊工具須備妥。基礎入口及舊版驗證無需此選項。
+
+另可將新 ZIP 解壓到隔離目錄做離線覆測。請用製作時相同的 `--showcase` 和 `--opening` 選項。下例測試四段影片、430 份獨立音檔與內嵌比較頁，不開評審席位。若未加入開獎頁，省略最後兩個參數。
+
+~~~powershell
+python -B -X utf8 e2e/preview_archive.py --source artifacts/onigiri-preview-03.zip --out artifacts/preview-check-01 --showcase run-whole5 --opening opening-lab-01
+~~~
+
 ## 離線端到端測試
 
 需要已安裝的 Python 3.11、Playwright 和本機 Edge 或 Chromium。在專案根目錄執行，輸入頁須符合目前的綵排模板、這批的整句對照以及預設評審目錄。輸出指定 `artifacts` 下全新的 `room-check` 開頭目錄。

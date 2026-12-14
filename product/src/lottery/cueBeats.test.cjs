@@ -151,6 +151,24 @@ test("the public award and draw lines bow, invite or look to the audience on the
   }
 });
 
+test("the opening fan and third vowel end at the call, even when the question has the longest gap", () => {
+  const text="開獎喇！邊位咁好彩呢？";
+  const cue={phrase:"auto_open",motionPreset:"roof_open_hype",text,
+    segments:[{lang:"yue",text,startMs:0,endMs:2700}]};
+  for (const hz of [16000,24000,44100,48000]) {
+    const twoPauses=[[100,780],[900,1300],[1640,2560]];
+    const {frames,marks,segments}=decodedMotion(cue,signal(hz,twoPauses));
+    assert.deepEqual(marks,{start:100,breath:780,answer:900,end:2560});
+    assert.equal(segments[0].visemes[2].endMs,780);
+    assert.equal(segments[0].visemes[3].startMs,900);
+    assert.equal(frames[4].t,.91);
+    const joined=[[0,1200],[1480,2380]];
+    assert.equal(decodedMotion(cue,signal(hz,joined)),undefined);
+    const ambiguous=[[0,860],[980,1200],[1480,2620]];
+    assert.equal(decodedMotion(cue,signal(hz,ambiguous)).marks.answer,980);
+  }
+});
+
 test("automatic drawings keep human pronunciation notes and silent, ambiguous or live input untouched", () => {
   const cue={phrase:"auto_open",motionPreset:"roof_open_hype",text:"開獎喇！邊位咁好彩呢？"};
   const span={lang:"yue",text:cue.text,startMs:0,endMs:2600};

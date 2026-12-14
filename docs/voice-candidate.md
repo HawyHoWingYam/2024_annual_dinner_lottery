@@ -10,11 +10,12 @@
 | --- | --- |
 | 原工作 `--work` | 一個已有的完整節奏版角色工作，例如 `artifacts/hk-show-review-01/roles` 或 `roles-70`。需有 `jobs.json`、`takes/` 以及能核對所選原錄音的 `metrics.json`。純試音、公開預覽、舊版 Edge 備援、已封裝的音庫及另一份候選均不可作底稿 |
 | 自動對白來源 `--automatic-comparison` | 只接受 `artifacts/delivery-lab-02`。由原始製作批次重建，核對全部十段、比較頁和選定的配平音檔。不能以 `demo-whole-v3` 或匯出影片作為來源 |
+| 開獎來源 `--opening-comparison` | 本機的 `artifacts/opening-lab-NN`。只接受有完整合成紀錄的 [70 組開獎試音](opening-readings.md) |
 | 聲卡來源 `--comparison` | 由 `expressive_compare.py --take` 產生的本機 `review.html` 和 `metrics.json`。只接受有製作紀錄的 `kind=whole`。自備 `--manifest`、原版與節奏版只可作比較 |
 | 聲線 | 明亮女聲 `female_lively` 或男聲 `male_host`。不會推斷聲線或跨聲線移植 |
 | 聲卡 | 倒數 `countdown`、祝賀 `congrats`、加碼 `bonus_hype`、上台合照 `claim_remind`、補抽提示 `void_redraw`。只替換同名公開聲卡，這五種選擇不會連帶改動自動主持 |
-| 自動對白 | 開獎 `auto_open`、多人祝賀 `auto_multi`、單人祝賀 `auto_single`、補抽 `auto_redraw`、頒獎封面 `auto_cover`。只接受現行固定公開發聲稿及 `lively` × `excited`。不會把公開句子套入姓名、含獎名的發聲稿或臨時對白 |
-| 配搭 | 必須明確選擇原工作已有的 `personality` 和 `emotion`。同一個配搭的同一聲卡只可指定一次，同一個錄音只可選用一次。每批 1 至 24 項。可同時選用一頁聲卡及一頁自動對白 |
+| 自動對白 | 開獎 `auto_open`、多人祝賀 `auto_multi`、單人祝賀 `auto_single`、補抽 `auto_redraw`、頒獎封面 `auto_cover`。使用現行固定公開發聲稿。一般自動對白只接受 `lively` × `excited`。獨立開獎比較則按已選聲線、性格及情緒逐項比對。不會把公開句子套入姓名、含獎名的發聲稿或臨時對白 |
+| 配搭 | 必須明確選擇原工作已有的 `personality` 和 `emotion`。同一個配搭的同一聲卡只可指定一次，同一個錄音只可選用一次。一般聲卡和自動對白合計上限 24 項，可另選最多 70 項獨立開獎配搭。每批至少 1 項 |
 | 輸出 | `--version` 用全新版本名，最多 64 個英數、連字號或底線字元，以英數開頭。`--out` 指向 `artifacts/` 直下或原工作同層的全新目錄，保留足夠空間存放完整副本。請用實體目錄和檔案，勿用連結 |
 
 使用已裝好伺服器依賴的 Node.js 和[比較頁所需的本機混音 Python 環境](expressive-comparison.md)。預設使用 `python`，可用 `--python` 指向另一個本機 Python。無須載入合成模型、連線或開啟 Studio。
@@ -113,6 +114,49 @@ $opening = @{
 node server/scripts/voice_pack.js candidate --work $work --automatic-comparison $lab --selection $selection --version my-open-review-01 --out $out
 if ($LASTEXITCODE -ne 0) { throw '請核對來源及用途' }
 ~~~
+
+## 單獨使用開獎配搭
+
+先在[粵語開獎頁](opening-readings.md)聽完整句。以下以男聲、沉穩、緊張示範。先核對顯示的用途。原本工作沒有這一組，就不可以替其他角色改聲。這一步只讀本機合成批次及工作資料。
+
+~~~powershell
+$work = 'artifacts/hk-show-review-01/roles-70'
+$lab = 'artifacts/opening-lab-01'
+$selection = 'artifacts/one-opening-choice-01.json'
+$out = 'artifacts/one-opening-review-01'
+$base = Get-Content -LiteralPath "$work/jobs.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+$study = Get-Content -LiteralPath "$lab/metrics.json" -Encoding UTF8 -Raw | ConvertFrom-Json
+$role = { $_.voiceId -eq 'male_host' -and $_.personality -eq 'calm' -and $_.emotion -eq 'tense' }
+$available = @($study.data.rows | Where-Object $role)
+$rows = @($base.entries | Where-Object $role | Where-Object { $_.category -eq 'lottery-open' })
+if ($available.Count -ne 1 -or $rows.Count -lt 1 -or @($rows.takeId | Sort-Object -Unique).Count -ne 1) { throw '請先核對開獎用途' }
+$rows | Select-Object key, spokenText, voiceId, personality, emotion
+~~~
+
+確認每個位置都想試相同版本後才建立**待核**工作。
+
+~~~powershell
+@{
+    schema = 3
+    baseVersion = $base.version
+    planHash = $base.planHash
+    comparisonId = $null
+    openingId = $study.pageSha256
+    picks = @(@{
+        from = 'opening'
+        voiceId = $available[0].voiceId
+        personality = $available[0].personality
+        emotion = $available[0].emotion
+        scene = 'auto_open'
+        sha256 = $available[0].whole.sha256
+        useCount = $rows.Count
+    })
+} | ConvertTo-Json -Depth 6 | Out-File -FilePath $selection -Encoding utf8 -NoClobber -ErrorAction Stop
+node server/scripts/voice_pack.js candidate --work $work --opening-comparison $lab --selection $selection --version one-opening-review-01 --out $out
+if ($LASTEXITCODE -ne 0) { throw '請核對開獎錄音、原稿、配搭及共用位置' }
+~~~
+
+同一工作可混合以上三種來源。包含任何獨立開獎錄音就用 `schema=3` 並填 `openingId`。只有 `from = 'opening'` 的項目來自這個批次，只能用 `auto_open`。另選其他自動對白時填 `automaticId` 並加 `--automatic-comparison`。另選手動聲卡時填 `comparisonId` 並加 `--comparison`。不能對同一個位置同時選兩份錄音，不能改讀名。舊版 `schema=1` 和 `schema=2` 仍可用。`python -B -X utf8 e2e/automatic_candidate.py --opening artifacts/opening-lab-01` 用臨時工作覆測三種來源混用。
 
 ## 覆核和退回
 

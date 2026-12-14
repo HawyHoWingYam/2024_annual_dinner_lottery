@@ -42,6 +42,27 @@ function levels20ms(buffer, short = false) {
   return levels;
 }
 
+function openingPause(gaps, runs) {
+  // 「開獎喇！邊位，咁好彩呢？」may hold the second pause longer.
+  // Prefer roughly three of nine voiced syllables before the question.
+  // If 開獎喇邊位 ran together, keep the authored move and normal jaw.
+  const total = runs.reduce((n, r) => n + r.end - r.start, 0);
+  let spoken = 0, best, score = Infinity;
+  for (const run of runs) {
+    spoken += run.end - run.start;
+    const ratio = spoken / total;
+    if (ratio < 1/6 || ratio > .50) continue;
+    const gap = gaps.find(g => g.before === run.end);
+    if (!gap) continue;
+    const distance = Math.abs(ratio - 1/3) - Math.min(300, gap.length) / 4000;
+    if (distance < score) {
+      best = gap;
+      score = distance;
+    }
+  }
+  return best;
+}
+
 function phrasing(scene, levels) {
   if (!Array.isArray(levels) || levels.length < (isCall(scene) ? 70 : 100) || levels.length > 500 ||
       !levels.every(x => Number.isFinite(x) && x >= 0 && x <= 100) ||
@@ -64,9 +85,10 @@ function phrasing(scene, levels) {
   if (isCall(scene)) {
     const cover = scene === "auto_cover";
     const first = CALLS[scene][1].length;
-    const pause = gaps.find(g => g.length >= 100 && g.before - start >= first*100 &&
+    const candidates = gaps.filter(g => g.length >= 100 && g.before - start >= first*100 &&
       g.at - start >= 530 && g.at - start <= first*370+630 &&
       g.at - start <= (end-start)*(cover ? .50 : .66) && end - g.at >= (cover ? 1600 : 800));
+    const pause = scene === "auto_open" ? openingPause(candidates, runs) : candidates[0];
     if (pause) return { start, end, breath:pause.before, answer:pause.at };
     return;
   }

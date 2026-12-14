@@ -46,6 +46,12 @@ TEST_NOTE = "TEST ONLY · 自動核對，非真人試聽"
 AXES = ("intonation", "emotion", "naturalness", "clarity")
 
 
+def opening_folder(files):
+    matches = [name.split("/")[0] for name in files if name.startswith("opening-lab-")]
+    assert len(matches) <= 1
+    return matches[0] if matches else None
+
+
 def inputs(page, out, extended=False):
     page, out = page.absolute(), out.absolute()
     standalone = out.parent == BASE and re.fullmatch(r"room-check[\w-]*", out.name)
@@ -69,6 +75,7 @@ def inputs(page, out, extended=False):
     # never change the expected contents of an already self-contained menu.
     expected, count = room.render({**folders, "showcase":showcase}, extra=extended,
                                   hardware=room.REPORT in links.files, audition=room.MATCH in links.files,
+                                  opening=opening_folder(links.files),
                                   delivery=room.DELIVERY in links.files, films=bool(links.files.intersection(room.FILMS)),
                                   guide=room.DELIVERY in links.files or 'id="practice-note"' in html)
     assert html == expected and count == len(links.files), "Rebuild this room with the current template"
@@ -297,7 +304,12 @@ def check_room(page, root, out, files, extended=False):
     folders = room.EXTRA if extended else room.DEFAULTS
     assert set(elements)==files and {whole, "whole-handoff-02/review.html", folders["listening"]+"/index.html"} <= files
     films = files.intersection(room.FILMS)
-    assert len(files)==21+len(films)+sum(int(extended and item in files) for item in (room.REPORT, room.MATCH, room.DELIVERY))
+    opening = room.opening_page(opening_folder(files))
+    assert len(files)==21+len(films)+sum(int(extended and item in files) for item in (
+        room.REPORT, room.MATCH, room.DELIVERY, opening))
+    if opening:
+        button = page.locator(f'a[href="{opening}"]')
+        assert extended and button.count()==1 and "70 種開獎演繹" in button.inner_text()
     assert page.locator("#auto").count()==int(room.DELIVERY in files)
     assert page.locator(".films").count()==int(bool(films))
     assert page.locator(f'a[href="{room.MATCH}"]').count()==int(room.MATCH in files)

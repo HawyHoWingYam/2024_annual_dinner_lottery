@@ -126,6 +126,26 @@ class RehearsalRoomTest(unittest.TestCase):
         self.assertEqual(count, 21)
         self.assertNotIn("report-live-03", legacy)
 
+    def test_opening_requires_explicit_request_in_extended_menu(self):
+        self.fixtures()
+        self.fixtures(extra=True, report=True)
+        name = "opening-lab-03"
+        before = room.render(room.EXTRA, extra=True)
+        with self.assertRaises(ValueError):
+            room.render(room.EXTRA, extra=True, opening=name)
+        path = self.root / room.opening_page(name)
+        path.parent.mkdir()
+        path.write_bytes(b"TEST ONLY")
+        self.assertEqual(room.render(room.EXTRA, extra=True), before)
+        text, count = room.render(room.EXTRA, extra=True, opening=name)
+        self.assertEqual(count, before[1]+1)
+        self.assertEqual(text.count('href="opening-lab-03/index.html"'), 1)
+        with self.assertRaises(ValueError):
+            room.render(room.DEFAULTS, opening=name)
+        for value in ("../opening-lab-01", "", "opening-study-03", "opening-lab-1", "opening-lab-03/index.html"):
+            with self.assertRaises(ValueError):
+                room.opening_page(value)
+
     def test_missing_and_empty_clip_prevent_build(self):
         self.fixtures()
         (self.root / "onigiri-voice.html").write_bytes(b"")

@@ -81,6 +81,9 @@ jobs:
             /server/scripts/cosy_pilot.py
             /server/scripts/delivery_lab.py
             /server/scripts/delivery_lab.html
+            /server/scripts/opening_readings.py
+            /server/scripts/opening_compare.py
+            /server/scripts/opening_listen.html
             /server/scripts/expressive_challenge.py
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py

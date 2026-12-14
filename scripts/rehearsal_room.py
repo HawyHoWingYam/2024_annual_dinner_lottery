@@ -59,12 +59,23 @@ def film_hashes(root):
     return saved["films"]
 
 
+def opening_page(folder):
+    if folder is None:
+        return ""
+    if not isinstance(folder, str) or not re.fullmatch(r"opening-lab-[0-9]{2,6}", folder):
+        raise ValueError("請指定開獎試音目錄名，例如 opening-lab-01。")
+    return folder + "/index.html"
+
+
 def render_html(template, folders, *, extra=False, hardware=False, audition=False, delivery=False,
-                films=False, guide=True):
+                films=False, guide=True, opening=None):
     """Expand the selected local variant before checking individual assets."""
     if set(folders) != set(DEFAULTS):
         raise ValueError("欠缺綵排目錄。")
-    flags = {"extra":extra, "hardware":extra and hardware, "audition":extra and audition,
+    page = opening_page(opening)
+    if page and not extra:
+        raise ValueError("開獎試音只適用於 --extra。")
+    flags = {"opening":bool(page), "extra":extra, "hardware":extra and hardware, "audition":extra and audition,
              "delivery":extra and delivery, "guide":extra and guide,
              "automatic":extra and delivery and guide, "films":extra and films}
     def variant(match):
@@ -73,8 +84,9 @@ def render_html(template, folders, *, extra=False, hardware=False, audition=Fals
     # Expand the new command inside the ten-line block first. The earlier
     # 21/23-link templates remain reproducible for offline verification.
     html = re.sub(r"{% if (guide|automatic|films) %}(.*?){% endif %}", variant, template, flags=re.S)
-    html = re.sub(r"{% if (extra|hardware|audition|delivery) %}(.*?){% endif %}", variant, html, flags=re.S)
+    html = re.sub(r"{% if (extra|hardware|audition|delivery|opening) %}(.*?){% endif %}", variant, html, flags=re.S)
     html = html.replace("{{report}}", REPORT).replace("{{match}}", MATCH).replace("{{delivery}}", DELIVERY)
+    html = html.replace("{{opening}}", page)
     for i, name in enumerate(FILMS):
         html = html.replace("{{film"+str(i)+"}}", name)
     for key, name in folders.items():
@@ -84,7 +96,8 @@ def render_html(template, folders, *, extra=False, hardware=False, audition=Fals
     return html
 
 
-def render(folders, root=None, *, extra=False, hardware=None, audition=None, delivery=None, films=None, guide=True):
+def render(folders, root=None, *, extra=False, hardware=None, audition=None, delivery=None, films=None, guide=True,
+           opening=None):
     root = (OUTPUT if root is None else root).absolute()
     # Optional report is decided at build time. A later report must not change
     # the expected contents of an existing file during browser verification.
@@ -99,7 +112,7 @@ def render(folders, root=None, *, extra=False, hardware=None, audition=None, del
     if films and extra:
         film_hashes(root)
     html = render_html(TEMPLATE.read_text(encoding="utf-8"), folders, extra=extra,
-                       hardware=hardware, audition=audition, delivery=delivery, films=films, guide=guide)
+                       hardware=hardware, audition=audition, delivery=delivery, films=films, guide=guide, opening=opening)
     parser = LocalLinks()
     parser.feed(html)
     parser.close()
@@ -116,6 +129,7 @@ def render(folders, root=None, *, extra=False, hardware=None, audition=None, del
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--extra", action="store_true", help="Ten public lines, whole-line seats and optional equipment report")
+    parser.add_argument("--opening", help="Include a specific synthetic opening-lab-NN in the extended menu")
     for key, name in DEFAULTS.items():
         parser.add_argument("--"+key, help=f"Folder under artifacts (default {name}, --extra {EXTRA[key]})")
     parser.add_argument("--name", help="New filename in artifacts (default rehearsal-room.html, --extra rehearsal-room-03.html)")
@@ -129,13 +143,13 @@ def main(argv=None):
         if "/" in args.name or not args.name.startswith("rehearsal-room") or not args.name.endswith(".html"):
             raise ValueError("請指定 rehearsal-room 開頭的 HTML 檔名。")
         target = OUTPUT / check_relative(args.name)
-        html, count = render(folders, extra=args.extra)
+        html, count = render(folders, extra=args.extra, opening=args.opening)
         if args.check:
             if target.exists() or target.is_symlink():
                 if target.resolve() != target or not target.is_file() or target.stat().st_size > 1024*1024:
                     raise ValueError("只接受本機綵排室 HTML 檔。")
                 saved = target.read_text(encoding="utf-8-sig")
-                if saved != html and args.extra and DELIVERY not in html:
+                if saved != html and args.extra and not args.opening and DELIVERY not in html:
                     # The original ten-line menu predates the equipment note.
                     # Accept it only with exactly the same set of local files.
                     html, count = render(folders, extra=True, guide=False)

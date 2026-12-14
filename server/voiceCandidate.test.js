@@ -237,6 +237,115 @@ test("reject stale, partial or wrongly assigned automatic choices before copying
   assert.equal(made.comparisonId,null);
 });
 
+async function openingSetup(t) {
+  const state=await automaticSetup(t,true);
+  const {root,jobs,config}=state;
+  const dir=path.join(root,"opening-lab-01");
+  fs.mkdirSync(dir);
+  const index=Buffer.from("TEST ONLY OPENING");
+  fs.writeFileSync(path.join(dir,"index.html"),index);
+  const openingId=digest(index), batchSha256=digest("opening-batch");
+  const {PERSONALITIES,EMOTIONS}=require("./speechPlan");
+  const clips=[];
+  for (const voiceId of ["female_lively","male_host"]) {
+    for (const p of PERSONALITIES) for (const e of EMOTIONS) {
+      const audio=wav(1400+clips.length,1920), sha256=digest(audio);
+      const text=jobs.entries.find(r=>r.key==="lottery_open_A").spokenText;
+      clips.push({voiceId,personality:p.id,emotion:e.id,scene:"auto_open",text,sha256,
+        jobSha256:digest("job"+sha256),sourceSha256:digest("raw"+sha256),batchSha256,seed:76,
+        anchorSha256:digest("anchor"+voiceId),durationMs:1920,lufs:-23,estimatedTruePeakDb:-5,
+        audio:audio.toString("base64")});
+    }
+  }
+  const openingReply={comparisonId:openingId,batchSha256,count:clips.length,clips:clips.reverse()};
+  const choose=(voice, personality, emotion)=>{
+    const {voiceId,scene,sha256}=clips.find(c=>c.voiceId===voice && c.personality===personality && c.emotion===emotion);
+    return {voiceId,personality,emotion,from:"opening",scene,sha256,useCount:2};
+  };
+  const choices={...state.choices,schema:3,openingId,picks:[
+    ...state.choices.picks,choose("female_lively","warm","happy"),choose("male_host","lively","happy")
+  ]};
+  save(state.selection,choices);
+  const run=(readOpening=()=>openingReply,change={})=>candidate({...config,"opening-comparison":dir,...change},
+    {root,load:()=>state.response,readAuto:()=>state.reply,readOpening});
+  return {...state,choices,run,openingReply,dir,choose};
+}
+
+test("separate audition identities allow other performances of the same spoken opening with fresh review",async t=>{
+  const {out,work,run,jobs,choices,openingReply,dir}=await openingSetup(t);
+  const original=snapshot(work);
+  const report=await run((folder,python)=>{
+    assert.equal(folder,dir);
+    assert.equal(python,undefined);
+    return openingReply;
+  });
+  assert.equal(report.changed,14);
+  assert.equal(report.openingId,choices.openingId);
+  assert.deepEqual(snapshot(work),original);
+  const next=json(path.join(out,"jobs.json"));
+  assert.deepEqual(next.entries,jobs.entries);
+  const picks=next.candidate.replacements.filter(c=>c.from==="opening");
+  assert.equal(next.candidate.schema,3);
+  assert.equal(picks.length,2);
+  for (const p of picks) {
+    assert.equal(p.emotion,"happy");
+    assert.equal(p.useCount,2);
+    assert.equal(p.batchSha256,openingReply.batchSha256);
+    const entries=jobs.entries.filter(r=>r.takeId===p.takeId);
+    assert.equal(entries.length,p.useCount);
+    assert.ok(entries.every(r=>r.voiceId===p.voiceId && r.key.startsWith("lottery_open_") &&
+      r.personality===p.personality && r.emotion===p.emotion));
+    assert.equal(digest(fs.readFileSync(path.join(out,"takes",p.takeId+".wav"))),p.sha256);
+  }
+  assert.equal(json(path.join(out,"coverage.json")).totals.approved,0);
+  delete picks[0].from;
+  const {checksum,...rest}=next.candidate;
+  next.candidate.checksum=digest(JSON.stringify(rest));
+  save(path.join(out,"jobs.json"),next);
+  await assert.rejects(cli(["coverage","--work",out]),/元氣/);
+});
+
+test("reject missing, double, role-swapped or mismatched opening selections before creating any work",async t=>{
+  const {out,run,choices,selection,openingReply,choose,dir}=await openingSetup(t);
+  const selected=choices.picks.at(-1), old=choices.picks.slice(0,-1);
+  let requests=0;
+  const read=()=>{requests++;return openingReply;};
+  for (const changed of [
+    {...choices,schema:2}, {...choices,openingId:undefined},
+    {...choices,picks:[...old,{...selected,from:"other"}]},
+    {...choices,picks:[...old,{...selected,scene:"auto_single"}]},
+    {...choices,picks:[...old,{...selected,useCount:1}]},
+    {...choices,picks:[...old,choose("male_host","lively","excited")]}
+  ]) {
+    save(selection,changed);
+    await assert.rejects(run(read));
+    assert.equal(requests,0);
+  }
+  save(selection,choices);
+  await assert.rejects(run(read,{"opening-comparison":undefined}));
+  await assert.rejects(run(read,{"opening-comparison":path.dirname(dir)}));
+  assert.equal(requests,0);
+  const copy=()=>structuredClone(openingReply);
+  for (const change of [
+    r=>{r.clips.pop();},r=>{r.clips[0]=r.clips.at(-1);},
+    r=>{r.clips.find(c=>c.sha256===selected.sha256).text="其他稿";},
+    r=>{r.clips.find(c=>c.sha256===selected.sha256).batchSha256=digest("different");},
+    r=>{r.comparisonId=digest("different");},r=>{r.count=69;}
+  ]) {
+    const r=copy();
+    change(r);
+    await assert.rejects(run(()=>r));
+    assert.ok(!fs.existsSync(out));
+  }
+  save(selection,{...choices,picks:[...old,{...selected,personality:"warm"}]});
+  await assert.rejects(run());
+  save(selection,choices);
+  fs.appendFileSync(path.join(dir,"index.html"),"stale");
+  await assert.rejects(run(read));
+  assert.equal(requests,0);
+  assert.ok(!fs.existsSync(out));
+});
+
 test("a new isolated candidate changes exactly the selected slots and requires fresh manual review",async t=>{
   const {run,work,out,jobs,chosen,comparison,choices,response}=await setup(t);
   const before=snapshot(work);

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -147,6 +148,32 @@ class PreviewTest(unittest.TestCase):
                         for v, alt in zip(preview.VOICES, preview.VOICES[::-1])]
                 report["metrics"]["handoffs"] = dict(synthetic=True, sha256=list("abcd"), segments=rows)
             (d / "summary.json").write_text(json.dumps(report), encoding="utf-8")
+
+    def test_explicit_opening_checks_proof_and_omits_every_sibling(self):
+        name = "opening-lab-03"
+        link = room.opening_page(name)
+        path = self.root/link
+        path.parent.mkdir()
+        path.write_bytes(b"synthetic-only page")
+        path.with_name("metrics.json").write_bytes(b"not for export")
+        proof = dict(count=70, comparisonId=sha256(path.read_bytes()).hexdigest())
+        with patch.object(preview.subprocess, "run") as check:
+            check.return_value.returncode = 1
+            with self.assertRaises(ValueError):
+                preview.build(self.root, self.show, self.out, opening=name)
+            check.return_value.returncode = 0
+            check.return_value.stdout = json.dumps({**proof, "count":69})
+            with self.assertRaises(ValueError):
+                preview.build(self.root, self.show, self.out, opening=name)
+            check.return_value.stdout = json.dumps(proof)
+            _, result = preview.build(self.root, self.show, self.out, opening=name)
+            self.assertEqual(check.call_args.args[0][-2:], ["--verify", str(self.root/name)])
+            with ZipFile(result) as bundle:
+                self.assertEqual([n for n in bundle.namelist() if n.startswith(name+"/")], [link])
+                self.assertEqual(bundle.read(link), path.read_bytes())
+            path.write_bytes(b"unverified contents")
+            with self.assertRaises(ValueError):
+                preview.build(self.root, self.show, "onigiri-preview-changed.zip", opening=name)
 
     def test_projection_movies_verified_then_allowlisted_in_archive(self):
         self.films()

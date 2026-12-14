@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
@@ -100,20 +102,44 @@ def source(root, name):
     return path.read_bytes()
 
 
-def build(root, showcase, destination):
+def checked_opening(root, folder):
+    """Rebuild the synthetic-only page locally. Never package raw readings or votes."""
+    name = room.opening_page(folder)
+    command = [sys.executable, "-B", "-X", "utf8", str(room.ROOT/"server/scripts/opening_compare.py"),
+               "--verify", str(root/folder)]
+    result = subprocess.run(command, capture_output=True, check=False, timeout=180)
+    if result.returncode:
+        raise ValueError("請先以 opening_compare.py --verify 核對開獎試音及其原始合成檔")
+    proof = json.loads(result.stdout)
+    content = source(root, name)
+    if proof["count"] != 70 or proof["comparisonId"] != sha256(content).hexdigest():
+        raise ValueError("試音頁內容已變更")
+    return content
+
+
+def note_for(opening_link):
+    note = NOTE
+    if opening_link:
+        note += "\n「聽飯糰 70 種開獎演繹」可盲聽、連聽及估情緒。未經核音，唔會改演出設定。\n"
+    return note
+
+
+def build(root, showcase, destination, *, opening=None):
     if root.resolve() != root or not re.fullmatch(r"run-whole[1-9][0-9]*", showcase):
         raise ValueError("請指定十句版試演影片的資料夾")
     if not re.fullmatch(r"onigiri-preview-[a-zA-Z0-9_-]+\.zip", destination):
         raise ValueError("請用 onigiri-preview- 開頭的新 ZIP 檔名")
     # Rebuild in memory from the trusted template. An old or modified menu
     # in artifacts must never supply links, content or output paths.
-    html, count = room.render({**room.EXTRA, "showcase":showcase}, root, extra=True)
+    html, count = room.render({**room.EXTRA, "showcase":showcase}, root, extra=True, opening=opening)
     links = room.LocalLinks()
     links.feed(html)
     links.close()
     delivery = room.DELIVERY in links.files
     films = room.film_hashes(root) if links.files.intersection(room.FILMS) else {}
-    if (count != 23 + int(delivery) + len(films) or
+    opening_link = room.opening_page(opening)
+    if (count != 23 + int(delivery) + len(films) + int(bool(opening_link)) or
+            (opening_link and opening_link not in links.files) or
             not {SPEECH, WHOLE, room.MATCH, room.REPORT, *films} <= links.files):
         raise ValueError("請備妥試音和電腦報告，再建立完整的十句版試演包")
     players = {name:source(root, name) for name in (SPEECH, WHOLE)}
@@ -124,6 +150,8 @@ def build(root, showcase, destination):
     if delivery:
         players[room.DELIVERY] = source(root, room.DELIVERY)
         check_delivery(players[room.DELIVERY])
+    if opening_link:
+        players[opening_link] = checked_opening(root, opening)
     files = links.files | set(standard.values()) | set(pairs.values())
     digests = {}
     target = root / destination
@@ -141,7 +169,7 @@ def build(root, showcase, destination):
                 kind = ZIP_STORED if name.endswith((".mp4", ".jpg")) else ZIP_DEFLATED
                 bundle.writestr(name, content, compress_type=kind)
 
-            add("README.txt", NOTE.encode("utf-8-sig"))
+            add("README.txt", note_for(opening_link).encode("utf-8-sig"))
             add(room.EXTRA_NAME, html.encode())
             for name in sorted(files):
                 add(name, players[name] if name in players else source(root, name))
@@ -160,10 +188,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--showcase", default="run-whole3")
     parser.add_argument("--out", default="onigiri-preview-03.zip")
+    parser.add_argument("--opening", help="Include verified synthetic opening-lab-NN")
     args = parser.parse_args(argv)
     try:
-        count, target = build(room.OUTPUT, args.showcase, args.out)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        count, target = build(room.OUTPUT, args.showcase, args.out, opening=args.opening)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
         parser.error(str(exc))
     print(f"{target.name} · {count} files verified · {target.stat().st_size:,} bytes")
 
