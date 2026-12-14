@@ -22,18 +22,72 @@ def box(kind, *parts):
     return struct.pack(">I4s", len(body)+8, kind) + body
 
 
-def mock_movie(number, *, codec=b"avc1", width=1440, height=810, audio=False):
+def mock_movie(number, *, codec=b"avc1", width=1440, height=810, audio=False, ms=1800):
     # Minimal structural fixture. Never passed to a browser, codec or device.
     entry = bytearray(78)
     struct.pack_into(">HH", entry, 24, width, height)
     entry = box(codec, bytes(entry), box(b"avcC", b"\1" + bytes(7)))
     stsd = box(b"stsd", struct.pack(">II", 0, 1), entry)
-    mdhd = box(b"mdhd", bytes(12), struct.pack(">II", 1000, 1800), bytes(4))
+    mdhd = box(b"mdhd", bytes(12), struct.pack(">II", 1000, ms), bytes(4))
     hdlr = box(b"hdlr", bytes(8), b"vide", bytes(12))
     track = box(b"trak", box(b"mdia", mdhd, hdlr, box(b"minf", box(b"stbl", stsd))))
     sound = box(b"trak", box(b"mdia", box(b"hdlr", bytes(8), b"soun"))) if audio else b""
     return (box(b"ftyp", b"isom", bytes(4), b"isomavc1") + box(b"moov", track, sound)
             + box(b"mdat", b"TEST ONLY", bytes([number])))
+
+
+def capture_fixture():
+    """Nine in-memory structural samples. No file writes, image data or recordings."""
+    entries, clips = {}, {}
+    for i, (layout, action) in enumerate(panel.SCENES):
+        info = panel.video_info(mock_movie(i, ms=4000))
+        entries[layout, action] = info
+        preset, expression = panel.BUTTONS[action]
+        people, slot = panel.SLOTS[layout]
+        clips[layout+"-"+action] = dict(
+            sha256=info["sha256"], layout=layout, slot=slot, people=people, button=preset,
+            request=dict(action="set-expression", motionPreset=preset, expression=expression, props=[]),
+            event=dict(mode="manual", motion=preset, expression=expression, keys=5, duration=1700,
+                       parts=list(panel.BASE_PARTS)),
+            visible=list(panel.BASE_PARTS))
+    return entries, dict(format=panel.CONTROLS, synthetic=True, run="a"*32, clips=clips)
+
+
+class CaptureSourceTest(unittest.TestCase):
+    def test_only_matching_current_controls_qualify(self):
+        entries, data = capture_fixture()
+        source = panel.capture_source(entries, data)
+        self.assertEqual(source["kind"], "admin-no-props-v2")
+        self.assertEqual(source["manifestSha256"], panel.checksum(data))
+        panel.require_source(source, True)
+        old = panel.capture_source(entries, None)
+        self.assertEqual(old["kind"], "unverified")
+        with self.assertRaises(ValueError):
+            panel.require_source(old, True)
+        for field, value in [("format", "old"), ("synthetic", False), ("run", ""), ("clips", {})]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                panel.capture_source(entries, {**data, field:value})
+
+    def test_old_trophy_or_unexpected_state_is_rejected_at_every_step(self):
+        entries, data = capture_fixture()
+        for target in ("single-congrats", "ten-congrats", "next-congrats"):
+            for field, nested, value in [
+                    ("request", "props", ["prop_trophy"]), ("request", "motionPreset", "listening"),
+                    ("event", "parts", [*panel.BASE_PARTS, "prop_trophy"]), ("event", "mode", "full"),
+                    ("event", "motion", "introduce"), ("event", "expression", "starry"),
+                    ("visible", None, [*panel.BASE_PARTS, "prop_trophy"]), ("people", None, 99),
+                    ("slot", None, "hidden"), ("sha256", None, "b"*64)]:
+                changed = copy.deepcopy(data)
+                item = changed["clips"][target]
+                if nested is None:
+                    item[field] = value
+                else:
+                    item[field][nested] = value
+                with self.subTest(target=target, field=field, nested=nested), self.assertRaises(ValueError):
+                    panel.capture_source(entries, changed)
+        entries["ten", "look"]["durationMs"] = 3999
+        with self.assertRaises(ValueError):
+            panel.capture_source(entries, data)
 
 
 class PosePanelTest(unittest.TestCase):
@@ -101,6 +155,40 @@ class PosePanelTest(unittest.TestCase):
             self.assertNotIn("fetch(", html)
             self.assertIn('id="choices" disabled', html)
         self.assertEqual(len(orders), 5)
+
+    def test_capture_origin_is_bound_to_panel_and_kept_out_of_seat_pages(self):
+        with self.assertRaisesRegex(ValueError, "欠缺新版"):
+            panel.build(self.clips, self.out, require_controls=True)
+        self.assertFalse(self.out.exists())
+        _, data = capture_fixture()
+        for i, path in enumerate(self.files):
+            path.write_bytes(mock_movie(i, ms=4000))
+        marker = self.clips / panel.CAPTURE_FILE
+        panel.write_new(marker, data)
+        info = panel.build(self.clips, self.out, require_controls=True)
+        self.assertEqual(info["source"]["run"], data["run"])
+        for i in panel.SEATS:
+            html = (self.out / f"seat-{i}.html").read_text(encoding="utf-8")
+            for key in (data["run"], panel.CONTROLS, "motionPreset", "congrats_bow"):
+                self.assertNotIn(key, html)
+        result = panel.report(self.out, [], clips=self.clips, require_controls=True)
+        self.assertEqual((result["source"], result["status"]), (info["source"], "untested"))
+        with self.assertRaisesRegex(ValueError, "--clips"):
+            panel.report(self.out, [], require_controls=True)
+        data["run"] = "b"*32
+        marker.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "錄影紀錄"):
+            panel.report(self.out, [], clips=self.clips, require_controls=True)
+
+    def test_legacy_batch_remains_separate(self):
+        self.prepare()
+        self.key.pop("source")
+        del self.key["batchId"]
+        self.key["batchId"] = panel.checksum(self.key)
+        (self.out/"panel.json").write_text(json.dumps(self.key), encoding="utf-8")
+        self.assertEqual(panel.report(self.out, [])["source"], {"kind":"unverified"})
+        with self.assertRaisesRegex(ValueError, "欠缺新版"):
+            panel.report(self.out, [], clips=self.clips, require_controls=True)
 
     def test_bad_container_codec_size_track_count_duplicates_and_missing_content(self):
         for payload in (mock_movie(20, audio=True), mock_movie(20, width=1280),

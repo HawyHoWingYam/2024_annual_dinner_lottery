@@ -72,6 +72,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--clips", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--require-controls", action="store_true")
     args = parser.parse_args()
     if not __debug__ or (ROOT/"artifacts").resolve() not in args.out.resolve().parents or args.out.resolve()!=args.out.absolute():
         raise ValueError("Choose a new child of artifacts, with normal Python checks enabled.")
@@ -79,12 +80,13 @@ def main():
     # Never open, seed or modify a real panel. No ballot survives this directory.
     with tempfile.TemporaryDirectory(prefix="mc-poses-") as temp, sync_playwright() as pw:
         panel = Path(temp).resolve()/"panel"
-        pose_panel.build(args.clips.resolve(), panel)
+        built = pose_panel.build(args.clips.resolve(), panel, require_controls=args.require_controls)
         browser = pw.chromium.launch(headless=True, executable_path=str(EDGE) if EDGE.is_file() else None)
         try:
             page = browser.new_page(viewport={"width":1440, "height":810}, accept_downloads=True)
             verify(page, panel, args.out)
-            result = dict(testOnly=True, decoded=9, version=browser.version, reload=True, sameExport=True)
+            result = dict(testOnly=True, decoded=9, version=browser.version, reload=True, sameExport=True,
+                          source=built["source"])
             (args.out/"result.json").write_text(json.dumps(result)+"\n", encoding="utf-8")
             print(result)
         finally:

@@ -22,6 +22,14 @@ PANEL = "onigiri-pose-panel-v1"
 BALLOT = "onigiri-pose-ballot-v1"
 RESULTS = "onigiri-pose-results-v1"
 STATES = {"untested": "未測", "partial": "未測完", "passed": "達標", "failed": "未達標"}
+# These expectations belong to the operator's buttons, not to the ballot.
+# Never embed motion names, layout hints or this evidence in a seat page.
+CONTROLS = "admin-no-props-v2"
+CAPTURE_FILE = "pose-capture.json"
+SLOTS = {"single": (1, "reveal-single-side"), "ten": (10, "corner-right"), "next": (2, "corner-right")}
+BUTTONS = {"listening": ("listening", "focused"), "look": ("introduce", "happy"),
+           "congrats": ("congrats_bow", "happy")}
+BASE_PARTS = ["arm_L", "arm_R", "headdress_top_hat"]
 
 
 def require(ok, message):
@@ -133,10 +141,51 @@ def sources(folder, include_media):
     return entries, media
 
 
-def build(clips, out):
+def check_control(layout, action, item):
+    preset, expression = BUTTONS[action]
+    count, slot = SLOTS[layout]
+    require(item["layout"] == layout and item["button"] == preset and item["slot"] == slot and item["people"] == count and
+            item["request"] == dict(action="set-expression", expression=expression, props=[], motionPreset=preset),
+            "控台姿勢、畫面或清空道具指令不符，請重新錄製")
+    event = item["event"]
+    require(event["mode"] == "manual" and event["motion"] == preset and event["expression"] == expression and
+            event["keys"] >= 3 and 0 < event["duration"] <= 3200 and event["parts"] == BASE_PARTS and
+            item["visible"] == BASE_PARTS, "角色動作或可見部件不符，請檢查手臂、帽子與額外道具")
+
+
+def capture_source(entries, evidence):
+    """Tie each recorded control to its final MP4 without changing the blind payload."""
+    if evidence is None:
+        return {"kind": "unverified"}
+    require(evidence["format"] == CONTROLS and evidence["synthetic"] is True and
+            hex_id(evidence["run"]) and set(evidence["clips"]) == {"-".join(k) for k in SCENES},
+            "請使用同一輪無額外道具的控台錄影")
+    for key in SCENES:
+        item = evidence["clips"]["-".join(key)]
+        require(item["sha256"] == entries[key]["sha256"] and entries[key]["durationMs"] == 4000,
+                "來源影片與本次控台錄影摘要不符")
+        check_control(*key, item)
+    return {"kind": CONTROLS, "run": evidence["run"], "manifestSha256": checksum(evidence)}
+
+
+def source_for(clips, entries):
+    file = local(Path(clips) / CAPTURE_FILE)
+    return capture_source(entries, read_json(file) if file.exists() else None)
+
+
+def require_source(source, strict):
+    if strict:
+        require(source.get("kind") == CONTROLS and hex_id(source.get("run")) and
+                hex_id(source.get("manifestSha256"), 64),
+                "欠缺新版控台無道具錄影紀錄，舊片與自備片只可獨立參考")
+
+
+def build(clips, out, *, require_controls=False):
     out = local(out)
     require(not out.exists(), "請選擇未使用的輸出目錄")
     entries, media = sources(clips, True)
+    source = source_for(clips, entries)
+    require_source(source, require_controls)
     ids = {key: secrets.token_hex(16) for key in SCENES}
     bank = {ids[key]: dict(layout=key[0], action=key[1], **info) for key,info in entries.items()}
     rng = random.SystemRandom()
@@ -147,7 +196,7 @@ def build(clips, out):
         while any(order == row["order"] for row in seats):
             rng.shuffle(order)
         seats.append(dict(seat=number, ticket=secrets.token_hex(16), order=order))
-    panel = dict(format=PANEL, clips=bank, seats=seats)
+    panel = dict(format=PANEL, clips=bank, seats=seats, source=source)
     panel["batchId"] = checksum(panel)
     template = Path(__file__).with_name("pose_panel.html").read_text(encoding="utf-8")
     require(template.count("__SEAT_JSON__") == 1, "找不到試看頁模板")
@@ -172,10 +221,11 @@ def build(clips, out):
                 page.write(after)
         require(not out.exists() and not out.is_symlink(), "輸出目錄已存在")
         dest.rename(out)
-    return dict(batchId=panel["batchId"], seats=len(seats), clips=len(entries), status="untested", label="未測")
+    return dict(batchId=panel["batchId"], seats=len(seats), clips=len(entries), source=source,
+                status="untested", label="未測")
 
 
-def check_panel(panel, clips=None):
+def check_panel(panel, clips=None, *, require_controls=False):
     batch = panel["batchId"]
     require(panel["format"] == PANEL and hex_id(batch, 64) and
             batch == checksum({k:v for k,v in panel.items() if k != "batchId"}), "批次或答案對照表已改動")
@@ -187,10 +237,15 @@ def check_panel(panel, clips=None):
             and len({tuple(r["order"]) for r in seats}) == 5 and all(
                 hex_id(r["ticket"]) and len(r["order"]) == 9 and set(r["order"]) == set(bank) for r in seats),
             "匿名席位或次序不完整")
+    source = panel.get("source", {"kind": "unverified"})
+    require_source(source, require_controls)
+    require(not require_controls or clips is not None, "核對控台錄影時請一併指定 --clips")
     if clips:
         originals, _ = sources(clips, False)
         require(all(originals[v["layout"],v["action"]]["sha256"] == v["sha256"] for v in bank.values()),
                 "來源影片已改動，請另開新批次")
+        if source["kind"] == CONTROLS:
+            require(source_for(clips, originals) == source, "控台錄影紀錄已改動或遺失")
 
 
 def seal(vote):
@@ -239,11 +294,12 @@ def tally(panel, votes, duplicates):
                          status=result, label=STATES[result]))
     state = status(len(votes), all(r["status"] == "passed" for r in rows))
     return dict(format=RESULTS, batchId=panel["batchId"], submitted=len(votes), required=5,
+                source=panel.get("source", {"kind": "unverified"}),
                 missing=[i for i in SEATS if i not in votes], duplicates=duplicates,
                 threshold=4, status=state, label=STATES[state], rows=rows)
 
 
-def report(folder, ballots, out=None, clips=None):
+def report(folder, ballots, out=None, clips=None, *, require_controls=False):
     folder = local(folder)
     received = local(folder / "received")
     require(received.is_dir(), "找不到本批次的收票目錄")
@@ -253,7 +309,7 @@ def report(folder, ballots, out=None, clips=None):
                 not out.resolve().is_relative_to(received.resolve()),
                 "請在收票目錄以外另選未使用的 JSON 輸出檔")
     panel = read_json(folder / "panel.json")
-    check_panel(panel, clips)
+    check_panel(panel, clips, require_controls=require_controls)
     votes, new = {}, {}
     duplicates = 0
     for file in sorted(received.glob("*.json")):
@@ -289,11 +345,14 @@ def main(argv=None):
     read.add_argument("--panel", required=True, type=Path)
     read.add_argument("--clips", type=Path, help="Also recheck all original movie hashes")
     read.add_argument("--out", type=Path, help="New summary JSON file")
+    for command in (create, read):
+        command.add_argument("--require-controls", action="store_true",
+                             help="Require the matching nine silent clips recorded through the current admin controls")
     read.add_argument("ballots", nargs="*", type=Path)
     args = parser.parse_args(argv)
     try:
-        value = (build(args.clips, args.out) if args.action == "build" else
-                 report(args.panel, args.ballots, args.out, args.clips))
+        value = (build(args.clips, args.out, require_controls=args.require_controls) if args.action == "build" else
+                 report(args.panel, args.ballots, args.out, args.clips, require_controls=args.require_controls))
         print(json.dumps(value, ensure_ascii=False, indent=2))
         return 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error) as error:

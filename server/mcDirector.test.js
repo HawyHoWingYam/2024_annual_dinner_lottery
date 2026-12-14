@@ -1513,6 +1513,29 @@ scenario("A13 an explicit switch to auto supersedes a second console's pending m
   assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
 });
 
+scenario("A10 only explicit pose controls clear old motion and never cut an audible cue", async t => {
+  const h = setup(t);
+  await h.director.speak(insert);
+  const cue = h.last();
+  h.ack("started",cue);
+  h.control("set-expression",{ expression:"feast_happy", props:["prop_feast_bowl_plain"], motionPreset:"feast_chew" });
+  const first = h.last("config").config;
+  assert.equal(first.motionPreset,"feast_chew");
+  assert.ok(first.keyframes.length);
+  h.control("set-emotion",{emotion:"happy"});
+  assert.equal(h.last("config").config.replaceGesture,undefined);
+  h.control("set-expression",{ expression:"default", props:["arm_R_idle","arm_L_idle","headdress_top_hat"] });
+  const rest = h.last("config").config;
+  assert.equal(rest.replaceGesture,true);
+  assert.deepEqual(rest.keyframes,[]);
+  assert.equal(rest.motionPreset,undefined);
+  assert.equal(h.view().active.id,cue.cueId);
+  assert.equal(h.events("play").length,1);
+  assert.equal(h.events("stop").length,0);
+  h.ack("ended",cue);
+  assert.equal(h.view().active,null);
+});
+
 scenario("A10 a name keeps its pose through load and playback, then accepts the next manual gesture", t => {
   const h = setup(t);
   const photo = {expression:"happy", motionPreset:"photo", props:["arm_L_finger_heart","arm_R"]};

@@ -789,7 +789,9 @@ function createDirector({
           configure({
             expression: bridge.mapLogicalExpressionToStudio(av().expression),
             props: bridge.buildAvatarPartsPatch(av().props),
-            motionPreset, keyframes, durationMs: (keyframes.at(-1)?.t || 0) * 1000
+            // A selected pose (including idle) replaces the previous manual
+            // action. Emotion changes and the speech timeline are independent.
+            replaceGesture: true, motionPreset, keyframes, durationMs: (keyframes.at(-1)?.t || 0) * 1000
           });
         }
         break;

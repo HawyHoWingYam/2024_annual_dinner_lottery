@@ -94,6 +94,83 @@ def standby_introduction(frames, box):
     return expected
 
 
+# Observe completed WebGL calls, not just command acknowledgements. Keep this
+# probe in the isolated same-version Studio used by the rest of this suite.
+POSE_PROBE = """async () => {
+  const path='/src/engine/webglRenderer.ts';
+  const module=performance.getEntriesByType('resource').find(e=>new URL(e.name).pathname===path);
+  const {Live2DWebGLRenderer} = await import(module?.name || new URL(path,location.href).href);
+  const proto=Live2DWebGLRenderer.prototype, draw=proto.render;
+  const data=window.replacedPoses=[];
+  let active;
+  addEventListener('message',e=>{
+    const m=e.data;
+    if (e.source===parent && m?.type==='AVATAR_STAGE_CONFIG' && m.replaceGesture===true) {
+      active={at:performance.now(),seq:m.seq,motion:m.motionPreset||'',frames:[]};
+      data.push(active);
+    }
+  },true);
+  proto.render=function(p,opts) {
+    const result=draw.call(this,p,opts);
+    if (active && !this.contextLost && this.parts.length && performance.now()-active.at<3000) {
+      const bowl=this.parts.some(r=>r.meta.id==='prop_feast_bowl_plain' && r.meta.visible && r.liveOpacity>.5);
+      active.frames.push({ms:performance.now()-active.at, jaw:p.ParamMouthOpenY,
+         foot:Math.max(p.ParamLegL,p.ParamLegR), puff:p.ParamCheekPuff, hat:Math.abs(p.ParamHatLift), bowl});
+    }
+    return result;
+  };
+  window.releasePoseProbe=()=>{proto.render=draw;active=null;};
+}"""
+
+
+def manual_reset(show):
+    rig = show.rig()
+    rig.evaluate(POSE_PROBE)
+    checks = []
+    def press(label, motion):
+        button = show.admin.locator('#aimc-director-body [data-cmd="set-expression"]').filter(has_text=label)
+        index = rig.evaluate("replacedPoses.length")
+        # The two presets live in different rows. Scroll instantly so an
+        # animated page scroll cannot consume the motion we need to interrupt.
+        button.evaluate("el=>el.scrollIntoView({behavior:'instant',block:'center'})")
+        with show.admin.expect_response(lambda r: urlsplit(r.url).path==CONTROL and r.request.method=="POST") as event:
+            button.click(no_wait_after=True)
+        assert event.value.ok
+        assert (event.value.request.post_data_json.get("motionPreset") or "") == motion
+        seq = rig.wait_for_function("""([i,motion])=>replacedPoses[i]?.motion===motion && replacedPoses[i].seq""",
+                                    arg=[index,motion]).json_value()
+        return index, seq
+    try:
+        for label, preset, condition, stop in (
+            ("拿筷子吃飯", "feast_chew", "f.jaw>.44 && f.bowl", "雙手待機"),
+            ("Q彈律動舞", "dance_groove", "f.foot>.36", "主持標配"),
+        ):
+            show.note("Static pose replaces transient motion", previous=preset)
+            show.admin.bring_to_front()
+            before, seq = press(label,preset)
+            rig.wait_for_function("i=>replacedPoses[i].frames.some(f=>"+condition+")",arg=before)
+            after, rest = press(stop,"")
+            # Keep the projection fully visible while observing the release.
+            show.stage.bring_to_front()
+            assert after==before+1 and rest>seq
+            # Wait beyond a *later* strong beat of the original motion.
+            rig.wait_for_function("i=>replacedPoses[i].frames.at(-1)?.ms>1880",arg=after)
+            on, off = rig.evaluate("i=>replacedPoses.slice(i,i+2)",before)
+            frames = [f for f in off["frames"] if f["ms"]>=350]
+            row = dict(motion=preset, releaseMs=round(off["at"]-on["at"]), frames=len(frames),
+                       visibleBowl=any(f["bowl"] for f in frames),
+                       **{key:round(max(abs(f[key]) for f in frames),4) for key in ("jaw","foot","puff","hat")})
+            checks.append(row)
+            assert row["releaseMs"] < 900 and len(frames)>=20, row
+            assert not row["visibleBowl"] and max(row[key] for key in ("jaw","foot","puff","hat"))<.045, row
+    finally:
+        rig.evaluate("releasePoseProbe()")
+        show.stage.bring_to_front()
+    assert not show.get_log("levels") and not show.api()["director"]["active"]
+    show.note("No old gesture after static control", poses=checks)
+    return checks
+
+
 def run_shortcuts(show):
     assert show.args.suite == "shortcuts" and (show.temp / "synthetic.only").is_file()
     stage = show.stage
@@ -228,6 +305,7 @@ def run_shortcuts(show):
     }""")
     show.change_mode("manual")
     stage.wait_for_function("measurements.visuals.some(v=>v.status==='configured' && v.mode==='manual')")
+    stats["staticPoseRelease"] = manual_reset(show)
     show.rig().evaluate(WATCH_RIG)
     check_inputs(show.admin, "operator form/IME/modifiers")
     check_inputs(stage, "projection form/IME/modifiers")

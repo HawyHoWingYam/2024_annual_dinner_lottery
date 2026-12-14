@@ -57,6 +57,7 @@ python -B -X utf8 e2e/programme.py --case shortcuts introduce races --dist artif
 | ignored | 360 個模擬無效鍵盤事件 |
 | matrix | 三個操作位置各完成 W、C、H、F、V、A |
 | gesturesDuringSpeech | 12 次播放期間的手勢核對 |
+| staticPoseRelease | 先用後台按「拿筷子吃飯」再「雙手待機」，然後「Q彈律動舞」再「主持標配」。在 Studio 實際繪製時確認前一個動作有出現。換姿勢 350 毫秒後直到原有後段節拍，不再見碗、咀嚼、抬腳或抬帽。 |
 | starts、sourceStarts | 各 25 次，各自核對播放編號及主音路 Web Audio 音源數 |
 | ended、cancelled、names | 24 次正常播畢、1 次刻意急停、2 個名字讀完 |
 | lotteryWrites | 0 次抽獎或修改結果 |

@@ -2,18 +2,22 @@
 
 這份工具用九段無聲舞台影片，讓五位觀眾各自判斷飯糰在做甚麼。每個畫面和動作配搭都要至少四人辨認正確，九項全數達標才算通過。本文只說明操作和計算方法，沒有真人試看結果。
 
+**新版 A10 請重新錄製九段，另建批次。** 舊錄影器在祝賀時額外加入獎盃，觀眾可能靠獎盃辨認。現行控台「祝賀收勢」會清空道具。以下步驟只評估現行手動按鍵，保留原來的咪、手臂及帽子。自動抽獎播報、追蹤中由真人帶動的姿勢需另行評估。
+
 ## 1　主持人準備影片
 
 用[瀏覽器綵排環境](ci.md)、[錄影依賴](showcase.md)、已建好的前端及配對 Studio，在主庫執行。每次請用新的輸出目錄。錄影器只開本機合成場次，從主投影分頁收集影格，不錄電腦桌面、聲音、實體鏡頭或咪高峰。
 
 ```powershell
-python -B -X utf8 e2e/pose_clips.py --dist artifacts/e2e-static --out artifacts/pose-capture-01
-python -B -X utf8 e2e/pose_browser.py --clips artifacts/pose-capture-01/clips --out artifacts/pose-check-01
+python -B -X utf8 e2e/pose_clips.py --dist artifacts/e2e-static --out artifacts/pose-capture-admin-01
+python -B -X utf8 e2e/pose_browser.py --clips artifacts/pose-capture-admin-01/clips --out artifacts/pose-check-admin-01
 ```
 
-第一行透過實際控制指令讓角色聆聽、引導名單及捧獎祝賀。角色在畫面右側。每段取相同的 4 秒，以瀏覽器時間戳重排至 30 fps，記錄原始影格間距及核對尺寸。影格間距過長會停止匯出，請在電腦閒置時重試。第二行在獨立暫存批次完整播放九段，核對全屏、答題限制、匯出及重開時的鎖定。它不會讀寫下文的五席批次，也不保留模擬答案。
+第一行在管理台先按「清空道具」，再按「聆聽」、「引導名單」或「祝賀收勢」。每段均核對管理台的請求、主投影送出的動作、Studio 的設定回覆及動作中可見的手臂、頭飾與道具。角色在畫面右側。每段取相同的 4 秒，以瀏覽器時間戳重排至 30 fps，記錄原始影格間距及核對尺寸。影格間距過長會停止匯出，請在電腦閒置時重試。
 
-若用自備的綵排片段，把以下九個 MP4 放在同一個本機資料夾，只用虛構名單。同一個畫面的三段影片應使用相同的版面、角色大小及構圖，避免字幕、答案提示、私人名單和可識別個人的影像。
+保留同一輪的 `clips/pose-capture.json` 和九段 MP4。檔案記錄版本 `admin-no-props-v2`、錄影輪次、各段指令及影片 SHA-256。原始影格若屬舊版或混用不同輪次，`--encode-only` 會拒絕。第二行在獨立暫存批次完整播放九段，核對全屏、答題限制、匯出及重開時的鎖定。它不會讀寫下文的五席批次，也不保留模擬答案。執行整套軟件測試時，向 `e2e/programme.py` 明確提供 `--pose-clips artifacts/pose-capture-admin-01/clips`。
+
+以下是九段影片的檔名。若用自備綵排片段作獨立參考，把九個 MP4 放在同一個本機資料夾，只用虛構名單。同一個畫面的三段影片應使用相同的版面、角色大小及構圖，避免字幕、答案提示、私人名單和可識別個人的影像。
 
 | 舞台畫面 | 聆聽 | 望向名單 | 祝賀 |
 | --- | --- | --- | --- |
@@ -26,12 +30,12 @@ python -B -X utf8 e2e/pose_browser.py --clips artifacts/pose-capture-01/clips --
 從專案根目錄使用 Python 3.11 或以上執行。只需標準庫，不用開啟伺服器、相機、咪高峰或模型。
 
 ```powershell
-$clips = "artifacts/pose-capture-01/clips"
-$panel = "artifacts/pose-panel-01"
-python -B scripts/pose_panel.py build --clips $clips --out $panel
+$clips = "artifacts/pose-capture-admin-01/clips"
+$panel = "artifacts/pose-panel-admin-01"
+python -B scripts/pose_panel.py build --require-controls --clips $clips --out $panel
 ```
 
-請選用新目錄，既有輸出不會被覆寫。每份 HTML 都內嵌所有影片，五份合計約為原片總大小的 6.7 倍。新建批次會另產生批次編號、匿名席位憑證及五個不同的隨機次序。重新建立後不可混用舊票。
+請選用新目錄，既有輸出不會被覆寫。確認 `source.kind` 為 `admin-no-props-v2`，`source.run` 與錄影輪次相同。每份 HTML 都內嵌所有影片，五份合計約為原片總大小的 6.7 倍。新建批次會另產生批次編號、匿名席位憑證及五個不同的隨機次序。重新建立後不可混用舊票。
 
 ## 2　每人只交一個席位
 
@@ -43,28 +47,30 @@ python -B scripts/pose_panel.py build --clips $clips --out $panel
 
 ## 3　主持人收票
 
-將交回的檔案放在獨立的本機收件資料夾，例如 `artifacts/pose-inbox-01/`。請勿手動放入或更改 `received/`。可先在沒有提交任何票的情況下檢查批次及原片。
+將交回的檔案放在獨立的本機收件資料夾，例如 `artifacts/pose-inbox-admin-01/`。請勿手動放入或更改 `received/`。可先在沒有提交任何票的情況下檢查批次及原片。
 
 ```powershell
-python -B scripts/pose_panel.py report --panel $panel --clips $clips
+python -B scripts/pose_panel.py report --require-controls --panel $panel --clips $clips
 ```
 
 以下命令可分次執行。每批新檔都會先核對批次、席號、席位憑證、片段次序、影片雜湊、完整播放紀錄、答案及選票摘要，再保留每個新席位的有效票。
 
 ```powershell
-$files = @(Get-ChildItem -LiteralPath "artifacts/pose-inbox-01" -File -Filter "pose-*.json" | Select-Object -ExpandProperty FullName)
-python -B scripts/pose_panel.py report --panel $panel --clips $clips @files
+$files = @(Get-ChildItem -LiteralPath "artifacts/pose-inbox-admin-01" -File -Filter "pose-*.json" | Select-Object -ExpandProperty FullName)
+python -B scripts/pose_panel.py report --require-controls --panel $panel --clips $clips @files
 ```
 
 重複提交相同內容會列入 `duplicates`，不增加票數。同席不同答案、混入其他批次或摘要不符會拒絕這一批輸入，已保留的票維持原樣。請先核實原票，切勿以新答案覆蓋既有票。一次只開一個收票程序。
 
-不提供新檔時會重算已收的票。加上 `--out` 可留存一份全新 JSON 報告，檔案須在 `received/` 以外。若省略 `--clips`，只會按已封存的片段摘要核對選票，不會重讀原始影片。
+不提供新檔時會重算已收的票。加上 `--out` 可留存一份全新 JSON 報告，檔案須在 `received/` 以外。`--require-controls` 必須配合 `--clips`，每次核對九段原片及錄影紀錄。
 
 ```powershell
-python -B scripts/pose_panel.py report --panel $panel --clips $clips --out "$panel/results-01.json"
+python -B scripts/pose_panel.py report --require-controls --panel $panel --clips $clips --out "$panel/results-01.json"
 ```
 
 ## 4　閱讀結果
+
+先看 `source.kind`。舊批次或缺少錄影紀錄的自備片可省略 `--require-controls` 獨立建頁或覆核，顯示 `unverified`。即使它們各自的票數達標，也不計入新版手動姿勢 A10。單獨重算封存選票時可省略兩個檢查參數，當次不會重讀原片。錄影紀錄若存在但不符，請保留原件並重新錄製。
 
 | `status` | 意義 |
 | --- | --- |
