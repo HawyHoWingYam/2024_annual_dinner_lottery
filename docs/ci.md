@@ -1,6 +1,6 @@
 # 抽獎自動檢查
 
-[Lottery checks 工作流程](../.github/workflows/lottery-ci.yml) 在推送到 `feat/issue-5-onigiri-mc-v2`，或開立、更新及重開拉取請求時執行。同一拉取請求或分支的新執行會取消正在跑的舊一輪。工作只要求 `contents: read`，取出程式碼後不保留 Git 登入資料，亦不發表留言或上傳截圖、報告和建置檔。
+[Lottery checks 工作流程](../.github/workflows/lottery-ci.yml) 在推送到 `master` 或 `feat/issue-5-onigiri-mc-v2`，或開立、更新及重開拉取請求時執行。同一拉取請求或分支的新執行會取消正在跑的舊一輪。工作只要求 `contents: read`，取出程式碼後不保留 Git 登入資料，亦不發表留言或上傳截圖、報告和建置檔。
 
 ## 工作與資料範圍
 
