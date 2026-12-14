@@ -14,6 +14,7 @@ import wave
 from playwright.sync_api import sync_playwright
 from local_page import wait_local
 from offline_preview import EDGE
+from programme import programme_output
 
 
 ARTIFACTS = Path(__file__).resolve().parents[1] / "artifacts"
@@ -317,8 +318,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     source, folder = args.page.absolute(), args.out.absolute()
-    if (not __debug__ or source.parent != ARTIFACTS or source.suffix != ".html" or
-            folder.parent != ARTIFACTS or folder.resolve() != folder):
+    if (not __debug__ or source.parent != ARTIFACTS or source.suffix != ".html" or folder.resolve() != folder
+            or not (folder.parent == ARTIFACTS or programme_output(folder, ARTIFACTS, "whole_preview"))):
         parser.error("Use an isolated preview HTML and a new output folder directly under artifacts")
     index = matrix(source)
     folder.mkdir(exist_ok=False)

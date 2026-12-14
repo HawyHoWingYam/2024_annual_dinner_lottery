@@ -1,6 +1,6 @@
 # 本機離線綵排測試清單
 
-[programme.py](../e2e/programme.py) 把既有測試逐項串行執行。每次另開瀏覽器工作階段，使用臨時虛構名單、合成聲音、虛擬咪和測試圖案鏡頭。測試音量已靜音。抽獎、Studio 與變聲服務只在本機迴路連線。入口不會下載、重建前端、安裝模型、改動正式場次或覆寫舊報告。
+[programme.py](../e2e/programme.py) 把既有測試逐項串行執行。每次另開瀏覽器工作階段，使用臨時虛構名單、合成聲音和虛擬咪。鏡頭輸入按項目使用測試圖案或已備妥的本機圖檔。測試音量已靜音。抽獎、Studio 與變聲服務只在本機迴路連線。入口不會下載、重建前端、安裝模型、改動正式場次或覆寫舊報告。
 
 ## 日常重跑
 
@@ -24,16 +24,16 @@ python -B -X utf8 e2e/programme.py --full --dry-run
 python -B -X utf8 e2e/programme.py --full
 ```
 
-`--case`、`--full` 和 `--extended` 只選一項。上述每次真正執行都會建立 `artifacts/e2e-<UTC時間>-<隨機編號>/`，開始及結束時會列出位置。可用 `--out artifacts/新目錄名稱` 指定另一個尚未存在的目錄。
+`--case`、`--full`（27 項）、`--extended`（33 項）和 `--local-show`（41 項）只選一項。省略時維持六項快速測試。上述每次真正執行都會建立 `artifacts/e2e-<UTC時間>-<隨機編號>/`，開始及結束時會列出位置。可用 `--out artifacts/新目錄名稱` 指定另一個尚未存在的目錄。
 
 ## 開跑前準備
 
 - 實跑沿用 [CI 所列環境](ci.md) 的 Node.js、Python、Playwright 和本機 Edge 或已安裝 Chromium。套件須事先備妥。要單獨測試這個入口，可用 `python -B -X utf8 e2e/programme_test.py`。這項只使用假執行器，不會啟動瀏覽器、服務或模型。
-- 除兩個獨立核音頁外，須先安裝伺服器依賴及備妥 `artifacts/e2e-static/` 內的 `index.html`、`admin.html` 和 `mc-voice-worklet.js`。程式只檢查必要檔是否存在，不會判斷建置是否最新。前端改動後請先自行建置，例子使用全新輸出路徑，再以 `--dist` 指向該路徑。
+- 投影測試須先安裝伺服器依賴及備妥 `artifacts/e2e-static/` 內的 `index.html`、`admin.html` 和 `mc-voice-worklet.js`。程式只檢查必要前端檔是否存在，不會判斷建置是否最新。前端改動後請先自行建置，例子使用全新輸出路徑，再以 `--dist` 指向該路徑。
 - 需要 Studio 的項目預設使用相鄰的 `../langcore-live2d-studio`，須備妥 Vite、設定及飯糰角色素材。可用 `--studio` 指定本機專案。瀏覽器預設 `--gpu default`，投影偵測預設 `--inference cpu`。可明確選 `--gpu software`、`--gpu d3d11` 或 `--inference auto`，比較效能時應沿用相同設定。
-- 需要變聲的項目預設使用 `artifacts/mc-onnx/Scripts/python.exe`，可用 `--voice-python` 指定其他已備妥依賴的本機 Python。請預先準備 [LLVC 原檔及 416 點副本](live-voice-blocks.md)。缺少其中一份便會列為 `blocked`，避免綵排時建立衍生模型。
+- 需要變聲的項目預設使用 `artifacts/mc-onnx/Scripts/python.exe`，可用 `--voice-python` 指定其他已備妥依賴的本機 Python。請預先準備 [LLVC 原檔及 416 點副本](live-voice-blocks.md)。預檢同時核對前端的 `mc-voice-worker.js` 及 `server/scripts/` 內的 `live_voice.py`、`llvc_blocks.py`、`llvc_state.py`。缺檔便會列為 `blocked`，避免綵排時建立衍生模型。
 - `demo` 及 `dress` 須備妥 [示範粵語音庫](demo-speech.md) 的 `artifacts/demo-speech-v1/manifest.json` 及 `audio/`。子測試會再核對虛構名單、70 組角色和 802 個 WAV。毋須使用正式音庫。
-- `continuity`、`resync`、`races`、`latency`、`dress` 使用合成粵語作虛擬咪輸入。入口只在 `artifacts/voice-pilot-v1/matched/` 依檔名排序，選取第一份內容雜湊吻合六段已知公開試音之一的 WAV。亦可明確以 `--mic-wav` 指定本機合成樣本，須為非空白單聲道 16-bit PCM WAV，大小不超過 16 MiB。指定檔只核對格式，請勿使用私人錄音。其他測試沿用瀏覽器測試音。
+- `continuity`、`resync`、`races`、`latency`、`dress` 使用合成粵語作虛擬咪輸入。入口只在 `artifacts/voice-pilot-v1/matched/` 依檔名排序，選取第一份內容雜湊吻合六段已知公開試音之一的 WAV。這五項亦可明確以 `--mic-wav` 指定本機合成樣本，須為非空白單聲道 16-bit PCM WAV，大小不超過 16 MiB。指定檔只核對格式，請勿使用私人錄音。`voice_trim` 和 `tracked_soak` 固定使用已核對的公開合成試音。
 
 ```powershell
 # 需要另建前端時才手動執行，先確認 product 依賴已在本機
@@ -95,6 +95,43 @@ python -B -X utf8 e2e/programme.py --case landmarks crew offline_preview pose_br
 python -B -X utf8 e2e/programme.py --extended --dist artifacts/e2e-static --out artifacts/extended-01
 ```
 
+## 本機演出綵排共 41 項
+
+`--local-show` 包含 `--extended` 的 33 項，另加下表八項。建議預留約兩小時，長測依次為追蹤三種模式各五分鐘、原有六種模式各五分鐘及整場綵排最少三十分鐘。實際時間視乎本機效能和示範素材長度。新項目沿用各自的正常動效、預設瀏覽器顯示及 CPU 偵測設定。
+
+| 案例 | 預先準備 | 檢查及報告 |
+| --- | --- | --- |
+| `standing` | 本機合成人像、[FFmpeg 及 Studio](detector-fixtures.md) | 執行 `landmarks.py --standing`，按面部、上半身、全身三種構圖檢查各部位同時有效、黑畫面、重現後仍鎖定、手動重連和校正。各模式保留 `channels.json` 及 `summary.json` |
+| `motion_path` | 投影前端及 Studio | 將合成偵測結果送入實際角色渲染流程，核對左右眼、轉頭、抬手、踏步、身體升降和遮擋。保留 `summary.json` 及 `motion-trace.json` |
+| `whole` | [全句試演](demo-whole.md)、原節奏包、3A 備播包、`artifacts/voice-picks-01.json` 和 Studio | 投影實播男女聲各三句，另查其他配搭、虛構讀名及 3A 備播。從 `summary.json` 核對九次輸出、角色收口及十二個重音動作 |
+| `whole_preview` | [私人 A/B 頁](demo-whole.md)、原節奏包和全句包 | 六組共十二段播放，以及切換、配對間隙取消、停聲和角色動作。保留 `result.json` |
+| `whole_handoff_browser` | [接咪聲線對照](whole-handoff.md)的新版離線頁、同批 `metrics.json` 及 `wet16/`、`stage48/` | 查核 30 個 WAV、18 段不同音訊、46 次完整播放（含 10 次固定補償模式播放）及四次中斷操作。保留 `result.json`。只用無聲輸出，不開咪或啟動變聲服務 |
+| `room_browser` | [綵排室](rehearsal-room.md)、本機影片、比較頁及模板所連結的 21 個檔案 | 三種頁寬、離頁暫停、六組試音、匯出測試筆記及重開。只檢查席位連結，不讀取投票。保留 `result.json` |
+| `voice_trim` | 投影前端、Studio、LLVC 和已核對公開試音 | 雙控台分別調整兩把聲線、四次接咪、交回、急停及歸零。保留 `summary.json` 中的 `metrics.voiceTrim` |
+| `tracked_soak` | 合成人像、FFmpeg、Studio、LLVC 和已核對公開試音 | 三模式各 300 秒，同時跑實際偵測、虛擬咪變聲、十人頒獎和翻頁。保留 `tracked.json` 及各模式的 `summary.json`、`soak-模式.jsonl` |
+
+在專案根目錄執行。第一行只列出指令。可按需要先試三個離線頁、雙台音量或新增八項。最後一行才是完整 41 項，已做完整綵排便毋須再跑前面各批。
+
+```powershell
+python -B -X utf8 e2e/programme.py --local-show --dry-run
+python -B -X utf8 e2e/programme.py --case whole_preview whole_handoff_browser room_browser --out artifacts/local-pages-01
+python -B -X utf8 e2e/programme.py --case voice_trim --dist artifacts/e2e-static --out artifacts/trim-programme-01
+python -B -X utf8 e2e/programme.py --case standing motion_path whole whole_preview whole_handoff_browser room_browser voice_trim tracked_soak --out artifacts/local-eight-01
+python -B -X utf8 e2e/programme.py --local-show --dist artifacts/e2e-static --room-page artifacts/rehearsal-room-02.html --whole-page artifacts/onigiri-whole.html --handoff-page artifacts/whole-handoff-02/review.html --pose-clips artifacts/pose-capture-01/clips --out artifacts/local-show-01
+```
+
+- 上例的頁面及姿勢短片路徑均為預設值。綵排室和私人 A/B 頁須直接放在 `artifacts/`，綵排室檔名須以 `rehearsal-room` 開頭。預檢核對現行模板和 21 個非空白檔案。即使另選 `--whole-page` 或 `--handoff-page` 作獨立測試，綵排室仍須保留 `onigiri-whole.html` 和 `whole-handoff-02/review.html`。
+- `--handoff-page` 須指定 `artifacts/whole-handoff-編號/review.html`。舊批次 `whole-handoff-01` 缺少固定補償資料，只供參考。新版可比較原音量、配平及接咪固定補償。補償模式只調整變聲段，女聲加 4 dB、男聲加 4.5 dB，強制套用舞台壓縮器。數值僅供合成樣本試聽，不會改動現場增益。
+- `motion_path` 依次跑面捕、上半身和全身各兩輪，合共 34 次動作及 6 次應抑制動作的對照。由合成訊號至首次相符 WebGL 繪製的整體 P95 須不超過 200 毫秒。這段量度不包括攝影機取像、辨識或投影機顯示延遲。
+- `whole` 核對每把聲的倒數「三、二、一」、揭曉、鼓掌及加碼邀請共六處，兩把聲共十二處。查看 `metrics.whole.played[].accents` 的 `deltaMs`，正值代表畫面較聲音遲。逐處用動作時間減語音起點，可早最多 100 毫秒或遲最多 150 毫秒。
+- `voice_trim` 按次序核對女聲 0 dB 交回、女聲 +4 dB 交回、男聲 +4.5 dB 急停及女聲重設到 0 dB 後交回。每次對照變聲及輸出的工作階段編號，須有單一音路、可量度的輸出和完整首尾紀錄。漏失、錯配或重複階段會列作失敗，緩衝中斷、丟幀或首段超時則須覆核。另查未套用的選擇、直播中及過期要求被拒、更換輸入或輸出及投影重載後歸零。這項只核對實際套用的設定及軟件輸出，會場音量與聽感需另驗。
+- `standing` 和 `tracked_soak` 固定用 `artifacts/detector-fixtures/standing.png`。若另備一張 1024 × 1536 的合成人像，請用 `--standing-sha` 指定該圖的 64 位小寫 SHA-256。檔案上限為 8 MiB。全身須同時見面、軀幹、左右手和左右腳。上半身不計雙腳，面捕只計面部。
+- `tracked_soak` 和 `voice_trim` 獨立從 `artifacts/voice-pilot-v1/matched/` 核對公開合成試音。`--mic-wav` 不會取代這兩項要求。缺少圖檔、試音或必要環境時，請按該項的 `run.log` 處理。
+- 新八項的報告都放在該批次的 `案例名稱/results/`。三個離線頁及 `motion_path` 只額外接受本次 `plan.json` 已列明、尚未使用的專屬輸出位置，單獨呼叫原程式時的輸出限制不變。
+- 追蹤長測要求三種模式完整、各達 300 秒、量度與原始取樣相符。只有一種模式或較短的試跑不能當作完整結果。各部位同時有效的回報比例低於 95%、有效回報間距超過 1 秒、曾要求重連，或[畫面及聲音指標](soak-test.md)未達標，均須覆核。子程序退碼 3 仍會檢查報告，資料齊全才列入 `review`。
+
+若本機保留了個別試跑，可在 `artifacts/` 參照 `standing-03/`、`motion-path-02/summary.json`、`whole-07/summary.json`、`whole-preview-01/result.json`、`handoff-check-02/result.json`、`trim-01/summary.json` 及 `tracked-02/tracked.json` 的欄位。最後一份只涵蓋全身模式 120 秒。舊 `room-check-04/result.json` 只有 20 個連結，現版已加接咪比較頁。每次驗收均以當次新目錄的報告為準。
+
 ## 如何讀取結果
 
 先看 `programme.json` 的 `cases` 和 `notRun`。每完成一項，該項目錄即有 `status.json` 和 `run.log`。投影測試另保留原有 `summary.json`、截圖和量度紀錄。兩個獨立頁面只保留執行記錄，不保留測試票或核准檔。根目錄的 `plan.json` 有完整參數及本機路徑，請留在受控環境。缺檔或某項失敗不會阻止其他獨立測試，可修正後用 `--case` 選跑。
@@ -104,7 +141,7 @@ python -B -X utf8 e2e/programme.py --extended --dist artifacts/e2e-static --out 
 | 0 | 所選軟件測試均為 `passed`，或預覽成功 |
 | 1 | 有 `failed` 或 `blocked`。先查看該項的 `run.log` |
 | 2 | 參數不合用，或無法建立全新輸出目錄 |
-| 3 | 無失敗，但延遲、嘴形、負荷、視窗焦點或連續綵排的變聲緩衝列為 `review`。請逐項查看 `notes` 和原始報告 |
+| 3 | 無失敗，但延遲、嘴形、負荷、視窗焦點或變聲緩衝列為 `review`。請逐項查看 `notes` 和原始報告 |
 | 130 | 執行途中收到中斷，當前項標示 `interrupted`，後續項目列入 `notRun` |
 
 快速測試及長測都只反映合成場次的軟件行為。真人粵語聽感、聲線辨認、真實咪高峰與音響延遲、相機追蹤、投影和操作員簽收仍須另行驗收。

@@ -17,8 +17,10 @@ from playwright.sync_api import sync_playwright
 
 if __package__:
     from .local_page import wait_local
+    from .programme import programme_output
 else:
     from local_page import wait_local
+    from programme import programme_output
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -40,9 +42,10 @@ AXES = ("intonation", "emotion", "naturalness", "clarity")
 
 def inputs(page, out):
     page, out = page.absolute(), out.absolute()
-    if (not __debug__ or page.parent != BASE or page.resolve() != page or out.parent != BASE
+    standalone = out.parent == BASE and re.fullmatch(r"room-check[\w-]*", out.name)
+    if (not __debug__ or page.parent != BASE or page.resolve() != page
             or out.resolve() != out or not re.fullmatch(r"rehearsal-room[\w.-]*\.html", page.name)
-            or not re.fullmatch(r"room-check[\w-]*", out.name) or out.exists()):
+            or out.exists() or not (standalone or programme_output(out, BASE, "room_browser"))):
         raise ValueError("Use an existing local rehearsal-room page and a new artifacts/room-check directory")
     # Refuse to launch an arbitrary HTML file. Use the builder's own link,
     # symlink and size checks before a browser is even created.
@@ -220,7 +223,7 @@ def check_room(page, root, out, files):
       }
       return [...files];
     }""")
-    assert set(elements)==files and "onigiri-whole.html" in files
+    assert set(elements)==files and {"onigiri-whole.html", "whole-handoff-02/review.html"} <= files
     # Only check existence and sizes. Never read seat contents or open a vote.
     for link in files:
         target = BASE / room.check_relative(link)

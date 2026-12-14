@@ -1,4 +1,4 @@
-"""Run official MediaPipe vision fixtures through the actual projection workers.
+"""Run MediaPipe or synthetic standing fixtures through the actual projection workers.
 
 The browser sees only a temporary file camera. No microphone or hardware camera.
 No imitation of a detector response, no identity recognition, no event inputs.
@@ -36,6 +36,8 @@ CASES = {
     "full": ("pose.jpg", ("pose","leftFoot","rightFoot")),
 }
 CHANNELS = ("face","pose","leftHand","rightHand","leftFoot","rightFoot")
+STANDING_HASH = "3a092b4b485f8da23504931633ad31fa988fa993d8013cfd21f946d4964a9012"
+STANDING_TARGETS = {"face": CHANNELS[:1], "upper": CHANNELS[:4], "full": CHANNELS}
 CAPTURE = """() => {
   const frame=document.querySelector('#avatarIframe');
   const expected=new URL(frame.src).origin;
@@ -68,6 +70,8 @@ OBSERVE = """() => {
       const q=e.data, m=q?.measurements;
       if(q?.type!=='result'||!m) return;
       workerTimes.push({at:Date.now(), ms:Math.round((performance.now()-q.at)*10)/10,
+        evaluatedFace:m.detector==="face" || !m.detector, guided:m.focused===true,
+        yaw:m.params?.ParamAngleX,pitch:m.params?.ParamAngleY,roll:m.params?.ParamAngleZ,
         face:m.face===true, pose:m.pose===true,
         L:m.hands?.includes("L") || false, R:m.hands?.includes("R") || false,
         legL:Number.isFinite(m.params?.ParamLegL),legR:Number.isFinite(m.params?.ParamLegR)});
@@ -95,7 +99,15 @@ def verify_asset(label, fetch=False):
     return path
 
 
-def prepare_camera(path, picture):
+def standing_picture(expected):
+    path = ASSETS / "standing.png"
+    if (path.resolve() != path or not path.is_file() or path.stat().st_size > 8*1024*1024
+            or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+        raise ValueError("Expected the local synthetic standing.png with the supplied SHA-256")
+    return path
+
+
+def prepare_camera(path, picture, mode, *, blackout=True):
     command=shutil.which("ffmpeg")
     if not command:
         sys.path.insert(0,str(ROOT/"artifacts/capture-deps"))
@@ -106,18 +118,50 @@ def prepare_camera(path, picture):
     # Frame an upper-body shot with the head, torso, elbows and both hands
     # inside the frame. A full-height view answers a different test.
     framing = "crop=600:580:18:38," if picture.name == "male_full_height_hands.jpg" else ""
+    if picture.name == "standing.png":
+        # Three distances to the same upright performer. Keep the full image
+        # for the hardest case. Face and hands are small at 1280 by 720.
+        framing = {"face": "crop=768:512:128:0,", "upper": "crop=1024:848:0:0,", "full": ""}[mode]
     vf=(framing+"scale=1280:720:force_original_aspect_ratio=decrease:force_divisible_by=2,"
         "pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
         "tpad=stop_mode=clone:stop_duration=9,tpad=stop_mode=add:stop_duration=3")
+    if not blackout:
+        # Chromium loops this still continuously for the separate load test.
+        vf = vf.partition("tpad=")[0]+"tpad=stop_mode=clone:stop_duration=2"
+    frames = 360 if blackout else 60
     subprocess.run([command,"-v","error","-n","-threads","1","-filter_threads","1",
-                    "-framerate","30","-i",str(picture),"-vf",vf,"-frames:v","360",
+                    "-framerate","30","-i",str(picture),"-vf",vf,"-frames:v",str(frames),
                     "-pix_fmt","yuv420p","-f","yuv4mpegpipe",str(path)],check=True,timeout=75)
-    if not path.is_file() or path.stat().st_size<1280*720*3*360//2:
+    if not path.is_file() or path.stat().st_size<1280*720*3*frames//2:
         raise ValueError("Incomplete test camera file")
 
 
+def summarize_face(frames, first_seen, continuous_end):
+    # Use the face detector's own response rate, not 250 ms status messages
+    # or the display's animation rate. Exclude startup and the blank interval.
+    face = [f for f in frames if f["evaluatedFace"]]
+    hits = [f["at"] for f in face if f["face"]]
+    steady = [f for f in face if first_seen+500 <= f["at"] < continuous_end]
+    angles = {k: [] for k in ("yaw", "pitch", "roll")}
+    for a, b in zip(steady, steady[1:]):
+        if not a["face"] or not b["face"] or b["at"]-a["at"] > 150:
+            continue
+        for key in angles:
+            if a.get(key) is not None and b.get(key) is not None:
+                angles[key].append(abs(a[key]-b[key]))
+    def pct(values):
+        return round(sorted(values)[max(0, (len(values)*95+99)//100-1)], 3) if values else None
+    return dict(evaluated=len(face), detected=len(hits),
+                acquisitionMs=hits[0]-face[0]["at"] if hits else None,
+                guided=sum(f["guided"] for f in face),
+                guidedDetections=sum(f["face"] and f["guided"] for f in face),
+                steadyFrames=len(steady), steadyDetections=sum(f["face"] for f in steady),
+                steadyDeltaP95Deg={k:pct(v) for k,v in angles.items()},
+                steadyTimeP95Ms=pct([f["ms"] for f in steady]))
+
+
 def probe(show,mode):
-    _,required=CASES[mode]
+    required=STANDING_TARGETS[mode] if show.args.standing else CASES[mode][1]
     latch="face" if mode=="face" else "pose"
     show.note("Exercising real vision tasks on a file camera",mode=mode)
     show.stage.evaluate(CAPTURE)
@@ -171,10 +215,22 @@ def probe(show,mode):
         assert not any(r["pose"] or r["L"] or r["R"] for r in frames)
     accepted=[r for r in details if all(r[k] for k in required) and not r["rearm"]]
     assert len(accepted)>=3,len(accepted)
+    if show.args.standing:
+        assert "calibrate" in commands, "The same person's face must be usable after manual recovery"
+        assert any(s["at"] > hidden for s in accepted)
+    before_loss = [r for r in accepted if r["at"] < hidden]
+    assert before_loss, "Required landmarks must be present before blackout"
+    face_summary = summarize_face(frames, before_loss[0]["at"], before_loss[-1]["at"])
+    if show.args.standing and mode == "full":
+        assert face_summary["guidedDetections"] >= 3, face_summary
+        assert face_summary["steadyDetections"] >= 3, face_summary
+    elif mode != "full":
+        assert not face_summary["guided"], face_summary
     times=sorted(r["ms"] for r in frames)
     summary=show.measurements["detector"]=dict(mode=mode,settings=settings,
+        source="standing" if show.args.standing else "mediapipe", required=required,
         ticks=len(details),together=len(accepted),regions={k:sum(1 for r in details if r[k]) for k in CHANNELS},
-        firstLostMs=hidden-details[0]["at"],rearmed=True,calibrated="calibrate" in commands,
+        firstLostMs=hidden-details[0]["at"],rearmed=True,calibrated="calibrate" in commands,facePass=face_summary,
         workerCompletions=len(times),workerP95Ms=times[int((len(times)-1)*.95)],workerMaxMs=max(times))
     show.change_mode("manual","admin")
     rig.wait_for_function("cameraTracks.every(t=>t.readyState==='ended')")
@@ -192,9 +248,13 @@ def main():
     parser.add_argument("--studio",type=Path,default=ROOT.parent/"langcore-live2d-studio")
     parser.add_argument("--mode",choices=tuple(CASES))
     parser.add_argument("--fetch",action="store_true",help="Get and verify the three public fixtures only")
+    parser.add_argument("--standing",action="store_true",help="Require concurrent face, body and limb detections on a synthetic subject")
+    parser.add_argument("--standing-sha",help="SHA-256 of a replacement 1024x1536 local synthetic standing.png")
     a=parser.parse_args()
+    if a.standing_sha and not a.standing:
+        parser.error("--standing-sha requires --standing")
     if a.fetch:
-        if a.out or a.mode:
+        if a.out or a.mode or a.standing:
             parser.error("--fetch is separate from offline playback")
         for label,_ in CASES.values():
             print("verified",verify_asset(label,True).name)
@@ -208,10 +268,11 @@ def main():
             # lives in a separate temporary folder and is never served.
             with tempfile.TemporaryDirectory(prefix="mc-fixture-") as camera:
                 video=Path(camera)/"detector.y4m"
-                prepare_camera(video,verify_asset(CASES[mode][0]))
+                picture=standing_picture(a.standing_sha or STANDING_HASH) if a.standing else verify_asset(CASES[mode][0])
+                prepare_camera(video,picture,mode)
                 args=SimpleNamespace(out=a.out/mode,dist=a.dist,studio=a.studio,
                                      suite="landmarks",gpu="default",normal=True,
-                                     camera_fixture=video,mic_wav=None,inference="cpu")
+                                     camera_fixture=video,mic_wav=None,inference="cpu",standing=a.standing)
                 show=Show(args,temp)
                 ok=False
                 try:

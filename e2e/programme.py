@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -24,12 +25,28 @@ FULL = QUICK + ("continuity", "resync", "races", "introduce", "shortcuts", "rig"
                 "voice", "smoke", "draw", "awards", "soak", "dress")
 EXTRA = ("landmarks", "crew", "offline_preview", "pose_browser", "demo_listening_browser", "console_load")
 EXTENDED = FULL[:-2] + EXTRA + FULL[-2:]
+LOCAL_PAGES = ("whole_preview", "whole_handoff_browser", "room_browser")
+LOCAL = ("standing", "motion_path", "whole") + LOCAL_PAGES + ("voice_trim", "tracked_soak")
+LOCAL_SHOW = EXTENDED[:-2] + LOCAL + EXTENDED[-2:]
+STANDING_SHA = "3a092b4b485f8da23504931633ad31fa988fa993d8013cfd21f946d4964a9012"
+CHANNELS = ("face", "pose", "leftHand", "rightHand", "leftFoot", "rightFoot")
+TARGETS = {"face": CHANNELS[:1], "upper": CHANNELS[:4], "full": CHANNELS}
+SCENES = ("countdown", "congrats", "bonus_hype")
+VOICES = ("female_lively", "male_host")
+COMPENSATION_DB = {"female_lively": 4.0, "male_host": 4.5}
+ACCENTS = {"countdown": ["number-3", "number-2", "number-1", "reveal"],
+           "congrats": ["applause"], "bonus_hype": ["invite"]}
+MOTION_SIGNALS = {
+    "face": ("blinkL", "blinkR", "yawPos", "yawNeg", "limbs"),
+    "upper": ("blinkL", "blinkR", "armL", "armR", "feet", "maskedL"),
+    "full": ("blinkL", "blinkR", "yawPos", "yawNeg", "armL", "armR", "stepL", "stepR", "rise"),
+}
 STUDIO = set(FULL) - set(QUICK) - {"voice", "outage", "consistency"}
 VOICE = set(FULL) - set(QUICK) - {"demo", "rig", "shortcuts", "introduce"}
-STUDIO.update(("crew", "landmarks", "console_load"))
-VOICE.add("crew")
+STUDIO.update(("crew", "landmarks", "console_load", "standing", "motion_path", "tracked_soak", "whole", "voice_trim"))
+VOICE.update(("crew", "tracked_soak", "voice_trim"))
 MIC = {"continuity", "resync", "races", "latency", "dress"}
-SECONDS = {"soak": 300, "dress": 1800}
+SECONDS = {"soak": 300, "dress": 1800, "tracked_soak": 300}
 # Same six public synthetic samples as test_llvc_blocks.py. Never pick an
 # arbitrary WAV by filename or look inside event data for microphone input.
 PILOT_SHA = {
@@ -45,11 +62,16 @@ PILOT_SHA = {
 def arguments(argv, root):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--case", action="extend", nargs="+", choices=EXTENDED, help="One or more checks in order")
+    group.add_argument("--case", action="extend", nargs="+", choices=LOCAL_SHOW, help="One or more checks in order")
     group.add_argument("--full", action="store_true", help="All checks including six 300 s modes and 1800 s dress")
     group.add_argument("--extended", action="store_true", help="Full programme plus six optional media and production checks")
+    group.add_argument("--local-show", action="store_true", help="Extended plus eight local checks, about two hours")
     parser.add_argument("--voice-preview", type=Path, default=root / "artifacts/onigiri-voice.html")
     parser.add_argument("--pose-clips", type=Path, default=root / "artifacts/pose-capture-01/clips")
+    parser.add_argument("--room-page", type=Path, default=root / "artifacts/rehearsal-room-02.html")
+    parser.add_argument("--whole-page", type=Path, default=root / "artifacts/onigiri-whole.html")
+    parser.add_argument("--handoff-page", type=Path, default=root / "artifacts/whole-handoff-02/review.html")
+    parser.add_argument("--standing-sha", help="SHA-256 of a replacement synthetic standing.png")
     parser.add_argument("--dry-run", action="store_true", help="Print commands only. No file or model checks.")
     parser.add_argument("--out", type=Path, help="New run directory under artifacts/")
     parser.add_argument("--dist", type=Path, default=root / "artifacts/e2e-static")
@@ -60,31 +82,48 @@ def arguments(argv, root):
     parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
     args = parser.parse_args(argv)
     for path in (args.out, args.dist, args.studio, args.voice_python, args.mic_wav,
-                 args.voice_preview, args.pose_clips):
+                 args.voice_preview, args.pose_clips, args.room_page, args.whole_page, args.handoff_page):
         if path and path.drive.startswith("\\\\"):
             parser.error("請使用本機路徑")
-    args.cases = list(dict.fromkeys(args.case or (EXTENDED if args.extended else FULL if args.full else QUICK)))
+    if args.standing_sha is not None and not re.fullmatch("[0-9a-f]{64}", args.standing_sha):
+        parser.error("--standing-sha 請填 64 位小寫十六進制 SHA-256")
+    cases = LOCAL_SHOW if args.local_show else EXTENDED if args.extended else FULL if args.full else QUICK
+    args.cases = list(dict.fromkeys(args.case or cases))
     fresh = datetime.now(timezone.utc).strftime("e2e-%Y%m%d-%H%M%SZ-") + secrets.token_hex(4)
     args.out = (args.out or root / "artifacts" / fresh).absolute()
     return args
 
 
 def command(root, args, case, mic):
-    script = case if case in STANDALONE + EXTRA else "rehearsal"
+    script = case if case in STANDALONE + EXTRA + LOCAL else "rehearsal"
+    if case == "standing":
+        script = "landmarks"
     cmd = [sys.executable, "-B", "-X", "utf8", "-u", str(root / "e2e" / (script + ".py"))]
     if case in STANDALONE:
         return cmd
-    if case in EXTRA:
+    if case in EXTRA + LOCAL:
         cmd.extend(["--out", str(args.out / case / "results")])
         if case == "demo_listening_browser":
             return cmd
         if case == "offline_preview":
             return cmd + ["--page", str(args.voice_preview.absolute())]
+        if case in LOCAL_PAGES:
+            page = {"room_browser": args.room_page, "whole_preview": args.whole_page,
+                    "whole_handoff_browser": args.handoff_page}[case]
+            return cmd + ["--page", str(page.absolute())]
         if case == "pose_browser":
             return cmd + ["--clips", str(args.pose_clips.absolute())]
         cmd.extend(["--dist", str(args.dist.absolute()), "--studio", str(args.studio.absolute())])
-        if case == "crew":
+        if case in VOICE:
             cmd.extend(["--voice-python", str(args.voice_python.absolute())])
+        if case == "standing":
+            cmd.append("--standing")
+        if case == "motion_path":
+            cmd.extend(["--rounds", "2"])
+        if case == "tracked_soak":
+            cmd.extend(["--seconds", str(SECONDS[case])])
+        if case in ("standing", "tracked_soak") and args.standing_sha:
+            cmd.extend(["--standing-sha", args.standing_sha])
         return cmd
     cmd += ["--suite", case, "--dist", str(args.dist.absolute()), "--out", str(args.out / case),
             "--gpu", args.gpu, "--inference", args.inference]
@@ -135,8 +174,127 @@ def runtime_issues():
     return issues
 
 
+def programme_output(folder, base, case):
+    """Allow only the new results directory of a planned local check."""
+    run = folder.parent.parent
+    plan = run / "plan.json"
+    log = folder.parent / "run.log"
+    if (case not in LOCAL_PAGES + ("motion_path",) or folder != run / case / "results"
+            or base not in run.parents or folder.resolve() != folder or folder.exists()
+            or not log.is_file() or log.is_symlink() or (folder.parent / "status.json").exists()
+            or not plan.is_file() or plan.is_symlink() or plan.stat().st_size > 1024 * 1024):
+        return False
+    try:
+        cmd = json.loads(plan.read_bytes())[case]
+        return isinstance(cmd, list) and cmd[cmd.index("--out") + 1] == str(folder)
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return False
+
+
+def room_issues(assets, page, template):
+    """Check the same local template as room_browser without opening any seats."""
+    try:
+        if template.resolve() != template or page.stat().st_size > 1024*1024:
+            raise ValueError("無法核對本機模板或綵排頁")
+        html = page.read_text(encoding="utf-8-sig")
+        expected = template.read_text(encoding="utf-8")
+        showcase = "run-clip6" if "run-clip6/onigiri-rehearsal.mp4" in html else "showcase-01"
+        for key, name in dict(showcase=showcase, comparison="expressive-compare-01",
+                              listening="listening-panel", gestures="pose-panel-01").items():
+            expected = expected.replace("{{" + key + "}}", name)
+        links = set(re.findall(r'\b(?:href|src|poster)="(?!#)([^"]+)"', expected))
+        if (expected != html or len(links) != 21 or "whole-handoff-02/review.html" not in links
+                or any(not re.fullmatch(r"[A-Za-z0-9][\w.-]*", part) or part.endswith(".")
+                       for link in links for part in link.split("/"))):
+            raise ValueError("請按現行模板重建含 21 個本機檔案的綵排室")
+        paths = [assets / link for link in sorted(links)]
+        return [f"欠缺或無法核對綵排室檔案 {p}" for p in paths
+                if p.resolve() != p or not p.is_file() or not p.stat().st_size]
+    except (ValueError, OSError) as exc:
+        return [f"綵排室 {page} · {exc}"]
+
+
+def local_issues(root, args, case):
+    assets = root / "artifacts"
+    files = []
+    issues = []
+    if case == "motion_path":
+        files.extend([root / "e2e/landmarks.py", root / "e2e/motion_path.js"])
+    if case in ("standing", "tracked_soak"):
+        picture = assets / "detector-fixtures/standing.png"
+        try:
+            if (picture.resolve() != picture or not picture.is_file() or not 0 < picture.stat().st_size <= 8*1024*1024
+                    or hashlib.sha256(picture.read_bytes()).hexdigest() != (args.standing_sha or STANDING_SHA)):
+                issues.append("欠缺本機合成人像 standing.png 或 SHA-256 不符")
+        except OSError as exc:
+            issues.append(f"無法核對 standing.png {exc}")
+        if not (shutil.which("ffmpeg") or (assets / "capture-deps/imageio_ffmpeg/__init__.py").is_file()
+                or importlib.util.find_spec("imageio_ffmpeg")):
+            issues.append("欠缺 FFmpeg 或 imageio-ffmpeg")
+    if case == "tracked_soak":
+        files.extend(root / "e2e" / name for name in ("landmarks.py", "soak.py", "soak_metrics.py", "soak_gpu.py"))
+    if case == "voice_trim":
+        files.append(root / "e2e/continuity.py")
+    if case in ("tracked_soak", "voice_trim"):
+        files.extend(root / "e2e" / name for name in ("soak_metrics.js", "dress.py", "demo.py"))
+        # Both tests deliberately accept only an approved public pilot WAV.
+        if not mic_sample(root, None):
+            issues.append("欠缺 artifacts/voice-pilot-v1/matched/ 內的已核對合成試音")
+    if case in LOCAL_PAGES:
+        files.append(root / "e2e/local_page.py")
+    if case in ("whole_preview", "room_browser"):
+        page = (args.whole_page if case == "whole_preview" else args.room_page).absolute()
+        if (page.parent != assets or page.resolve() != page or page.suffix != ".html"
+                or case == "room_browser" and not re.fullmatch(r"rehearsal-room[\w.-]*\.html", page.name)):
+            issues.append("請用 artifacts/ 直下的本機試演頁")
+        else:
+            files.append(page)
+            if case == "room_browser":
+                issues.extend(room_issues(assets, page, root / "scripts/rehearsal_room.html"))
+    if case == "whole_handoff_browser":
+        files.extend([root / "server/scripts/whole_handoff.py", root / "server/scripts/whole_handoff.html"])
+        page = args.handoff_page.absolute()
+        folder = page.parent
+        if (folder.parent != assets or page.resolve() != page or page.name != "review.html"
+                or not re.fullmatch(r"whole-handoff-[a-zA-Z0-9_-]+", folder.name)):
+            issues.append("請指定 artifacts/whole-handoff-編號/review.html 本機試聽頁")
+        else:
+            files.append(page)
+            metadata = folder / "metrics.json"
+            try:
+                if metadata.resolve() != metadata or not metadata.is_file() or metadata.stat().st_size > 1024*1024:
+                    raise ValueError("欠缺或無法核對 metrics.json")
+                report = json.loads(metadata.read_bytes())
+                if (not isinstance(report, dict) or report.get("synthetic") is not True
+                        or report.get("format") != "whole-handoff-v1" or report.get("source") != "demo-whole-v1"
+                        or report.get("compensation") != dict(targetsDb=COMPENSATION_DB, comparisonOnly=True,
+                                                              forcedCompressor=True)):
+                    raise ValueError("請用包含固定補償對照的合成試聽頁")
+            except (OSError, ValueError) as exc:
+                issues.append(f"接咪試聽頁 {metadata} · {exc}")
+            for voice in VOICES:
+                for scene in SCENES:
+                    files.append(folder / "stage48" / f"{voice}-{scene}-whole.wav")
+                    files.extend(folder / sub / f"{voice}-{scene}-wet-{source}.wav"
+                                 for source in VOICES for sub in ("stage48", "wet16"))
+    if case == "room_browser":
+        files.extend([root / "scripts/rehearsal_room.py", assets / "expressive-compare-01/metrics.json"])
+    if case == "whole_preview":
+        files.append(root / "e2e/offline_preview.py")
+    if case in ("whole", "whole_preview"):
+        packs = ["demo-speech-v1", "demo-whole-v1"]
+        if case == "whole":
+            files.extend([root / "e2e/demo.py", assets / "voice-picks-01.json"])
+            packs.append("demo-backup-v1")
+        for pack in packs:
+            files.append(assets / pack / "manifest.json")
+            if not (assets / pack / "audio").is_dir():
+                issues.append(f"欠缺示範音庫 {pack}/audio/")
+    return issues + [f"欠缺檔案 {file}" for file in files if not file.is_file()]
+
+
 def prerequisites(root, args, case, mic):
-    if case in STANDALONE + ("offline_preview", "pose_browser", "demo_listening_browser"):
+    if case in STANDALONE + LOCAL_PAGES + ("offline_preview", "pose_browser", "demo_listening_browser"):
         files = [root / "e2e" / (case + ".py")]
     else:
         files = [root / "e2e/rehearsal.py", root / "e2e/show-server.cjs",
@@ -152,6 +310,8 @@ def prerequisites(root, args, case, mic):
         files.extend([root / "e2e/offline_preview.py", root / "artifacts/demo-speech-v1/demo-listening.html"])
     if case in ("crew", "landmarks", "console_load"):
         files.append(root / "e2e" / (case + ".py"))
+    if case in ("standing", "motion_path", "tracked_soak", "whole", "voice_trim"):
+        files.extend([root / "e2e/stage_cases.py", root / "e2e" / ("landmarks.py" if case == "standing" else case + ".py")])
     if case == "offline_preview":
         files += [args.voice_preview, args.voice_preview.parent / "demo-speech-v1/manifest.json"]
     if case == "pose_browser":
@@ -166,9 +326,12 @@ def prerequisites(root, args, case, mic):
     if case in STUDIO:
         files.extend(args.studio / f for f in ("config/vite.config.ts", "node_modules/vite/package.json"))
     if case in VOICE:
-        files += [args.voice_python, root / "server/scripts/live_voice.py",
+        files += [args.voice_python, args.dist / "mc-voice-worker.js", root / "server/scripts/live_voice.py",
+                  root / "server/scripts/llvc_blocks.py", root / "server/scripts/llvc_state.py",
                   root / "artifacts/llvc/KoeAI-LLVC.llvc.onnx", root / "artifacts/llvc/KoeAI-LLVC-416.llvc.onnx"]
     issues = [f"欠缺檔案 {file}" for file in files if not file.is_file()]
+    if case in LOCAL:
+        issues.extend(local_issues(root, args, case))
     if case in ("demo", "dress", "crew"):
         source = root / "artifacts/demo-speech-v1"
         if not (source / "manifest.json").is_file() or not (source / "audio").is_dir():
@@ -249,7 +412,245 @@ def assess_extra(case, folder):
     return "passed", []
 
 
-def assess(case, folder):
+def local_measurement(folder, key):
+    data = json.loads((folder / "summary.json").read_bytes())
+    if data["success"] is not True or data["errors"]:
+        raise ValueError(f"{folder.name} 未完成 {key} 量度")
+    return data["metrics"][key]
+
+
+def regions_ok(report, fields):
+    return (tuple(report["required"]) == fields and 3 <= report["together"] <= report["ticks"]
+            and all(report["together"] <= report["regions"][k] <= report["ticks"]
+                    if k in fields else report["regions"][k] == 0 for k in CHANNELS))
+
+
+def assess_standing(folder):
+    for mode, fields in TARGETS.items():
+        d = local_measurement(folder / mode, "detector")
+        face = d["facePass"]
+        if (d["mode"] != mode or d["source"] != "standing" or not regions_ok(d, fields)
+                or not d["rearmed"] or not d["calibrated"] or d["workerCompletions"] < 3
+                or face["detected"] < 1 or mode == "full" and min(face["guidedDetections"], face["steadyDetections"]) < 3):
+            return "failed", [mode + " 合成人像偵測、校正或手動重連未完成"]
+        # Verify the actual sequence, including detection while still latched.
+        latch = "face" if mode == "face" else "pose"
+        step = 0
+        for row in json.loads((folder / mode / "channels.json").read_bytes()):
+            if row["mode"] != mode:
+                continue
+            fresh = all(row[k] for k in fields) and not row["rearm"]
+            locked = latch in row["rearm"]
+            if (fresh, locked and not row[latch], locked and row[latch], fresh)[step]:
+                step += 1
+                if step == 4:
+                    break
+        if step != 4:
+            return "failed", [mode + " 欠缺失聯、重現仍鎖定及手動重連的訊號紀錄"]
+    return "passed", []
+
+
+def assess_motion(folder):
+    motion = local_measurement(folder, "motion")
+    trace = folder / "motion-trace.json"
+    pulses = motion["pulses"]
+    expected = {(mode, signal, n) for mode, signals in MOTION_SIGNALS.items()
+                for signal in signals for n in (1, 2)}
+    if (motion["errors"] or motion["missed"] != 0 or motion["expected"] != 34
+            or motion["targetMs"] != 200 or motion["meetsTarget"] is not True
+            or not trace.is_file() or trace.is_symlink() or not trace.stat().st_size
+            or len(pulses) != len(expected) or len({r["id"] for r in pulses}) != len(expected)
+            or {(r["mode"], r["signal"], r["round"]) for r in pulses} != expected
+            or any(r["draws"] < 5 for r in pulses)):
+        return "failed", ["未完成兩輪三模式動作、遮擋及 WebGL 回應檢查"]
+
+    # Six negative controls must not count as successful movements.
+    guards = {"limbs", "feet", "maskedL"}
+    actions = [r for r in pulses if r["signal"] not in guards]
+    if any("signalMs" in r for r in pulses if r["signal"] in guards):
+        return "failed", ["動作限制測試出現非預期動作"]
+
+    def matches(stats, values):
+        times = sorted(values)
+        n = len(times)
+        return (times[0] >= 0 and stats["count"] == n and stats["p50"] == times[(n-1)//2]
+                and stats["p95"] == times[(95*n-1)//100] and stats["max"] == times[-1])
+
+    if (motion["times"]["signalMs"]["p95"] > 200
+            or not all(matches(motion["times"][k], [r[k] for r in actions])
+                       for k in ("signalMs", "frameMs", "modelMs", "replyMs"))
+            or not all(matches(motion["byMode"][m], [r["signalMs"] for r in actions if r["mode"] == m])
+                       for m in MOTION_SIGNALS)):
+        return "failed", ["動作時間分佈不符或輸入至 WebGL 回應 P95 超過 200 ms"]
+    return "passed", []
+
+
+def assess_trim(folder):
+    data = local_measurement(folder, "voiceTrim")
+    female, male = VOICES
+    applied = [(r["voice"], r["db"], r["console"], r["stored"][female], r["stored"][male])
+               for r in data["applied"]]
+    if (data["synthetic"] is not True or data["sourceSha256"] not in PILOT_SHA
+            or applied != [(female, 4, 1, 4, 0), (male, 4.5, 2, 4, 4.5), (female, 0, 1, 0, 4.5),
+                           (female, 4, 1, 4, 4.5), (female, 4, 2, 4, 0), (female, 4, 1, 4, 0)]
+            or data["rejected"] != ["stale", "invalid -6.5", "invalid 6.5", "invalid 0.25",
+                                    "while-live", "previous role", "previous projection"]
+            or data["resets"] != ["input", "output", "reload"]):
+        return "failed", ["未完成雙台音量套用、拒絕及歸零驗證"]
+
+    streams = data["streams"]
+    expected = [(female, 0, "return"), (female, 4, "return"), (male, 4.5, "panic"), (female, 0, "return")]
+    if ([(r["voice"], r["trimDb"], r["stop"]) for r in streams] != expected
+            or len({r["sessionId"] for r in streams}) != 4):
+        return "failed", ["四次接咪的聲線、音量、停止操作或工作階段不符"]
+    notes = list(data["review"])
+    previous = -1
+    for i, row in enumerate(streams, 1):
+        sid, graph = row["sessionId"], row["graph"]
+        worker, worklet = graph["telemetry"], graph["worklet"]
+        label = f'第 {i} 次接咪 · {row["voice"]} {row["trimDb"]:g} dB'
+        if (type(sid) is not int or sid <= 0 or row["rate"] != 48000 or row["blockSize"] != 416
+                or not (row["samples"] >= 8 and row["peak"] > .002 and previous < row["first"]
+                        and row["last"] - row["first"] >= .15)
+                or graph["peak"] != 1 or graph["inputs"] != 1 or len(graph["playout"]) != 1
+                or not worker or graph["workerSamples"] != len(worker)
+                or any(r["sessionId"] != sid for r in worker + worklet)
+                or len(worklet) < 2 or worklet[0]["reason"] != "started" or worklet[-1]["reason"] != "final"
+                or any(r["reason"] != "gap" for r in worklet[1:-1])
+                or any(r["sampleRate"] != row["rate"] or r["final"] is not (r["reason"] == "final")
+                       for r in worklet)
+                or worklet[0]["clockFrame"] >= worklet[-1]["clockFrame"]):
+            return "failed", [label + " · 變聲處理、單一輸出或首尾紀錄不符"]
+        previous = row["last"]
+        playout = graph["playout"][0]
+        # Recheck raw observations even if the producer omitted its review flag.
+        if (graph.get("review") or len(worklet) > 2 or playout["status"] not in ("ok", "unsupported")
+                or playout.get("fallbackEvents") or playout.get("fallbackMs")
+                or any(graph.get(k) != 0 for k in ("maxReportedGlitches", "maxGapMs", "queueDrops",
+                                                     "startupLateMs", "totalGapMs"))
+                or any(r.get(k) != 0 for r in worker + worklet for k in ("glitches", "maxGapMs", "queueDrops"))
+                or any(r.get(k) != 0 for r in worklet for k in ("startupLateMs", "totalGapMs", "gapCount"))):
+            notes.append(label + " · 變聲緩衝或輸出回報需覆核")
+    return ("review" if notes else "passed"), notes
+
+
+def assess_tracked(folder, standing_sha):
+    data = json.loads((folder / "tracked.json").read_bytes())
+    seconds = SECONDS["tracked_soak"]
+    if (data["synthetic"] is not True or data["fixture"] != standing_sha or data["role"] not in VOICES
+            or set(data["runs"]) != set(TARGETS)):
+        return "failed", ["未完成三模式合成人像長測"]
+    notes = []
+    for mode, fields in TARGETS.items():
+        row = data["runs"][mode]
+        if (row != local_measurement(folder / mode, "tracked") or row["status"] not in ("ok", "review")
+                or row["errors"] or row["mode"] != mode or row["seconds"] != seconds or row["elapsed"] < seconds
+                or row["pageTurns"] < 1 or row["raw"] != f"soak-{mode}.jsonl"):
+            return "failed", [f"{mode} 未完成 {seconds} 秒追蹤、翻頁及量度"]
+        with (folder / mode / row["raw"]).open(encoding="utf-8") as raw:
+            header = json.loads(next(raw, ""))
+            samples = [r["t"] for r in map(json.loads, raw) if "t" in r and "stage" in r and "rig" in r]
+        if (header["run"] != mode or header["seconds"] != seconds or not samples
+                or samples[0] != 0 or samples[-1] != row["elapsed"]):
+            return "failed", [mode + " 欠缺完整投影及角色取樣"]
+        v, audio, stream = row["visibility"], row["audio"], row["stream"]
+        if (not regions_ok(v, fields) or v["ticks"] < 8 or v["togetherPct"] != round(100*v["together"]/v["ticks"], 2)
+                or stream["workerSamples"] < 1 or stream["peak"] != 1 or audio["maxInputs"] != 1
+                or not (audio["started"] == audio["ended"] == audio["connections"] == 1)
+                or any(row[s]["n"] < 1 or row[s]["fps"] <= 0 for s in ("stage", "rig"))):
+            return "failed", [mode + " 欠缺追蹤、畫面或單一變聲輸出量度"]
+        flags = list(row["review"])
+        if not flags:
+            if v["rearm"] or v["maxSpacingMs"] > 1000 or v["togetherPct"] < 95:
+                flags.append("追蹤曾中斷或部位同時有效率偏低")
+            if row["glitches"] or row["queueDrops"] or row["maxGapMs"] or stream.get("review"):
+                flags.append("變聲緩衝需覆核")
+            for side in ("stage", "rig"):
+                stats = row[side]
+                if stats["fps"] < 59.5 or stats["p95"] > 20 or stats["over100ms"]:
+                    flags.append(side + " 畫面流暢度需覆核")
+        if row["status"] == "review" or flags:
+            notes.append(mode + " · " + ", ".join(flags or ["需覆核"]))
+    return ("review" if notes else "passed"), notes
+
+
+def assess_whole(folder):
+    data = local_measurement(folder, "whole")
+    rows = data["played"]
+    scenes = {f"{v}-{s}": (v, "soundboard_" + s) for v in VOICES for s in SCENES}
+    expected = set(scenes) | {"other-role", "name", "backup"}
+    if (data["unchanged"] != 1574 or not re.fullmatch("[a-f0-9]{64}", data["comparisonId"])
+            or len(rows) != 9 or {r["case"] for r in rows} != expected or len({r["sha256"] for r in rows}) != 9):
+        return "failed", ["未確定六段全句及三段對照"]
+    for r in rows:
+        label = r["case"]
+        backup = label == "backup"
+        if (r["library"] != ("edge-demo-backup-v1" if backup else "roles-demo-whole-v1")
+                or label in scenes and (r["voice"], r["key"]) != scenes[label]
+                or label == "name" and not r["key"].startswith("award_winner_")
+                or label in ("other-role", "backup") and r["key"] != "soundboard_countdown"
+                or not re.fullmatch("[a-f0-9]{64}", r["sha256"]) or r["audible"] < 5 or r["peak"] <= .005
+                or r["durationMs"] <= 0 or r["end"] - r["start"] < r["durationMs"] - 100):
+            return "failed", [label + " 未確認投影音檔及播放"]
+        if not backup:
+            actor = r["actor"]
+            if actor["ended"] != "ended" or actor["open"] < 2 or not actor["closed"]:
+                return "failed", [label + " 角色未完成口型"]
+        if label in scenes:
+            accents = r.get("accents", [])
+            expected = ACCENTS[r["key"].removeprefix("soundboard_")]
+            if ([a["label"] for a in accents] != expected or r["actor"]["keys"] < 10
+                    or any(not (0 <= a["voice"] <= r["durationMs"] and 0 <= a["visual"] <= r["durationMs"]
+                                and -100 <= a["deltaMs"] <= 150 and a["visual"] - a["voice"] == a["deltaMs"])
+                           for a in accents)):
+                return "failed", [label + " 重音動作缺漏或時間不符"]
+        elif r.get("accents"):
+            return "failed", [label + " 對照段出現額外重音"]
+    return "passed", []
+
+
+def assess_page(case, folder):
+    data = json.loads((folder / "result.json").read_bytes())
+    if case == "whole_handoff_browser":
+        ok = (all(data[k] is True for k in ("testOnly", "synthetic", "offline", "silentSink",
+                                            "stageCompressor", "matchedGain"))
+              and data["widths"] == [1440, 960, 390] and data["pageSource"] == "demo-whole-v1"
+              and all(re.fullmatch("[a-f0-9]{64}", data[k]) for k in ("pageSha256", "manifestSha256"))
+              and data["distinctPlayed"] == 18 and data["completed"] == 46 and data["verifiedFiles"] == 30
+              and data["interruptedSequences"] == 4 and data["compensatedCompleted"] == 10
+              and data["compensationDb"] == COMPENSATION_DB)
+    elif case == "room_browser":
+        ok = (data["testOnly"] is True and data["offline"] is True and data["links"] == 21
+              and len(data["videoSize"]) == 2 and min(data["videoSize"]) > 0 and data["videoPause"]
+              and data["widths"] == [1440, 960, 390] and re.fullmatch("[a-f0-9]{64}", data["comparisonId"])
+              and data["groups"] == 6 and 18 <= data["recordings"] <= 36 and data["cancelled"] == 1
+              and data["notesChecked"] and data["freshOnReopen"])
+    else:
+        controls, rows = data["controls"], data["completed"]
+        ordered = [f"{s}/{v}/lively/excited/{letter}" for v in VOICES for s in SCENES for letter in "AB"]
+        ok = ([r["key"] for r in rows] == ordered and len({r["sha256"] for r in rows}) == 12
+              and all(re.fullmatch("[a-f0-9]{64}", r["sha256"]) and r["ended"] and r["audible"]
+                      and r["frames"] > 5 and r["open"] > 1 and r["travel"] > 1 for r in rows)
+              and controls["started"] == controls["requests"] == 18 and controls["ended"] == 13
+              and controls["gapStops"] == 1 and controls["draws"] > 10 and controls["closed"] > .9
+              and not any(controls[k] for k in ("overlap", "blocked", "devices", "running"))
+              and data["unexpectedRequests"] == 0)
+    return ("passed", []) if ok else ("failed", [case + " 離線播放或操作驗證未完成"])
+
+
+def assess(case, folder, standing_sha=STANDING_SHA):
+    if case == "standing":
+        return assess_standing(folder / "results")
+    if case == "motion_path":
+        return assess_motion(folder / "results")
+    if case == "voice_trim":
+        return assess_trim(folder / "results")
+    if case == "tracked_soak":
+        return assess_tracked(folder / "results", standing_sha)
+    if case == "whole":
+        return assess_whole(folder / "results")
+    if case in LOCAL_PAGES:
+        return assess_page(case, folder / "results")
     if case in EXTRA:
         return assess_extra(case, folder / "results")
     if case in STANDALONE:
@@ -297,7 +698,7 @@ def write_new(path, data):
         stream.write("\n")
 
 
-def run_case(case, folder, cmd, issues, root, runner):
+def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA):
     folder.mkdir()
     start = time.monotonic()
     code = None
@@ -312,13 +713,15 @@ def run_case(case, folder, cmd, issues, root, runner):
                               stdin=subprocess.DEVNULL, check=False).returncode
                 if code in (130, -2, 3221225786, -1073741510):
                     status, notes = "interrupted", ["已中斷"]
-                elif code:
+                elif code and not (code == 3 and case in LOCAL):
                     status, notes = "failed", [f"子程序結束碼 {code}，請查閱 run.log"]
                 else:
-                    status, notes = assess(case, folder)
+                    status, notes = assess(case, folder, standing_sha)
+                    if code == 3 and status == "passed":
+                        status, notes = "review", ["子程序要求覆核，請查閱 run.log"]
             except KeyboardInterrupt:
                 status, notes = "interrupted", ["已中斷"]
-            except (OSError, ValueError, TypeError, KeyError) as error:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as error:
                 status, notes = "failed", [f"{type(error).__name__} {error}"]
         for note in notes:
             print(note, file=log)
@@ -353,7 +756,7 @@ def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_i
     for case, cmd in plan.items():
         print(f"[{len(results)+1}/{len(plan)}] {case}", flush=True)
         issues = common + prerequisites(root, args, case, mic)
-        row = run_case(case, args.out / case, cmd, issues, root, runner)
+        row = run_case(case, args.out / case, cmd, issues, root, runner, args.standing_sha or STANDING_SHA)
         results.append(row)
         print(f"{row['status']} {row['seconds']}s", *row["notes"], sep="\n", flush=True)
         if row["status"] == "interrupted":
