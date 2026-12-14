@@ -94,7 +94,7 @@ footer{padding-block:20px 40px;border-top:1px solid var(--edge);margin-top:28px}
   <section>
     <div class="line"><h2><span class="n">01</span>六種主持模式</h2><span class="keys">同時開兩個控制台、獨立投影及靜音預覽</span></div>
     <div id="soak" class="wide" role="region" aria-label="六種主持模式量測" tabindex="0"></div>
-    <p class="hint">每種模式最少 300 秒。目標 60 fps，平均低於 59.5 fps 需覆核。幀時間取投影及飯糰兩邊較慢嘅數值，P95 目標 20 毫秒內，最長不超過 100 毫秒。聲音計數及最長斷聲只計變聲緩衝。CPU 同記憶體只統計綵排程序，GPU 取每次取樣最忙引擎嘅 P95。「—」代表未量度或不適用。</p>
+    <p class="hint">每種模式最少 300 秒。目標 60 fps，平均低於 59.5 fps 需覆核。幀時間取投影及飯糰兩邊較慢嘅數值，P95 目標 20 毫秒內，最長不超過 100 毫秒。「缺聲」只計變聲緩衝缺少樣本嘅次數。「丟音」只計佇列已滿而丟棄嘅段數。兩者都唔代表現場聽眾實際聽到幾次中斷。CPU 同記憶體只統計綵排程序，GPU 取每次取樣最忙引擎嘅 P95。「—」代表未量度或不適用。</p>
   </section>
   <section>
     <div class="line"><h2><span class="n">02</span>固定人像追蹤</h2><span class="keys">每種取景同時跑變聲及十人頒獎</span></div>
@@ -178,9 +178,9 @@ const columns=[
   ["p95","P95","ms",v=>v>20],
   ["p99","P99","ms"],
   ["max","最長","ms",v=>v>100],
-  ["glitches","斷聲","次",v=>v>0],
+  ["gaps","缺聲","次",v=>v>0],
   ["drops","丟音","段",v=>v>0],
-  ["gapMs","最長斷聲","ms",v=>v>0],
+  ["gapMs","最長缺聲","ms",v=>v>0],
   ["cpu95","CPU","P95 %"],
   ["gpu95","GPU","P95 %"],
   ["rss95","記憶體","P95 MiB",null,0],
@@ -191,6 +191,12 @@ function value(x,bad,precision=1) {
   const formatted=num(x,precision);
   return x!==null && bad?.(x)?`<strong class="alert">${formatted}</strong>`:formatted;
 }
+// The worklet increments glitches on both underflow and a discarded chunk.
+function sample(row,key) {
+  if(key!=="gaps")return row[key];
+  const {glitches,drops}=row;
+  return Number.isInteger(glitches) && Number.isInteger(drops) && glitches>=drops ? glitches-drops : null;
+}
 function drawModes(kind) {
   const fields=kind==="tracked"?columns:columns.slice(0,-2);
   const head=fields.map(([,label,unit])=>`<th scope="col">${label}<br><small>${unit}</small></th>`).join("");
@@ -198,7 +204,7 @@ function drawModes(kind) {
     const row=data=>data[kind][id];
     const time=data=>num(row(data).seconds,0)+(row(data).seconds===null?"":" 秒");
     const state=data=>status(row(data).status);
-    const cells=fields.map(([key,,,bad,digits])=>`<td>${metric(current,d=>value(row(d)[key],bad,digits))}</td>`).join("");
+    const cells=fields.map(([key,,,bad,digits])=>`<td data-field="${key}">${metric(current,d=>value(sample(row(d),key),bad,digits))}</td>`).join("");
     return `<tr data-mode="${id}"><th scope="row">${modes[id]}<small>${time(current)}</small>${other(time)}</th><td>${metric(current,state)}</td>${cells}</tr>`;
   });
   $(kind).innerHTML=`<table><thead><tr><th scope="col">模式</th><th scope="col">結果</th>${head}</tr></thead><tbody>${body.join("")}</tbody></table>`;
@@ -209,7 +215,7 @@ function drawAudio() {
     <td>${metric(current,more)}</td><td>${metric(current,d=>status(d.cases[caseId]))}</td></tr>`;
   const take=(id,role)=>item(role+"變聲穩態",d=>d.latency[id].p95,150,d=>{
     const q=d.latency[id];
-    return `輸出估值 ${num(q.browserOutput)} ms · 斷聲 ${num(q.glitches)} · 漏音 ${num(q.missing)}`;
+    return `輸出估值 ${num(q.browserOutput)} ms · 緩衝異常 ${num(q.glitches)} · 漏音 ${num(q.missing)}`;
   },"latency");
   $("sound").innerHTML=`<table><thead><tr><th scope="col">項目</th><th scope="col">實測 P95</th>
     <th scope="col">目標上限</th><th scope="col">量測範圍</th><th scope="col">所屬測試</th></tr></thead><tbody>
@@ -217,7 +223,7 @@ function drawAudio() {
     ${item("讀名開口偏差",d=>d.lipsync.name,80,()=>"首個聲音至飯糰開口","lipsync")}
     ${item("接咪開口偏差",d=>d.lipsync.live,80,()=>"轉換後聲音至飯糰開口","lipsync")}
     ${item("動作反應",d=>d.motion.p95,200,d=>"模擬動作未命中 "+num(d.motion.missed)+" 次","motion_path")}
-    <tr><th scope="row">連續綵排</th><td>—</td><td>—</td><td>${metric(current,d=>num(d.dress.loops)+" 輪 · 斷聲 "+value(d.dress.gaps,x=>x>0)+" 次")}</td>
+    <tr><th scope="row">連續綵排</th><td>—</td><td>—</td><td>${metric(current,d=>num(d.dress.loops)+" 輪 · 緩衝異常 "+value(d.dress.gaps,x=>x>0)+" 次")}</td>
     <td>${metric(current,d=>status(d.cases.dress))}</td></tr></tbody></table>`;
 }
 function drawCases() {

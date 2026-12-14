@@ -35,11 +35,20 @@ def check(browser, page_file, out=None, synthetic=False):
 
         # Try a complete reference, then a mismatched JSON. Only fixed data fields may render.
         old=blank()
-        old["soak"]["upper"].update(stageFps=46.48,status="review")
+        old["soak"]["upper"].update(stageFps=46.48,status="review",glitches=21,drops=13,gapMs=145.98)
+        old["tracked"]["full"].update(status="review",glitches=3,drops=7)
+        old["tracked"]["upper"].update(status="review",glitches=2,drops=None)
         old["cases"]["stage"]="review"
         upload(old)
         page.locator("#clear").wait_for()
         assert "46.48" in page.locator("#soak tr[data-mode=upper]").inner_text()
+        upper=page.locator("#soak tr[data-mode=upper]")
+        assert upper.locator("[data-field=gaps] .compare").inner_text()=="8"
+        assert upper.locator("[data-field=drops] .compare").inner_text()=="13"
+        assert upper.locator("[data-field=gapMs] .compare").inner_text()=="146"
+        for name in ("upper","full"):
+            bad_count=page.locator(f"#tracked tr[data-mode={name}] [data-field=gaps] .compare")
+            assert bad_count.inner_text()=="—"
         for bad in ({"x":"forbidden text"}, {**old,"schema":8}, {**old,"motion":{"p95":"<article>bad</article>","missed":0}}):
             page.evaluate("document.getElementById('notice').textContent=''")
             upload(bad)
