@@ -101,6 +101,8 @@ function receiveStageState(machine, incomingState) {
     latestKnown.avatar?.online === incomingState.avatar?.online &&
     latestKnown.avatar?.embedUrl === incomingState.avatar?.embedUrl &&
     latestKnown.drawBlocked === incomingState.drawBlocked &&
+    latestKnown.voidPrompt === incomingState.voidPrompt &&
+    latestKnown.selectPrizeBlocked === incomingState.selectPrizeBlocked &&
     latestKnown.healthOk === incomingState.healthOk &&
     latestKnown.round?.roundId === incomingState.round?.roundId &&
     latestKnown.round?.attempt === incomingState.round?.attempt &&
@@ -142,8 +144,8 @@ function isVideoFullscreenActive(stageState) {
   return Boolean(stageState?.video?.active && stageState?.video?.mode === "fullscreen");
 }
 
-function isRoundBlocked(stageState) {
-  return Boolean(stageState?.drawBlocked || stageState?.healthOk === false ||
+function isRoundBlocked(stageState, blocked = stageState?.drawBlocked) {
+  return Boolean(blocked || stageState?.healthOk === false ||
     (stageState?.round && stageState.round.status !== "completed"));
 }
 
@@ -159,7 +161,10 @@ function canStartDraw(phase, stageState) {
 }
 
 function canSelectPrize(phase, stageState) {
-  if (isRoundBlocked(stageState)) return false;
+  // A manually played reminder has no associated prize. Honour the original
+  // draw lock on older servers and all other blocks, including handoffs.
+  const blocked = stageState?.voidPrompt === "manual" ? stageState.selectPrizeBlocked : stageState?.drawBlocked;
+  if (isRoundBlocked(stageState, blocked)) return false;
   if (stageState?.stageMode === "award" || isVideoFullscreenActive(stageState)) {
     return false;
   }

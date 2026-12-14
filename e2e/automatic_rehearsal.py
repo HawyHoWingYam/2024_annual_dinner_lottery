@@ -121,13 +121,24 @@ def play_sequence(show, first, second):
     show.wait_playing("void",10)
     prompt = show.api()
     assert prompt["drawBlocked"] and prompt["avatar"]["voiceId"] == second
-    admin.wait_for_function("document.querySelector('#mc-draw').disabled")
+    assert prompt["voidPrompt"] == "auto" and prompt["selectPrizeBlocked"]
+    admin.wait_for_function("""() => {
+        const choices = [...document.querySelectorAll('[data-action="select-prize"]')];
+        return choices.length && choices.every(b => b.disabled) &&
+          document.querySelector('#mc-draw').disabled &&
+          document.querySelector('#mc-callout').textContent.includes('補抽提示中');
+    }""")
+    switch = show.api("/admin/select-prize", dict(prizeId="P1", expectedVersion=prompt["version"],
+                      expectedServerEpoch=prompt["serverEpoch"], expectedNextRoundId=prompt["nextRoundId"]), expected=409)
+    assert switch["code"] == "VOID_PROMPT_ACTIVE" and show.api()["selectedPrizeId"] == "P3"
     # An impatient press on a stale client must not commit the next round,
     # stop the announcement or reserve a draw that will run on its own.
     early = show.api("/draw", dict(requestId="synthetic-early", prizeId="P3",
                                    roundId=prompt["nextRoundId"],expectedVersion=prompt["version"]),expected=409)
     assert early["code"] == "VOID_PROMPT_ACTIVE"
     assert not show.wait_idle(20)["failed"]
+    admin.wait_for_function("""() => [...document.querySelectorAll('[data-action="select-prize"]')]
+        .some(b => !b.disabled && !b.title)""")
     updated = show.api()
     assert not updated["drawBlocked"]
     for key in ("records","nextRoundId","round","version"):

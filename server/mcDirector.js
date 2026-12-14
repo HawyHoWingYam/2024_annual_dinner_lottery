@@ -417,9 +417,13 @@ function createDirector({
       lotteryCongrats();
     }
     if (event === "completed") {
-      // Let a clip already audible finish. Never enqueue late congratulations.
+      // Dismissing the cards doesn't cancel an accepted handoff or a
+      // reserved redraw line. Their predecessor can still be waiting for
+      // its start ACK. Only its real end may release the next action.
       segment = null;
-      if (active && active.status !== "playing") stop("", { hold: false });
+      if (active && active.status !== "playing" && !handoffPending() && !voidPromptPending()) {
+        stop("", { hold: false });
+      }
       if (lastFailed && ["opening", "congrats"].includes(lastFailed.item.kind)) lastFailed = null;
       applyRole();
       notify();
@@ -607,7 +611,17 @@ function createDirector({
 
   function onVoid(item) {
     if (!automatic() || !enabled() || paused || live !== "off") return;
-    return speak(item);
+    // A manual redraw card may already own the spoken line, including
+    // during the gap before it starts. Do not append a second copy.
+    if (voidPromptPending()) return ok({ waiting: true });
+    const result = speak(item);
+    // A full insert slot or a pending handoff is rejected synchronously.
+    // A dispatch failure has its own recovery state and message.
+    if (!item.silent && result?.ok === false) {
+      message = "已作廢，未排入補抽提示。" + result.error;
+      notify();
+    }
+    return result;
   }
 
   function speak(item) {
@@ -823,10 +837,17 @@ function createDirector({
   // Saving a new round stops the previous audio. Do not cut a real void
   // announcement short or drop one reserved behind another line. The host
   // still has immediate access to takeover, stop and all recovery controls.
-  const voidPromptPending = () => [active?.item, pendingInsert].some(item =>
-    item?.kind === "void" && !item.silent);
+  function voidPrompt() {
+    for (const item of [active?.item, pendingInsert]) {
+      if (!item || item.silent) continue;
+      if (item.kind === "void") return "auto";
+      if (item.kind === "insert" && item.clipKey === "soundboard_void_redraw") return "manual";
+    }
+    return null;
+  }
+  const voidPromptPending = () => voidPrompt() !== null;
   return { view, role, control, report, observeOutput, round, page, exitAward, speak, handoffPending,
-    voidPromptPending, onVoid, lost, stop, close };
+    voidPrompt, voidPromptPending, onVoid, lost, stop, close };
 }
 
 module.exports = { createDirector, MODES };

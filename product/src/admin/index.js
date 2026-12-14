@@ -1338,6 +1338,7 @@ function renderAlertBanners() {
                       type="button"
                       class="btn btn-accent btn-sm"
                       data-action="select-prize"
+                      ${selectionGuard(state)}
                       data-prize-id="${escapeHtml(prize.prizeId)}"
                     >切為下一輪補抽</button>`
               }
@@ -1694,6 +1695,7 @@ function renderPrizeSection() {
             type="button"
             class="btn ${isRedraw ? "btn-accent" : "btn-secondary"} btn-sm"
             data-action="select-prize"
+            ${selectionGuard(state)}
             data-prize-id="${escapeHtml(prize.prizeId)}"
           >
             ${isRedraw ? "切為下一輪補抽" : "設為下一輪"}
@@ -1830,6 +1832,7 @@ function renderRecordsSection() {
             type="button"
             class="btn btn-accent btn-sm"
             data-action="select-prize"
+            ${selectionGuard(state)}
             data-prize-id="${escapeHtml(rec.prizeId)}"
           >
             切為補抽
@@ -2869,6 +2872,18 @@ function renderAll() {
   ui.lastRenderedContentSeq = ui.state.contentSeq ?? null;
 }
 
+const redrawLockText = "補抽提示播完或停聲後才可更改下一輪";
+function selectionGuard(state) {
+  return state.voidPrompt === "auto" ? `disabled title="${redrawLockText}"` : "";
+}
+
+function updateSelectionGuard(button) {
+  const held = ui.state?.voidPrompt === "auto";
+  button.disabled = held;
+  if (held) button.title = redrawLockText;
+  else button.removeAttribute("title");
+}
+
 function applyAdminState(data, forceRender = false) {
   const prev = ui.state;
   if (!data || isOlderStageState(prev, data)) return false;
@@ -2890,6 +2905,9 @@ function applyAdminState(data, forceRender = false) {
   // Patch only their own controls so a held key or focused field stays put.
   updateSyncPill();
   if (reconnect) renderAlertBanners();
+  if (prev.voidPrompt !== data.voidPrompt) {
+    document.querySelectorAll('[data-action="select-prize"]').forEach(updateSelectionGuard);
+  }
   // Acknowledgements can change the reveal phase without editing a prize or
   // playlist. Do not rebuild controls on routine frame or microphone reports.
   if (["roundId", "attempt", "status", "revealedAt"].some(k => prev.round?.[k] !== data.round?.[k])) {
@@ -3032,7 +3050,7 @@ async function handleSelectPrize(prizeId, triggerButton) {
     showToast(`已將下一輪切換為「${label}」，投影舞台將自動同步`, "success");
   } finally {
     ui.isMutating = false;
-    if (triggerButton && triggerButton.isConnected) triggerButton.disabled = false;
+    if (triggerButton && triggerButton.isConnected) updateSelectionGuard(triggerButton);
   }
 }
 

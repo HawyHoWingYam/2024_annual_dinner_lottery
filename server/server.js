@@ -381,12 +381,16 @@ function createApp({
   }
 
   function roundView(health) {
+    const voidPrompt = director.voidPrompt();
+    const unavailable = !health.ok || lotteryStore.active() || lotteryRounds.blockedByShow(showState) ||
+      director.handoffPending();
     return {
       serverEpoch,
       nextRoundId: state.nextRoundId,
       round: lotteryRounds.summary(lotteryStore.latest()),
-      drawBlocked: !health.ok || lotteryStore.active() || lotteryRounds.blockedByShow(showState) ||
-        director.handoffPending() || director.voidPromptPending()
+      voidPrompt,
+      drawBlocked: unavailable || voidPrompt !== null,
+      selectPrizeBlocked: unavailable || voidPrompt === "auto"
     };
   }
 
@@ -813,6 +817,15 @@ function createApp({
     onRoundEvent: (event, round) => handleLotteryRoundEvent(event, round),
     random
   });
+  function canSelectNextPrize(res, prizeId) {
+    // The scheduled announcement follows a committed selection. A
+    // standalone soundboard card does not own the prize selector.
+    if (prizeId === state.selectedPrizeId || director.voidPrompt() !== "auto") return true;
+    res.status(409).json({ ok: false, code: "VOID_PROMPT_ACTIVE",
+      error: "已安排補抽提示，請待播完或停聲後再切換獎項。" });
+    return false;
+  }
+
   // 3. POST /api/stage/select-prize
   apiRouter.post("/stage/select-prize", (req, res) => {
     if (!canEditLottery(req, res)) return;
@@ -859,6 +872,7 @@ function createApp({
       return res.status(400).json({ ok: false, error: "請提供 direction 或 prizeId" });
     }
 
+    if (!canSelectNextPrize(res, nextPrizeId)) return;
     if (!persistState(res, { selectedPrizeId: nextPrizeId })) return;
     broadcastStateChange("select-prize");
 
@@ -894,6 +908,7 @@ function createApp({
       });
     }
 
+    if (!canSelectNextPrize(res, prizeId)) return;
     if (!persistState(res, { selectedPrizeId: prizeId })) return;
     broadcastStateChange("admin-select-prize");
 
@@ -926,8 +941,14 @@ function createApp({
     const selectedPrizeId = selectForRedraw || state.selectedPrizeId === null
       ? result.prizeId
       : findNextPrizeId(dataset.prizes, result.records, state.selectedPrizeId);
+    // The checkbox controls selection, not what the next draw will be.
+    // Keeping the same prize can still mean a redraw. Keeping a different
+    // prize must never trigger a spoken promise to redraw this one.
+    const announceRedraw = selectedPrizeId === result.prizeId &&
+      computeQuotaStats({ ...dataset, records: result.records }).prizes.some(
+        prize => prize.prizeId === selectedPrizeId && prize.isRedraw);
     if (!persistState(res, { records: result.records, selectedPrizeId }, { audit: true })) return;
-    if (showState.avatar.enabled && !showState.video.active && showState.stageMode === "lottery") {
+    if (announceRedraw && showState.avatar.enabled && !showState.video.active && showState.stageMode === "lottery") {
       const voidPreset = ttsModule.SOUNDBOARD_PRESETS.find(p => p.id === "void_redraw");
       void director.onVoid({
         kind: "void", clipKey: "soundboard_void_redraw",

@@ -136,6 +136,96 @@ scenario("A02 a void prompt does not inhibit panic, manual takeover, muted or fa
   }
 });
 
+scenario("A02 a manual redraw owns one slot through the gap, a repeated void and handback", async t => {
+  const h = setup(t);
+  const card = {kind:"insert", clipKey:"soundboard_void_redraw", text:"補抽提示", motionPreset:"void_shrug"};
+  const automatic = {...card, kind:"void"};
+  await h.director.speak(insert);
+  h.ack("started");
+  assert.equal((await h.director.speak(card)).waiting, true);
+  assert.equal(h.director.voidPrompt(), "manual");
+  h.ack("ended");
+  assert.equal((await h.director.onVoid(automatic)).waiting, true);
+  assert.equal(h.director.voidPromptPending(), true);
+  h.tick(100);
+  const manual = h.last();
+  assert.equal(manual.card, "void_redraw");
+  h.ack("started", manual);
+  await h.director.onVoid(automatic);
+  assert.equal(h.view().queued, "");
+  h.control("takeover");
+  assert.equal(h.events("live-start").length, 0);
+  h.ack("ended", manual);
+  assert.equal(h.director.voidPrompt(), null);
+  h.ack("live-started", h.last("live-start"));
+  h.control("return");
+  h.ack("live-ended", h.last("live-end"));
+  h.tick(1000);
+  assert.equal(h.events("play").length, 2);
+  assert.equal(h.director.voidPromptPending(), false);
+});
+
+scenario("A02 a manual redraw works independently and never pins the selector after failure or panic", async t => {
+  for (const outcome of ["failure", "panic", "manual"]) {
+    const h = setup(t);
+    if (outcome === "manual") h.mode("manual");
+    const card = {kind:"insert", clipKey:"soundboard_void_redraw", text:"補抽提示"};
+    const item = await h.director.speak(card);
+    assert.ok(item.ok);
+    const line = h.last();
+    assert.equal(h.director.voidPrompt(), "manual");
+    if (outcome === "failure") {
+      h.ack("failed", line);
+      assert.equal(h.director.voidPromptPending(), false);
+      h.control("retry", {expectedFailure:h.view().failed.id});
+      assert.equal(h.director.voidPrompt(), "manual");
+      assert.equal(h.report("ended", line), false);
+      h.finish();
+    } else if (outcome === "panic") {
+      h.control("panic-hide");
+      h.control("restore", {panicRevision:h.view().panicRevision});
+      assert.equal(h.report("started", line), false);
+      assert.equal(h.view().paused, true);
+    } else h.finish();
+    assert.equal(h.director.voidPrompt(), null);
+    h.director.close();
+  }
+});
+
+scenario("A02 an unavailable automatic redraw cannot replace the operator's reserved insert", async t => {
+  const h = setup(t);
+  await h.director.speak(insert);
+  h.ack("started");
+  const second = {...insert, clipKey:"second", text:"已排隊"};
+  await h.director.speak(second);
+  const result = await h.director.onVoid({kind:"void",clipKey:"soundboard_void_redraw",text:"補抽提示"});
+  assert.equal(result.ok, false);
+  assert.match(h.view().message, /未排入補抽提示/);
+  assert.equal(h.view().queued, second.text);
+  assert.equal(h.director.voidPrompt(), null);
+  h.ack("ended");
+  h.tick(100);
+  assert.equal(h.last().text, second.text);
+});
+
+scenario("A02 a silent or hidden host cannot block a draw, only an audible verified 3A prompt can", async t => {
+  for (const mode of ["human", "video", "manual", "hidden", "audio"]) {
+    const h = setup(t);
+    if (mode === "hidden") h.control("set-slot", {slotOverride:"hidden"});
+    else h.mode(mode);
+    if (mode === "audio") h.control("resume");
+    await h.director.onVoid({kind:"void",clipKey:"soundboard_void_redraw",text:"補抽提示"});
+    assert.equal(h.director.voidPrompt(), mode === "audio" ? "auto" : null);
+    if (mode === "audio") {
+      assert.equal(h.last().noRig, true);
+      assert.equal(h.lookups[0].edgeOnly, true);
+      h.control("set-lottery-mute", {muted:true});
+      assert.equal(h.director.voidPromptPending(), false);
+    } else assert.equal(h.events("play").length, 0);
+    h.director.close();
+  }
+});
+
 scenario("A07 trim requires an idle stage and a fresh confirmation for this microphone and current voice", t => {
   const h = setup(t);
   const cmd = {voiceId: h.avatar().voiceId, trimDb: 4, trimRevision: "route-A"};
@@ -563,6 +653,67 @@ scenario("A02 leaving a round while its opening is audible suppresses late congr
   h.tick(1000);
   assert.equal(h.events("play").length, 1);
   assert.equal(h.view().segment, null);
+});
+
+scenario("A02 dismiss during delayed congratulations respects the current handoff and locked role", t => {
+  for (const request of ["takeover", "live", "manual"]) {
+    const h = setup(t);
+    h.director.round("started", draw);
+    h.finish();
+    h.director.round("revealed", draw);
+    const line = h.last();
+    assert.equal(h.view().active.status, "sent");
+    h.control("set-role", {voiceId:"male_host", personality:"calm"});
+    if (request === "takeover") h.control("takeover");
+    else h.mode(request);
+    const revision = h.view().liveRevision;
+    h.director.round("completed", draw);
+    assert.equal(h.view().active.id, line.cueId);
+    assert.equal(h.director.handoffPending(), true);
+    assert.equal(h.avatar().voiceId, "female_lively");
+    assert.equal(h.events("live-start").length, 0);
+    h.ack("started", line);
+    assert.equal(h.events("live-start").length, 0);
+    h.ack("ended", line);
+    assert.equal(h.report("ended", line), false);
+    if (request === "manual") {
+      assert.equal(h.view().mode, "manual");
+      assert.equal(h.events("live-start").length, 0);
+    } else {
+      const mic = h.last("live-start");
+      assert.equal(mic.voiceId, "female_lively");
+      assert.equal(h.events("live-start").length, 1);
+      h.ack("live-started", mic);
+      h.control("return", {expectedLiveRevision:revision});
+      h.ack("live-ended", h.last("live-end"));
+    }
+    assert.equal(h.director.handoffPending(), false);
+    assert.equal(h.avatar().voiceId, "male_host");
+    assert.equal(h.view().pendingRole, null);
+    h.director.close();
+  }
+});
+
+scenario("A02 failed or cancelled delayed handoffs never open a mic after a completed round", t => {
+  for (const action of ["return", "panic-hide", "failure", "timeout"]) {
+    const h = setup(t);
+    h.director.round("started", draw);
+    h.finish();
+    h.director.round("revealed", draw);
+    const line = h.last();
+    h.control("takeover");
+    h.director.round("completed", draw);
+    if (action === "failure") h.ack("failed", line);
+    else if (action === "timeout") h.tick(1301);
+    else h.control(action);
+    if (action === "return") h.finish(line);
+    else assert.equal(h.report("started", line), false);
+    h.tick(3000);
+    assert.equal(h.events("live-start").length, 0);
+    assert.equal(h.director.handoffPending(), false);
+    assert.equal(h.view().live, "off");
+    h.director.close();
+  }
 });
 
 scenario("A02 failure, missing start or end, and duplicate reports leave the current name unread", t => {

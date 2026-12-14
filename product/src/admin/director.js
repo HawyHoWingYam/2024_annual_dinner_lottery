@@ -158,7 +158,10 @@ function phaseLabel(s) {
   if (!d.stage.connected) return "未有主投影";
   if (d.pendingLive) return "讀完當前一句就接手";
   if (d.live !== "off") return micStates[d.live];
-  if (d.active?.kind === "void" && s.drawBlocked) return "補抽提示中 · 播完再開抽";
+  if (s.voidPrompt === "auto" || (d.active?.kind === "void" && s.drawBlocked)) {
+    return d.active?.kind === "void" ? "補抽提示中 · 播完再換獎或開抽" : "補抽提示已排隊 · 暫停換獎及開抽";
+  }
+  if (s.voidPrompt === "manual") return "補抽聲卡 · 播完再開抽";
   if (d.active) return ({ loading: "準備音檔", sent: "等候起播", playing: "播報中" })[d.active.status];
   if (d.mode === "human") return "真人獨立主持";
   if (d.mode === "video") return "影片待選";

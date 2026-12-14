@@ -247,6 +247,90 @@ test("draw and redisplay preserve a queued handoff without blocking retries or a
   assert.equal((await f.admin()).director.liveRevision, live.liveRevision);
 });
 
+test("a void follows the actual next prize, protects both selectors and never duplicates a prompt", async t => {
+  const f = fixture(t);
+  const clips = [];
+  await f.start({ ttsService: {
+    cacheDir: f.cacheDir, inspectCacheCoverage: () => ({}),
+    resolveCachedClip: ({clipKey}) => {
+      clips.push(clipKey);
+      return {filePath:path.join(f.cacheDir,"synthetic.wav"), durationMs:6000};
+    }
+  } });
+  await f.primary();
+  const saved = await f.request("/draw", await f.drawRequest());
+  await f.complete(saved.round);
+  const voidAt = async (index, selectForRedraw) => (await f.request("/admin/void", {
+    recordId:saved.winners[index].recordId, selectForRedraw, ...await f.edit()
+  })).state;
+  const count = () => clips.filter(k=>k==="soundboard_void_redraw").length;
+  const kept = await voidAt(0, false);
+  assert.equal(kept.selectedPrizeId, "P01");
+  assert.equal(kept.voidPrompt, null);
+  assert.equal(kept.drawBlocked, false);
+  assert.equal(count(), 0);
+
+  // Already selected. The unchecked box still leaves a genuine redraw next.
+  await f.request("/admin/select-prize", {prizeId:"P02", ...await f.edit()});
+  const chosen = await voidAt(1, false);
+  assert.equal(chosen.selectedPrizeId, "P02");
+  assert.equal(chosen.voidPrompt, "auto");
+  assert.equal(chosen.director.active.kind, "void");
+  assert.equal((await f.stage()).drawBlocked, true);
+  const again = await voidAt(2, true);
+  assert.equal(again.director.active.id, chosen.director.active.id);
+  assert.equal(again.director.queued, "");
+  assert.equal(count(), 1);
+  const change = {prizeId:"P01", ...await f.edit()};
+  for (const [route,body] of [
+    ["/admin/select-prize",change], ["/stage/select-prize",{...change,stageId:"main"}],
+    ["/draw",await f.drawRequest("too-soon")]
+  ]) assert.equal((await f.request(route,body,409)).code, "VOID_PROMPT_ACTIVE");
+  const waiting = await f.admin();
+  assert.equal(waiting.version, again.version);
+  assert.equal(waiting.nextRoundId, again.nextRoundId);
+  assert.deepEqual(waiting.records, again.records);
+  assert.equal(waiting.records.filter(r=>r.status==="VOIDED").length, 3);
+  assert.equal(f.samples(), saved.winners.length);
+  await f.request("/admin/avatar/control",{action:"pause"});
+  assert.equal((await f.stage()).voidPrompt, null);
+  const moved = await f.request("/stage/select-prize", {...change,stageId:"main"});
+  assert.equal(moved.state.selectedPrizeId, "P01");
+});
+
+test("a queued manual redraw stays singular, protects its audio but leaves prize selection independent", async t => {
+  const f = fixture(t);
+  await f.start({ ttsService: {
+    cacheDir: f.cacheDir, inspectCacheCoverage: () => ({}),
+    resolveCachedClip: () => ({filePath:path.join(f.cacheDir,"synthetic.wav"),durationMs:6000})
+  } });
+  await f.primary();
+  const saved = await f.request("/draw", await f.drawRequest());
+  await f.complete(saved.round);
+  const first = await f.request("/admin/avatar/speak", {presetId:"countdown"});
+  await f.request("/admin/avatar/speak", {presetId:"void_redraw"});
+  const before = await f.admin();
+  assert.equal(before.voidPrompt, "manual");
+  assert.ok(before.director.queued);
+  const updated = (await f.request("/admin/void", {
+    recordId:saved.winners[0].recordId, selectForRedraw:true, ...await f.edit()
+  })).state;
+  assert.equal(updated.director.queued, before.director.queued);
+  assert.equal(updated.director.active.id, first.cueId);
+  assert.equal(updated.voidPrompt, "manual");
+  await f.request("/admin/select-prize", {prizeId:"P01", ...await f.edit()});
+  assert.equal((await f.stage()).selectedPrizeId, "P01");
+  const body = await f.drawRequest("manual-next");
+  assert.equal((await f.request("/draw",body,409)).code, "VOID_PROMPT_ACTIVE");
+  await f.request("/admin/avatar/control", {action:"panic-hide"});
+  const stopped = await f.admin();
+  assert.equal(stopped.voidPrompt, null);
+  assert.equal(stopped.drawBlocked, false);
+  assert.equal(stopped.director.queued, "");
+  assert.equal(stopped.director.active, null);
+  assert.deepEqual(stopped.records, updated.records);
+});
+
 test("speech requests before a panic or during the stop cannot play after restore", async t => {
   const f = fixture(t);
   await f.start({ ttsService: {

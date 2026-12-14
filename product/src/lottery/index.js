@@ -268,7 +268,7 @@ async function postJson(url, data = {}) {
     body: JSON.stringify(data)
   });
   const payload = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(payload?.error || `Request failed: ${url}`);
+  if (!response.ok) throw Object.assign(new Error(payload?.error || `Request failed: ${url}`), { code: payload?.code });
   return payload;
 }
 
@@ -1447,7 +1447,9 @@ async function selectPrize(direction) {
       if (update.applied) render({ animateSwitch: true });
     }
   } catch (error) {
-    showToast(error.message || "無法切換獎項");
+    // A second operator may have queued the redraw during the last poll.
+    // Keep the operational warning on the console, away from the audience.
+    if (error.code !== "VOID_PROMPT_ACTIVE") showToast(error.message || "無法切換獎項");
     void pollStageState();
   } finally {
     state.selectingPrize = false;
