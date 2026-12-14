@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>飯糰接咪 · 聲線對照</title>
+<style>
+*{box-sizing:border-box}
+:root{font:16px/1.55 "Microsoft JhengHei",system-ui,sans-serif;color:#173a37;background:#f6f4ee;--accent:#046a58;--soft:#daf0e7;--hint:#536963;--border:#d4dfd9}
+body{max-width:1040px;margin:0 auto;padding:32px 26px}
+header,.bar,.head,.controls{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(1.6rem,4.4vw,2.35rem);letter-spacing:.04em}
+h2{font-size:1.12rem}
+small,.hint,footer,.eyebrow{font-size:.89rem;color:var(--hint)}
+.eyebrow{color:var(--accent);font-weight:bold;letter-spacing:.09em}
+.badge{background:var(--soft);color:#174b3f;padding:6px 13px;border-radius:22px;font-size:.85rem}
+section{margin:18px 0;padding:22px;background:#fffefa;border:1px solid var(--border);border-radius:18px}
+.controls label{flex:1 1 138px;color:var(--hint);font-size:.87rem}
+button,select{font:inherit;border-radius:10px;color:inherit;background:white;border:1px solid #b2c5bc;padding:.65em .9em;cursor:pointer}
+button{font-weight:bold}
+select{font-size:.98rem;width:100%;margin-top:4px;color:#173a37}
+:focus-visible{outline:3px solid #c35a16;outline-offset:3px}
+button:hover{filter:brightness(.95)}
+.pair{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:20px 0 12px}
+.pair button{font-size:1.14rem;padding:14px 8px;color:#fff;border:0;background:var(--accent)}
+.pair button#matched{background:#384d76}
+.pair button#compensated{background:#87431d}
+.pair button small{display:block;color:inherit;opacity:.92;font-weight:normal;font-size:.81rem;margin-top:2px}
+#fixedDelta{color:#834221;font-size:.91rem;margin:5px 0 0}
+#track{display:flex;gap:5px;margin:15px 0 12px}
+#track button{position:relative;flex:1;font-size:.92rem;font-weight:400;overflow:hidden;background:#f5f7f4;border-color:transparent}
+#track button.active{border-color:var(--accent);background:var(--soft);font-weight:700}
+#track button::after{content:"";position:absolute;bottom:0;left:0;height:4px;background:var(--accent);width:var(--fill,0%)}
+#line{margin:20px 0 4px;font-size:1.3rem;font-weight:bold}
+#stop{padding:.35em 1.1em}
+input{accent-color:var(--accent)}
+.bar{font-size:.92rem}
+.data{overflow:auto;margin:12px 0}
+table{width:100%;border-collapse:collapse;font-size:.91rem;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{padding:10px 8px;text-align:right;border-bottom:1px solid #e0e7e2}
+th{font-size:.83rem;font-weight:400;color:var(--hint)}
+th:first-child,td:first-child{text-align:left}
+tr.chosen{background:#ebf5f0}
+.warn{color:#9e410f;font-weight:bold}
+.details{padding:12px 0 0;border-top:1px solid var(--border);margin-top:14px}
+#delta{font-weight:bold}
+#anchors{margin:10px 0}
+footer{padding-bottom:20px}
+@media(max-width:720px){.pair{grid-template-columns:1fr 1fr}.pair button#compensated{grid-column:1/-1}}
+@media(max-width:560px){body{padding:18px 11px}section{padding:15px}.pair{gap:7px}.pair button{font-size:1rem}.pair button small{font-size:.74rem}#track button{font-size:.84rem;padding:12px 5px}#line{font-size:1.08rem}.controls{gap:9px}}
+</style>
+</head>
+<body>
+<header>
+  <div><div class="eyebrow">飯糰主持　/　粵語綵排</div><h1>接咪時，仲似同一把聲嗎？</h1></div>
+  <div class="badge">全合成示範 · 離線試聽</div>
+</header>
+<section aria-label="試聽設定">
+  <div class="controls">
+    <label>飯糰聲線<select id="role"><option value="female_lively">女聲</option><option value="male_host">男聲</option></select></label>
+    <label>接咪對白<select id="scene"><option value="countdown">倒數開獎</option><option value="congrats">祝賀</option><option value="bonus_hype">加碼</option></select></label>
+    <label>模擬咪輸入<select id="input"><option value="same">同聲線</option><option value="other">另一把聲</option></select></label>
+    <label>比較方式<select id="sequence"><option value="same">同一句接力</option><option value="across">跨場景接力</option><option value="both">比較兩種輸入</option></select></label>
+  </div>
+  <p id="line"></p>
+  <p class="hint" id="path"></p>
+  <div class="pair">
+    <button id="raw">▶ 原音量連聽<small>聽接咪前後嘅音量落差</small></button>
+    <button id="matched">▶ 配平連聽<small id="target"></small></button>
+    <button id="compensated">▶ 角色補償連聽<small id="compTarget"></small></button>
+  </div>
+  <div class="bar"><label><input type="checkbox" id="stage"> 套用舞台壓縮器</label>
+    <span id="status" role="status" aria-live="polite">按下方任一段可獨立重播</span>
+    <button id="stop">停止</button>
+  </div>
+  <div id="track" aria-label="試聽次序"></div>
+  <p class="hint" id="mode"></p>
+  <p class="hint">角色補償只供比較。只調高接咪段，自動勾選舞台壓縮器。可直接按「原音量連聽」用同一壓縮器對照。</p>
+</section>
+<section>
+  <div class="head"><h2>同句量度</h2><span id="delta"></span></div>
+  <p id="fixedDelta"></p>
+  <div class="data">
+    <table>
+      <thead><tr><th>目前對白</th><th>LUFS</th><th>峰值 dBTP</th><th>基頻中位 Hz</th><th>跨度 / 半音</th><th>時長 / 秒</th><th>起音差 ms</th><th>處理 P95 ms</th></tr></thead>
+      <tbody id="meter"></tbody>
+    </table>
+  </div>
+  <p class="hint">表格顯示補償、配平及舞台壓縮前的數據。跨度用有聲段基頻第 10 至 90 百分位估算。起音差與各自咪輸入比較，處理時間按每段 26 ms 計。兩者均不代表現場延遲。</p>
+  <div class="details">
+    <h2>跨句音色</h2>
+    <p id="anchors"></p>
+    <div id="sim"></div>
+    <p class="hint" id="simNote"></p>
+  </div>
+</section>
+<footer>預製為 VoxCPM2 元氣 × 興奮，接咪為 LLVC 416 樣本。播放只用六句公開合成聲音，沒有真人收音、投票或核准。請用相同耳機音量比較，保留咬字與語氣聽感作最後判斷。</footer>
+<script id="data" type="application/json">__WHOLE_DATA__</script>
+<script>
+"use strict";
+const {report:r,audio}=JSON.parse(document.getElementById("data").textContent);
+const $=id=>document.getElementById(id);
+const voice={female_lively:"女聲",male_host:"男聲"}, titles={countdown:"倒數",congrats:"祝賀",bonus_hype:"加碼"};
+const opposite=role=>role==="male_host"?"female_lively":"male_host";
+const id=(role,scene,source)=>role+"-"+scene+"-"+(source?"wet-"+source:"whole");
+const sign=(n,d=1)=>n===null?"—":(n>0?"+":"")+n.toFixed(d);
+const modes={raw:"原音量",matched:"配平",compensated:"角色補償"};
+let ctx, bus, nodes=[], run=0, frame=0, mode="raw", playlist=[];
+const cache=new Map();
+function stop(text="已停止"){
+  ++run;
+  cancelAnimationFrame(frame);
+  if(bus)bus.disconnect();
+  bus=null;
+  for(const node of nodes){try{node.stop()}catch(_){} node.disconnect()}
+  nodes=[];
+  $("status").textContent=text;
+  for(const b of $("track").children){b.classList.remove("active");b.style.removeProperty("--fill")}
+}
+async function decode(key){
+  if(!cache.has(key)){
+    const bytes=Uint8Array.from(atob(audio[key]),c=>c.charCodeAt(0));
+    const buffer=await ctx.decodeAudioData(bytes.buffer);
+    if(buffer.sampleRate!==r.stage.rate || buffer.numberOfChannels!==1 ||
+        Math.abs(1000*buffer.duration-r.clips[key].durationMs)>.1)throw Error("音檔長度或取樣錯誤");
+    cache.set(key,buffer);
+  }
+  return cache.get(key);
+}
+function modeText(){
+  $("mode").textContent="獨立重播跟隨"+modes[mode]+"設定。"+
+    ($("stage").checked?"已套用舞台同款 Web Audio 壓縮器，數字仍顯示壓縮前量度。":"保留變聲器內置等化與增益。")+
+    "每段相隔 180 ms，方便比較。";
+}
+async function play(choice,only=null){
+  stop("載入聲音…");
+  const token=run, chosen=playlist.map((clip,i)=>({clip,i})).filter(p=>only===null||p.i===only);
+  mode=choice;
+  if(choice==="compensated")$("stage").checked=true;
+  modeText();
+  try{
+    if(!ctx)ctx=new AudioContext({sampleRate:r.stage.rate,latencyHint:"interactive"});
+    await ctx.resume();
+    for(const p of chosen){
+      if(token!==run)return;
+      p.buffer=await decode(p.clip);
+    }
+    if(token!==run)return;
+    bus=ctx.createGain();
+    bus.gain.value=r.stage.master;
+    bus.connect(ctx.destination);
+    let dest=bus;
+    if(choice==="compensated"||$("stage").checked){
+      dest=ctx.createDynamicsCompressor();
+      for(const [k,v] of Object.entries(r.stage.compressor))dest[k].value=v;
+      dest.connect(bus);
+    }
+    let start=ctx.currentTime+.05;
+    for(const p of chosen){
+      const source=ctx.createBufferSource(), gain=ctx.createGain();
+      source.buffer=p.buffer;
+      const clip=r.clips[p.clip];
+      const db=choice==="compensated"?clip.fixedGainDb:choice==="matched"?clip.matchedGainDb:0;
+      gain.gain.value=Math.pow(10,db/20);
+      source.connect(gain).connect(dest);
+      p.start=start; p.end=start+source.buffer.duration;
+      nodes.push(source);
+      source.start(start);
+      start=p.end+.18;
+    }
+    $("status").textContent=modes[choice]+(only===null?"連聽中":"重播中");
+    function tick(){
+      if(token!==run)return;
+      const t=ctx.currentTime;
+      for(const p of chosen){
+        const el=$("track").children[p.i];
+        el.classList.toggle("active",t>=p.start&&t<p.end);
+        el.style.setProperty("--fill",Math.max(0,Math.min(100,100*(t-p.start)/(p.end-p.start)))+"%");
+      }
+      if(t>=chosen.at(-1).end+.06){stop("播放完畢");return}
+      frame=requestAnimationFrame(tick);
+    }
+    tick();
+  }catch(e){if(token===run)stop("播放失敗，請用新版 Edge 或 Chrome。")}
+}
+function tableRow(cells, selected){
+  const tr=document.createElement("tr");
+  if(selected)tr.className="chosen";
+  for(const value of cells){
+    const td=document.createElement("td");td.textContent=value;tr.append(td);
+  }
+  return tr;
+}
+function render(){
+  stop("按下方任一段可獨立重播");
+  const role=$("role").value, scene=$("scene").value, other=opposite(role), seq=$("sequence").value;
+  const input=$("input").value==="same"?role:other;
+  const names=Object.keys(titles), i=names.indexOf(scene), across=seq==="across", both=seq==="both";
+  const first=id(role,across?names[(i+2)%3]:scene), last=id(role,across?names[(i+1)%3]:scene);
+  $("input").disabled=both;
+  playlist=[first,...(both?[role,other]:[input]).map(s=>id(role,scene,s)),last];
+  $("line").textContent=r.lines[scene];
+  $("path").textContent=(both?"先同聲線，再另一把聲":voice[input]+"合成輸入")+"，全程由"+voice[role]+"飯糰主持。"+
+    (across?"留意前後三句有冇換人嘅感覺。":"留意句尾、抑揚同咬字。");
+  $("track").replaceChildren(...playlist.map((k,j)=>{
+    const clip=r.clips[k], button=document.createElement("button");
+    button.textContent=clip.source?"接咪 · "+voice[clip.source]+"入":"預製 · "+titles[clip.scene];
+    button.title=r.lines[clip.scene];button.onclick=()=>play(mode,j);
+    return button;
+  }));
+  $("target").textContent="聽音色同語氣 · "+r.matchedLufs.toFixed(1)+" LUFS";
+  const gain=sign(r.compensation.targetsDb[role])+" dB";
+  $("compTarget").textContent=voice[role]+"接咪 "+gain+" · 舞台壓縮";
+  modeText();
+  const rows=[null,role,other].map(s=>id(role,scene,s));
+  const label=c=>c.source?"接咪 · "+voice[c.source]+"入":"預製 · "+voice[role];
+  const marked=c=>c.source&&(both||c.source===input);
+  $("meter").replaceChildren(...rows.map(k=>{
+    const c=r.clips[k], timing=r.llvc.timing[k];
+    return tableRow([label(c), c.lufs.toFixed(1),c.estimatedTruePeakDb.toFixed(1),c.f0?.p50Hz.toFixed(1)??"—",
+      c.f0?.spanSemitones.toFixed(1)??"—",(c.durationMs/1000).toFixed(2),
+      c.source?sign(c.onsetDeltaMs,0):"—",timing?timing.p95_ms.toFixed(2):"—"],marked(c));
+  }));
+  const changes=rows.slice(1).map(k=>r.clips[k]).filter(marked);
+  $("delta").textContent="原音量落差　"+changes.map(c=>sign(c.deltaLu)).join(" / ")+" LU";
+  $("delta").classList.toggle("warn",changes.some(c=>Math.abs(c.deltaLu)>1));
+  $("fixedDelta").textContent=voice[role]+"補償後估算落差　"+
+    changes.map(c=>sign(c.fixedDeltaLu)).join(" / ")+" LU（接咪相對預製，舞台壓縮前）";
+  const ref=r.references.roles[role];
+  $("anchors").textContent=(ref.shared?"三句共用同一參考摘要":"注意，三句的參考摘要不一致")+
+    (ref.anchorScene?"，參考句係「"+titles[ref.anchorScene]+"」。":"，六句內未能確認唯一參考句。")+
+    (r.references.distinct?"":"兩把聲的參考摘要有重疊。");
+  $("anchors").classList.toggle("warn",!ref.shared||!r.references.distinct||!ref.anchorScene);
+  $("sim").replaceChildren();
+  if(!r.llvc.speakerSha256){$("simNote").textContent="今次未計算合成音色相似度。";return}
+  const table=document.createElement("table");table.append(tableRow(["音色參照","目標角色","另一角色","差值"]));
+  for(const k of rows){
+    const c=r.clips[k], cos=c.similarity;
+    table.append(tableRow([label(c), cos.target.toFixed(3),cos.opposite.toFixed(3),sign(cos.margin,3)],marked(c)));
+  }
+  $("sim").append(table);
+  $("simNote").textContent="MeanVC2 對照兩把預製聲各自另外兩句的平均餘弦相似度。差值越大，向量越偏向目標角色。僅供合成音色比較，不能作身份辨認或真人接咪驗收。";
+}
+for(const el of document.querySelectorAll("select"))el.onchange=render;
+$("stage").onchange=()=>{stop();if(mode==="compensated")mode="raw";modeText()};
+$("stop").onclick=()=>stop();
+for(const choice of Object.keys(modes))$(choice).onclick=()=>play(choice);
+window.addEventListener("pagehide",()=>stop());
+window.addEventListener("keydown",e=>{if(e.key==="Escape")stop()});
+render();
+</script>
+</body>
+</html>

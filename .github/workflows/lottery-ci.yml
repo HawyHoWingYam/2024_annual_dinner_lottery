@@ -74,6 +74,12 @@ jobs:
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py
             /server/scripts/demo_listening.py
+            /server/scripts/llvc_blocks.py
+            /server/scripts/llvc_state.py
+            /server/scripts/test_llvc_state.py
+            /server/scripts/whole_handoff.py
+            /server/scripts/whole_handoff.html
+            /server/scripts/test_whole_handoff.py
             /server/scripts/meanvc*.py
             /server/scripts/test_meanvc*.py
             /server/scripts/pilot_mix.py
@@ -101,6 +107,8 @@ jobs:
         run: |
           python -B -m unittest discover -s e2e -p "*_test.py"
           python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
+          python -B server/scripts/test_llvc_state.py
+          python -B server/scripts/test_whole_handoff.py
           python -B scripts/test_pa_latency.py
           python -B scripts/test_pose_panel.py
           python -B e2e/listening_test.py

@@ -61,7 +61,7 @@ $show = @{ DataDir = 'D:\Show\data'; CacheDir = 'D:\Show\cache' }
 
 - Node.js 22 或以上，預先安裝抽獎 `server` 依賴。從原始碼建置時需要 `product` 鎖定版本的依賴。
 - Studio 預設使用相鄰的 `..\langcore-live2d-studio`、已安裝的 Vite 及 `onigiri_mc` v2 角色。可用 `-StudioDir` 指向另一份完整本機專案。只開前端及 Agent 橋接，不開手機、桌面寵物或遠端連線外掛。
-- 即時變聲預設執行 `artifacts\mc-onnx\Scripts\python.exe` 及 `server\scripts\live_voice.py`。用 `-VoicePython` 指向另一個已安裝 `server\scripts\requirements-voice.txt` 指定版本的本機 Python。LLVC 使用 CPU，預設檔案為 `artifacts\llvc\KoeAI-LLVC.llvc.onnx`。啟動時會用已驗證的來源離線產生同一目錄的 `KoeAI-LLVC-416.llvc.onnx`，每批 26 毫秒。兩檔均有 SHA-256 檢查。詳見[變聲區塊驗證](live-voice-blocks.md)。
+- 即時變聲預設執行 `artifacts\mc-onnx\Scripts\python.exe` 及 `server\scripts\live_voice.py`。用 `-VoicePython` 指向另一個已安裝 `server\scripts\requirements-voice.txt` 指定版本的本機 Python。LLVC 使用 CPU，預設檔案為 `artifacts\llvc\KoeAI-LLVC.llvc.onnx`。啟動時會用已驗證的來源離線產生同一目錄的 `KoeAI-LLVC-416.llvc.onnx`，每批 26 毫秒。兩檔均有 SHA-256 檢查。內置版本在記憶體合併編碼器狀態並比對執行版本雜湊。詳見[變聲區塊驗證](live-voice-blocks.md)。
 - `-LotteryPort`、`-StudioPort` 和 `-VoicePort` 分別預設為 18888、5173 和 19982。啟用中的服務須用不同埠，範圍為 1024 至 65535。遇到佔用會報錯退出，請核對現有程式，或明確改用另一組埠。
 
 | 啟動參數 | 服務及介面 |
@@ -98,6 +98,8 @@ $show = @{ DataDir = 'D:\Show\data'; CacheDir = 'D:\Show\cache' }
 ```
 
 只接受 `female_lively`、`female_warm`、`male_host`。指定檔案不存在、格式不符、校驗失敗或模型不相容時，啟動會中止。只列一個角色時只載入該角色，請在管理台選用相同角色後試音。未載入的聲線不會自動換成預設聲線。不可同時指定 `-Profiles` 及 `-NoVoice`。
+
+只調整已選聲線接咪時的音量，請看[後台校準及離線對照](whole-handoff.md)。更換音訊裝置或重啟主投影後由 0 dB 再試聲。
 
 ### 前端、檢查及故障處理
 

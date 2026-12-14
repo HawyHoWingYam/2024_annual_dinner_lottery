@@ -25,7 +25,7 @@ class RehearsalRoomTest(unittest.TestCase):
         self.out = self.root / "rehearsal-room.html"
 
     def fixtures(self):
-        directories = ["showcase-01", "expressive-compare-01", "voice-pilot-v1", "vc-audition-02"]
+        directories = ["showcase-01", "expressive-compare-01", "voice-pilot-v1", "vc-audition-02", "whole-handoff-02"]
         files = ["onigiri-whole.html", "onigiri-voice.html", "onigiri-poses.html", "demo-speech-v1/demo-listening.html",
                  "showcase-01/onigiri-rehearsal.mp4", "showcase-01/frames/00093.jpg", "listening-panel/index.html"]
         files.extend(d+"/review.html" for d in directories[1:])
@@ -41,6 +41,7 @@ class RehearsalRoomTest(unittest.TestCase):
         n = self.fixtures()
         text, count = room.render(room.DEFAULTS, self.root)
         self.assertEqual(n, count)
+        self.assertIn('href="whole-handoff-02/review.html"', text)
         self.assertNotIn("{{", text)
         room.main(["--check"])
         self.assertFalse(self.out.exists())

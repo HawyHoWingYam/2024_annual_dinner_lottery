@@ -116,8 +116,9 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <a class="go" href="demo-speech-v1/demo-listening.html">聽 18 段試音 ↗</a></article>
  <article class="route">
  <b>主持交接</b><h3>接手前後似唔似同一角色？</h3>
- <p>用合成粵語做一致輸入，對比原音同變聲效果。現場 USB 咪、耳機咪同喇叭要另外試。</p>
- <a class="go" href="vc-audition-02/review.html">試聽變聲對照 ↗</a></article>
+ <p>先聽預製對白交畀變聲，再試固定音量補償。全部都係合成輸入，真人接咪要另外綵排。</p>
+ <a class="go" href="whole-handoff-02/review.html">聽接咪前後三句 ↗</a>
+ <a class="go" href="vc-audition-02/review.html">比較原音同變聲 ↗</a></article>
 </section>
 
 <div class="band" id="panel"><span class="number">02</span><h2>五位觀眾試評</h2></div>
@@ -189,7 +190,7 @@ function command(){
   const launch='.\\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup'+(whole?' -DemoWhole':'')+(bare?' -NoStudio -NoVoice':use?' -EnableDevices':'');
   el('command').textContent=launch+' -CheckOnly\nif ($LASTEXITCODE -eq 0) { '+launch+' }';
   el('result').textContent='';
-  el('hint').textContent=(whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀同 A 加碼。讀名同備播保留原聲。':'')+(bare?'用後台人手揀備播、影片或真人主持。':use?'用耳機，關閉原咪直通。用鏡頭就先預載追蹤模型，站好位再手動開鏡確認畫面。試咪後按 Shift + M，等到「可以講嘢」先開始，講完按 Shift + B。':'只用現成對白及動作，咪同鏡頭預設鎖定。');
+  el('hint').textContent=(whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀同 A 加碼。讀名同備播保留原聲。':'')+(bare?'用後台人手揀備播、影片或真人主持。':use?'戴耳機，關閉原咪直通。每把聲先由 0 dB 試接咪。用鏡頭就先預載追蹤模型，再手動開鏡。按 Shift + M，等到「可以講嘢」先講，尾音播完先按 Shift + B。':'只用現成對白及動作，咪同鏡頭預設鎖定。');
 }
 el('whole').onchange=el('devices').onchange=el('noRig').onchange=command;
 el('copy').onclick=async()=>{
