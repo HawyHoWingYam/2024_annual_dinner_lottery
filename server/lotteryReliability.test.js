@@ -124,6 +124,9 @@ test("lost HTTP response, concurrent draws, presenter ACK ordering, restart and 
   assert.equal(a.prize.itemName, "Grand Hyatt");
   assert.equal(a.winners[0].name, "Small");
   assert.equal(a.winners[0].subItem, "Small World");
+  assert.equal((await f.admin()).currentRoundPrizeId, body.prizeId);
+  assert.ok(!Object.hasOwn(await f.stage(), "currentRoundPrizeId"));
+  assert.ok(!Object.hasOwn(a.round, "currentRoundPrizeId"));
   assert.ok(a.winners.every(w => !w.department));
   assert.doesNotMatch(JSON.stringify(a), /特等獎|PERSON-|ticketNo|participantId|requestHash|presenterHash|"tier"|"pool"/);
   assert.equal(f.samples(), 10);
@@ -139,6 +142,7 @@ test("lost HTTP response, concurrent draws, presenter ACK ordering, restart and 
   const restart = await f.request("/draw", body);
   assert.equal(restart.replayed, true);
   assert.equal(restart.round.status, "interrupted");
+  assert.equal((await f.admin()).currentRoundPrizeId, body.prizeId);
   assert.equal(f.samples(), 10);
   const details = await f.request("/rounds/" + body.roundId);
   assert.deepEqual(details.winners, a.winners);
@@ -150,6 +154,7 @@ test("lost HTTP response, concurrent draws, presenter ACK ordering, restart and 
   await f.complete(confirmed.round);
   await f.start();
   assert.equal((await f.stage()).round.status, "completed");
+  assert.equal((await f.admin()).currentRoundPrizeId, null);
   assert.equal((await f.request("/draw", body)).replayed, true);
   assert.equal(f.samples(), 10);
 });

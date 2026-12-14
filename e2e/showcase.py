@@ -134,6 +134,48 @@ def commands(show):
     assert len(show.api()["records"]) == 10
 
 
+def record_projection(show, output, perform):
+    """Capture video and post-gain audio on the same timeline in an isolated show."""
+    page = show.stage
+    page.bring_to_front()
+    client = show.ctx.new_cdp_session(page)
+    # The most recently opened console can leave the headless window
+    # taller than the stage and clip the right side of CDP's recording.
+    win = client.send("Browser.getWindowForTarget")
+    assert page.viewport_size == {"width":1440, "height":810}
+    client.send("Browser.setContentsSize", {"windowId":win["windowId"], **page.viewport_size})
+    page.wait_for_timeout(550)
+    page.evaluate(TAP)
+    folder = output / "frames"
+    folder.mkdir()
+    frames = []
+    sizes = set()
+    def receive(evt):
+        timestamp = evt["metadata"]["timestamp"]
+        position = len(frames)
+        frames.append(timestamp)
+        data = base64.b64decode(evt["data"])
+        sizes.add(struct.unpack_from(">HH",data,data.index(b"\xff\xc0")+5)[::-1])
+        (folder / f"{position:05}.jpg").write_bytes(data)
+        client.send("Page.screencastFrameAck", {"sessionId":evt["sessionId"]})
+    client.on("Page.screencastFrame", receive)
+    client.send("Page.startScreencast", {"format":"jpeg", "quality":85, "everyNthFrame":1})
+    try:
+        perform(show)
+    finally:
+        client.send("Page.stopScreencast")
+        client.remove_listener("Page.screencastFrame", receive)
+        tap = page.evaluate("stopCapture()")
+        (output/"timing.json").write_text(json.dumps(dict(capture=tap, timestamps=frames, sizes=sorted(sizes))),encoding="utf-8")
+        with wave.open(str(output/"host.wav"),"wb") as wav:
+            wav.setparams((1,2,tap["rate"],0,"NONE","NONE"))
+            for offset in range(0,tap["count"]*2,131072):
+                wav.writeframesraw(base64.b64decode(page.evaluate("n=>audioSlice(n)",offset)))
+    assert not tap["overflow"] and tap["peak"]>.01 and not tap["missing"], (tap["peak"],tap["gaps"])
+    assert len(frames) > 200
+    assert sizes == {(1440,810)}, sizes
+
+
 def capture(show, output):
     admin = show.api()
     assert not admin["records"] and show.args.suite in ("demo", "showcase-extra")
@@ -159,43 +201,7 @@ def capture(show, output):
     assert admin["director"]["rehearsal"] == flags
     show.change_mode("manual")
     select_role(show, female)
-    page.bring_to_front()
-    client = show.ctx.new_cdp_session(page)
-    # The most recently opened console can leave the headless window
-    # taller than the stage and clip the right side of CDP's recording.
-    win = client.send("Browser.getWindowForTarget")
-    assert page.viewport_size == {"width":1440, "height":810}
-    client.send("Browser.setContentsSize", {"windowId":win["windowId"], **page.viewport_size})
-    page.wait_for_timeout(550)
-    page.evaluate(TAP)
-    folder = output / "frames"
-    folder.mkdir()
-    frames = []
-    sizes = set()
-    def receive(evt):
-        timestamp = evt["metadata"]["timestamp"]
-        position = len(frames)
-        frames.append(timestamp)
-        data = base64.b64decode(evt["data"])
-        sizes.add(struct.unpack_from(">HH",data,data.index(b"\xff\xc0")+5)[::-1])
-        (folder / f"{position:05}.jpg").write_bytes(data)
-        client.send("Page.screencastFrameAck", {"sessionId":evt["sessionId"]})
-    client.on("Page.screencastFrame", receive)
-    client.send("Page.startScreencast", {"format":"jpeg", "quality":85, "everyNthFrame":1})
-    try:
-        commands(show)
-    finally:
-        client.send("Page.stopScreencast")
-        client.remove_listener("Page.screencastFrame", receive)
-        tap = page.evaluate("stopCapture()")
-        (output/"timing.json").write_text(json.dumps(dict(capture=tap, timestamps=frames, sizes=sorted(sizes))),encoding="utf-8")
-        with wave.open(str(output/"host.wav"),"wb") as wav:
-            wav.setparams((1,2,tap["rate"],0,"NONE","NONE"))
-            for offset in range(0,tap["count"]*2,131072):
-                wav.writeframesraw(base64.b64decode(page.evaluate("n=>audioSlice(n)",offset)))
-    assert not tap["overflow"] and tap["peak"]>.01 and not tap["missing"], (tap["peak"],tap["gaps"])
-    assert len(frames) > 200
-    assert sizes == {(1440,810)}, sizes
+    record_projection(show, output, commands)
     if extra:
         # Match the actual five decoded resources to the four selected lines
         # and the single unmodified name after recording the synthetic show.
@@ -242,7 +248,6 @@ def encode(folder, ffmpeg):
                  channels=1, rate=tap["rate"], peak=round(tap["peak"],5),
                  silentGaps=len(tap["gaps"]), audibleGaps=tap["missing"])
     print(json.dumps(stats), flush=True)
-    (folder/"recording.json").write_text(json.dumps(stats, indent=2),encoding="utf-8")
     proc = subprocess.Popen([ffmpeg, "-v", "error", "-n", "-f", "image2pipe", "-framerate", str(rate),
        "-vcodec", "mjpeg", "-i", "pipe:0", "-i", str(folder/"host.wav"),
        "-c:v","libx264","-threads","3","-preset","fast","-crf","17","-pix_fmt","yuv420p",
@@ -256,6 +261,9 @@ def encode(folder, ffmpeg):
         proc.stdin.close()
         if proc.wait(): raise RuntimeError("Failed to encode preview")
     subprocess.run([ffmpeg,"-v","error","-xerror","-i",str(final),"-map","0:v","-map","0:a","-f","null","-"],check=True)
+    stats.update(sha256=sha256(final.read_bytes()).hexdigest(), synthetic=True)
+    with (folder/"recording.json").open("x", encoding="utf-8") as target:
+        json.dump(stats, target, indent=2, allow_nan=False)
 
 
 def main():

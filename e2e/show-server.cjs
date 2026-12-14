@@ -40,13 +40,15 @@ function writeFixture(dataDir) {
   }
 }
 
-function wholePack(extra) {
+function wholePack(extra, automatic) {
   const packs = require("../server/testing/demoWhole");
+  if (automatic) return {version:packs.AUTO_VERSION, install:packs.installDemoAutomatic};
   return extra ? { version: packs.EXTRA_VERSION, install: packs.installDemoExtra } :
     { version: packs.VERSION, install: packs.installDemoWhole };
 }
 
-function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false, demoExtra = false} = {}) {
+function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false, demoExtra = false, demoAuto = false} = {}) {
+  assert(!demoAuto || demoExtra, "Automatic playback requires the extended rehearsal");
   assert(!demoExtra || demoWhole, "Extended playback requires the whole-phrase rehearsal");
   const marker = path.join(root, "demo-voices");
   const packs = path.join(root, "data/audio_cache/packs");
@@ -57,7 +59,7 @@ function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false, demoExt
     if (fs.existsSync(packs)) assert(!fs.readdirSync(packs).some(name => name.startsWith("roles-demo-")), mismatch);
     return;
   }
-  const VERSION = demoWhole ? wholePack(demoExtra).version : require("../server/testing/demoSpeech").VERSION;
+  const VERSION = demoWhole ? wholePack(demoExtra,demoAuto).version : require("../server/testing/demoSpeech").VERSION;
   assert(fs.lstatSync(marker).isFile() && fs.readFileSync(marker, "utf8") === VERSION, mismatch);
   // The marker, selected pack and actual directory must all name the same
   // isolated library. A stale pointer must never turn a resume into a swap.
@@ -70,7 +72,8 @@ function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false, demoExt
   assert(manifest.synthetic === true && manifest.version === VERSION && manifest.channel === "roles", mismatch);
 }
 
-async function prepareFixture(folder, {demoVoices = false, demoBackup = false, demoWhole = false, demoExtra = false} = {}) {
+async function prepareFixture(folder, {demoVoices = false, demoBackup = false, demoWhole = false, demoExtra = false, demoAuto = false} = {}) {
+  assert(!demoAuto || demoExtra, "Automatic playback requires the extended rehearsal");
   assert(!demoExtra || demoWhole, "Extended playback requires the whole-phrase rehearsal");
   assert(!demoBackup || demoVoices, "Spoken backup needs the matching synthetic demo");
   assert(!demoWhole || demoVoices, "Whole-phrase playback needs the matching synthetic demo");
@@ -110,7 +113,7 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false, d
       await buildFixturePack(base);
     }
     if (demoWhole) {
-      const { install, version } = wholePack(demoExtra);
+      const { install, version } = wholePack(demoExtra,demoAuto);
       await install(base.cacheDir, base, path.resolve(__dirname, "../artifacts", version));
       fs.writeFileSync(demoMarker, version, {flag:"wx"});
     } else if (demoVoices) {
@@ -124,7 +127,7 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false, d
     assert.equal(demoBackup, fs.existsSync(backupMarker), "Start a new rehearsal to change its backup library");
     if (demoBackup) assert.equal(fs.readFileSync(backupMarker, "utf8"), require("../server/testing/demoBackup").VERSION);
   }
-  checkVoiceLibrary(root, {demoVoices, demoWhole, demoExtra});
+  checkVoiceLibrary(root, {demoVoices, demoWhole, demoExtra, demoAuto});
   return { dataDir, cacheDir };
 }
 
@@ -132,21 +135,46 @@ async function boot() {
   const [folder, dist, port, studioPort, vcPort, inference = "cpu", suite] = process.argv.slice(2);
   assert.equal(fs.existsSync(path.join(dist, "mc-voice-worklet.js")), true);
   const recordExtra = suite === "showcase-extra";
-  const whole = suite === "whole" || suite === "whole-extra" || recordExtra;
+  const automatic = suite === "automatic";
+  const whole = suite === "whole" || suite === "whole-extra" || recordExtra || automatic;
   const demoVoices = whole || ["demo","dress","crew"].includes(suite);
-  const rehearsal = demoVoices ? {demoVoices, enableDevices:suite !== "demo" && !recordExtra,
+  const rehearsal = demoVoices ? {demoVoices, enableDevices:suite !== "demo" && !recordExtra && !automatic,
     ...(suite === "crew" || whole ? {demoBackup:true} : {}),
-    ...(whole ? {demoWhole:true} : {}), ...(suite === "whole-extra" || recordExtra ? {demoExtra:true} : {})} : null;
+    ...(whole ? {demoWhole:true} : {}), ...(suite === "whole-extra" || recordExtra || automatic ? {demoExtra:true} : {}),
+    ...(automatic ? {demoAuto:true} : {})} : null;
   const { dataDir, cacheDir } = await prepareFixture(folder, rehearsal || {});
   assert(["auto", "cpu"].includes(inference));
   process.env.MC_INFERENCE = inference;
-  process.env.MC_NO_STUDIO = suite === "consistency" ? "1" : "0";
+  process.env.MC_NO_STUDIO = ["consistency","meter"].includes(suite) ? "1" : "0";
   process.env.MC_NO_VOICE = "0";
   process.env.MC_VOICE_PORT = String(Number(vcPort));
   const app = createApp({ dataDir, cacheDir, staticDir:dist, watchFiles:true,
     rehearsal,
     live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });
   const server = app.listen(Number(port), "127.0.0.1", () => console.log("READY " + server.address().port));
+  if (["soak", "landmarks", "dress", "meter"].includes(suite)) {
+    // Isolated diagnostics only. Record arrival gaps and slow event-loop
+    // turns so a renderer reset can be correlated with a lost lease.
+    let last, pulse = Date.now();
+    const clock = setInterval(() => {
+      const ms = Date.now();
+      if (ms - pulse > 750) console.log("LOOP", JSON.stringify({ms, interval:ms - pulse}));
+      pulse = ms;
+    }, 250);
+    clock.unref();
+    server.once("close", () => clearInterval(clock));
+    server.prependListener("request", (req, res) => {
+      if (req.url !== "/api/stage/presence") return;
+      const at = Date.now();
+      const gap = last == null ? null : at - last;
+      last = at;
+      res.once("finish", () => {
+        const elapsed = Date.now() - at;
+        if (gap == null || gap > 1500 || elapsed > 200 || res.statusCode !== 200)
+          console.log("PRESENCE", JSON.stringify({at, gap, elapsed, status:res.statusCode}));
+      });
+    });
+  }
   if (suite === "rig") {
     // Correlate the browser clock, intercepted request and actual arrival.
     // The fixture logs only timings and the acknowledgement fields.

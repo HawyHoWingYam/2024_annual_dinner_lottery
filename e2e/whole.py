@@ -79,6 +79,7 @@ ACTOR = """async () => {
     if (m.status==='started') {
       if (cue && !cue.closed) log.overlap=true;
       cue={id:m.cueId, seq:m.seq, motion:m.motionPreset, frames:0, open:0,
+           vowels:m.segments?.flatMap(s=>s.visemes??[])??[], rounded:0, spread:0,
            question:m.question?.untilMs??0, face:[], keys:m.keyframes?.length??0, positions:[], ms:0, focusFrames:0, starsMax:0, browMax:0,
            armMin:1, armMax:-1, jawMax:0, elevated:0, fan:0, ended:false, closed:false};
       log.cues.push(cue);
@@ -98,7 +99,11 @@ ACTOR = """async () => {
         const drop = this.parts.some(r=>r.meta.id==='prop_void_sweat' && r.meta.visible && r.liveOpacity>.5);
         cue.face.push([cue.ms,p.ParamEyeStarry,drop]);
       }
-      if (this.fOpenAlpha>=.5) cue.open++;
+      if (this.fOpenAlpha>=.5) {
+        cue.open++;
+        if (this.fMouthPucker>.18 || this.fMouthFunnel>.30) cue.rounded++;
+        if (this.fMouthForm>.4 && this.fMouthFunnel<.15) cue.spread++;
+      }
       if (cue.ms >= 450) {
         cue.focusFrames++;
         cue.starsMax = Math.max(cue.starsMax, p.ParamEyeStarry);
@@ -186,7 +191,7 @@ def library(show, comparison, expected):
     return whole, edge
 
 
-def check_rhythm(kind, wav, actor):
+def speech_spans(wav):
     # Independent of Studio's keyframes: measure where speech begins after
     # each silence in the selected synthetic WAV, and sample actual draws.
     with wave.open(io.BytesIO(wav), "rb") as src:
@@ -204,7 +209,11 @@ def check_rhythm(kind, wav, actor):
             spans[-1][1] = ms+20
         else:
             spans.append([ms,ms+20])
-    spans = [p for p in spans if p[1]-p[0]>=60]
+    return [p for p in spans if p[1]-p[0]>=60]
+
+
+def check_rhythm(kind, wav, actor):
+    spans = speech_spans(wav)
     samples = actor.pop("positions")
     assert len(samples) >= 24 and actor["keys"] >= 10
     accents = []

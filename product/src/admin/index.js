@@ -1,5 +1,6 @@
 import "./index.css";
 import { setupDirector } from "./director";
+const { roundNotice, showContext } = require("./directorStatus.cjs");
 const { SPEECH_KEYS, REACTIONS } = require("../lottery/mcKeys.cjs");
 const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
 let director;
@@ -417,6 +418,7 @@ function mountShell() {
         </div>
 
         <div class="header-controls">
+          <span id="show-context" data-kind="unknown" role="status">場次待核對</span>
           <div id="sync-pill" class="sync-pill" aria-live="polite">
             <span class="sync-dot" aria-hidden="true"></span>
             <span id="sync-text">連線中…</span>
@@ -964,10 +966,6 @@ function bindEvents() {
       if (Number.isFinite(pct)) {
         handleVideoControl({ action: "config", volume: pct / 100, muted: pct <= 0 }, { silent: true });
       }
-    } else if (target.id === "aimc-voice-select") {
-      if (target.value) {
-        handleAvatarControl({ action: "set-voice", voiceId: target.value });
-      }
     }
   });
 
@@ -1115,6 +1113,12 @@ function updateSyncPill() {
   const pill = document.getElementById("sync-pill");
   const textEl = document.getElementById("sync-text");
   if (!pill || !textEl) return;
+  const tag = document.getElementById("show-context");
+  const context = showContext(ui.state?.director, ui.connectionError);
+  if (tag && tag.dataset.kind !== context.kind) {
+    tag.dataset.kind = context.kind;
+    tag.textContent = context.label;
+  }
 
   if (ui.connectionError) {
     pill.classList.add("is-error");
@@ -1580,7 +1584,19 @@ function renderPrizeSection() {
   // Spotlight
   const spotlight = document.getElementById("next-draw-spotlight");
   if (spotlight) {
-    if (!selectedPrize || selectedPrize.remaining <= 0) {
+    const reveal = roundNotice(state);
+    if (reveal?.active) {
+      spotlight.innerHTML = `
+        <div class="next-draw-card">
+          <div class="next-draw-info">
+            <div class="next-draw-eyebrow">本輪抽獎</div>
+            <h3 class="next-draw-title">${escapeHtml(reveal.prize || reveal.code)}</h3>
+            <div class="next-draw-meta">${escapeHtml(reveal.detail)} · 完成本輪後再顯示下一獎</div>
+          </div>
+          <a class="badge badge-teal" href="#mc-round">${escapeHtml(reveal.title)}</a>
+        </div>
+      `;
+    } else if (!selectedPrize || selectedPrize.remaining <= 0) {
       spotlight.innerHTML = `
         <div class="next-draw-card is-done">
           <div class="next-draw-info">
@@ -1598,7 +1614,7 @@ function renderPrizeSection() {
         <div class="next-draw-card ${isRedraw ? "is-redraw" : ""}">
           <div class="next-draw-info">
             <div class="next-draw-eyebrow">
-              <span>目前投影舞台「下一輪抽出」</span>
+              <span>下一輪抽出</span>
               ${formatTierBadge(selectedPrize.tier)}
               ${isRedraw ? `<span class="badge badge-warn">補抽輪次</span>` : ""}
             </div>
@@ -1617,7 +1633,7 @@ function renderPrizeSection() {
               }
             </div>
           </div>
-          <span class="badge badge-teal">★ 投影舞台已同步</span>
+          <span class="badge badge-teal">已選定下一獎</span>
         </div>
       `;
     }
@@ -2132,7 +2148,14 @@ function renderLiveStageBanner() {
   const video = state.videos?.active || {};
   const tel = state.videos?.telemetry || {};
 
-  const stageSummary = isAward
+  const reveal = roundNotice(state);
+  const stageSummary = reveal?.active
+    ? `
+      <span class="live-chip is-lottery">${escapeHtml(reveal.title)}</span>
+      <strong>${escapeHtml(reveal.prize || "本輪抽獎")}</strong>
+      <span class="live-sub">${escapeHtml(reveal.detail)}</span>
+    `
+    : isAward
     ? `
       <span class="live-chip is-award">頒獎進行中</span>
       <strong>${escapeHtml(award.title)}</strong>
@@ -2161,9 +2184,11 @@ function renderLiveStageBanner() {
       <div class="live-banner-main">${stageSummary}</div>
       <div class="live-banner-actions">
         ${
-          isAward
-            ? `<button type="button" class="btn btn-primary btn-sm" data-action="award-exit">返回抽獎舞台</button>`
-            : `<a class="btn btn-secondary btn-sm" href="#awards">切入頒獎 ↓</a>`
+          reveal?.active
+            ? `<a class="btn btn-secondary btn-sm" href="#mc-round">核對本輪</a>`
+            : isAward
+              ? `<button type="button" class="btn btn-primary btn-sm" data-action="award-exit">返回抽獎舞台</button>`
+              : `<a class="btn btn-secondary btn-sm" href="#awards">切入頒獎 ↓</a>`
         }
       </div>
     </div>
@@ -2728,18 +2753,18 @@ function renderLiveDock() {
   const hasVideos = (state.videos?.items || []).length > 0;
   const isPlaying = Boolean(video.active && video.status === "playing");
 
+  const reveal = roundNotice(state);
+  const stageLabel = reveal?.active
+    ? [reveal.title, reveal.code].join(" · ")
+    : isAward
+      ? `${award.title} · ${award.step === "cover" ? "封面" : `${award.page + 1}/${award.totalPages}頁`}`
+      : "抽獎待機中";
   dock.hidden = false;
   dock.innerHTML = `
     <div class="live-dock-inner">
       <div class="dock-cluster dock-stage-cluster">
         <span class="live-chip ${isAward ? "is-award" : "is-lottery"}">${isAward ? "頒獎中" : "抽獎舞台"}</span>
-        <span class="dock-label" title="${isAward ? escapeHtml(award.title) : "抽獎待機"}">
-          ${
-            isAward
-              ? `${escapeHtml(award.title)} · ${award.step === "cover" ? "封面" : `${award.page + 1}/${award.totalPages}頁`}`
-              : "抽獎待機中"
-          }
-        </span>
+        <span class="dock-label" title="${escapeHtml(stageLabel)}">${escapeHtml(stageLabel)}</span>
         ${
           isAward
             ? `
@@ -2753,7 +2778,11 @@ function renderLiveDock() {
 
       <div class="dock-cluster dock-aimc-cluster">
         <a class="live-chip is-lottery" href="#aimc">飯糰</a>
-        <span id="mc-dock-status"></span>
+        <div class="mc-dock-readout">
+          <span id="mc-dock-status"></span>
+          <span id="mc-keyboard-note" role="status" aria-hidden="true"
+                title="離開輸入欄位或選單就可以再用快捷鍵">快捷鍵暫停 · 急停請按掣</span>
+        </div>
         ${director.transport()}
       </div>
 
@@ -2861,6 +2890,13 @@ function applyAdminState(data, forceRender = false) {
   // Patch only their own controls so a held key or focused field stays put.
   updateSyncPill();
   if (reconnect) renderAlertBanners();
+  // Acknowledgements can change the reveal phase without editing a prize or
+  // playlist. Do not rebuild controls on routine frame or microphone reports.
+  if (["roundId", "attempt", "status", "revealedAt"].some(k => prev.round?.[k] !== data.round?.[k])) {
+    renderLiveStageBanner();
+    renderLiveDock();
+    renderPrizeSection();
+  }
   patchVideoTelemetryUi();
   const coverage = a.cacheCoverage;
   const packChanged = coverage?.readyTotal !== old.cacheCoverage?.readyTotal ||

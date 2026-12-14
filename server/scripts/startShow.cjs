@@ -33,7 +33,7 @@ function check(condition, reason) {
 }
 
 function config(argv) {
-  const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-extra", "demo-backup", "demo-video",
+  const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-extra", "demo-auto", "demo-backup", "demo-video",
     "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
     "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir"];
@@ -48,6 +48,10 @@ function config(argv) {
   }
   check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"]), "Rehearsal forbids event data or cache paths");
   check(opts.rehearsal || !opts["demo-video"], "Use --rehearsal with --demo-video");
+  if (opts["demo-auto"]) {
+    check(opts.rehearsal, "Use --rehearsal with --demo-auto");
+    opts["demo-voices"] = opts["demo-whole"] = opts["demo-extra"] = true;
+  }
   check(!opts["demo-extra"] || opts["demo-whole"], "Use --demo-whole with --demo-extra");
   check(opts.rehearsal || !(opts["demo-voices"] || opts["demo-whole"] || opts["demo-backup"] || opts["enable-devices"]),
     "Use --rehearsal with --demo-voices, --demo-whole, --demo-backup or --enable-devices");
@@ -72,6 +76,7 @@ function config(argv) {
   return {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
     demoVoices: !!opts["demo-voices"], demoWhole: !!opts["demo-whole"], demoExtra: !!opts["demo-extra"],
+    demoAuto: !!opts["demo-auto"],
     demoBackup: !!opts["demo-backup"], demoVideo: !!opts["demo-video"], enableDevices: !!opts["enable-devices"],
     offline: !!(opts.rehearsal || opts.offline),
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
@@ -114,7 +119,7 @@ function hashTree(dir, roots, source = false) {
   return hash.digest("hex");
 }
 
-function checkDist(dir, demoWhole = false, demoExtra = false) {
+function checkDist(dir, demoWhole = false, demoExtra = false, demoAuto = false) {
   check(directory(dir), "Front-end build is missing");
   const files = ["index.html", "admin.html", "lottery.js", "admin.js", "img/onigiri-winner.svg",
     "worker/female-walk-01.webp", "worker/male-walk-01.webp", "mc-voice-worker.js", "mc-voice-worklet.js"];
@@ -138,6 +143,7 @@ function checkDist(dir, demoWhole = false, demoExtra = false) {
     admin.includes("voiceDisabled") && admin.includes("studioDisabled") && admin.includes("rehearsalNotice") &&
     admin.includes("mc-offline") && admin.includes("panicRevision") && admin.includes("expectedFailure"),
     "Incompatible Stage or Admin bundle");
+  check(!demoAuto || admin.includes("demoAuto"), "Admin bundle lacks the automatic demo notice. Rebuild the front-end");
   check(!demoExtra || admin.includes("demoExtra"), "Admin bundle lacks the extended demo notice. Rebuild the front-end");
   check(!demoWhole || admin.includes("demoWhole"), "Admin bundle lacks the whole-phrase notice. Rebuild the front-end");
   check(fs.readFileSync(path.join(dir, "mc-voice-worker.js"), "utf8").includes("onigiri.llvc.1") &&
@@ -152,7 +158,7 @@ function frontend(c) {
     }
   }
   if (c.dist) {
-    checkDist(c.dist, c.demoWhole, c.demoExtra);
+    checkDist(c.dist, c.demoWhole, c.demoExtra, c.demoAuto);
     return { mode: "external", dir: c.dist };
   }
   const key = hashTree(PRODUCT, ["package-lock.json", "package.json", "webpack.config.js", "postcss.config.js",
@@ -166,7 +172,7 @@ function frontend(c) {
         if (!directory(folder) || !regular(path.join(folder, "ready.json"))) continue;
         const meta = json(path.join(folder, "ready.json"));
         if (meta.key !== key) continue;
-        checkDist(dir, c.demoWhole, c.demoExtra);
+        checkDist(dir, c.demoWhole, c.demoExtra, c.demoAuto);
         if (hashTree(dir, ["."]) === meta.output) return { mode: "reused", dir, key };
       } catch { /* Ignore an incomplete previous build. */ }
     }
@@ -182,7 +188,7 @@ function frontend(c) {
     cwd: PRODUCT, windowsHide: true, timeout: 120000, encoding: "utf8", env: { ...process.env, NODE_ENV: "production" }
   });
   check(result.status === 0, "Webpack failed. Check product dependencies and build configuration");
-  checkDist(dir, c.demoWhole, c.demoExtra);
+  checkDist(dir, c.demoWhole, c.demoExtra, c.demoAuto);
   fs.writeFileSync(path.join(folder, "ready.json"), JSON.stringify({ key, output: hashTree(dir, ["."]) }),
     { flag: "wx", flush: true });
   return { mode: "built", dir, key };
@@ -335,19 +341,19 @@ function cacheLocation(dir) {
     path.join(fs.realpathSync.native(path.dirname(dir)), path.basename(dir));
 }
 
-function checkDemoSources({ demoVoices, demoBackup, demoWhole, demoExtra }) {
+function checkDemoSources({ demoVoices, demoBackup, demoWhole, demoExtra, demoAuto }) {
   if (demoBackup) require("../testing/demoBackup").preflightDemoBackup();
   if (demoWhole) {
     const packs = require("../testing/demoWhole");
-    const expected = demoExtra ? packs.EXTRA_VERSION : packs.VERSION;
+    const expected = demoAuto ? packs.AUTO_VERSION : demoExtra ? packs.EXTRA_VERSION : packs.VERSION;
     const error = "Missing or invalid " + expected + ". Run node server/scripts/demo_whole.cjs --check" +
-      (demoExtra ? " --extra" : "");
+      (demoAuto ? " --auto" : demoExtra ? " --extra" : "");
     let library;
-    try { library = demoExtra ? packs.preflightDemoExtra() : packs.preflightDemoWhole(); }
+    try { library = demoAuto ? packs.preflightDemoAutomatic() : demoExtra ? packs.preflightDemoExtra() : packs.preflightDemoWhole(); }
     catch { check(false, error); }
     check(library?.version === expected && library.synthetic && library.channel === "roles" &&
       library.roles === 70 && library.entries === 1580 && library.assets === 802 &&
-      library.replacements === (demoExtra ? 10 : 6), error);
+      library.replacements === (demoAuto ? 20 : demoExtra ? 10 : 6), error);
   } else if (demoVoices) {
     const { VERSION } = require("../testing/demoSpeech");
     const folder = path.join(ROOT, "artifacts", VERSION);
@@ -416,7 +422,8 @@ async function prepareData(c) {
   checkRehearsal(root, c);
   const rehearsal = {demoVoices:c.demoVoices, enableDevices:c.enableDevices,
     ...(c.demoBackup ? {demoBackup:true} : {}), ...(c.demoWhole ? {demoWhole:true} : {}),
-    ...(c.demoExtra ? {demoExtra:true} : {}), ...(c.demoVideo ? {demoVideo:true} : {})};
+    ...(c.demoExtra ? {demoExtra:true} : {}), ...(c.demoAuto ? {demoAuto:true} : {}),
+    ...(c.demoVideo ? {demoVideo:true} : {})};
   const fixture = await require("../../e2e/show-server.cjs").prepareFixture(root, rehearsal);
   check(fixture.dataDir && fixture.cacheDir, "Missing rehearsal paths");
   fs.mkdirSync(fixture.cacheDir, { recursive: true });
@@ -569,6 +576,7 @@ async function checkStage(c, dir) {
       Boolean(admin.director.rehearsal?.demoBackup) === c.demoBackup &&
       Boolean(admin.director.rehearsal?.demoWhole) === c.demoWhole &&
       Boolean(admin.director.rehearsal?.demoExtra) === c.demoExtra &&
+      Boolean(admin.director.rehearsal?.demoAuto) === c.demoAuto &&
       Boolean(admin.director.rehearsal?.demoVideo) === c.demoVideo &&
       !stage.director.rehearsal, "Mismatched rehearsal flags");
     if (c.demoVideo) {
@@ -579,7 +587,8 @@ async function checkStage(c, dir) {
         "3B practice video is missing, active or invalid");
     }
     if (c.demoVoices) {
-      const expected = c.demoExtra ? require("../testing/demoWhole").EXTRA_VERSION :
+      const expected = c.demoAuto ? require("../testing/demoWhole").AUTO_VERSION :
+        c.demoExtra ? require("../testing/demoWhole").EXTRA_VERSION :
         c.demoWhole ? require("../testing/demoWhole").VERSION : require("../testing/demoSpeech").VERSION;
       check(admin.director.pack?.activeVersion === expected && !admin.director.pack.error,
         "Spoken rehearsal voice library failed validation");
@@ -625,6 +634,7 @@ async function main(argv) {
     const info = {
       offline: c.offline, rehearsal: c.rehearsal, demoVoices: c.demoVoices, demoBackup: c.demoBackup,
       ...(c.demoWhole ? {demoWhole:true} : {}), ...(c.demoExtra ? {demoExtra:true} : {}),
+      ...(c.demoAuto ? {demoAuto:true} : {}),
       ...(c.demoVideo ? {demoVideo:true} : {}),
       enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
@@ -667,6 +677,7 @@ async function main(argv) {
         c.demoVoices ? "Offline demo - 70 voice combinations. Backup uses test tones." : "Test tones only.");
       if (c.demoWhole) console.log("Whole-phrase rehearsal - lively + excited. Countdown, congratulations and bonus." +
         (c.demoExtra ? " Includes the photo invitation and redraw." : ""));
+      if (c.demoAuto) console.log("Also use ten complete Cantonese takes for automatic draws and awards.");
       if (c.demoVideo) console.log("3B rehearsal - select " + DEMO_VIDEO + " manually from the Admin video list.");
     }
     if (c.offline) console.log("Offline playback - no network speech synthesis or pre-baking.");

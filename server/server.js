@@ -186,6 +186,9 @@ function createApp({
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
+  if (rehearsal?.demoAuto && rehearsal.demoExtra !== true) {
+    throw new Error("Automatic playback needs its extended rehearsal");
+  }
   if (rehearsal?.demoExtra && rehearsal.demoWhole !== true) {
     throw new Error("The extended demo needs its whole-phrase rehearsal");
   }
@@ -195,7 +198,7 @@ function createApp({
     const root = require("./testing/demoSpeech").checkCache(resolvedAudioCacheDir);
     const marker = path.join(root, "demo-voices");
     const packs = require("./testing/demoWhole");
-    const expected = rehearsal.demoExtra ? packs.EXTRA_VERSION : packs.VERSION;
+    const expected = rehearsal.demoAuto ? packs.AUTO_VERSION : rehearsal.demoExtra ? packs.EXTRA_VERSION : packs.VERSION;
     if (rehearsal.demoVoices !== true || resolvedCacheDir !== path.join(root, "results") ||
         !fs.lstatSync(marker, {throwIfNoEntry:false})?.isFile() ||
         fs.readFileSync(marker, "utf8") !== expected) {
@@ -383,7 +386,7 @@ function createApp({
       nextRoundId: state.nextRoundId,
       round: lotteryRounds.summary(lotteryStore.latest()),
       drawBlocked: !health.ok || lotteryStore.active() || lotteryRounds.blockedByShow(showState) ||
-        director.handoffPending()
+        director.handoffPending() || director.voidPromptPending()
     };
   }
 
@@ -509,6 +512,9 @@ function createApp({
       // consoles. Keep showSeq intact for command ordering and optimistic edits.
       contentSeq: showState.showSeq - presenterSteps,
       ...roundView(health),
+      // Only the operator needs the prize associated with the unclosed
+      // presentation. selectedPrizeId can already point to a future draw.
+      currentRoundPrizeId: lotteryStore.active() ? lotteryStore.latest().prizeId : null,
       director: {
         ...director.view(), settingsWarning: settings.warning(), studioDisabled, voiceDisabled,
         offline: offlinePlayback, ...(rehearsal ? { rehearsal } : {}),
@@ -797,6 +803,7 @@ function createApp({
     readDataset: () => csvData.loadDataFiles(resolvedDataDir),
     getShow: () => showState,
     handoffPending: director.handoffPending,
+    voidPromptPending: director.voidPromptPending,
     buildStageState,
     buildAdminState,
     computeCurrentHealth,

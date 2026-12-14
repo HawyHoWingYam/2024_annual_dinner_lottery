@@ -56,7 +56,7 @@ function blockedByShow(showState) {
 
 function attachLotteryRounds(router, {
   store, getDataset, readDataset, getShow, buildStageState, buildAdminState, computeCurrentHealth,
-  persist, broadcast, isPrimaryStage, onRoundEvent, handoffPending, random
+  persist, broadcast, isPrimaryStage, onRoundEvent, handoffPending, voidPromptPending, random
 }) {
   function fail(res, status, code, error) {
     return res.status(status).json({ ok: false, code, error, state: buildStageState() });
@@ -119,6 +119,9 @@ function attachLotteryRounds(router, {
     if (store.active()) return fail(res, 409, "ROUND_ACTIVE", "請先完成已保存輪次的揭曉。");
     if (blockedByShow(show)) return fail(res, 409, "STAGE_BLOCKED", "請先返回抽獎畫面。");
     if (handoffPending()) return rejectHandoff(res);
+    if (voidPromptPending()) {
+      return fail(res, 409, "VOID_PROMPT_ACTIVE", "補抽提示未讀完，請等播完再開抽。");
+    }
     if (!computeCurrentHealth().ok) return fail(res, 400, "DATA_INVALID", "設定資料待核對，請聯絡控制台。");
 
     const data = getDataset();
@@ -204,6 +207,7 @@ function attachLotteryRounds(router, {
       return fail(res, 409, "STALE_REDISPLAY", "請核對目前輪次、進度及舞台狀態後再重顯。");
     }
     if (handoffPending()) return rejectHandoff(res);
+    if (voidPromptPending()) return fail(res, 409, "VOID_PROMPT_ACTIVE", "補抽提示未讀完，請等播完再重顯。");
     if (store.state.records.some(r => r.status === "VOIDED" && current.recordIds.includes(r.recordId))) {
       return fail(res, 409, "VOIDED_RESULT", "該輪已有作廢紀錄，不能重顯。");
     }

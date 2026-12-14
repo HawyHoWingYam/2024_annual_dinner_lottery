@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 CONTROL = "/api/admin/avatar/control"
 SPEAK = "/api/admin/avatar/speak"
 AUDIO = "**/api/avatar/audio/**"
+READ_FROM = '#mc-pick [data-direct="read-from"]'
 
 
 def posted(page, path, perform, status=200):
@@ -30,6 +31,7 @@ def run_continuity(show):
     assert not state["records"] and state["datasetSummary"]["participants"] == 32
     assert state["director"]["pack"]["activeVersion"] == "synthetic-1"
     stats = show.measurements["continuity"] = dict(holds=[], rejected=[], faults=0, pages=[])
+    positions = stats["readPosition"] = {}
     expected = []
     # Intercept the real browser GET for one media asset. No synthetic
     # playback events, sound acknowledgements or control responses are used.
@@ -54,25 +56,67 @@ def run_continuity(show):
         number = "頁末" if index == total else "位置 " + str(index + 1)
         for page in (a, b):
             page.wait_for_function("""([count, pos, only])=>{
-                const s=document.querySelector('#mc-step').textContent;
+                const s=document.querySelector('#mc-step')?.textContent || '';
                 return s.includes(count) && s.includes(pos) && s.includes('只顯示')===only;
             }""", arg=[f"已完成 {len(completed)} / {total}", number, display])
         return current
+
+    def picker(page, index, *, prompt=None, busy=False):
+        # progress() waits for the corresponding status on both consoles first.
+        # A live handback or sound card can finish without changing that status.
+        if index is not None and not busy:
+            page.locator(READ_FROM + ":enabled").wait_for(state="visible")
+        actual = page.locator("#mc-position").evaluate("""(el,button) => ({
+            value:el.value, disabled:document.querySelector(button).disabled,
+            prompt:el.value === "" ? el.selectedOptions[0]?.textContent || "" : null
+        })""", READ_FROM)
+        expected_picker = dict(value="" if index is None else str(index),
+                               disabled=busy or index is None, prompt=prompt)
+        assert actual == expected_picker, ("read-from", "A" if page == a else "B", actual, expected_picker)
+
+    def empty_choice(page, prompt):
+        picker(page, None, prompt=prompt)
+        requests = []
+
+        def observe(request):
+            if request.method == "POST" and urlsplit(request.url).path == CONTROL:
+                requests.append(request.post_data_json["action"])
+
+        page.on("request", observe)
+        try:
+            page.locator(READ_FROM).evaluate("button => button.click()")
+            page.select_option("#mc-position", "1")
+            picker(page, 1)
+            # A stale enabled button must not convert a now-empty selection to index 0.
+            page.locator(READ_FROM).evaluate("""button => {
+                document.querySelector('#mc-position').value = '';
+                button.click();
+            }""")
+            page.wait_for_timeout(200)
+            assert not requests, requests
+            picker(page, None, prompt=prompt)
+        finally:
+            page.remove_listener("request", observe)
 
     def finished(total, completed):
         show.wait_mc(lambda d: d["progress"]["next"] == total and not d["active"], 12, "last name")
         d = progress(total, total, completed)
         assert not d["failed"] and not d["queued"]
         stage.wait_for_function("!document.querySelector('#awardGrid .is-speaking-highlight')")
+        for page in (a, b):
+            picker(page, None, prompt="頁末 · 請選擇位置")
         stats["pages"].append(dict(total=total, completed=completed))
 
     def interject(page):
         return posted(page, SPEAK, lambda: show.spin("Shift+F", page))[1]
 
     def read_from(index):
+        before = show.api()["director"]["progress"]
         a.select_option("#mc-position", str(index))
-        body, reply = posted(a, CONTROL, lambda: a.locator('#mc-pick [data-direct="read-from"]').click())
+        picker(a, index)
+        body, reply = posted(a, CONTROL, lambda: a.locator(READ_FROM).click())
         assert body["action"] == "read-from" and body["index"] == index and body["expectedFailure"] is None
+        assert body["revision"] == before["revision"] and body["expectedPosition"] == before["next"]
         d = reply["state"]["director"]
         assert d["progress"]["next"] == index and d["active"]["kind"] == "name"
         return d
@@ -118,6 +162,9 @@ def run_continuity(show):
     show.fake_mic()
     present("A1", True)
     assert progress(10, 0, [], display=True)["paused"]
+    for page in (a, b):
+        picker(page, 0)
+    b.select_option("#mc-position", "3")
     for key in ("4", "M"):
         posted(a, CONTROL, lambda: show.spin("Shift+" + key, a))
         show.wait_mc(lambda d: d["live"] == "on", 12, "converted input")
@@ -133,8 +180,11 @@ def run_continuity(show):
         show.wait_idle(10)
         d = progress(10, 0, [], display=True)
         assert d["paused"] and not d["active"] and not d["failed"]
+        picker(a, 0)
+        picker(b, 3)
         expected.append(("clip", "ended"))
         stats["holds"].append(key)
+    positions["independentChoices"] = True
 
     show.note("A03 delayed second skip cannot target the next person at the same position")
     fail_next_audio()
@@ -156,16 +206,29 @@ def run_continuity(show):
     current = read_from(7)
     assert current["progress"]["completed"] == 0
     show.until(lambda _: bool(held), 4, "eighth clip request")
+    progress(10, 7, [])
+    for page in (a, b):
+        picker(page, 7, busy=True)
     assert interject(b).get("waiting") is True
     fail_next_audio()
     held[0].continue_()
     failed = failure("insert", False)
     assert progress(10, 8, [7])["paused"]
+    for page in (a, b):
+        picker(page, 8)
+    positions["followedNext"] = True
     show.shot("continuity-skip-card", b)
     cmd, _ = posted(b, CONTROL, lambda: b.locator("#mc-skip").click())
     assert cmd["expectedFailure"] == failed and cmd["expectedPosition"] == 8
     finished(10, [7, 8, 9])
     expected.extend([("name", "ended"), ("clip", "failed"), ("name", "ended"), ("name", "ended")])
+    show.note("A03 a fresh console at page end requires an explicit replay position")
+    assert not show.get_log("media", b) and not show.get_log("levels", b)
+    b.reload(wait_until="domcontentloaded")
+    progress(10, 10, [7, 8, 9])
+    empty_choice(b, "頁末 · 請選擇位置")
+    picker(a, None, prompt="頁末 · 請選擇位置")
+    positions["pageEndReload"] = True
     read_from(9)
     finished(10, [7, 8, 9])
     expected.append(("name", "ended"))
@@ -194,6 +257,31 @@ def run_continuity(show):
     assert cmd["panicRevision"] == latest
     d = show.wait_mc(lambda d: d["stage"]["rigReady"] and d["panicRevision"] is None, 25, "restore to standby")
     assert d["paused"] and not d["active"] and d["live"] == "off"
+
+    show.note("A03 reordered synthetic list rejects the old position and requires a fresh choice")
+    present("A1", True)
+    old = progress(10, 0, [], display=True)["progress"]
+    a.select_option("#mc-position", "2")
+    b.select_option("#mc-position", "4")
+    stale = delayed_button(READ_FROM, "read-from")
+    rows = (root / "data" / "awards.csv").read_text(encoding="utf-8-sig").splitlines()
+    rows[1], rows[2] = rows[2], rows[1]
+    change = dict(kind="awards", csvText="\r\n".join(rows) + "\r\n")
+    revision = show.api("/admin/csv/validate", change)["csvRevision"]
+    updated = show.api("/admin/csv/apply", dict(change, csvRevision=revision))["state"]["director"]
+    new = updated["progress"]
+    assert updated["paused"] and not updated["active"] and new["needsReview"]
+    assert new["revision"] != old["revision"] and new["next"] == old["next"] == 0
+    assert new["titles"][:2] == old["titles"][1::-1]
+    body, _ = posted(b, CONTROL, stale.continue_, 400)
+    assert body["index"] == 4 and body["revision"] == old["revision"] and body["expectedPosition"] == 0
+    for page in (a, b):
+        page.wait_for_function("""title => document.querySelector('#mc-position option[value="0"]')
+            ?.textContent === '1 · ' + title""", arg=new["titles"][0])
+        empty_choice(page, "待核對 · 請選擇位置")
+    assert show.api()["director"]["progress"] == new
+    positions["staleAndReview"] = True
+    show.clean_exit()
 
     events = show.get_log()
     plays = [e for e in events if e.get("type") == "play"]

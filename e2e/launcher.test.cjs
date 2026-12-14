@@ -148,6 +148,7 @@ test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a
   }
   assert.match(invoke([...offline, "--rehearsal", "--demo-whole", "--check-only"]).reason, /--demo-voices/);
   assert.match(invoke([...offline, "--rehearsal", "--demo-voices", "--demo-extra", "--check-only"]).reason, /--demo-whole/);
+  assert.match(invoke([...offline, "--demo-auto", "--check-only"]).reason, /--rehearsal/);
   assert.match(invoke([...offline, "--demo-voices", "--demo-whole", "--demo-extra", "--check-only"]).reason, /--rehearsal/);
   const dir = fixture(t);
   const args = [...offline, "--rehearsal", "--demo-voices", "--demo-whole", "--check-only"];
@@ -159,6 +160,7 @@ test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a
   const { prepareFixture } = require("./show-server.cjs");
   await assert.rejects(prepareFixture(dir, { demoWhole: true }), /needs the matching synthetic demo/);
   await assert.rejects(prepareFixture(dir, { demoVoices: true, demoExtra: true }), /requires the whole-phrase/);
+  await assert.rejects(prepareFixture(dir, { demoVoices: true, demoAuto: true }), /requires the extended/);
   assert.deepEqual(fs.readdirSync(dir), []);
 });
 
@@ -430,26 +432,32 @@ test("spoken backup is opt-in, read back on restart and never swapped for a tone
     assert.equal(fs.existsSync(path.join(dir,"data/audio_cache/packs/edge-synthetic-1")),false);
   });
 
-for (const extended of [false, true]) {
-  const version = extended ? "demo-whole-v2" : "demo-whole-v1";
-  const switchName = extended ? "RUN_LAUNCHER_EXTRA" : "RUN_LAUNCHER_WHOLE";
+for (const [version, switchName, extended, automatic] of [
+  ["demo-whole-v1", "RUN_LAUNCHER_WHOLE", false, false],
+  ["demo-whole-v2", "RUN_LAUNCHER_EXTRA", true, false],
+  ["demo-whole-v3", "RUN_LAUNCHER_AUTO", true, true]
+]) {
   test(version + " starts and resumes with its selected backup only",
     {skip:process.env[switchName] !== "1"}, async t => {
       for (const backup of [false, true]) {
         const dir = fixture(t);
         const p = await available();
-        const flags = [...offline, "--demo-voices", "--demo-whole", ...(extended ? ["--demo-extra"] : []),
-          ...(backup ? ["--demo-backup"] : [])];
+        const baseFlags = [...offline, ...(backup ? ["--demo-backup"] : [])];
+        const flags = [...baseFlags, ...(automatic ? ["--demo-auto"] : ["--demo-voices", "--demo-whole",
+          ...(extended ? ["--demo-extra"] : [])])];
         const preflight = invoke(options(p, dir, [...flags, "--check-only"]), 0);
         assert.equal(preflight.demoWhole, true);
         assert.equal(Boolean(preflight.demoExtra), extended);
+        assert.equal(Boolean(preflight.demoAuto), automatic);
         assert.deepEqual(fs.readdirSync(dir), []);
         for (const extra of [[], ["--no-build"]]) {
           await launch(p, dir, [...flags, ...extra], async (info, api) => {
             assert.equal(info.demoWhole, true);
             assert.equal(Boolean(info.demoExtra), extended);
+            assert.equal(Boolean(info.demoAuto), automatic);
             const {director:d} = await api("state?view=admin");
             assert.deepEqual(d.rehearsal, {demoVoices:true, demoWhole:true, ...(extended ? {demoExtra:true} : {}),
+              ...(automatic ? {demoAuto:true} : {}),
               ...(backup ? {demoBackup:true} : {}), enableDevices:false});
             assert.equal(d.pack.activeVersion, version);
             assert.equal(d.pack.edgeVersion, backup ? "demo-backup-v1" : "synthetic-1");
@@ -457,9 +465,13 @@ for (const extended of [false, true]) {
             assert.equal((await api("state")).director.rehearsal, undefined);
           });
         }
-        const withoutWhole = flags.filter(f => f !== "--demo-whole" && f !== "--demo-extra");
+        const withoutWhole = [...baseFlags, "--demo-voices"];
+        if (automatic) {
+          const prior = [...withoutWhole, "--demo-whole", "--demo-extra", "--check-only"];
+          assert.match(invoke(options(p, dir, prior)).reason, /change its voice library/);
+        }
         if (extended) {
-          const original = flags.filter(f => f !== "--demo-extra");
+          const original = [...withoutWhole, "--demo-whole"];
           assert.match(invoke(options(p, dir, [...original, "--check-only"])).reason, /change its voice library/);
         }
         assert.match(invoke(options(p, dir, [...withoutWhole, "--check-only"])).reason, /change its voice library/);

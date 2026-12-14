@@ -44,4 +44,56 @@ function roleNotice(d, a) {
   return found ? "" : warning + "嘅聲線、性格及情緒未有完整錄音。缺句會停聲，請先核對音庫";
 }
 
-module.exports = {cameraNotice, roleNotice};
+
+// The selected prize already advances when a draw is saved. It cannot tell us
+// which result is still on the screen, especially after an interrupted reveal.
+function roundNotice(state) {
+  const r = state?.round;
+  if (!r) return null;
+  const active = r.status !== "completed";
+  const title = ({
+    pending: "已保存，等待主投影",
+    started: r.revealedAt ? "已揭曉" : "揭曉中",
+    interrupted: "揭曉中斷，請核對後重顯",
+    completed: "上一輪已完成"
+  })[r.status] || "請核對本輪狀態";
+  const prize = active && state.currentRoundPrizeId
+    ? state.stats?.prizes?.find(p => p.prizeId === state.currentRoundPrizeId)?.itemName : "";
+  const code = "輪次 " + r.roundId.slice(0, 8);
+  return { active, title, code, prize:prize || "", detail:code + " · 第 " + r.attempt + " 次顯示" };
+}
+
+// Offline playback is also available in a real event. Losing sync must
+// remove the last known environment tag until this console reconnects.
+function showContext(director, disconnected) {
+  if (disconnected || typeof director?.offline !== "boolean") {
+    return { kind:"unknown", label:"場次待核對" };
+  }
+  return director.rehearsal
+    ? { kind:"rehearsal", label:"隔離綵排" }
+    : { kind:"event", label:"正式活動" };
+}
+
+// Keep this list in sync with the editable-target guard in mcKeys.cjs.
+function editingField(el) {
+  return !!el && (!!el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+}
+
+// The server orders state snapshots. Hold only an outstanding local choice
+// over that state. A late completion must not release a newer edit.
+function roleChoices() {
+  const pending = new Map();
+  return {
+    begin(id, value) {
+      const edit = {value};
+      pending.set(id, edit);
+      return () => {
+        if (pending.get(id) === edit) pending.delete(id);
+      };
+    },
+    value(id, confirmed) { return pending.get(id)?.value ?? confirmed; },
+    waiting(id) { return pending.has(id); }
+  };
+}
+
+module.exports = {cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices};

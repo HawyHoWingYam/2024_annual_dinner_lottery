@@ -94,6 +94,48 @@ function setup(t, options = {}) {
   };
 }
 
+scenario("A02 a saved void prompt is protected until the exact ending, including the queued gap", async t=>{
+  const h=setup(t);
+  const item={kind:"void",clipKey:"soundboard_void_redraw",text:"補抽提示",motionPreset:"void_shrug"};
+  assert.equal(h.director.voidPromptPending(),false);
+  await h.director.speak(insert);
+  const first=h.last("play");
+  h.ack("started",first);
+  assert.equal((await h.director.onVoid(item)).waiting,true);
+  assert.equal(h.director.voidPromptPending(),true);
+  h.ack("ended",first);
+  assert.equal(h.director.voidPromptPending(),true);
+  h.tick(110);
+  const question=h.last("play");
+  assert.equal(question.card,"void_redraw");
+  assert.equal(h.director.voidPromptPending(),true);
+  h.ack("started",question);
+  assert.equal(h.report("ended",first),false);
+  assert.equal(h.director.voidPromptPending(),true);
+  h.ack("ended",question);
+  assert.equal(h.director.voidPromptPending(),false);
+  assert.equal(h.director.handoffPending(),false);
+});
+
+scenario("A02 a void prompt does not inhibit panic, manual takeover, muted or failed playback", async t=>{
+  const item={kind:"void",clipKey:"soundboard_void_redraw",text:"補抽提示",motionPreset:"void_shrug"};
+  for (const action of ["panic-hide","takeover","mute","failure"]) {
+    const h=setup(t);
+    await h.director.onVoid({...item,silent:action==="mute"});
+    const line=h.last("play");
+    assert.equal(h.director.voidPromptPending(),action!=="mute");
+    if (action==="failure") h.ack("failed",line);
+    else if (action==="panic-hide") h.control("panic-hide");
+    else {
+      if (action==="takeover") h.control("takeover");
+      h.finish(line);
+      if (action==="takeover") assert.ok(h.last("live-start"));
+    }
+    assert.equal(h.director.voidPromptPending(),false);
+    h.director.close();
+  }
+});
+
 scenario("A07 trim requires an idle stage and a fresh confirmation for this microphone and current voice", t => {
   const h = setup(t);
   const cmd = {voiceId: h.avatar().voiceId, trimDb: 4, trimRevision: "route-A"};

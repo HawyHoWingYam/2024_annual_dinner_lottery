@@ -1,5 +1,5 @@
 import "./director.css";
-const { cameraNotice, roleNotice } = require("./directorStatus.cjs");
+const { cameraNotice, roleNotice, roundNotice, editingField, roleChoices } = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
 
@@ -140,14 +140,16 @@ function mount(root) {
     </details>`;
 }
 
-function setOptions(id, rows, selected, key) {
+function setOptions(id, rows, selected, key, syncFocused = false) {
   const el = $(id);
   const hash = key || JSON.stringify(rows);
   if (el._key !== hash) {
     el.replaceChildren(...rows.map(([value, label]) => new Option(label, value)));
     el._key = hash;
     el.value = selected;
-  } else if (selected !== undefined && document.activeElement !== el && el.value !== selected) el.value = selected;
+  } else if (selected !== undefined && (syncFocused || document.activeElement !== el) && el.value !== selected) {
+    el.value = selected;
+  }
 }
 function phaseLabel(s) {
   const d = s.director;
@@ -156,6 +158,7 @@ function phaseLabel(s) {
   if (!d.stage.connected) return "未有主投影";
   if (d.pendingLive) return "讀完當前一句就接手";
   if (d.live !== "off") return micStates[d.live];
+  if (d.active?.kind === "void" && s.drawBlocked) return "補抽提示中 · 播完再開抽";
   if (d.active) return ({ loading: "準備音檔", sent: "等候起播", playing: "播報中" })[d.active.status];
   if (d.mode === "human") return "真人獨立主持";
   if (d.mode === "video") return "影片待選";
@@ -165,11 +168,49 @@ function phaseLabel(s) {
 
 export function setupDirector({ root, state, request, refresh, error, control, speak, blocked }) {
   mount(root);
+  function keyboardNotice(el) {
+    const note = $("mc-keyboard-note");
+    const hidden = String(!editingField(el));
+    if (note && note.getAttribute("aria-hidden") !== hidden) note.setAttribute("aria-hidden", hidden);
+  }
+  root.addEventListener("focusin", event => keyboardNotice(event.target));
+  root.addEventListener("focusout", event => keyboardNotice(event.relatedTarget));
+  const choices = roleChoices();
+  function syncChoice(id, rows, value) {
+    setOptions(id, rows, choices.value(id, value), undefined, true);
+    const el = $(id), busy = String(choices.waiting(id));
+    if (el.getAttribute("aria-busy") !== busy) el.setAttribute("aria-busy", busy);
+  }
+  function syncRoles({director: d, avatar: a}) {
+    syncChoice("aimc-voice-select", a.voices.filter(v => !d.rehearsal?.demoVoices || v.id !== "female_warm")
+      .map(v => [v.id, voice[v.id] || v.label]), d.pendingRole?.voiceId ?? a.voiceId);
+    syncChoice("mc-personality", d.personalities.map(v => [v.id, v.label]), d.pendingRole?.personality ?? d.personality);
+    syncChoice("mc-emotion", d.emotions.map(v => [v.id, v.label]), d.emotion);
+  }
+  async function choose(id, value, cmd) {
+    const finish = choices.begin(id, value);
+    $(id).setAttribute("aria-busy", "true");
+    try {
+      await apply(cmd);
+    } finally {
+      // Also roll back a rejected selection to the latest accepted snapshot,
+      // which may already include a change from the other console.
+      finish();
+      if (state()?.director) syncRoles(state());
+    }
+  }
   $("mc-setup").addEventListener("toggle", event => {
     if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: "instant" });
   });
   const rounds = createRoundClient({ onError: error, onRefresh: refresh });
-  let lastRevision = "";
+  // Keep each operator's choice across telemetry updates, until the list or cursor changes.
+  const readKey = (s, p) => p ? JSON.stringify([s.serverEpoch, s.version, p.revision, p.next, p.total, !!p.needsReview]) : "none";
+  function readPosition(s, p) {
+    const select = $("mc-position");
+    if (!p || select._key !== readKey(s, p) || !/^(0|[1-9]\d*)$/.test(select.value)) return null;
+    const index = Number(select.value);
+    return index < p.total && index < p.titles.length ? index : null;
+  }
   let deviceSignature = "";
   let previousDevices = "";
   let trimSignature = "";
@@ -194,6 +235,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         d.rehearsal.demoVoices ? "男女聲 70 組試聽，備援為測試音" : "所有對白為測試音",
       ...(d.rehearsal.demoWhole ? ["全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼" +
         (d.rehearsal.demoExtra ? "／合照／補抽" : "")] : []),
+      ...(d.rehearsal.demoAuto ? ["自動主持 · 開獎／補抽／單人及多人祝賀／頒獎開場"] : []),
       devicesBlocked ? "咪及鏡頭已鎖定。試用裝置請加 -EnableDevices 重開" : "按需要手動啟用裝置"
     ].join("　·　"));
     const backup = root.querySelector('[data-direct="set-mode"][data-mode="audio"]');
@@ -221,6 +263,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     live.dataset.state = disabled ? "panic" : isLive ? "live" : "ready";
     text("mc-callout", status);
     text("mc-dock-status", status);
+    keyboardNotice(document.activeElement);
     text("mc-voice-now", [d.mode === "audio" && d.rehearsal
       ? (d.rehearsal.demoBackup ? "3A 粵語備播" : "3A 測試音") : modeName(d.mode), voice[a.voiceId], mood(d.personalities, d.personality),
       mood(d.emotions, d.emotion)].join("　/　"));
@@ -250,13 +293,9 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     text("mc-notice", [...new Set(warn)].join("　·　"));
     display("mc-notice", !!warn.length);
     display("mc-restore", disabled);
-    const role = pending || { voiceId: a.voiceId, personality: d.personality };
-    setOptions("aimc-voice-select", a.voices.filter(v => !d.rehearsal?.demoVoices || v.id !== "female_warm")
-      .map(v => [v.id, voice[v.id] || v.label]), role.voiceId);
-    setOptions("mc-personality", d.personalities.map(v => [v.id, v.label]), role.personality);
-    setOptions("mc-emotion", d.emotions.map(v => [v.id, v.label]), d.emotion);
+    syncRoles(s);
     for (const id of ["aimc-voice-select", "mc-personality", "mc-emotion"]) $(id).disabled = disabled;
-    text("mc-role-next", pending ? "待切換　" + voice[role.voiceId] + " · " + mood(d.personalities, role.personality)
+    text("mc-role-next", pending ? "待切換　" + voice[pending.voiceId] + " · " + mood(d.personalities, pending.personality)
       : "聲線、性格在整輪結束後切換。姓名維持清晰穩定。");
     display("mc-cancel-role", !!pending);
     const position = progress ? `位置 ${p.next + 1}` : "頁末";
@@ -271,9 +310,12 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     display("mc-skip", canSkip);
     text("mc-skip", d.failed && !d.failed.atPosition ? "略過失敗插播" :
       progress ? `跳過第 ${p.next + 1} 句` : "跳過");
-    if (p && lastRevision !== p.revision) {
-      setOptions("mc-position", p.titles.map((t, i) => [i, (i + 1) + " · " + t]), p.next, p.revision);
-      lastRevision = p.revision;
+    const positionKey = readKey(s, p);
+    if ($("mc-position")._key !== positionKey) {
+      const rows = p ? p.titles.map((t, i) => [i, (i + 1) + " · " + t]) : [];
+      const autoSelect = !held && progress && Number.isInteger(p.next) && p.next >= 0 && p.next < rows.length;
+      if (rows.length && !autoSelect) rows.unshift(["", held ? "待核對 · 請選擇位置" : "頁末 · 請選擇位置"]);
+      setOptions("mc-position", rows, autoSelect ? String(p.next) : "", positionKey);
     }
     const byKind = kind => (st.devices || []).filter(x => x.kind === kind && !["default", "communications"].includes(x.id));
     const selected = st.selected || {};
@@ -339,14 +381,13 @@ export function setupDirector({ root, state, request, refresh, error, control, s
 
     void rounds.sync(s);
     const r = s.round;
-    const opened = r && r.status !== "completed";
+    const notice = roundNotice(s);
+    const opened = notice?.active;
     const prize = s.stats?.prizes?.find(q => q.prizeId === s.selectedPrizeId);
-    const title = { pending: "已保存，等待主投影", started: r?.revealedAt ? "已揭曉" : "揭曉中",
-      interrupted: "揭曉中斷，請核對後重顯", completed: "上一輪已完成" };
     text("mc-round-text", s.storageError ? "主檔待核對，已停止抽獎" :
-      opened ? title[r.status] : s.stageMode === "award" ? "頒獎中" : prize ? "準備抽出　" + prize.itemName : "沒有待抽獎項");
+      opened ? [notice.title, notice.prize].filter(Boolean).join("　") : s.stageMode === "award" ? "頒獎中" : prize ? "準備抽出　" + prize.itemName : "沒有待抽獎項");
     text("mc-round-detail", s.storageError || (s.auditPending ? "稽核檔待重建" : r ?
-      "輪次 " + r.roundId.slice(0, 8) + " · 第 " + r.attempt + " 次顯示 · " + title[r.status] :
+      notice.detail + " · " + notice.title :
       st.connected ? "主投影已連接" : "等待主投影連接"));
     display("mc-repair", !!s.auditPending);
     display("mc-dismiss", !!opened);
@@ -368,7 +409,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       takeover: active && !d.noRig && d.live === "off" && !pendingMic && !d.voiceDisabled,
       return: active && (pendingMic || ["on", "starting"].includes(d.live)),
       pause: active && !noSound, resume: active && !busy && !noSound && !held && (progress || d.paused),
-      "read-from": active && !busy && !noSound && !!p,
+      "read-from": active && !busy && !noSound && readPosition(s, p) !== null,
       skip: active && !busy && !noSound && !held && canSkip,
       retry: active && !busy && !noSound && !held && !!d.failed
     };
@@ -415,8 +456,9 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       cmd.attempt = r.attempt;
     }
     if (action === "read-from") {
-      cmd.revision = lastRevision;
-      cmd.index = Number($("mc-position").value);
+      const index = readPosition(s, p);
+      if (index === null) return render(s);
+      cmd.index = index;
     }
     if (action === "restore") cmd.panicRevision = s.director.panicRevision;
     if (action === "cancel-role") cmd.expectedRoleId = s.director.pendingRoleId ?? null;
@@ -429,7 +471,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     if (["skip", "resume", "retry", "read-from"].includes(action)) {
       cmd.expectedFailure = s.director.failed?.id || null;
       cmd.expectedPosition = p?.next ?? null;
-      if (action !== "read-from") cmd.revision = p?.revision ?? null;
+      cmd.revision = p?.revision ?? null;
     }
     if (action === "set-live-trim") {
       const stage = s.director.stage, voiceId = s.avatar.voiceId;
@@ -452,9 +494,11 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   });
   root.addEventListener("change", event => {
     const { id, value } = event.target;
-    if (["mc-trim","mc-input","mc-output"].includes(id)) return render();
-    if (id === "mc-personality") void apply({ action: "set-role", personality: value });
-    if (id === "mc-emotion") void apply({ action: "set-emotion", emotion: value });
+    if (["mc-trim","mc-input","mc-output","mc-position"].includes(id)) return render();
+    if (!value) return;
+    if (id === "aimc-voice-select") void choose(id, value, { action: "set-voice", voiceId: value });
+    if (id === "mc-personality") void choose(id, value, { action: "set-role", personality: value });
+    if (id === "mc-emotion") void choose(id, value, { action: "set-emotion", emotion: value });
   });
   document.addEventListener("keydown", event => {
     const cmd = mcShortcut(event);

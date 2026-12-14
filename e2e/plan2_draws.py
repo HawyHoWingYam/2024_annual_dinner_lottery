@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 
+from console_status import header, verify_idle, verify_round
 from continuity import CONTROL, SPEAK, posted
 from demo import AUDIO, VERSION, check_signal, load_demo, select_role
 from dress import PROBE, check_output, check_records, check_routes, read_audio
@@ -195,6 +196,9 @@ def exercise(show, dual, source_hash):
         show.extra_pages()
     stage, host = show.stage, show.admin
     draw = show.assistant if dual else host
+    header(host, "rehearsal")
+    if dual:
+        header(draw, "rehearsal")
     stats = show.measurements["plan2Draws"] = dict(
         consoles=2 if dual else 1, microphoneSha256=source_hash, pack=VERSION, offline=True, rounds=[], review=[])
     actor, other = ROLES[::-1] if dual else ROLES
@@ -266,6 +270,7 @@ def exercise(show, dual, source_hash):
                              25, "visible winners")
         assert holding["records"] == records and holding["director"]["mode"] == mode
         assert_role(holding, actor, other)
+        verify_round(show, holding, prize, "已揭曉")
         show.geometry(count, "#winnerGrid", label="Plan 2 " + mode)
         actual = stage.locator("#winnerGrid .winner-name").all_text_contents()
         assert [s.strip() for s in actual] == [w["name"] for w in receipt["winners"]]
@@ -275,6 +280,7 @@ def exercise(show, dual, source_hash):
         draw.locator("#mc-dismiss").click()
         end = show.until(lambda s: s["round"]["status"] == "completed", 12, "results dismissed")
         assert end["round"]["roundId"] == rid and end["records"] == records
+        verify_idle(show, end)
         assert end["director"]["mode"] == mode and not end["director"]["active"]
         if mode == "live":
             assert end["director"]["live"] == "on" and end["director"]["liveRevision"] == live_id

@@ -25,4 +25,18 @@ python -B -X utf8 e2e/showcase.py --extra --dist artifacts/e2e-static --out arti
 - 瀏覽器以畫面時間戳回傳 JPEG，音訊取自主音量之後。程式以兩個時鐘的同步紀錄配對，靜音區跳格用等長靜音保留時間。若遇倒退或距有聲樣本 50 毫秒內的跳格會拒絕輸出。
 - 錄影會額外消耗資源。瀏覽器有時會合併畫面，成片幀數不能用來驗收現場動畫速度、實際咪延遲或擴音。效能請看[六模式長測](soak-test.md)。
 
-這段示範沒有測試真人變聲。要看交接、變聲、急停與失聯處理，請跑 `show`、`handoffs`、`lipsync`、`safety` 及 `outage`。
+## 換角和即時變聲短片
+
+兩套腳本都用臨時場次、虛構名單和受控合成聲。請先完成上文的十句版及[自動主持二十句版](automatic-host.md)。試咪影片需要本機 LLVC 環境。「合成試咪」是指把另一把合成聲送入實際串流變聲器，沒有擷取真人、麥克風、鏡頭、桌面或系統聲音。
+
+~~~powershell
+python -B -X utf8 -u e2e/handoff_video.py --dist artifacts/e2e-static --out artifacts/handoff-run-01
+python -B -X utf8 -u e2e/automatic_rehearsal.py --dist artifacts/e2e-static --out artifacts/automatic-01 --film
+python -B -X utf8 scripts/rehearsal_films.py --handoff handoff-run-01 --automatic automatic-01
+~~~
+
+- 第一段先播女聲倒數。中途要求接咪，等整句播完後，合成男聲的祝賀經女聲設定即時變聲。交還後由女聲邀請合照。再播男聲加碼，以合成女聲倒數測男聲變聲，交還後由男聲祝賀。程式會檢查主輸出、兩次單一變聲音路、四段預製音訊及裝置模擬記錄。
+- 另外兩段分別用男女聲開場。十人結果退場才交給另一個角色，然後補抽、宣佈頒獎及讀名。每次重拍用新目錄，最後一行只填通過的一組資料夾名稱。
+- 打包前核對 `summary.json` 和 `recording.json`，對照實際成片摘要、畫面大小、聲道、聲音中斷及接手次序。只取三份投影影片到新建的 `artifacts/mc-films-01`，不帶入音軌、原始畫格或控制台記錄。已有此目錄時不會覆蓋。[綵排室](rehearsal-room.md)會在清單齊全後顯示四個選片鍵。
+
+這些示範未量度真人變聲。要看交接、變聲、急停與失聯處理，請跑 `show`、`handoffs`、`lipsync`、`safety` 及 `outage`。

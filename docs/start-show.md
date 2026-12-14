@@ -9,7 +9,7 @@
 .\start-show.ps1 -Rehearsal -DemoVoices
 ```
 
-這個入口用本機[粵語示範音庫](demo-speech.md)，包含兩把聲、五種性格、七種情緒和虛構得獎者。若另一部機未製作示範音庫，可在兩條命令都刪去 `-DemoVoices`，先用測試音走一次流程。若已備妥 `artifacts/demo-backup-v1`，在兩條命令同時加 `-DemoBackup` 可一併試聽 3A 的示範人聲。想聽飯糰一口氣演繹倒數、祝賀及加碼，可另加 `-DemoWhole`，在後台選「元氣」及「興奮」。加埋合照及補抽請用 `-DemoVoices -DemoWhole -DemoExtra`。六句版和十句版分開建包，`-DemoExtra` 不會自動選擇舊版。新場需預先建好[獨立試演包](demo-whole.md)，也可直接開該頁的離線聲畫對照。所有綵排均不會發佈或核准正式音檔。
+這個入口用本機[粵語示範音庫](demo-speech.md)，包含兩把聲、五種性格、七種情緒和虛構得獎者。若另一部機未製作示範音庫，可在兩條命令都刪去 `-DemoVoices`，先用測試音走一次流程。若已備妥 `artifacts/demo-backup-v1`，在兩條命令同時加 `-DemoBackup` 可一併試聽 3A 的示範人聲。想聽飯糰一口氣演繹倒數、祝賀及加碼，可另加 `-DemoWhole`，在後台選「元氣」及「興奮」。加埋合照及補抽請用 `-DemoVoices -DemoWhole -DemoExtra`。六句版和十句版分開建包，`-DemoExtra` 不會自動選擇舊版。新場需預先建好[獨立試演包](demo-whole.md)，也可直接開該頁的離線聲畫對照。有 `demo-whole-v3` 時可用 `-Rehearsal -DemoAuto` 試[自動開獎、單人及多人祝賀、補抽和頒獎開場](automatic-host.md)。它自動包含試演聲卡的三個選項，`-DemoBackup` 及 `-EnableDevices` 仍要獨立選擇。所有綵排均不會發佈或核准正式音檔。
 
 等候終端出現 `"event":"ready"`。在同一部電腦開啟[管理台](http://127.0.0.1:18888/admin.html)，按「開啟獨立投影」。若瀏覽器攔截或開成分頁，按住 Shift 再按連結，或用獨立視窗開[投影](http://127.0.0.1:18888/)。把投影視窗移到大螢幕，保持可見。切到同一視窗其他分頁可能令投影停格，詳見[單雙控台比較](console-load.md)。自訂埠時採用終端列出的 Admin 和 Stage 網址。保留 PowerShell 視窗，停機前先完成或中止播報，輸入 `stop` 按 Enter 或按 Ctrl+C，等候 `"event":"stopped"`。
 
@@ -50,7 +50,7 @@
 .\start-show.ps1 -Rehearsal -DemoVoices -RehearsalDir "$env:TEMP\mc-e2e-XXXXXX"
 ```
 
-沿用目錄時必須保持 `-DemoVoices`、`-DemoWhole`、`-DemoExtra` 及 `-DemoBackup` 的原有選擇。若要換音庫，請另開新場。綵排只接受系統暫存目錄直屬的 `mc-e2e-*` 空目錄，或由此工具建立並有合成標記的測試目錄，拒絕連結、`-DataDir` 及 `-CacheDir`。程式保留該目錄以便復查。綵排可驗證離線抽獎及播放，也可配合手動啟用的裝置試用收音及動作。會場延遲、收音和正式名單仍要在實際設備逐項驗收。
+沿用目錄時必須保持 `-DemoVoices`、`-DemoWhole`、`-DemoExtra`、`-DemoAuto` 及 `-DemoBackup` 的原有選擇。若要換音庫，請另開新場。綵排只接受系統暫存目錄直屬的 `mc-e2e-*` 空目錄，或由此工具建立並有合成標記的測試目錄，拒絕連結、`-DataDir` 及 `-CacheDir`。程式保留該目錄以便復查。綵排可驗證離線抽獎及播放，也可配合手動啟用的裝置試用收音及動作。會場延遲、收音和正式名單仍要在實際設備逐項驗收。
 
 ## 正式啟動
 
@@ -147,6 +147,15 @@ finally {
 ```
 
 完整測試覆蓋 PowerShell 參數、埠衝突、同一結果目錄互斥、錯誤角色檔案、只載入指定角色、四組啟動設定、關閉後釋放埠以及重啟保留相同一輪和中獎資料。
+
+完成[二十句自動主持聲庫](automatic-host.md)後可加測 `-DemoAuto` 的預檢、載入、隔離及再次啟動。
+
+~~~powershell
+$previousAuto = $env:RUN_LAUNCHER_AUTO
+$env:RUN_LAUNCHER_AUTO = '1'
+try { node --test e2e/launcher.test.cjs }
+finally { $env:RUN_LAUNCHER_AUTO = $previousAuto }
+~~~
 
 ### 3B 瀏覽器及檔案覆測
 

@@ -43,7 +43,11 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let probeTimer;
   let recheckTimer;
   let cameraConfig = null;
-  let lastVisual;
+  // Server sequence numbers order choices against the original play request,
+  // not the eventual completion of fetch/decode or microphone priming.
+  let faceSeq = 0;
+  let poseSeq = 0;
+  let lastVisual = {};
   let rigWarning = "";
   let preloadRequest = 0;
   let preloadTimer;
@@ -105,9 +109,38 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   function directedFrames(visual) {
     return presentationKeyframes(visual, iframe, CAMERA_MODES.has(visual.mode || latest?.director?.mode));
   }
+  function beginVisual(cue, phrase) {
+    const protectedLine = cue.nameReading || cue.silent;
+    // The operator has already started (or finished) a newer gesture. Join
+    // its mouth clock without clearing that gesture or playing it twice.
+    if (!protectedLine && poseSeq > cue.seq) return { rejoin: true };
+    const keepFace = !protectedLine && faceSeq > cue.seq;
+    if (!keepFace) {
+      lastVisual.personality = cue.personality;
+      lastVisual.emotion = cue.emotion;
+      delete lastVisual.expression;
+    }
+    // WebGL restoration can retain the old renderer's parts even if the
+    // microphone or a name started during the outage. Restore the neutral
+    // reading hands / live outfit, never a previous line's temporary prop.
+    if (cue.live || cue.nameReading) lastVisual.props = cue.props;
+    else delete lastVisual.props;
+    if (!rigReady) return;
+    // A newer face also cancels the redraw's concern animation. Without
+    // that animation, Studio has no timed release for its sweat drop.
+    const props = keepFace && phrase?.question?.prop
+      ? { ...cue.props, [phrase.question.prop]: false } : cue.props;
+    return {
+      ...(!keepFace && { personality: cue.personality, emotion: cue.emotion, expression: cue.expression }),
+      motionPreset: cue.motionPreset, props, keyframes: phrase?.frames || directedFrames(cue),
+      ...(!keepFace && { question: phrase?.question })
+    };
+  }
   function frame(cue, status, timeMs, durationMs, level, phrase) {
     if (cue === rejoinCue && status !== "playing") rejoinCue = null;
-    if (!rigReady || !owns() || cue.noRig) return;
+    if (!owns() || cue.noRig) return;
+    const acting = status === "started" ? beginVisual(cue, phrase) : null;
+    if (!rigReady) return;
     // A lost WebGL context or stalled visual feed clears Studio's cue.
     // Rejoin on the next *actual* sample of this same audio route. Never
     // replay sound, restore a gesture, request a device or send an audio ACK.
@@ -120,12 +153,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!activeVisual || activeVisual.cueId !== cue.cueId) return;
     const start = status === "started" ? {
       text: cue.text || "", live: !!cue.live, silent: !!cue.silent, nameReading: !!cue.nameReading,
-      segments: cue.segments,
-      ...(rejoin ? { rejoin: true } : {
-        personality: cue.personality, emotion: cue.emotion,
-        expression: cue.expression, motionPreset: cue.motionPreset, props: cue.props,
-        keyframes: phrase?.frames || directedFrames(cue), question: phrase?.question
-      })
+      // A replacement renderer may rejoin the current mouth clock. Do not
+      // start its gesture again or send a second playback acknowledgement.
+      segments: (rejoin ? audio.active()?.motion : phrase)?.segments || cue.segments,
+      ...(rejoin ? { rejoin: true } : acting)
     } : {};
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });
     if (status !== "started" && status !== "playing") activeVisual = null;
@@ -134,13 +165,28 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     activeVisual = null;
     rejoinCue = null;
     cameraConfig = null;
-    lastVisual = null;
+    faceSeq = poseSeq = 0;
+    lastVisual = {};
     post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera });
     if (stopCamera) stats.cameraActive = false;
   }
-  function config(data) {
+  function config(data, seq) {
     const { startCamera, stopCamera, calibrate, ...visual } = data;
-    lastVisual = visual;
+    if (seq) {
+      // Keep only durable choices for READY. A nod, wave or wink issued
+      // while the renderer is absent must not start when it returns.
+      const transient = visual.motionPreset || visual.keyframes?.length;
+      const { mode, personality, emotion, expression } = visual;
+      Object.assign(lastVisual, { mode, personality, emotion });
+      faceSeq = seq;
+      if (!transient && expression !== "amused") lastVisual.expression = expression;
+      else delete lastVisual.expression;
+      if (visual.replaceGesture && (rigReady || !transient)) {
+        poseSeq = seq;
+        if (transient) delete lastVisual.props;
+        else lastVisual.props = visual.props;
+      }
+    }
     if (stopCamera) cameraConfig = null;
     if (startCamera && !rigReady) cameraConfig = { mode: data.mode, until: performance.now() + 5500 };
     if (!rigReady || !owns()) return;
@@ -170,7 +216,6 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     activeVisual = null;
     rejoinCue = null;
     cameraConfig = null;
-    lastVisual = null;
     // Do not carry old tracking success, timings or a request to open
     // the camera into the next renderer.
     Object.assign(stats, { cameraActive: false, cameraState: "", cameraMode: "",
@@ -225,7 +270,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!url && prev) {
       rigWarning = latest?.avatar?.online === false && !latest?.director?.noRig ? "Studio 未連線" : "";
       cameraConfig = null;
-      lastVisual = null;
+      lastVisual = {};
     }
     iframe.src = url || "about:blank";
     if (url) retry();
@@ -391,7 +436,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (rigReady && mounted && owns() && !renderPaused && !document.hidden &&
         performance.now() - lastRender > 4500) {
       renderStalled = true;
-      activeVisual = rejoinCue = cameraConfig = lastVisual = null;
+      activeVisual = rejoinCue = cameraConfig = null;
       markRig(false, "未收到角色畫面更新，請手動重試飯糰");
     }
     if (performance.now() - lastLease > 1050) void beat();
@@ -488,7 +533,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         break;
       case "config":
         if (m.config.noRig) stopVisual(true);
-        else config(m.config);
+        else config(m.config, m.seq);
         break;
       case "live-start": void audio.live(m); break;
       case "live-end": audio.endLive(m); break;

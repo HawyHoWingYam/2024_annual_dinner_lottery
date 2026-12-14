@@ -4,6 +4,7 @@ param(
     [switch]$DemoVoices,
     [switch]$DemoWhole,
     [switch]$DemoExtra,
+    [switch]$DemoAuto,
     [switch]$DemoBackup,
     [switch]$DemoVideo,
     [switch]$EnableDevices,
@@ -33,6 +34,7 @@ if ($Rehearsal) { $cli += '--rehearsal' }
 if ($DemoVoices) { $cli += '--demo-voices' }
 if ($DemoWhole) { $cli += '--demo-whole' }
 if ($DemoExtra) { $cli += '--demo-extra' }
+if ($DemoAuto) { $cli += '--demo-auto' }
 if ($DemoBackup) { $cli += '--demo-backup' }
 if ($DemoVideo) { $cli += '--demo-video' }
 if ($EnableDevices) { $cli += '--enable-devices' }

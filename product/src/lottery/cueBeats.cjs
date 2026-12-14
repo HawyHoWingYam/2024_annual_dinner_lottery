@@ -1,6 +1,6 @@
 "use strict";
 
-// Match five Cantonese cards to their own pauses. Times are measured on
+// Match Cantonese cards and automatic calls to their own pauses. Measured on
 // the decoded buffer, before playback starts. Labels and names never enter
 // this analysis. If we cannot identify the phrasing, keep the authored move.
 const PRESETS = Object.freeze({
@@ -11,9 +11,23 @@ const PRESETS = Object.freeze({
   void_redraw: "void_shrug"
 });
 
-function levels20ms(buffer) {
+// Five fixed public calls. A,E,I,O,U are broad mouth drawings for the
+// spoken syllables, not phonetic transcriptions. Their timing is estimated
+// inside each measured breath. Only the final audio signal opens the jaw.
+const CALLS = Object.freeze({
+  auto_open:   ["roof_open_hype", "OOA", "IAAOOE"],
+  auto_redraw: ["roof_open_hype", "UAA", "AIUAIAE"],
+  auto_single: ["congrats_bow",   "UIA", "AAAAEAA"],
+  auto_multi:  ["congrats_bow",   "UIAOA", "AAIIOEOEA"],
+  auto_cover:  ["greet_wave",     "OAOAIA", "AAAAOEUIUOOIIEOE"]
+});
+const isCall = scene => Object.hasOwn(CALLS, scene);
+const motionFor = scene => isCall(scene) ? CALLS[scene][0] :
+  Object.hasOwn(PRESETS, scene) ? PRESETS[scene] : undefined;
+
+function levels20ms(buffer, short = false) {
   if (!buffer || !Number.isInteger(buffer.sampleRate) || buffer.sampleRate < 8000 ||
-      buffer.sampleRate > 192000 || buffer.length < buffer.sampleRate * 2 ||
+      buffer.sampleRate > 192000 || buffer.length < buffer.sampleRate * (short ? 1.4 : 2) ||
       buffer.length > buffer.sampleRate * 10 || buffer.numberOfChannels !== 1 ||
       typeof buffer.getChannelData !== "function") return;
   const samples = buffer.getChannelData(0);
@@ -29,7 +43,7 @@ function levels20ms(buffer) {
 }
 
 function phrasing(scene, levels) {
-  if (!Array.isArray(levels) || levels.length < 100 || levels.length > 500 ||
+  if (!Array.isArray(levels) || levels.length < (isCall(scene) ? 70 : 100) || levels.length > 500 ||
       !levels.every(x => Number.isFinite(x) && x >= 0 && x <= 100) ||
       Math.max(...levels) < 18) return;
   const beats = [];
@@ -43,10 +57,19 @@ function phrasing(scene, levels) {
   const runs = beats.filter(r => r.end - r.start >= 60);
   if (runs.length < 2) return;
   const start = runs[0].start, end = runs.at(-1).end;
-  if (end - start < 1700 || start > 650 || levels.length * 20 - end > 900) return;
+  if (end - start < (isCall(scene) ? 1350 : 1700) || start > 650 || levels.length * 20 - end > 900) return;
   const gaps = runs.slice(1).map((run, i) =>
     ({ at: run.start, length: run.start - runs[i].end, before: runs[i].end }))
     .sort((a,b) => b.length - a.length);
+  if (isCall(scene)) {
+    const cover = scene === "auto_cover";
+    const first = CALLS[scene][1].length;
+    const pause = gaps.find(g => g.length >= 100 && g.before - start >= first*100 &&
+      g.at - start >= 530 && g.at - start <= first*370+630 &&
+      g.at - start <= (end-start)*(cover ? .50 : .66) && end - g.at >= (cover ? 1600 : 800));
+    if (pause) return { start, end, breath:pause.before, answer:pause.at };
+    return;
+  }
   if (scene === "countdown") {
     const parts = gaps.slice(0, 4).sort((a,b) => a.at - b.at);
     if (parts.length !== 4 || parts[0].before - start < 520 ||
@@ -81,10 +104,10 @@ function phrasing(scene, levels) {
 }
 
 function phraseMotion(scene, preset, levels) {
-  if (!Object.hasOwn(PRESETS, scene) || PRESETS[scene] !== preset) return;
+  if (!preset || motionFor(scene) !== preset) return;
   const marks = phrasing(scene, levels);
   if (!marks) return;
-  const {start, end, numbers, reveal, thanks, crowd, applause, photo, redraw} = marks;
+  const {start, end, numbers, reveal, thanks, crowd, applause, photo, redraw, answer} = marks;
   const frames = [];
   // Keep the microphone steady. The free arm is mapped to the visible
   // hand/prop travel by Studio, and the audio clock alone owns the mouth.
@@ -95,7 +118,39 @@ function phraseMotion(scene, preset, levels) {
     } });
   }
   pose(start, .08, 0, 0);
-  if (numbers) {
+  if (answer) {
+    const intro = answer - start, rest = end - answer;
+    const single = scene === "auto_single";
+    const group = scene === "auto_multi";
+    const formal = scene === "auto_cover";
+    const again = scene === "auto_redraw";
+    // Come down for 恭喜, then open the palm to the winner. The group gets
+    // two broader invitations to clap. A cover uses a slower second breath.
+    if (single || group || formal) {
+      pose(start + intro * .23, .34, formal ? 4 : -8, formal ? .04 : -.17, single ? -3 : 2, -.05);
+      pose(start + intro * .53, .64, 4, .08, single ? 3 : -3, .12, .1);
+      pose(answer - 136, .23, -4, -.10, -2);
+      pose(answer + 12, .97, 9, .19, single ? -3 : 5, .18);
+      pose(answer + rest * .23, .71, 4, .06, 2);
+      pose(answer + rest * .43, single ? .52 : .28, -2, -.06, single ? -3 : 3, -.03);
+      pose(answer + rest * .64, group ? .96 : .74, single ? 3 : 8, formal ? .19 : .11, -4, .14, group ? .14 : 0);
+      pose(answer + rest * .82, single ? .65 : .46, 1, 0, single ? -5 : 0);
+      pose(end - 24, group ? .77 : .43, group ? 4 : -2, .02, 2);
+    } else {
+      // Raise the fan for the opening and settle into the audience question.
+      // A redraw leans the other way, without the previous rejection prop.
+      const side = again ? -1 : 1;
+      pose(start + intro * .23, .22, -4, -.09, -3 * side);
+      pose(start + intro * .52, again ? .67 : .87, again ? 5 : 9, again ? .12 : .23, 4 * side, .25, .16);
+      pose(answer - 135, .16, -5, -.15, -4 * side);
+      pose(answer + 10, .94, 10, .20, 4 * side, .25, .08);
+      pose(answer + rest * .22, .73, 5, .07, 2 * side, .09);
+      pose(answer + rest * .43, .46, 1, 0, -4 * side);
+      pose(answer + rest * .65, .56, 3, .04, -8 * side, .10);
+      pose(answer + rest * .84, .43, 1, 0, -6 * side);
+      pose(end - 16, .35, 3, .04, -7 * side, .1);
+    }
+  } else if (numbers) {
     // Listen for the audience, dip on the three spoken beats, then lift
     // just as 開獎 starts. The gaps are different for each recording.
     pose(start + (numbers[0] - start) * .42, .57, 5, .1, 6, .19);
@@ -160,10 +215,50 @@ function phraseMotion(scene, preset, levels) {
   return { frames, marks };
 }
 
+function drawnVowels(cue, marks, levels) {
+  const span = cue.segments?.[0];
+  if (!span || cue.segments.length !== 1 || span.lang !== "yue" || span.text !== cue.text ||
+      span.jyutping || span.visemes || !Number.isFinite(span.startMs) || !Number.isFinite(span.endMs)) return;
+  const words = span.text.split("！");
+  if (words.at(-1) === "") words.pop();
+  const shapes = CALLS[cue.phrase].slice(1);
+  if (words.length !== 2 || words.some((w,i) => w.replace(/[？。，、]/gu,"").length !== shapes[i].length)) return;
+  const visemes = [];
+  const ranges = [[Math.max(span.startMs, marks.start), marks.breath],
+    [marks.answer, Math.min(span.endMs, marks.end)]];
+  for (let i=0; i<shapes.length; i++) {
+    const [start,end] = ranges[i], vowels = shapes[i];
+    const first = Math.floor(start/20);
+    const local = levels.slice(first, Math.ceil(end/20));
+    if (end-start < vowels.length*64 || local.length < vowels.length) return;
+    // Skip most of the closed intervals. A tiny weight for low-level
+    // consonants prevents a fast syllable from becoming a single frame.
+    const weights = local.map(x=> x >= 8 ? 1 : .14);
+    const step = weights.reduce((a,b)=>a+b,0) / vowels.length;
+    let from = start, sum = 0, cursor = 0;
+    for (let n=0; n<vowels.length; n++) {
+      while (cursor < weights.length && sum < step*(n+1)) sum += weights[cursor++];
+      const to = n===vowels.length-1 ? end : Math.min(end, (first+cursor)*20);
+      if (to-from < 40) return;
+      visemes.push({startMs:from, endMs:to, viseme:vowels[n]});
+      from = to;
+    }
+  }
+  return [{...span, visemes}];
+}
+
 function decodedMotion(cue, buffer) {
-  if (!cue || cue.nameReading || cue.silent || cue.live || cue.noRig ||
-      !Object.hasOwn(PRESETS, cue.card) || PRESETS[cue.card] !== cue.motionPreset) return;
-  return phraseMotion(cue.card, cue.motionPreset, levels20ms(buffer));
+  if (!cue || cue.nameReading || cue.silent || cue.live || cue.noRig) return;
+  const known = !!cue.phrase && isCall(cue.phrase) && !cue.card;
+  const scene = known ? cue.phrase : cue.card;
+  if (!(known || Object.hasOwn(PRESETS, scene)) || motionFor(scene) !== cue.motionPreset) return;
+  const levels = levels20ms(buffer, known);
+  const result = phraseMotion(scene, cue.motionPreset, levels);
+  if (result && known) {
+    const segments = drawnVowels(cue, result.marks, levels);
+    if (segments) result.segments = segments;
+  }
+  return result;
 }
 
 module.exports = { levels20ms, phrasing, phraseMotion, decodedMotion };

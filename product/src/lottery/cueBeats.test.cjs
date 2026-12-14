@@ -104,3 +104,69 @@ test("names, live takeover, silent cues, backup and non-designated cards never i
   }
   assert.equal(decodedMotion({...scene,motionPreset:"introduce"},guarded),undefined);
 });
+
+test("the public award and draw lines bow, invite or look to the audience on their own second clause", () => {
+  const cases = [
+    ["auto_open","roof_open_hype","開獎喇！邊位咁好彩呢？"],
+    ["auto_redraw","roof_open_hype","補抽喇！今次會係邊位呢？"],
+    ["auto_single","congrats_bow","恭喜晒！份禮物係你㗎喇！"],
+    ["auto_multi","congrats_bow","恭喜晒各位！大家畀啲掌聲佢哋啦！"],
+    ["auto_cover","greet_wave","到頒獎環節喇！一齊為得獎嘅同事，送上最熱烈嘅掌聲！"]
+  ];
+  for (const [phrase,motionPreset,text] of cases) {
+    const segments=[{lang:"yue",text,startMs:0,endMs:5000}];
+    const cue={phrase,motionPreset,text,segments};
+    const spoken = text.replace(/[！，？]/gu,"");
+    for (const hz of [16000, 24000, 48000]) {
+      const runs = phrase==="auto_cover" ? [[80,1320],[1560,2680],[2820,4140]] :
+        phrase==="auto_multi" ? [[80,1060],[1320,3400]] : [[80,660],[940,2060]];
+      const {frames,marks,segments:actual} = decodedMotion(cue,signal(hz,runs));
+      assert.equal(marks.answer,runs[1][0]);
+      assert.equal(marks.breath,runs[0][1]);
+      assert.equal(frames.length,11);
+      assert.ok(frames[4].params.ParamArmL>.85);
+      assert.ok(Math.abs(frames[4].t*1000-marks.answer)<=15);
+      for (const [i, frame] of frames.entries()) {
+        if (i) assert.ok(frame.t-frames[i-1].t>.08);
+        assert.equal(frame.params.ParamArmR,.18);
+        assert.ok(Object.values(frame.params).every(Number.isFinite));
+        assert.ok(!Object.keys(frame.params).some(k=>/Mouth|Leg/.test(k)));
+      }
+      assert.equal(segments[0].visemes,undefined);
+      assert.equal(actual[0].text,text);
+      const vowels = actual[0].visemes;
+      assert.equal(vowels.length,spoken.length);
+      assert.equal(vowels[0].startMs,runs[0][0]);
+      assert.equal(vowels.at(-1).endMs,runs.at(-1)[1]);
+      for (const [i,v] of vowels.entries()) {
+        assert.match(v.viseme,/^[AEIOU]$/);
+        assert.ok(v.endMs-v.startMs>=40 && (v.endMs<=marks.breath || v.startMs>=marks.answer));
+        if (i) assert.ok(v.startMs>=vowels[i-1].endMs);
+      }
+      const shorter = runs.map(([a,b],i)=>i ? [a-100,b-100] : [a,b]);
+      const alternate=decodedMotion(cue,signal(hz,shorter));
+      assert.equal(alternate.marks.answer,marks.answer-100);
+      assert.ok(Math.abs(alternate.frames[4].t-frames[4].t+.1)<.001);
+    }
+  }
+});
+
+test("automatic drawings keep human pronunciation notes and silent, ambiguous or live input untouched", () => {
+  const cue={phrase:"auto_open",motionPreset:"roof_open_hype",text:"開獎喇！邊位咁好彩呢？"};
+  const span={lang:"yue",text:cue.text,startMs:0,endMs:2600};
+  const sound=signal(24000,[[120,660],[920,2060]]);
+  for (const segments of [[{...span,jyutping:"reviewed"}],[{...span,visemes:[]}],[{...span,lang:"ja"}],
+    [{...span,text:"other"}],[span,span],[]]) {
+    assert.equal(decodedMotion({...cue,segments},sound).segments,undefined);
+  }
+  assert.equal(decodedMotion(cue,signal(24000,[[60,2460]])),undefined);
+  const guarded = new Proxy({}, {get() {throw Error("read audio");}});
+  for (const flag of ["nameReading","live","silent","noRig"]) {
+    assert.equal(decodedMotion({...cue,[flag]:true},guarded),undefined);
+  }
+  for (const phrase of ["__proto__",null,"toString","auto_other"]) {
+    assert.equal(decodedMotion({...cue,phrase},guarded),undefined);
+  }
+  assert.equal(decodedMotion({...cue,motionPreset:"name_read"},guarded),undefined);
+  assert.equal(decodedMotion({card:"auto_open",motionPreset:cue.motionPreset},guarded),undefined);
+});

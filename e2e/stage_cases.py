@@ -722,6 +722,7 @@ class StageCases:
         self.wait_mc(lambda d:d["stage"]["audioReady"])
 
     def recovery(self):
+        from console_status import verify_idle, verify_round
         self.sound_faults()
         self.edit_awards()
         self.note("A19 A21 A22 lost response, primary reload, manual redisplay, process restart")
@@ -738,12 +739,15 @@ class StageCases:
         loaded = self.api()
         assert loaded["round"]["status"]=="started" and loaded["round"]["attempt"]==1
         assert loaded["records"]==waiting["records"] and len(loaded["records"])==10
+        verify_round(self, loaded, "P3", "揭曉中")
         assert not self.stage.locator("#winnerGrid .winner-card").count()
         assert not [v for v in self.get_log() if v.get("event")=="started"]
         self.api("/stage/video-telemetry", {"stageId":"preview", "ended":True},409)
         self.assistant.once("dialog",lambda dialog:dialog.accept())
         self.assistant.locator("#mc-replay").click()
-        self.until(lambda s:s["round"]["attempt"]==2 and s["round"]["revealedAt"], 18,"redisplay after interruption")
+        replayed = self.until(lambda s:s["round"]["attempt"]==2 and s["round"]["revealedAt"],
+                              18, "redisplay after interruption")
+        verify_round(self, replayed, "P3", "已揭曉")
         self.stage.wait_for_function("document.querySelectorAll('#winnerGrid .winner-card').length===10")
         assert not [v for v in self.get_log() if v.get("event")=="started"]
         self.note("saved results reappeared without a repeat draw or audio")
@@ -761,13 +765,17 @@ class StageCases:
         self.wait_mc(lambda d:d["stage"]["connected"], 16,"SSE reconnect")
         self.stage.wait_for_timeout(850)
         assert not self.stage.locator("#winnerGrid .winner-card").count()
+        verify_round(self, loaded, "P3", "揭曉中斷")
+        self.shot("operator-interrupted", self.assistant)
         self.api("/admin/rounds/"+rid+"/redisplay",{"expectedVersion":loaded["version"],"attempt":2})
         final = self.until(lambda s:s["round"]["attempt"]==3 and s["round"]["revealedAt"] and
                            s["director"]["stage"]["phase"]=="holding",20,"second redisplay under panic")
         assert final["records"]==loaded["records"]==waiting["records"]
+        verify_round(self, final, "P3", "已揭曉")
         self.assistant.locator("#mc-dismiss").click()
         passed = self.until(lambda s:s["round"]["status"]=="completed",10,"dismiss while MC muted")
         assert not passed["avatar"]["enabled"] and passed["records"]==waiting["records"]
+        verify_idle(self, passed)
         self.reload_stage()
         self.stage.wait_for_timeout(900)
         assert not self.stage.locator("#winnerGrid .winner-card").count()

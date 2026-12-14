@@ -3,6 +3,8 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from console_status import check_lost_sync, verify_idle, verify_round
+
 
 def run_concurrency(show):
     root = Path(show.temp).resolve()
@@ -15,6 +17,7 @@ def run_concurrency(show):
     assert initial["datasetSummary"]["participants"] == 32 and not initial["records"]
     show.control("set-mode", mode="human")
     show.prepare_video()
+    check_lost_sync(show)
 
     def posted(page, path, perform, status=200):
         page.bring_to_front()
@@ -78,11 +81,14 @@ def run_concurrency(show):
     fullscreen = {"action": "load-play", "mode": "fullscreen", "filename": "demo.webm"}
     assert show.api("/admin/videos/control", fullscreen, 409)["code"] == "ROUND_ACTIVE"
     show.preview.keyboard.press("Space")
-    show.until(lambda s: s["round"]["revealedAt"] and s["director"]["stage"]["phase"] == "holding", 18, "hold")
+    held = show.until(lambda s: s["round"]["revealedAt"] and s["director"]["stage"]["phase"] == "holding", 18, "hold")
+    verify_round(show, held, "P3", "已揭曉")
+    show.shot("operator-holding", a)
     assert stage.locator("#winnerGrid .winner-card").count() == 10
     assert not show.api()["videos"]["active"]["active"]
     b.locator("#mc-dismiss").click()
-    show.until(lambda s: s["round"]["status"] == "completed", 10, "completed")
+    end = show.until(lambda s: s["round"]["status"] == "completed", 10, "completed")
+    verify_idle(show, end)
     sync_prize()
     assert show.api("/admin/videos/control", fullscreen)["state"]["videos"]["active"]["active"]
     show.video("stop")

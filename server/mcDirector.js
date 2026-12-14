@@ -4,6 +4,7 @@ const bridge = require("./avatarBridge");
 const show = require("./showController");
 const tts = require("./ttsService");
 const { validTrim } = require("./stageChannel");
+const { automaticPhrase } = require("./edgeScripts");
 
 const MODES = ["auto", "manual", "live", "face", "upper", "full", "audio", "video", "human"];
 const CAMERA = new Set(["face", "upper", "full"]);
@@ -202,13 +203,15 @@ function createDirector({
   function visual(item, clip) {
     const preset = item.motionPreset || clip?.motionPreset;
     const isName = item.kind === "name";
-    const card = item.kind === "insert" &&
+    const phrase = !NO_RIG.has(mode) && automaticPhrase(item, clip?.spokenText);
+    const card = (item.kind === "insert" || (item.kind === "void" && item.clipKey === "soundboard_void_redraw")) &&
       /^soundboard_(countdown|congrats|bonus_hype|claim_remind|void_redraw)$/.exec(item.clipKey || "")?.[1];
     const expression = isName ? "focused" : emotionFaces[emotion] || item.expression || "happy";
     return {
       expression: bridge.mapLogicalExpressionToStudio(expression),
       motionPreset: preset, keyframes: bridge.MOTION_PRESETS[preset] || [],
       ...(card ? { card } : {}),
+      ...(phrase ? { phrase } : {}),
       props: bridge.buildAvatarPartsPatch(item.props || []),
       nameReading: isName,
       segments: Array.isArray(clip?.segments)
@@ -451,7 +454,11 @@ function createDirector({
     if (segment?.kind === "draw") segment.cancelled = true;
     live = "starting";
     liveToken = randomUUID();
-    liveSeq = channel.send("live-start", { cueId: liveToken, ...role() });
+    // A fan or trophy belongs to the preceding line. Return both hands to
+    // the selected outfit when the microphone actually starts.
+    liveSeq = channel.send("live-start", {
+      cueId: liveToken, ...role(), props: bridge.buildAvatarPartsPatch(av().props)
+    });
     clearTimeout(stopLease);
     stopLease = deadline(() => {
       if (live === "starting") liveError("變聲器未就緒，請先設定及測試音訊");
@@ -813,8 +820,13 @@ function createDirector({
   // A new draw or redisplay would call stop() and discard a queued handoff.
   // Once a human is already on air, draw controls remain available.
   const handoffPending = () => pendingLive || pendingMode !== null;
+  // Saving a new round stops the previous audio. Do not cut a real void
+  // announcement short or drop one reserved behind another line. The host
+  // still has immediate access to takeover, stop and all recovery controls.
+  const voidPromptPending = () => [active?.item, pendingInsert].some(item =>
+    item?.kind === "void" && !item.silent);
   return { view, role, control, report, observeOutput, round, page, exitAward, speak, handoffPending,
-    onVoid, lost, stop, close };
+    voidPromptPending, onVoid, lost, stop, close };
 }
 
 module.exports = { createDirector, MODES };
