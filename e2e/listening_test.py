@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import wave
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
@@ -60,7 +60,7 @@ def run(browser, folder, panel):
     for i in range(12):
         for slot in "AB":
             page.click("#play" + slot)
-            page.wait_for_function("slot=>document.querySelector('#heard'+slot).textContent.includes('已聽完')", arg=slot)
+            expect(page.locator("#heard" + slot)).to_contain_text("已聽完")
             if i < 6:
                 page.evaluate("""slot=>{
                   const box=document.querySelector('#fields'+slot)
@@ -91,7 +91,7 @@ def run(browser, folder, panel):
     page.goto((folder / "index.html").as_uri())
     assert "TEST ONLY" in page.inner_text(".test")
     page.set_input_files("#upload", files[:4])
-    page.wait_for_function("document.querySelector('#done').textContent==='4 / 5'")
+    expect(page.locator("#done")).to_have_text("4 / 5")
     assert page.is_disabled("#export") and page.is_hidden("#results")
     page.set_input_files("#upload", [files[0], files[4]])
     page.locator("#results").wait_for()
