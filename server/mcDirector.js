@@ -21,7 +21,7 @@ const emotionFaces = {
 // acknowledgement can mark a name read, release the mic, or advance a queue.
 function createDirector({
   channel, service, getShow, setShow, getAwards, changed, initial, interruptedRoundId,
-  pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000
+  pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000, blankNameSpeechText = false
 }) {
   let mode = initial?.mode ?? "auto";
   let personality = initial?.personality ?? "lively";
@@ -103,16 +103,84 @@ function createDirector({
     channel.send("config", { config });
     return config;
   }
+  function activePackRoles() {
+    const status = service?.getPackStatus?.();
+    if (!status || !status.activeVersion || !Array.isArray(status.roles) || status.roles.length === 0) return null;
+    return status.roles;
+  }
+  function activeEdgeVoices() {
+    const status = service?.getPackStatus?.();
+    if (!status || !status.edgeVersion || !Array.isArray(status.edgeRoles) || status.edgeRoles.length === 0) return null;
+    return new Set(status.edgeRoles.map(r => r.voiceId));
+  }
+  function sameRoleTuple(a, b) {
+    return a.voiceId === b.voiceId && a.personality === b.personality && a.emotion === b.emotion;
+  }
+  function isRoleCovered(candidate) {
+    if (mode === "audio") {
+      const edgeVoices = activeEdgeVoices();
+      return !edgeVoices || edgeVoices.has(candidate.voiceId);
+    }
+    const roles = activePackRoles();
+    if (!roles) return true;
+    return roles.some(r => sameRoleTuple(r, candidate));
+  }
+  function pickSupportedRole(roles, preferredVoiceId) {
+    return roles.find(r => r.voiceId === preferredVoiceId && r.personality === "lively" && r.emotion === "neutral")
+      || roles.find(r => r.voiceId === preferredVoiceId)
+      || roles.find(r => r.voiceId === "female_lively" && r.personality === "lively" && r.emotion === "neutral")
+      || roles.find(r => r.personality === "lively" && r.emotion === "neutral")
+      || roles[0];
+  }
+  function reconcilePackRoles({ notifyChange = true, sendConfig = true } = {}) {
+    if (mode === "audio") return false;
+    const roles = activePackRoles();
+    if (!roles) return false;
+    let updated = false;
+    if (pendingRole) {
+      const queued = {
+        voiceId: pendingRole.voiceId,
+        personality: pendingRole.personality,
+        emotion: pendingRole.emotion ?? emotion
+      };
+      if (!roles.some(r => sameRoleTuple(r, queued))) {
+        pendingRole = null;
+        pendingRoleId = null;
+        message = "音庫已更新，待切角色組合已不再支援，請重新選擇";
+        updated = true;
+      }
+    }
+    const current = role();
+    const idle = !segment && !active && live === "off" && !pendingLive;
+    if (idle && !roles.some(r => sameRoleTuple(r, current))) {
+      const fallback = pickSupportedRole(roles, current.voiceId);
+      personality = fallback.personality;
+      emotion = fallback.emotion;
+      if (fallback.voiceId !== av().voiceId) {
+        updateAvatar({ action: "set-voice", voiceId: fallback.voiceId });
+      }
+      message = "目前角色組合不喺已安裝音庫，已自動切至支援嘅預設組合";
+      if (sendConfig && !closed && av().enabled && channel.view().connected) configure();
+      updated = true;
+    }
+    if (updated && notifyChange) notify("mc-pack-reconcile");
+    return updated;
+  }
   function applyRole(sendConfig = true) {
+    reconcilePackRoles({ notifyChange: false, sendConfig: false });
     if (!pendingRole || segment || active || live !== "off" || pendingLive) return;
     const next = pendingRole;
     pendingRole = null;
     pendingRoleId = null;
     personality = next.personality;
+    if (Object.hasOwn(next, "emotion") && next.emotion !== undefined) {
+      emotion = next.emotion;
+    }
     if (next.voiceId !== av().voiceId) updateAvatar({ action: "set-voice", voiceId: next.voiceId });
     if (sendConfig) configure();
   }
   function setRole(cmd) {
+    reconcilePackRoles({ notifyChange: false, sendConfig: false });
     const base = pendingRole || role();
     const next = {
       voiceId: cmd.voiceId ?? base.voiceId,
@@ -120,12 +188,49 @@ function createDirector({
     };
     if (!Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
         !tts.PERSONALITIES?.some(p => p.id === next.personality)) return fail("無效聲線或性格");
-    pendingRole = next.voiceId === av().voiceId && next.personality === personality ? null : next;
+    const effectiveEmotion = pendingRole?.emotion ?? emotion;
+    if (!isRoleCovered({ ...next, emotion: effectiveEmotion })) {
+      return fail("目前音庫未包含此聲線及角色組合，請選擇已安裝預設組合");
+    }
+    const nextPending = pendingRole && Object.hasOwn(pendingRole, "emotion")
+      ? { ...next, emotion: pendingRole.emotion }
+      : next;
+    const sameAsCurrent = nextPending.voiceId === av().voiceId &&
+      nextPending.personality === personality &&
+      (!Object.hasOwn(nextPending, "emotion") || nextPending.emotion === emotion);
+    pendingRole = sameAsCurrent ? null : nextPending;
     pendingRoleId = pendingRole && randomUUID();
     applyRole();
     notify("mc-role");
     return ok();
   }
+  function setPreset(cmd) {
+    reconcilePackRoles({ notifyChange: false, sendConfig: false });
+    const base = pendingRole
+      ? { voiceId: pendingRole.voiceId, personality: pendingRole.personality, emotion: pendingRole.emotion ?? emotion }
+      : role();
+    const next = {
+      voiceId: cmd.voiceId ?? base.voiceId,
+      personality: cmd.personality ?? base.personality,
+      emotion: cmd.emotion ?? base.emotion
+    };
+    if (!Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
+        !tts.PERSONALITIES?.some(p => p.id === next.personality) ||
+        !tts.EMOTIONS?.some(e => e.id === next.emotion)) {
+      return fail("無效聲線、性格或情緒預設");
+    }
+    if (!isRoleCovered(next)) {
+      return fail("目前音庫未包含此聲線及角色組合，請選擇已安裝預設組合");
+    }
+    pendingRole = next.voiceId === av().voiceId && next.personality === personality && next.emotion === emotion
+      ? null
+      : next;
+    pendingRoleId = pendingRole && randomUUID();
+    applyRole();
+    notify("mc-role");
+    return ok();
+  }
+  reconcilePackRoles({ notifyChange: false, sendConfig: false });
   function deadline(fn, ms) {
     const timer = setTimeout(fn, ms);
     timer.unref?.();
@@ -201,21 +306,33 @@ function createDirector({
       encodeURIComponent(clip.sha256 || clip.version || generation);
   }
   function visual(item, clip) {
-    const preset = item.motionPreset || clip?.motionPreset;
     const isName = item.kind === "name";
+    const choreography = !NO_RIG.has(mode) && !isName && clip?.choreography ? clip.choreography : null;
+    const preset = item.motionPreset || clip?.motionPreset || choreography?.motionPreset || choreography?.fallbackPreset;
     const phrase = !NO_RIG.has(mode) && automaticPhrase(item, clip?.spokenText);
     const card = (item.kind === "insert" || (item.kind === "void" && item.clipKey === "soundboard_void_redraw")) &&
       /^soundboard_(countdown|congrats|bonus_hype|claim_remind|void_redraw)$/.exec(item.clipKey || "")?.[1];
-    const expression = isName ? "focused" : emotionFaces[emotion] || item.expression || "happy";
+    const expression = isName ? "focused" : emotionFaces[emotion] || item.expression || choreography?.expression || "happy";
+    const keyframes = bridge.MOTION_PRESETS[preset] ||
+      (choreography?.fallbackPreset ? bridge.MOTION_PRESETS[choreography.fallbackPreset] : null) || [];
+    const propList = Array.isArray(item.props) && item.props.length > 0
+      ? item.props
+      : (choreography?.props || item.props || []);
     return {
       expression: bridge.mapLogicalExpressionToStudio(expression),
-      motionPreset: preset, keyframes: bridge.MOTION_PRESETS[preset] || [],
+      motionPreset: preset, keyframes,
       ...(card ? { card } : {}),
       ...(phrase ? { phrase } : {}),
-      props: bridge.buildAvatarPartsPatch(item.props || []),
+      ...(choreography ? { choreography: { ...choreography, props: [...choreography.props] } } : {}),
+      props: bridge.buildAvatarPartsPatch(propList),
       nameReading: isName,
       segments: Array.isArray(clip?.segments)
-        ? clip.segments.map(({ lang, startMs, endMs, text }) => ({ lang, startMs, endMs, text: isName ? "" : text }))
+        ? clip.segments.map(({ lang, startMs, endMs, text, visemes }) => ({
+            lang, startMs, endMs, text: isName ? "" : text,
+            ...(Array.isArray(visemes) && visemes.length > 0
+              ? { visemes: visemes.map(({ startMs: s, endMs: e, viseme }) => ({ startMs: s, endMs: e, viseme })) }
+              : {})
+          }))
         : []
     };
   }
@@ -257,8 +374,10 @@ function createDirector({
       clearTimeout(guard);
       active.status = "sent";
       active.durationMs = durationMs;
+      const isName = item.kind === "name";
+      const playText = isName && blankNameSpeechText ? "" : (clip?.spokenText || item.text);
       const sentSeq = channel.send("play", {
-        cueId: id, ...cues, text: clip?.spokenText || item.text, durationMs, audioUrl, silent: !!item.silent,
+        cueId: id, ...cues, text: playText, durationMs, audioUrl, silent: !!item.silent,
         noRig: NO_RIG.has(mode), ...role()
       });
       if (!current()) return fail("主投影已離線，請核對播報");
@@ -350,6 +469,7 @@ function createDirector({
     if (!continuing) {
       segment = null;
       applyRole();
+      reconcilePackRoles({ notifyChange: false, sendConfig: false });
     }
     if (!current) return;
     const onlyDisplay = displayOnly === undefined ? Boolean(sameSection && segment.displayOnly) : Boolean(displayOnly);
@@ -390,6 +510,8 @@ function createDirector({
     if (event === "saved") {
       stop("", { hold: false, keepLive: live !== "off" });
       sequence = null;
+      segment = null;
+      reconcilePackRoles({ notifyChange: false, sendConfig: false });
       segment = { kind: "draw", id: roundId };
       notify();
       return;
@@ -535,6 +657,7 @@ function createDirector({
     if (next === "auto") pendingLive = false;
     mode = next;
     pendingMode = null;
+    if (!NO_RIG.has(next)) reconcilePackRoles({ notifyChange: false, sendConfig: false });
     if (next === "manual") {
       pendingInsert = null;
       paused = true;
@@ -706,6 +829,7 @@ function createDirector({
       case "return": return returnLive();
       case "set-voice":
       case "set-role": return setRole(cmd);
+      case "set-preset": return setPreset(cmd);
       case "cancel-role":
         if (Object.hasOwn(cmd, "expectedRoleId") && cmd.expectedRoleId !== pendingRoleId) {
           return fail("待切角色已更新，請先核對最新選擇");
@@ -714,7 +838,14 @@ function createDirector({
         pendingRoleId = null;
         break;
       case "set-emotion":
+        reconcilePackRoles({ notifyChange: false, sendConfig: false });
         if (!tts.EMOTIONS?.some(v => v.id === cmd.emotion)) return fail("無效情緒");
+        if (!isRoleCovered({ voiceId: av().voiceId, personality, emotion: cmd.emotion })) {
+          return fail("目前音庫未包含此聲線及角色組合，請使用已安裝預設組合");
+        }
+        if (pendingRole && activePackRoles() && mode !== "audio") {
+          return fail("待切角色組合仍在排隊，請使用完整預設切換");
+        }
         emotion = cmd.emotion;
         if (!getShow().video.active && active?.item.kind !== "name") configure();
         break;
@@ -791,11 +922,15 @@ function createDirector({
       case "stop-camera":
       case "refresh-devices":
       case "set-devices":
+      case "set-aec-ns":
       case "sound-check":
       case "dismiss":
         if (!channel.view().connected) return fail("未連接正式主投影");
-        if (["sound-check", "set-devices"].includes(action) && (active || live !== "off" || getShow().video.active)) {
+        if (["sound-check", "set-devices", "set-aec-ns"].includes(action) && (active || live !== "off" || getShow().video.active)) {
           return fail("請先停聲再設定裝置");
+        }
+        if (action === "set-aec-ns" && typeof cmd.aecNs !== "boolean") {
+          return fail("請指定有效的回音消除與降噪開關");
         }
         if (action === "reconnect-camera" && !CAMERA.has(mode)) return fail("請先選擇追蹤模式");
         channel.send("operator", {
@@ -803,6 +938,7 @@ function createDirector({
           camera: String(cmd.camera || "").slice(0, 180),
           input: String(cmd.input || "").slice(0, 180),
           output: String(cmd.output || "").slice(0, 180),
+          ...(typeof cmd.aecNs === "boolean" ? { aecNs: cmd.aecNs } : {}),
           roundId: String(cmd.roundId || "").slice(0, 100), attempt: cmd.attempt
         });
         return ok();
@@ -859,7 +995,7 @@ function createDirector({
   }
   const voidPromptPending = () => voidPrompt() !== null;
   return { view, role, control, report, observeOutput, round, page, exitAward, speak, handoffPending,
-    voidPrompt, voidPromptPending, onVoid, lost, stop, close };
+    voidPrompt, voidPromptPending, onVoid, lost, stop, close, reconcilePackRoles };
 }
 
 module.exports = { createDirector, MODES };

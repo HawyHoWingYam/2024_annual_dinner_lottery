@@ -4,11 +4,11 @@ const deviceError = () => new Error("變聲器未連接，請先啟動本機 LLV
 let nextSession = 0;
 
 export async function openConvertedInput({
-  ctx, cue, input, port, signal, checkOnly, onError, onMetrics, voiceTrim
+  ctx, cue, input, port, signal, checkOnly, onError, onMetrics, voiceTrim, aecNs = true
 }) {
   if (port === null) throw new Error("本場未啟用即時變聲");
-  if (ctx.sampleRate !== 48000 || !navigator.mediaDevices?.getUserMedia) {
-    throw new Error("需要本機瀏覽器同 48 kHz 音訊");
+  if (![48000, 44100].includes(ctx.sampleRate) || !navigator.mediaDevices?.getUserMedia) {
+    throw new Error("需要本機瀏覽器同 48 kHz 或 44.1 kHz 音訊");
   }
   if (!input) throw new Error("請先喺後台選擇咪高峰");
   const number = Number(port || 19982);
@@ -76,16 +76,18 @@ export async function openConvertedInput({
       worker.postMessage({ type: "open", voiceId: cue.voiceId, sessionId, port: number, checkOnly: !!checkOnly });
     });
     if (done) throw deviceError();
+    const enableAecNs = aecNs !== false;
     stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: {
       ...(input === "default" ? {} : { deviceId: { exact: input } }),
-      channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false
+      channelCount: 1, echoCancellation: enableAecNs, noiseSuppression: enableAecNs, autoGainControl: false
     } });
     track = stream.getAudioTracks()[0];
     if (done || signal.aborted || !track || track.readyState !== "live" || track.muted) {
       stream.getTracks().forEach(t => t.stop());
       throw new Error("咪高峰未就緒");
     }
-    const engine = "LLVC · " + String(meta.profile || "CPU").slice(0, 48);
+    const engineName = String(meta.engine || "LLVC").slice(0, 24);
+    const engine = engineName + " · " + String(meta.profile || "CPU").slice(0, 48);
     if (checkOnly) {
       settled = true;
       close();

@@ -121,18 +121,54 @@ function timedSegments(text, durationMs, originMs = 0) {
   });
 }
 
+const VALID_VISEMES = Object.freeze(["A", "I", "U", "E", "O", "REST"]);
+const VALID_VISEME_SET = new Set(VALID_VISEMES);
+const MAX_CUE_VISEMES = 2048;
+const SEGMENT_KEYS = new Set(["lang", "text", "startMs", "endMs", "visemes"]);
+const VISEME_KEYS = new Set(["startMs", "endMs", "viseme"]);
+
+function validateVisemes(visemes, segStartMs, segEndMs, remainingBudget) {
+  check(Array.isArray(visemes) && visemes.length > 0 && visemes.length <= remainingBudget,
+    "口型標記數量或格式無效。");
+  let prevEnd = segStartMs;
+  return visemes.map(mark => {
+    check(mark && typeof mark === "object" && !Array.isArray(mark), "口型標記格式無效。");
+    const keys = Object.keys(mark);
+    check(keys.length === 3 && keys.every(k => VISEME_KEYS.has(k)), "口型標記包含未經核准欄位。");
+    const { startMs, endMs, viseme } = mark;
+    check(Number.isInteger(startMs) && Number.isInteger(endMs) &&
+      prevEnd <= startMs && startMs < endMs && endMs <= segEndMs &&
+      typeof viseme === "string" && VALID_VISEME_SET.has(viseme), "口型標記時間或類別無效。");
+    prevEnd = endMs;
+    return { startMs, endMs, viseme };
+  });
+}
+
 function validateSegments(text, segments, durationMs) {
   const expected = languageChunks(text);
   check(Array.isArray(segments) && segments.length > 0 && segments.length <= 256 &&
     expected.length === segments.length, "口型時間資料不完整。");
   let last = 0;
-  return segments.map(({lang,text,startMs,endMs}, i) => {
-    check(lang === expected[i].lang && text === expected[i].text &&
+  let usedVisemes = 0;
+  return segments.map((seg, i) => {
+    check(seg && typeof seg === "object" && !Array.isArray(seg), "口型時間資料格式錯誤。");
+    const keys = Object.keys(seg);
+    check(keys.every(k => SEGMENT_KEYS.has(k)), "口型時間段落包含未經核准欄位。");
+    const { lang, text: segText, startMs, endMs } = seg;
+    check(lang === expected[i].lang && segText === expected[i].text &&
       Number.isInteger(startMs) && Number.isInteger(endMs) &&
       last <= startMs && startMs < endMs && endMs <= durationMs, "口型文字或時間與對白不符。");
     last = endMs;
-    return { lang, text, startMs, endMs };
+    if (!Object.hasOwn(seg, "visemes")) {
+      return { lang, text: segText, startMs, endMs };
+    }
+    const canonicalVisemes = validateVisemes(seg.visemes, startMs, endMs, MAX_CUE_VISEMES - usedVisemes);
+    usedVisemes += canonicalVisemes.length;
+    return { lang, text: segText, startMs, endMs, visemes: canonicalVisemes };
   });
 }
 
-module.exports = { audioInfo, timedSegments, languageChunks, validateSegments, MAX_AUDIO_BYTES };
+module.exports = {
+  audioInfo, timedSegments, languageChunks, validateSegments,
+  MAX_AUDIO_BYTES, VALID_VISEMES, MAX_CUE_VISEMES
+};

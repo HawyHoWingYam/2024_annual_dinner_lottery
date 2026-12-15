@@ -74,6 +74,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
     })) : [];
     next.selected = {};
     for (const key of ["input", "output", "camera"]) next.selected[key] = String(data.selected?.[key] || "").slice(0, 180);
+    if (typeof data.selected?.aecNs === "boolean") next.selected.aecNs = data.selected.aecNs;
     next.trimRevision = typeof data.trimRevision === "string" ? data.trimRevision.slice(0, 80) : "";
     next.voiceTrim = {};
     for (const id of Object.keys(VOICE_PROFILES)) {

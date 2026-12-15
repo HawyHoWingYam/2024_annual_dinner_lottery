@@ -563,3 +563,96 @@ test("a complete listen and scope check approve one test clip only, keeping filt
     assert.equal(nodes.approveNext.disabled,true);
   }
 });
+
+test("C1 exact --role-matrix and --style colloquial avoid Cartesian blowup and enforce 24 kHz mono provenance", async t => {
+  const { RECOMMENDED_ROLE_PAIRS } = require("./voiceProduction");
+  const file = temporary(t);
+  const matrixPath = file("roles-8.json");
+  const roles8 = ["female_lively", "male_host"].flatMap(voiceId =>
+    RECOMMENDED_ROLE_PAIRS.map(pair => ({ voiceId, ...pair }))
+  );
+  assert.equal(roles8.length, 8);
+  write(matrixPath, { roles: roles8 });
+
+  const work = file("colloquial-8");
+  // Cannot combine --role-matrix with --voices / --personalities / --emotions
+  await assert.rejects(cli(["prepare", "--fixture", "--version", "bad", "--model", "m1",
+    "--role-matrix", matrixPath, "--voices", "female_lively", "--out", file("bad1")]), /--role-matrix/);
+  // Cannot combine --style colloquial with --edge or --original
+  await assert.rejects(cli(["prepare", "--fixture", "--version", "bad", "--model", "m1",
+    "--style", "colloquial", "--original", "--out", file("bad2")]), /混用/);
+
+  const prep = await cli(["prepare", "--fixture", "--version", "col8", "--model", "cosy-v1",
+    "--role-matrix", matrixPath, "--style", "colloquial", "--out", work]);
+  const jobs = read(path.join(work, "jobs.json"));
+  assert.equal(jobs.roles.length, 8); // Exact 8 roles, NOT 2x3x4=24 Cartesian!
+  assert.equal(jobs.style, "colloquial");
+  assert.ok(jobs.roles.some(r => r.voiceId === "female_lively" && r.personality === "lively" && r.emotion === "neutral"));
+  assert.ok(jobs.roles.some(r => r.voiceId === "male_host" && r.personality === "playful" && r.emotion === "playful"));
+  assert.ok(jobs.entries.some(e => e.category === "lottery-open" && e.choreography?.scene === "colloquial_open"));
+  assert.equal(prep.entries, jobs.entries.length);
+
+  // Coverage also accepts --role-matrix cleanly
+  const cov = await cli(["coverage", "--work", work, "--fixture", "--role-matrix", matrixPath]);
+  assert.equal(cov.roles.length, 8);
+  assert.equal(cov.roles.every(r => r.prepared), true);
+
+  // String tuple syntax and duplicate rejection
+  const dupMatrix = file("dup.json");
+  write(dupMatrix, ["female_lively/lively/neutral", "female_lively/lively/neutral"]);
+  await assert.rejects(cli(["prepare", "--fixture", "--version", "dup", "--model", "m1",
+    "--role-matrix", dupMatrix, "--out", file("bad3")]), /重複/);
+
+  // Production 24 kHz mono PCM16 enforcement when batch.sampleRate === 24000
+  const work24 = file("prod24");
+  await cli(["prepare", "--fixture", "--version", "p24", "--model", "gpu-v1",
+    "--voices", "female_lively", "--style", "colloquial", "--out", work24]);
+  const rows24 = read(path.join(work24, "render.json"));
+  const marker24 = path.join(work24, "render-origin.json");
+  const anchors24 = path.join(work24, "anchors");
+  const receipts24 = path.join(work24, "render-receipts");
+  fs.mkdirSync(anchors24);
+  fs.mkdirSync(receipts24);
+  function makeWav(rate, channels, seedStr) {
+    const frames = Math.round(rate * 0.25);
+    const dataBytes = frames * channels * 2;
+    const buf = Buffer.alloc(44 + dataBytes);
+    buf.write("RIFF", 0); buf.writeUInt32LE(buf.length - 8, 4); buf.write("WAVEfmt ", 8);
+    buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(channels, 22);
+    buf.writeUInt32LE(rate, 24); buf.writeUInt32LE(rate * channels * 2, 28);
+    buf.writeUInt16LE(channels * 2, 32); buf.writeUInt16LE(16, 34);
+    buf.write("data", 36); buf.writeUInt32LE(dataBytes, 40);
+    Buffer.from(digest(seedStr), "hex").copy(buf, 44);
+    return buf;
+  }
+  const anchorBytes = makeWav(24000, 1, "anchor-f");
+  fs.writeFileSync(path.join(anchors24, "female_lively.wav"), anchorBytes);
+  const batch24 = { seed: 42, splitLanguages: false, configSha256: digest("cfg"), sampleRate: 24000,
+    anchors: { female_lively: digest(anchorBytes) } };
+  write(marker24, { ...read(marker24), batch: batch24 });
+  const batchSha256 = digest(fs.readFileSync(marker24));
+  for (const row of rows24) {
+    const bytes = makeWav(24000, 1, row.takeId);
+    fs.writeFileSync(path.join(work24, "takes", row.takeId + ".wav"), bytes);
+    write(path.join(receipts24, row.takeId + ".json"), {
+      format: "voice-take-1", batchSha256, takeId: row.takeId, voiceId: row.voiceId,
+      personality: row.personality, emotion: row.emotion,
+      textSha256: digest(row.text), instructionSha256: digest(row.instruction),
+      anchorSha256: batch24.anchors[row.voiceId], sha256: digest(bytes)
+    });
+  }
+  assert.equal((await cli(["coverage", "--work", work24])).totals.unavailable, 0);
+
+  // Swap take 0 to 16 kHz (even with matching receipt SHA) -> rejected by 24 kHz mono batch enforcement!
+  const wrongRate = makeWav(16000, 1, "wrong-rate");
+  fs.writeFileSync(path.join(work24, "takes", rows24[0].takeId + ".wav"), wrongRate);
+  write(path.join(receipts24, rows24[0].takeId + ".json"), {
+    format: "voice-take-1", batchSha256, takeId: rows24[0].takeId, voiceId: rows24[0].voiceId,
+    personality: rows24[0].personality, emotion: rows24[0].emotion,
+    textSha256: digest(rows24[0].text), instructionSha256: digest(rows24[0].instruction),
+    anchorSha256: batch24.anchors[rows24[0].voiceId], sha256: digest(wrongRate)
+  });
+  const badCov = await cli(["coverage", "--work", work24]);
+  assert.equal(badCov.totals.unavailable, 1);
+  assert.equal(badCov.issues[0].reason, "invalid-audio");
+});

@@ -11,9 +11,9 @@ const usage = [
   "node server/scripts/voice_pack.js <command> [options]",
   "  prepare   --version ID --out WORK (--model ID | --edge --cache DIR | --edge-beats [--cache DIR])",
   "            (--data DIR | --fixture [--public-only] | --pilot --cache DIR)",
-  "            [--voices LIST] [--personalities LIST] [--emotions LIST] [--original]",
+  "            [--role-matrix FILE | --voices LIST --personalities LIST --emotions LIST] [--style original|expressive|edge-beats|colloquial] [--original]",
   "  review    --work WORK [--data DIR] [--cache DIR] [--out HTML] [--public-preview | --inline-local]",
-  "  coverage  --work WORK [--data DIR] [--cache DIR] [--review JSON] [--voices LIST] [--personalities LIST] [--emotions LIST]",
+  "  coverage  --work WORK [--data DIR] [--cache DIR] [--review JSON] [--role-matrix FILE | --voices LIST --personalities LIST --emotions LIST]",
   "  candidate --work WORK [--comparison DIR] [--automatic-comparison DIR] [--opening-comparison DIR] --selection JSON --version ID --out NEW_WORK [--python EXE]",
   "  build     --work WORK --review JSON --out PACK (--data DIR | --fixture) [--cache DIR]",
   "  install   --pack PACK --cache DIR (--data DIR | --fixture) [--edge]",
@@ -73,7 +73,7 @@ function checkInstalled(store, args, command) {
 
 async function main(argv) {
   const extra = ["comparison", "automatic-comparison", "opening-comparison", "selection", "python"];
-  const strings = ["model", "version", "cache", "data", "work", "out", "review", "pack", "voices", "personalities", "emotions", ...extra];
+  const strings = ["model", "version", "cache", "data", "work", "out", "review", "pack", "voices", "personalities", "emotions", "role-matrix", "style", ...extra];
   const flags = ["fixture", "edge", "edge-beats", "public-only", "public-preview", "inline-local", "pilot", "original", "help"];
   const {values: args, positionals} = parseArgs({
     args: argv, allowPositionals: true,

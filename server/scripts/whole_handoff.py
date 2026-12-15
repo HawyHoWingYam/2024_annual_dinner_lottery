@@ -131,12 +131,13 @@ def stage_settings():
     base = ROOT / "product/src/lottery"
     mc = (base / "mcAudio.js").read_text(encoding="utf-8")
     worklet = (base / "voiceWorklet.js").read_text(encoding="utf-8")
-    check(mc.count("master.gain.value = 1;") == 2 and "sampleRate: 48000" in mc and
-          "item.source.connect(master.input)" in mc and "liveInput.converted.connect(master.input)" in mc and
-          "master.input = limiter" in mc and "limiter.connect(master)" in mc and
+    check(mc.count("speechGain.gain.value = 1;") == 2 and "sampleRate: 48000" in mc and
+          "item.source.connect(speechGain.input)" in mc and "liveInput.converted.connect(speechGain.input)" in mc and
+          "speechGain.input = limiter" in mc and "limiter.connect(speechGain)" in mc and
           all(f"limiter.{key}.value = {number};" in mc for key, number in LIMITER.items()) and
-          "this.sum / this.factor" in worklet and "(this.outPhase + 1) / this.factor" in worklet and
-          "this.factor !== 3" in worklet, "舞台音效設定已變，請先比對 mcAudio.js 及 voiceWorklet.js。")
+          "buildPolyphaseBank" in worklet and "evalInFir" in worklet and "evalOutFir" in worklet and
+          "sampleRate === 48000 || sampleRate === 44100" in worklet,
+          "舞台音效設定已變，請先比對 mcAudio.js 及 voiceWorklet.js。")
     return dict(rate=STAGE, master=1, compressor=LIMITER, measuredBeforeCompressor=True)
 
 
@@ -211,16 +212,57 @@ def convert(signals, similarity):
     return meta, waves
 
 
+def _polyphase_bank(num_phases, taps_per_phase, cutoff, beta=6.5):
+    def i0(v):
+        s, term, half = 1.0, 1.0, v * 0.5
+        for k in range(1, 21):
+            r = half / k
+            term *= r * r
+            s += term
+            if term < 1e-15 * s:
+                break
+        return s
+
+    bank = np.zeros((num_phases, taps_per_phase), dtype=np.float64)
+    center = (taps_per_phase - 1) * 0.5
+    half_w = (taps_per_phase + 1) * 0.5
+    i0_beta = i0(beta)
+    for p in range(num_phases):
+        frac = p / num_phases
+        for k in range(taps_per_phase):
+            dist = k - center - frac
+            arg = 2.0 * cutoff * dist
+            sinc = 1.0 if abs(arg) < 1e-12 else math.sin(math.pi * arg) / (math.pi * arg)
+            u = dist / half_w
+            win = i0(beta * math.sqrt(1.0 - u * u)) / i0_beta if abs(u) < 1.0 else 0.0
+            bank[p, k] = sinc * win
+        s = float(np.sum(bank[p]))
+        if abs(s) > 1e-12:
+            bank[p] /= s
+    return bank
+
+
 def worklet_input(x):
-    # voiceWorklet.js accumulates three Float32 samples in a JS Number.
-    return x.reshape(-1, 3).mean(axis=1, dtype=np.float64).astype(np.float32)
+    # Mirror voiceWorklet.js 48 kHz -> 16 kHz windowed-sinc polyphase FIR (72 taps, fc=6800 Hz).
+    h = _polyphase_bank(1, 72, 6800.0 / STAGE)[0]
+    padded = np.pad(x.astype(np.float64), (71, 0))
+    n_out = len(x) // 3
+    idx = (np.arange(n_out) * 3 + 2)[:, None] + 71 - np.arange(72)[None, :]
+    return (padded[idx] @ h).astype(np.float32)
 
 
 def worklet_output(x):
-    # Sample k follows 1/3 and 2/3 of the previous->current linear transition.
-    current = x.astype(np.float64)[:, None]
-    previous = np.pad(current[:-1], ((1, 0), (0, 0)))
-    return (previous + (current - previous) * (np.arange(1, 4)/3)).ravel().astype(np.float32)
+    # Mirror voiceWorklet.js 16 kHz -> 48 kHz 3-phase windowed-sinc polyphase FIR (24 taps/phase).
+    bank = _polyphase_bank(3, 24, 6800.0 / RATE)
+    padded = np.pad(x.astype(np.float64), (23, 0))
+    n = len(x)
+    idx = (np.arange(n) + 23)[:, None] - np.arange(24)[None, :]
+    windows = padded[idx]
+    out = np.empty((n, 3), dtype=np.float64)
+    out[:, 0] = windows @ bank[2]
+    out[:, 1] = windows @ bank[1]
+    out[:, 2] = windows @ bank[0]
+    return out.ravel().astype(np.float32)
 
 
 def cosine_stats(name, role, scene, cosines):

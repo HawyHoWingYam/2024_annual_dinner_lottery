@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function harness(blockSize = 832, trimDb) {
+function harness(blockSize = 832, trimDb, rate = 48000) {
   const messages = [];
   const playout = [];
   const blocks = [];
@@ -13,7 +13,7 @@ function harness(blockSize = 832, trimDb) {
     constructor() { this.port = { postMessage: m => (m.type==="playout" ? playout : messages).push(m) }; }
   }
   const context = {
-    AudioWorkletProcessor: Base, sampleRate: 48000, currentFrame: 48000, ArrayBuffer, Float32Array,
+    AudioWorkletProcessor: Base, sampleRate: rate, currentFrame: rate, ArrayBuffer, Float32Array,
     registerProcessor: (name, code) => {
       assert.equal(name, "onigiri-converter");
       Processor = code;
@@ -23,19 +23,25 @@ function harness(blockSize = 832, trimDb) {
   const worklet = new Processor({ processorOptions: {blockSize,sessionId:12,trimDb} });
   const channel = { postMessage: m => blocks.push(m), close() { this.closed = true; } };
   worklet.port.onmessage({ data: {port:channel} });
-  function render(frames) {
-    const src = new Float32Array(frames).fill(.375);
+  function render(frames, inputFn) {
+    const src = new Float32Array(frames);
+    if (typeof inputFn === "function") {
+      for (let i = 0; i < frames; i++) src[i] = inputFn(context.currentFrame + i);
+    } else {
+      src.fill(.375);
+    }
     const dst = new Float32Array(src.length);
     const active = worklet.process([[src]], [[dst]]);
     context.currentFrame += dst.length;
     return { dst, active };
   }
-  const run = ms => render(ms * 48);
+  const run = (ms, inputFn) => render(Math.round(ms * rate / 1000), inputFn);
   function wet(value) {
-    channel.onmessage({data: new Float32Array(blockSize).fill(value).buffer});
+    const arr = value instanceof Float32Array ? value : new Float32Array(blockSize).fill(value);
+    channel.onmessage({data: arr.buffer.slice(0)});
   }
   const stop = () => worklet.port.onmessage?.({data:"stop"});
-  return { run, render, wet, messages, blocks, stop, worklet, playout, channel };
+  return { run, render, wet, messages, blocks, stop, worklet, playout, channel, context };
 }
 
 test("fixed trim scales only converted playout, including interpolation and gap decay", () => {
@@ -44,7 +50,8 @@ test("fixed trim scales only converted playout, including interpolation and gap 
   const before = [original, ...adjusted.map(([,s]) => s)];
   for (const h of before) {
     assert.ok(h.run(26).dst.every(x => x === 0));
-    assert.ok(new Float32Array(h.blocks[0].buffer).every(x => x === .375));
+    const settled = new Float32Array(h.blocks[0].buffer).subarray(24);
+    assert.ok(settled.every(x => Math.abs(x - .375) < 1e-5));
     h.wet(-.4);
   }
   const base = original.run(98).dst;
@@ -66,7 +73,7 @@ test("unsupported trims leave the live gain unchanged", () => {
     const h = harness(416, bad);
     h.run(26);
     h.wet(-.25);
-    assert.equal(h.run(72).dst.at(-1), -.25);
+    assert.ok(Math.abs(h.run(72).dst.at(-1) - (-.25)) < 1e-5);
   }
 });
 
@@ -74,7 +81,7 @@ test("mic input never feeds speakers, even while warming up, on starvation or af
   const s = harness();
   assert.ok(s.run(52).dst.every(v=>v===0));
   assert.equal(s.blocks.length, 1);
-  assert.ok(new Float32Array(s.blocks[0].buffer).every(v=>v===.375));
+  assert.ok(new Float32Array(s.blocks[0].buffer).subarray(24).every(v => Math.abs(v - .375) < 1e-5));
   assert.deepEqual(s.messages, []);
   assert.equal(s.run(550).active, false);
   assert.deepEqual(s.messages, ["starved"]);
@@ -118,7 +125,7 @@ test("one underrun never adds another startup reserve and excess time drains onl
   s.wet(-.25);
   const speech = s.run(52);
   assert.equal(s.worklet.excess,480);
-  assert.ok(speech.dst.every(v=>v<0));
+  assert.ok(speech.dst.subarray(72).every(v=>v<0));
   s.wet(0);
   s.run(28);
   assert.equal(s.worklet.excess,0);
@@ -162,7 +169,7 @@ test("26 ms playout absorbs a 62 ms reply, counts real missing samples and never
   assert.equal(s.blocks[0].reserveMs,68);
   assert.ok(s.run(68).dst.every(v => v === 0));
   // End of block 2 was at 52 ms. Its response arrives at 114 ms.
-  assert.ok(s.run(20).dst.every(v => v < 0));
+  assert.ok(s.run(20).dst.subarray(72).every(v => v < 0));
   s.wet(-.4);
   assert.ok(s.run(32).dst.every(v => v < 0));
   assert.equal(s.worklet.underruns,0);
@@ -318,4 +325,168 @@ test("loss and queue overflow stay distinct, including an early stop before play
   assert.deepEqual(starved.messages,["starved"]);
   assert.equal(starved.playout.at(-1).final,true);
   assert.equal(starved.playout.at(-1).startupLateMs,6);
+});
+
+// --- Section 5 Polyphase FIR DSP & 44.1 kHz Rational Ratio Tests ---
+
+function goertzelMag(samples, freqHz, sampleRate) {
+  const omega = (2 * Math.PI * freqHz) / sampleRate;
+  const coeff = 2 * Math.cos(omega);
+  let s1 = 0, s2 = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s0 = samples[i] + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+  return (2 * Math.sqrt(Math.max(0, power))) / samples.length;
+}
+
+test("DSP impulse response: finite linear-phase support and exact group delay at 48 kHz and 44.1 kHz", () => {
+  for (const rate of [48000, 44100]) {
+    const h = harness(416, 0, rate);
+    const impulseAt = rate + 300;
+    h.run(60, frame => (frame === impulseAt ? 1 : 0));
+    assert.ok(h.blocks.length >= 2);
+    const all16k = new Float32Array(h.blocks.length * 416);
+    h.blocks.forEach((b, idx) => all16k.set(new Float32Array(b.buffer), idx * 416));
+    let peakIdx = 0;
+    let peakVal = -Infinity;
+    for (let i = 0; i < all16k.length; i++) {
+      if (all16k[i] > peakVal) { peakVal = all16k[i]; peakIdx = i; }
+    }
+    assert.ok(peakVal > 0.25, `rate ${rate} peak ${peakVal}`);
+    // Expected peak position in 16 kHz domain: (300 + groupDelaySamples) * (16000 / rate)
+    const expectedIdx = (300 + (h.worklet.inTaps - 1) * 0.5) * (16000 / rate);
+    assert.ok(Math.abs(peakIdx - expectedIdx) <= 2, `rate ${rate}: peakIdx=${peakIdx}, expected=${expectedIdx}`);
+    // Finite support: zero outside impulse window
+    assert.ok(Math.abs(all16k[0]) < 1e-6 && Math.abs(all16k[all16k.length - 1]) < 1e-6);
+
+    // Output upsampler impulse response
+    const wetImpulse = new Float32Array(416);
+    wetImpulse[100] = 1;
+    h.wet(wetImpulse);
+    h.wet(new Float32Array(416));
+    const out = h.run(95).dst;
+    let outPeak = 0;
+    for (let i = 0; i < out.length; i++) outPeak = Math.max(outPeak, Math.abs(out[i]));
+    assert.ok(outPeak > 0.7 && outPeak < 1.1, `rate ${rate} outPeak=${outPeak}`);
+  }
+});
+
+test("DSP passband flatness (<0.5 dB up to 6 kHz) and stopband alias rejection (>=45 dB above 9.5 kHz)", () => {
+  for (const rate of [48000, 44100]) {
+    // Passband check: 1 kHz, 3 kHz, 5.5 kHz survive 48/44.1 -> 16 -> 48/44.1 cleanly
+    for (const freq of [1000, 3000, 5500]) {
+      const h = harness(416, 0, rate);
+      const chunks = [];
+      let fed = 0;
+      for (let q = 0; q < 140; q++) {
+        const res = h.render(128, frame => 0.5 * Math.sin((2 * Math.PI * freq * frame) / rate));
+        chunks.push(res.dst);
+        while (h.blocks.length > fed) {
+          h.wet(new Float32Array(h.blocks[fed++].buffer));
+        }
+      }
+      const steady = new Float32Array(40 * 128);
+      for (let i = 0; i < 40; i++) steady.set(chunks[chunks.length - 40 + i], i * 128);
+      const mag = goertzelMag(steady, freq, rate);
+      const dbErr = Math.abs(20 * Math.log10(mag / 0.5));
+      assert.ok(dbErr < 0.5, `rate=${rate} freq=${freq}Hz passband error ${dbErr.toFixed(3)} dB`);
+    }
+
+    // Alias rejection check: 10.5 kHz and 14 kHz tones at input must be attenuated >= 45 dB in 16 kHz stream!
+    for (const aliasFreq of [10500, 14000]) {
+      const h = harness(416, 0, rate);
+      h.run(120, frame => 0.8 * Math.sin((2 * Math.PI * aliasFreq * frame) / rate));
+      assert.ok(h.blocks.length >= 4);
+      const steady16k = new Float32Array(h.blocks[2].buffer);
+      let rms = 0;
+      for (let i = 0; i < steady16k.length; i++) rms += steady16k[i] * steady16k[i];
+      rms = Math.sqrt(rms / steady16k.length);
+      const inputRms = 0.8 / Math.SQRT2;
+      const attenDb = -20 * Math.log10(Math.max(rms, 1e-12) / inputRms);
+      assert.ok(attenDb >= 45, `rate=${rate} aliasFreq=${aliasFreq}Hz attenuation only ${attenDb.toFixed(1)} dB`);
+    }
+  }
+});
+
+test("DSP constant-input DC unity gain across 48 kHz and 44.1 kHz", () => {
+  for (const rate of [48000, 44100]) {
+    const h = harness(416, 0, rate);
+    let fed = 0;
+    const chunks = [];
+    for (let q = 0; q < 100; q++) {
+      chunks.push(h.render(128, () => 0.625).dst);
+      while (h.blocks.length > fed) {
+        h.wet(new Float32Array(h.blocks[fed++].buffer));
+      }
+    }
+    // Steady-state 16 kHz block equals 0.625 within 1e-5
+    const block2 = new Float32Array(h.blocks[2].buffer);
+    assert.ok(block2.every(v => Math.abs(v - 0.625) < 1e-5), `rate=${rate} downsampler DC error`);
+    // Steady-state upsampled output equals 0.625 within 1e-5
+    const tail = chunks.at(-1);
+    assert.ok(tail.every(v => Math.abs(v - 0.625) < 1e-5), `rate=${rate} upsampler DC error`);
+  }
+});
+
+test("DSP 44.1 kHz rational 160/441 continuous integer phase has zero drift over 60 seconds of 128-frame quanta", () => {
+  const rate = 44100;
+  const h = harness(416, 0, rate);
+  const totalInputFrames = rate * 60; // 2,646,000 samples = exact 960,000 samples @ 16 kHz
+  const fullQuanta = Math.floor(totalInputFrames / 128);
+  const remainder = totalInputFrames - fullQuanta * 128;
+  let fed = 0;
+  for (let q = 0; q < fullQuanta; q++) {
+    h.render(128, () => 0.25);
+    while (h.blocks.length > fed) {
+      h.wet(new Float32Array(416).fill(0.25));
+      fed++;
+    }
+  }
+  if (remainder > 0) {
+    h.render(remainder, () => 0.25);
+    while (h.blocks.length > fed) {
+      h.wet(new Float32Array(416).fill(0.25));
+      fed++;
+    }
+  }
+  const exactProduced16k = h.blocks.length * 416 + h.worklet.pos;
+  assert.equal(exactProduced16k, 16000 * 60);
+  assert.equal(h.worklet.inAcc, 0);
+  assert.equal(h.worklet.underruns, 0);
+  assert.equal(h.worklet.queueDrops, 0);
+});
+
+test("DSP panic-tail safety: stop() synchronously zeroes all FIR histories, buffers and emits exact zeros", () => {
+  for (const rate of [48000, 44100]) {
+    const h = harness(416, 0, rate);
+    let fed = 0;
+    for (let q = 0; q < 60; q++) {
+      h.render(128, frame => 0.9 * Math.sin((2 * Math.PI * 1000 * frame) / rate));
+      while (h.blocks.length > fed) {
+        h.wet(new Float32Array(h.blocks[fed++].buffer));
+      }
+    }
+    assert.ok(h.worklet.inHist.some(x => x !== 0));
+    assert.ok(h.worklet.outHist.some(x => x !== 0));
+    h.stop();
+    assert.ok(h.worklet.inHist.every(x => x === 0));
+    assert.ok(h.worklet.outHist.every(x => x === 0));
+    assert.ok(h.worklet.block.every(x => x === 0));
+    assert.equal(h.worklet.queue.length, 0);
+    assert.equal(h.worklet.inFlight.length, 0);
+    assert.equal(h.worklet.last, 0);
+    const after = h.render(256, () => 0.9);
+    assert.equal(after.active, false);
+    assert.ok(after.dst.every(x => x === 0));
+  }
+});
+
+test("unsupported sample rates (e.g., 32 kHz) are rejected safely by worklet process()", () => {
+  const h = harness(416, 0, 32000);
+  const res = h.render(128);
+  assert.equal(res.active, false);
+  assert.ok(res.dst.every(x => x === 0));
 });
