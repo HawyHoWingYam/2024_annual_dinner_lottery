@@ -6,9 +6,10 @@ const path = require("node:path");
 const os = require("node:os");
 const http = require("node:http");
 const net = require("node:net");
-const { createHash } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { parseArgs } = require("node:util");
 const { spawn, spawnSync } = require("node:child_process");
+const { once } = require("node:events");
 const { createInterface } = require("node:readline");
 const { SYNTHETIC, checkEventPaths, checkMirrorPath } = require("./eventPaths.cjs");
 
@@ -172,7 +173,7 @@ function checkDist(dir, demoWhole = false, demoExtra = false, demoAuto = false) 
 }
 
 function frontend(c) {
-  if (c.studio || !c.dist) {
+  if (!c.checkOnly || c.studio || !c.dist) {
     for (const dir of [path.dirname(BUILDS), BUILDS]) {
       if (fs.existsSync(dir)) check(directory(dir), "Expected a local build directory");
     }
@@ -219,17 +220,83 @@ const BUILD = [
   "require('webpack')(config,(error,stats)=>{if(error||stats.hasErrors())process.exitCode=1;});"
 ].join("\n");
 
-function pruneShowDist(keepNames) {
-  if (!directory(BUILDS)) return [];
+// Serialize selection as well as pruning: a reused build could disappear
+// between verifying ready.json and publishing its lease.
+async function leaseBuild(root, selectBuild, viteCacheName) {
+  const id = sha(process.platform === "win32" ? root.toLowerCase() : root).slice(0, 32);
+  const name = "onigiri-build-" + id;
+  const pipe = process.platform === "win32" ? "\\\\.\\pipe\\" + name :
+    process.platform === "linux" ? "\0" + name : path.join(os.tmpdir(), name + ".sock");
+  const lock = net.createServer(socket => socket.destroy());
+  const deadline = Date.now() + 135000;
+  while (true) {
+    try {
+      lock.listen(pipe);
+      await once(lock, "listening");
+      break;
+    } catch (err) {
+      if (err.code !== "EADDRINUSE" || Date.now() >= deadline) throw err;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  try {
+    const build = selectBuild();
+    const leases = path.join(root, ".leases");
+    fs.mkdirSync(leases, { recursive: true });
+    check(directory(root) && directory(leases), "Expected a local build lease directory");
+    const relative = path.relative(root, build.dir);
+    const [parent] = relative.split(path.sep);
+    const distName = parent && parent !== ".." && !path.isAbsolute(relative) ? parent : null;
+    const lease = { pid: process.pid, distName, viteCacheName: viteCacheName ?? null, startedAt: Date.now() };
+    const file = path.join(leases, process.pid + "-" + randomUUID() + ".json");
+    const release = () => fs.rmSync(file, { force: true });
+    fs.writeFileSync(file + ".tmp", JSON.stringify(lease), { flag: "wx" });
+    fs.renameSync(file + ".tmp", file);
+    try {
+      pruneShowDist(root, leases, new Set([distName, viteCacheName]));
+      return { build, release };
+    } catch (err) {
+      release();
+      throw err;
+    }
+  } finally {
+    await new Promise(resolve => lock.close(resolve));
+  }
+}
+
+function pruneShowDist(root, leases, keepNames) {
+  for (const name of fs.readdirSync(leases)) {
+    if (!name.endsWith(".json")) continue;
+    const file = path.join(leases, name);
+    let lease;
+    try {
+      lease = json(file);
+    } catch (err) {
+      if (err.code === "ENOENT") continue; // Concurrent shutdown.
+      return []; // Never prune with uncertain ownership.
+    }
+    if (!lease || typeof lease !== "object" || !Number.isSafeInteger(lease.pid) || lease.pid <= 0) return [];
+    try {
+      process.kill(lease.pid, 0);
+    } catch (err) {
+      if (err.code === "ESRCH") {
+        fs.rmSync(file, { force: true });
+        continue;
+      }
+      if (err.code !== "EPERM") return [];
+    }
+    keepNames.add(lease.distName);
+    keepNames.add(lease.viteCacheName);
+  }
   const now = Date.now();
   const recentMs = 5 * 60 * 1000;
   const removed = [];
-  for (const entry of fs.readdirSync(BUILDS, { withFileTypes: true })) {
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || keepNames.has(entry.name)) continue;
     const managedVite = /^vite-\d+\.\d+\.\d+(?:-.+)?$/.test(entry.name);
     const managedBuild = /^[0-9a-f]{16}-.+$/.test(entry.name);
     if (!managedVite && !managedBuild) continue;
-    const full = path.join(BUILDS, entry.name);
+    const full = path.join(root, entry.name);
     try {
       const stat = fs.lstatSync(full);
       if (now - stat.mtimeMs < recentMs) continue;
@@ -322,43 +389,44 @@ const VOICE_PROBE = [
   "print(json.dumps(out))"
 ].join("\n");
 
-const GPU_EXEC_PROBE = [
-  "import contextlib, io, json, os, pathlib, sys, onnxruntime as ort",
-  "model = sys.argv[1]",
+// ONNX IR 8, opset 13. Add(x, y) -> z, all three float32[2].
+const INFERENCE_PROBE = [
+  "import base64, contextlib, io, json, os, pathlib, sys, numpy as np, onnxruntime as ort",
+  "provider = sys.argv[1]",
+  "model = base64.b64decode('CAg6SgoOCgF4CgF5EgF6IgNBZGQSBXByb2JlWg8KAXgSCgoICAESBAoCCAJaDwoBeRIKCggIARIECgIIAmIPCgF6EgoKCAgBEgQKAggCQgIQDQ==')",
   "nvidia = pathlib.Path(ort.__file__).resolve().parent.parent / 'nvidia'",
-  "if nvidia.is_dir():",
+  "if provider == 'CUDAExecutionProvider' and nvidia.is_dir():",
   "    bins = [str(p) for p in sorted(nvidia.glob('*/bin')) if p.is_dir()]",
   "    for b in bins:",
   "        if hasattr(os, 'add_dll_directory'): os.add_dll_directory(b)",
   "    if bins: os.environ['PATH'] = os.pathsep.join(bins) + os.pathsep + os.environ.get('PATH', '')",
-  "if hasattr(ort, 'preload_dlls'):",
+  "if provider == 'CUDAExecutionProvider' and hasattr(ort, 'preload_dlls'):",
   "    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):",
   "        try: ort.preload_dlls(cuda=True, cudnn=True)",
   "        except Exception: pass",
   "opts = ort.SessionOptions()",
   "opts.log_severity_level = 3",
-  "sess = ort.InferenceSession(model, sess_options=opts, providers=['CUDAExecutionProvider'])",
-  "active = list(sess.get_providers())",
-  "print(json.dumps({'ok': bool(active and active[0] == 'CUDAExecutionProvider'), 'providers': active}))"
+  "if provider == 'CUDAExecutionProvider': opts.add_session_config_entry('session.disable_cpu_ep_fallback', '1')",
+  "sess = ort.InferenceSession(model, sess_options=opts, providers=[provider])",
+  "sess.disable_fallback()",
+  "active = sess.get_providers()",
+  "z, = sess.run(None, {'x': np.array([1, -3], np.float32), 'y': np.array([2, 4], np.float32)})",
+  "ok = active[:1] == [provider] and np.array_equal(z, [3, 1])",
+  "print(json.dumps({'ok': ok, 'providers': active}))"
 ].join("\n");
 
-function probeGpuExecution(python) {
-  const candidates = [
-    path.join(ROOT, "artifacts/meanvc2-pilot/vocoder.onnx"),
-    path.join(ROOT, "artifacts/llvc/KoeAI-LLVC-416.llvc.onnx")
-  ];
-  const model = candidates.find(file => regular(file));
-  if (!model) return { ok: false, skipped: true, reason: "no-probe-model" };
-  const res = spawnSync(python, ["-B", "-X", "utf8", "-c", GPU_EXEC_PROBE, model], {
-    windowsHide: true, encoding: "utf8", timeout: 15000
+function probeInference(python, provider) {
+  const res = spawnSync(python, ["-B", "-X", "utf8", "-c", INFERENCE_PROBE, provider], {
+    windowsHide: true, encoding: "utf8", timeout: 15000,
+    env: { ...process.env, CUDA_CACHE_DISABLE: "1" }
   });
-  if (res.status !== 0) return { ok: false, providers: [], model: path.basename(model) };
-  try {
-    const parsed = JSON.parse(res.stdout.trim().split(/\r?\n/).pop());
-    return { ...parsed, model: path.basename(model) };
-  } catch {
-    return { ok: false, providers: [], model: path.basename(model) };
+  if (res.status === 0) {
+    try {
+      const { ok, providers } = JSON.parse(res.stdout.trim().split(/\r?\n/).pop());
+      return { provider, providers, ok: ok === true && providers?.[0] === provider };
+    } catch { /* Invalid probe output is a failed qualification. */ }
   }
+  return { provider, ok: false, providers: [] };
 }
 
 function voiceInfo(c) {
@@ -427,7 +495,11 @@ function voiceInfo(c) {
     if (!hashes.has(file)) hashes.set(file, sha(fs.readFileSync(file)));
     check(spec.sha256 === hashes.get(file), "LLVC model checksum mismatch");
   }
+  const useCuda = c.inference === "auto" && cudaAvailable;
+  const probeResult = probeInference(c.python, useCuda ? "CUDAExecutionProvider" : "CPUExecutionProvider");
   return {
+    inferenceProbeOk: probeResult.ok, inferenceProbe: probeResult,
+    ...(useCuda ? { gpuProbe: probeResult } : {}),
     python, engine: c.voiceEngine, runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
     profiles: names, reference: !c.profiles, buildReference, referenceGraphSha256, protocol: "onigiri.llvc.1"
   };
@@ -481,22 +553,31 @@ function inspectPacksReadOnly(dataDir, awards, data) {
       expectedClips: plan.length, rolesCoverage: null, edgeCoverage: null
     };
   }
-  const store = require("../audioPacks").createPackStore(audioCacheDir);
+  const store = require("../audioPacks").createPackStore(audioCacheDir, { preflight: true });
   const status = store.getPackStatus();
   const measureCoverage = (rolesList, edgeOnly) => {
     if (!rolesList.length || (edgeOnly ? !status.edgeVersion : !status.activeVersion)) return null;
     let total = 0;
-    let ready = 0;
+    const audio = store.inspectAudio(edgeOnly);
+    let manifestReady = 0;
+    let verifiedAudioReady = 0;
     for (const role of rolesList) {
       for (const item of plan) {
         total += 1;
-        if (store.lookup({
+        const entry = store.lookup({
           clipKey: item.key, text: item.text, pronunciation: item.pronunciation,
           voiceId: role.voiceId, personality: role.personality, emotion: role.emotion, edgeOnly
-        }, false)) ready += 1;
+        }, false);
+        if (entry) {
+          manifestReady += 1;
+          if (audio.verified(entry)) verifiedAudioReady += 1;
+        }
       }
     }
-    return { ready, total, allReady: total > 0 && ready === total };
+    const manifestAllReady = total > 0 && manifestReady === total;
+    const verifiedAllReady = verifiedAudioReady === total && audio.counts.verifiedFiles === audio.counts.uniqueFiles;
+    return { ready: verifiedAudioReady, total, manifestReady, manifestAllReady, verifiedAudioReady,
+      verifiedAllReady, ...audio.counts, allReady: manifestAllReady && verifiedAllReady };
   };
   return {
     rolesPointer, edgePointer,
@@ -778,9 +859,6 @@ async function startDependencies(c, details, children, signal) {
     check(sha(await get(c.studioPort, "/" + RIG, "bytes")) === details.studio.sha256, "Wrong live Studio model");
   }
   if (c.voice && !signal.aborted) {
-    if (c.inference === "auto" && details.voice?.cudaAvailable) {
-      details.voice.gpuProbe = probeGpuExecution(c.python);
-    }
     const args = ["-B", "-X", "utf8", "-u", "-c", PYTHON, VOICE, "--port", String(c.voicePort),
       "--stage-port", String(c.lotteryPort)];
     if (c.profiles) args.push("--profiles", c.profiles);
@@ -853,7 +931,7 @@ async function main(argv) {
   const c = config(argv);
   check(Number(process.versions.node.split(".")[0]) >= 22, "Node.js 22 or later is required");
   const children = [];
-  let server, app, lock;
+  let server, app, lock, lease;
   const stop = new AbortController();
   const requestStop = () => stop.abort();
   const stopped = new Promise(resolve => stop.signal.addEventListener("abort", resolve, { once: true }));
@@ -885,19 +963,14 @@ async function main(argv) {
         path: checkMirrorPath({ data: c.dataDir, cache: c.cacheDir, mirror: c.mirrorDir }).mirror,
         exists: Boolean(directory(c.mirrorDir))
       },
-      disk: diskInfo(c.rehearsal ? os.tmpdir() : c.cacheDir),
-      build: frontend(c)
+      disk: diskInfo(c.rehearsal ? os.tmpdir() : c.cacheDir)
     };
-    if (c.checkOnly) { log("check", info); return; }
-    const keepShowDist = new Set();
-    if (info.studio?.viteCacheName) keepShowDist.add(info.studio.viteCacheName);
-    if (info.build?.dir) {
-      const parentDir = path.dirname(info.build.dir);
-      if (path.resolve(path.dirname(parentDir)) === path.resolve(BUILDS)) {
-        keepShowDist.add(path.basename(parentDir));
-      }
+    if (c.checkOnly) {
+      log("check", { ...info, build: frontend(c) });
+      return;
     }
-    pruneShowDist(keepShowDist);
+    lease = await leaseBuild(BUILDS, () => frontend(c), info.studio?.viteCacheName);
+    info.build = lease.build;
     if (stop.signal.aborted) return;
     const dirs = await prepareData(c);
     const cache = cacheLocation(dirs.cacheDir);
@@ -975,10 +1048,13 @@ async function main(argv) {
     finally {
       await Promise.allSettled(children.map(child => child.close()));
       if (lock?.listening) await new Promise(resolve => lock.close(resolve));
+      lease?.release();
       if (server?.address || children.length) log("stopped");
     }
   }
 }
+
+module.exports = { leaseBuild };
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch(err => {

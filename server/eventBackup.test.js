@@ -316,3 +316,49 @@ test("A26 altered payload, extra files, unsupported format and forged manifest p
     assert.equal(fs.existsSync(path.join(f.root, "outside.csv")), false);
   }
 });
+
+test("mirror validation rejects direct junctions and redirects out of protected folders", t => {
+  const { checkMirrorPath } = require("./scripts/eventPaths.cjs");
+  const { root, data, cache } = sample(t);
+  const usb = path.join(root, "usb");
+  fs.mkdirSync(usb);
+  const validate = mirror => checkMirrorPath({ data, cache, mirror });
+  assert.equal(validate(usb).mirror, fs.realpathSync.native(usb));
+  const alias = path.join(root, "usb-link");
+  fs.symlinkSync(usb, alias, "junction");
+  assert.throws(() => validate(alias), { code: "INVALID_MIRROR_PATH" });
+  assert.throws(() => validate(path.join(alias, "missing")), { code: "INVALID_MIRROR_PATH" });
+  for (const [marker, reason] of [["manifest.sha256", /backup/], ["synthetic.only", /rehearsal/],
+    ["restore-complete.json", /restored/]]) {
+    const protectedDir = path.join(root, "with-" + marker);
+    fs.mkdirSync(protectedDir);
+    fs.writeFileSync(path.join(protectedDir, marker), "marker");
+    const link = path.join(protectedDir, "link");
+    fs.symlinkSync(usb, link, "junction");
+    assert.throws(() => validate(path.join(link, "nested", "mirror")),
+      err => err.code === "INVALID_MIRROR_PATH" && reason.test(err.reason));
+  }
+  assert.deepEqual(fs.readdirSync(usb), []);
+});
+
+test("mirror containment covers dot-prefixed children, deep backups, repo and realpath failures", t => {
+  const { checkMirrorPath } = require("./scripts/eventPaths.cjs");
+  const { data, cache, out } = sample(t);
+  const validate = mirror => checkMirrorPath({ data, cache, mirror });
+  const invalid = { code: "INVALID_MIRROR_PATH" };
+  assert.throws(() => validate(path.join(cache, "..backup")), invalid);
+  assert.throws(() => validate(path.join(__dirname, "..", "artifacts", "usb")), invalid);
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, "manifest.sha256"), "archive");
+  assert.throws(() => validate(path.join(out, "sub", "nested", "usb")), invalid);
+  const alias = path.join(path.dirname(cache), "alias");
+  fs.symlinkSync(data, alias, "junction");
+  assert.throws(() => validate(path.join(alias, "usb")), invalid);
+  const realpath = fs.realpathSync.native;
+  t.mock.method(fs.realpathSync, "native", dir => {
+    if (dir === cache) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    return realpath(dir);
+  });
+  assert.throws(() => validate(path.join(path.dirname(cache), "usb")),
+    err => err.code === "INVALID_MIRROR_PATH" && /EACCES/.test(err.reason));
+});

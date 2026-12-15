@@ -54,7 +54,7 @@ export function installModels(Tracker) {
   Tracker.prototype.prepareModels = async function(_session, options = {}) {
     const detector = this.detector;
     const reportedBy = { face: -1, hand: -1, pose: -1 };
-    const delegate = options?.cpuOnly ? 'CPU' : 'GPU';
+    const delegate = 'synthetic';
     const model = (which, method, produce) => ({
       close() {},
       [method]() {
@@ -63,7 +63,7 @@ export function installModels(Tracker) {
           reportedBy[which] = pulse.id;
           // Separate clocks share an epoch. No synthetic tracking result is
           // posted here. The real worker sends its own filtered measurements.
-          self.postMessage({type:'test-motion-sampled', id:pulse.id, detector:which,
+          self.postMessage({type:'test-motion-sampled', synthetic:true, delegateSource:delegate, id:pulse.id, detector:which,
             at:performance.timeOrigin + performance.now()});
         }
         return result;
@@ -117,7 +117,7 @@ export async function observe() {
     worker.addEventListener('message', ({data}) => {
       if (data.type === 'test-motion-sampled') {
         current = data.id;
-        marks.push({id:current, detector:data.detector, at:data.at-performance.timeOrigin});
+        marks.push({synthetic:true, delegateSource:data.delegateSource, id:current, detector:data.detector, at:data.at-performance.timeOrigin});
       }
       if (data.type === 'result' && data.measurements) {
         const m = data.measurements;
@@ -130,7 +130,7 @@ export async function observe() {
             ];
         const received = performance.now();
         for (const det of detectors) {
-          samples.push({id:current, detector:det, at:data.at, received,
+          samples.push({synthetic:true, delegateSource:"synthetic", id:current, detector:det, at:data.at, received,
             face:m.face, pose:m.pose, hands:m.hands, guided:m.focused===true,
             armL:m.params.ParamArmL, armR:m.params.ParamArmR, legL:m.params.ParamLegL, legR:m.params.ParamLegR});
         }

@@ -45,10 +45,78 @@ if ($studioReady) {
     $forward['NoStudio'] = $true
 }
 
+# taskkill needs WMI access on some Windows hosts. If that is denied, use
+# one read-only process snapshot and stop only children of this live probe.
+function Stop-ProbeDescendants([System.Diagnostics.Process]$Parent, $Children, [datetime]$SnapshotTime) {
+    foreach ($childId in $Children[$Parent.Id]) {
+        if ($Parent.HasExited) { return }
+        try {
+            $child = [System.Diagnostics.Process]::GetProcessById($childId)
+            try {
+                # Exclude reused IDs and processes created after the snapshot.
+                if ($child.StartTime -lt $Parent.StartTime -or $child.StartTime -gt $SnapshotTime) { continue }
+                Stop-ProbeDescendants $child $Children $SnapshotTime
+                if (-not $child.HasExited) { $child.Kill() }
+            } finally {
+                $child.Dispose()
+            }
+        } catch {
+            # A child can exit while we are walking the snapshot.
+        }
+    }
+}
+
+function Test-VoiceRuntime([string]$Python) {
+    $probe = New-Object System.Diagnostics.Process
+    try {
+        if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { return $false }
+        $probe.StartInfo.FileName = $Python
+        $probe.StartInfo.Arguments = '-B -c "import numpy, onnxruntime, soundfile, websockets"'
+        $probe.StartInfo.UseShellExecute = $false
+        $probe.StartInfo.CreateNoWindow = $true
+        $probe.StartInfo.RedirectStandardOutput = $true
+        $probe.StartInfo.RedirectStandardError = $true
+        if (-not $probe.Start()) { return $false }
+        $probe.BeginOutputReadLine()
+        $probe.BeginErrorReadLine()
+        if (-not $probe.WaitForExit(7000)) {
+            # Windows PowerShell 5.1 lacks Process.Kill(entireProcessTree).
+            $treeStopped = $false
+            try {
+                & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $probe.Id 2>$null | Out-Null
+                $treeStopped = $LASTEXITCODE -eq 0
+            } catch {
+                $treeStopped = $false
+            }
+            if (-not $treeStopped -and -not $probe.HasExited) {
+                try {
+                    $snapshotTime = [datetime]::Now
+                    $category = New-Object System.Diagnostics.PerformanceCounterCategory 'Process'
+                    $snapshot = $category.ReadCategory()
+                    $children = @{}
+                    foreach ($name in $snapshot['ID Process'].Keys) {
+                        $parentId = [int]$snapshot['Creating Process ID'][$name].RawValue
+                        $children[$parentId] += @([int]$snapshot['ID Process'][$name].RawValue)
+                    }
+                    Stop-ProbeDescendants $probe $children $snapshotTime
+                } finally {
+                    if (-not $probe.HasExited) { $probe.Kill() }
+                }
+            }
+            return $false
+        }
+        return $probe.ExitCode -eq 0
+    } catch {
+        return $false
+    } finally {
+        $probe.Dispose()
+    }
+}
+
 $voicePython = Join-Path $LotteryRoot "artifacts\mc-onnx\Scripts\python.exe"
-if ($NoVoice -or -not (Test-Path -LiteralPath $voicePython -PathType Leaf)) {
+if ($NoVoice -or -not (Test-VoiceRuntime $voicePython)) {
     if (-not $NoVoice) {
-        Write-Host "[start-with-aimc] 未找到本機變聲環境 ($voicePython)，將以 -NoVoice 模式委派啟動。" -ForegroundColor DarkYellow
+        Write-Host "[start-with-aimc] 本機變聲環境不存在、套件載入失敗或逾時 ($voicePython)，將以 -NoVoice 模式委派啟動。" -ForegroundColor Yellow
     }
     $forward['NoVoice'] = $true
 } elseif ($PSBoundParameters.ContainsKey('VoiceEngine')) {

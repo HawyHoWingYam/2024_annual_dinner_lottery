@@ -1,18 +1,19 @@
 """A09 stress with an actual detected pose and synthesised, locally converted audio."""
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import tempfile
 import traceback
 from types import SimpleNamespace
-from urllib.request import urlopen
 
 from playwright.sync_api import sync_playwright
 
+from landmarks import CASES, probe, verify_asset
 from landmarks import CHANNELS, STANDING_HASH, STANDING_TARGETS, prepare_camera, standing_picture
-from programme import mic_sample
+from programme import backend_gpu_issues, detector_history, inspect_backend, mic_sample
 from rehearsal import ROOT, Show
-from soak import Load, run_mode
+from soak import Load, run_mode, run_soak
 
 
 def visibility(rows, mode):
@@ -31,51 +32,89 @@ def visibility(rows, mode):
                 rearm=sum(bool(s.get("rearm")) for s in rows))
 
 
-def inspect_backend(show, rows):
-    embed_url = show.stage.evaluate("() => document.querySelector('#avatarIframe')?.src || ''")
-    gl_info = show.rig().evaluate("""() => {
-      const c = document.createElement('canvas');
-      const gl = c.getContext('webgl2') || c.getContext('webgl');
-      if (!gl) return { renderer: null, vendor: null };
-      const ext = gl.getExtension('WEBGL_debug_renderer_info');
-      return {
-        renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
-        vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)
-      };
-    }""")
-    delegates = {}
-    for row in rows or []:
-        if isinstance(row.get("delegates"), dict):
-            delegates.update(row["delegates"])
-    stage_state = show.api()["director"]["stage"]
-    if isinstance(stage_state.get("delegates"), dict):
-        delegates.update(stage_state["delegates"])
-    voice_health = None
+def soak_tracking(path):
+    with path.open(encoding="utf-8") as raw:
+        for line in raw:
+            sample = json.loads(line)
+            for key in ("stage", "close"):
+                yield from sample.get(key, {}).get("tracking", [])
+
+
+@contextmanager
+def reporting_show(args, voice):
+    with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
+        show = Show(args, temp)
+        ok = False
+        try:
+            show.launch(pw, with_rig=True, voice=voice)
+            yield show
+            assert not show.errors, show.errors[:4]
+            ok = True
+            show.note("ok")
+        finally:
+            try:
+                show.report(ok)
+                if hasattr(show, "browser"):
+                    show.browser.close()
+            finally:
+                show.close()
+
+
+def capture_backend(show, case, rows=()):
+    # A closed frame must not hide the exercise failure or erase the evidence
+    # we already collected. Missing renderer evidence fails qualification.
     try:
-        with urlopen(f"http://127.0.0.1:{show.vc_port}/health", timeout=4) as resp:
-            data = json.load(resp)
-        voice_health = {
-            "engine": data.get("engine"),
-            "provider": data.get("provider", "CPUExecutionProvider"),
-            "protocol": data.get("protocol"),
-            "blockSize": data.get("blockSize"),
-            "blockMs": data.get("blockMs"),
-            "sampleRate": data.get("sampleRate"),
-            "reference": data.get("reference"),
-            "referenceGraphSha256": data.get("referenceGraphSha256"),
-        }
-    except Exception:
-        voice_health = None
-    return {
-        "requestedGpu": show.args.gpu,
-        "requestedInference": show.args.inference,
-        "embedUrl": embed_url,
-        "cpuOverrideInUrl": "inference=cpu" in embed_url,
-        "webglRenderer": gl_info.get("renderer"),
-        "webglVendor": gl_info.get("vendor"),
-        "delegates": delegates or None,
-        "voice": voice_health,
-    }
+        backend = inspect_backend(show, case, rows)
+    except Exception as error:
+        backend = dict(detector_history(rows), telemetryError=str(error))
+    show.measurements["backend"] = backend
+    return backend
+
+
+def run_with_telemetry(args):
+    """Use the original exercise and fixture checks with the requested backend."""
+    if args.suite == "landmarks":
+        args.out.mkdir(exist_ok=False)
+        for mode, (label, _) in CASES.items():
+            with tempfile.TemporaryDirectory(prefix="mc-fixture-") as camera:
+                video = Path(camera) / "detector.y4m"
+                prepare_camera(video, verify_asset(label), mode)
+                options = SimpleNamespace(**{**vars(args), "out": args.out / mode, "normal": True},
+                                          camera_fixture=video, standing=False)
+                with reporting_show(options, voice=False) as show:
+                    try:
+                        probe(show, mode)
+                    finally:
+                        try:
+                            rows = show.stage.evaluate("window.trackSeries || []")
+                        except Exception as error:
+                            rows = []
+                            show.measurements["channelsError"] = str(error)
+                        capture_backend(show, args.suite, rows)
+                        (show.out / "channels.json").write_text(json.dumps(rows), encoding="utf-8")
+        return
+    args.default_camera = False
+    with reporting_show(args, voice=True) as show:
+        try:
+            show.extra_pages()
+            if args.suite == "latency":
+                from vc_latency import run_latency
+                run_latency(show)
+            else:
+                run_soak(show)
+        finally:
+            backend = capture_backend(show, args.suite)
+            if args.suite == "soak":
+                # A failed soak can have only a subset of modes and partial logs.
+                for mode in CASES:
+                    result = show.measurements.get("soak", {}).get(mode)
+                    if not result:
+                        continue
+                    try:
+                        history = detector_history(soak_tracking(show.out / result["raw"]))
+                        result["backend"] = {**backend, **history}
+                    except (OSError, KeyError, ValueError) as error:
+                        result["backend"] = dict(backend, telemetryError=str(error))
 
 
 def measure(show, mode):
@@ -91,11 +130,14 @@ def measure(show, mode):
         load.gpu.close()
     show.measurements["tracked"] = result
     rows = []
+    history = []
     live_ticks = 0
     with (show.out / result["raw"]).open(encoding="utf-8") as raw:
         # The first read clears mode-switch samples before timed capture.
         for line in raw:
             row = json.loads(line)
+            for key in ("stage", "close"):
+                history.extend(row.get(key, {}).get("tracking", []))
             if row.get("t",0) > 0 and "stage" in row:
                 rows.extend(row["stage"]["tracking"])
                 if row.get("live") == "on":
@@ -103,22 +145,10 @@ def measure(show, mode):
     # Preserve the measured tracking window even when audio failed first.
     # Never treat valid tracking after an audio cutoff as a successful run.
     result["concurrent"] = {"liveTicks": live_ticks, "totalTicks": len(rows)}
-    backend = inspect_backend(show, rows)
+    backend = inspect_backend(show, "tracked_soak", history)
     result["backend"] = backend
     show.measurements["backend"] = backend
-    if show.args.inference == "auto":
-        if backend["cpuOverrideInUrl"]:
-            result["errors"].append("expected auto inference without inference=cpu in embed URL")
-        renderer = str(backend.get("webglRenderer") or "").strip()
-        if show.args.gpu != "software":
-            if not renderer:
-                result["errors"].append("missing WebGL renderer info under GPU auto inference")
-            elif "swiftshader" in renderer.lower():
-                result["errors"].append(f"unexpected software WebGL fallback: {renderer}")
-        if isinstance(backend.get("delegates"), dict):
-            cpu_detectors = [k for k, v in backend["delegates"].items() if str(v).upper() == "CPU"]
-            if cpu_detectors:
-                result["errors"].append("MediaPipe detector fell back to CPU: " + ",".join(sorted(cpu_detectors)))
+    result["errors"].extend(backend_gpu_issues(backend, show.args.inference, show.args.gpu, "tracked_soak", mode))
     assert not result["errors"] or len(rows) >= 8, result["errors"]
     stats = result["visibility"] = visibility(rows,mode)
     assert not result["errors"], result["errors"]
@@ -146,7 +176,16 @@ def main():
     parser.add_argument("--standing-sha",default=STANDING_HASH)
     parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
     parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
+    parser.add_argument("--suite", choices=("landmarks", "soak", "latency"))
+    parser.add_argument("--normal", action="store_true")
+    parser.add_argument("--mic-wav", type=Path)
     args=parser.parse_args()
+    if args.suite:
+        if (not __debug__ or (ROOT/"artifacts").resolve() not in args.out.resolve().parents
+                or args.out.absolute() != args.out.resolve()):
+            parser.error("Requires normal Python checks and a local artifacts folder")
+        run_with_telemetry(args)
+        return 0
     mic=mic_sample(ROOT,None)
     if not __debug__ or not mic or args.seconds < 10 or (
             (ROOT/"artifacts").resolve() not in args.out.resolve().parents or args.out.absolute()!=args.out.resolve()):
@@ -160,8 +199,9 @@ def main():
             with tempfile.TemporaryDirectory(prefix="mc-fixture-") as camera, tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp:
                 video=Path(camera)/"detector.y4m"
                 prepare_camera(video,picture,mode,blackout=False)
-                options=SimpleNamespace(**{**vars(args),"out":args.out/mode},suite="landmarks",
-                    camera_fixture=video,normal=True,standing=True,mic_wav=mic)
+                options = SimpleNamespace(**vars(args))
+                options.out, options.suite, options.camera_fixture = args.out / mode, "landmarks", video
+                options.normal, options.standing, options.mic_wav = True, True, mic
                 show,ok=Show(options,temp),False
                 try:
                     show.launch(pw,with_rig=True,voice=True)

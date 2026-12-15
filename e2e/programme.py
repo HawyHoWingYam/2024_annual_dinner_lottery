@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from urllib.request import urlopen
 import wave
 
 
@@ -101,6 +102,10 @@ def command(root, args, case, mic):
     script = case if case in STANDALONE + EXTRA + LOCAL else "rehearsal"
     if case == "standing":
         script = "landmarks"
+    # The legacy entry points do not capture backend evidence, and landmarks
+    # hardcodes CPU. Use the same exercises with a telemetry-aware Show runner.
+    if args.inference == "auto" and case in ("landmarks", "latency", "soak"):
+        script = "tracked_soak"
     cmd = [sys.executable, "-B", "-X", "utf8", "-u", str(root / "e2e" / (script + ".py"))]
     if case in STANDALONE:
         return cmd
@@ -121,6 +126,8 @@ def command(root, args, case, mic):
         cmd.extend(["--dist", str(args.dist.absolute()), "--studio", str(args.studio.absolute())])
         if case in VOICE:
             cmd.extend(["--voice-python", str(args.voice_python.absolute())])
+        if case == "landmarks" and args.inference == "auto":
+            cmd.extend(["--suite", case, "--gpu", args.gpu, "--inference", args.inference])
         if case in GPU_LOCAL_CASES:
             cmd.extend(["--gpu", args.gpu, "--inference", args.inference])
         if case == "standing":
@@ -309,6 +316,8 @@ def prerequisites(root, args, case, mic):
         files = [root / "e2e/rehearsal.py", root / "e2e/show-server.cjs",
                  root / "server/node_modules/express/package.json"]
         files.extend(args.dist / f for f in ("index.html", "admin.html", "mc-voice-worklet.js"))
+    if args.inference == "auto" and case in ("landmarks", "latency", "soak"):
+        files.extend(root / "e2e" / name for name in ("tracked_soak.py", "landmarks.py", "soak.py"))
     if case == "races":
         files.append(root / "e2e/director_races.py")
     if case in ("pose_browser", "offline_preview", "demo_listening_browser"):
@@ -659,59 +668,162 @@ def assess_page(case, folder):
     return ("passed", []) if ok else ("failed", [case + " 離線播放或操作驗證未完成"])
 
 
-def backend_gpu_issues(backend, inference, gpu):
-    """Fail GPU qualification if --inference auto lacks backend telemetry or fell back to CPU."""
-    if inference != "auto":
-        return []
+CAMERA_CASES = ("tracked_soak", "soak", "landmarks")
+MODE_DETECTORS = {"face": {"face"}, "upper": {"face", "hand", "pose"}, "full": {"face", "hand", "pose"}}
+LLVC_CASES = ("voice_trim", "latency", "soak", "tracked_soak")
+
+
+def detector_history(rows):
+    """A final GPU sample must never erase an earlier CPU or synthetic observation."""
+    delegates = {}
+    fallback = synthetic = False
+    for row in rows:
+        synthetic |= (row.get("synthetic") is True or row.get("syntheticDelegates") is True
+                      or row.get("delegateSource") == "synthetic")
+        fallback |= row.get("fallbackObserved") is True
+        current = row.get("delegates")
+        if isinstance(current, dict):
+            for detector, value in current.items():
+                if value is None:
+                    continue  # An inactive detector carries no new observation.
+                fallback |= str(value).upper() == "CPU"
+                synthetic |= str(value).lower() == "synthetic"
+                delegates[detector] = value
+    return dict(delegates=delegates or None, fallbackObserved=fallback, syntheticDelegates=synthetic)
+
+
+def inspect_backend(show, case, rows=()):
+    embed = show.stage.evaluate("() => document.querySelector('#avatarIframe')?.src || ''")
+    gl = show.rig().evaluate("""() => {
+      const gl = document.createElement('canvas').getContext('webgl2');
+      const ext = gl?.getExtension('WEBGL_debug_renderer_info');
+      return {webgl2: !!gl, webglRenderer: ext && gl.getParameter(ext.UNMASKED_RENDERER_WEBGL),
+              webglVendor: ext && gl.getParameter(ext.UNMASKED_VENDOR_WEBGL)};
+    }""")
+    backend = dict(requestedGpu=show.args.gpu, requestedInference=show.args.inference,
+                   embedUrl=embed, cpuOverrideInUrl="inference=cpu" in embed if embed else None, **gl)
+    backend.update(detector_history(rows))
+    if case in LLVC_CASES:
+        try:
+            with urlopen(f"http://127.0.0.1:{show.vc_port}/health", timeout=4) as resp:
+                data = json.load(resp)
+            backend["voice"] = {key: data.get(key) for key in (
+                "engine", "provider", "protocol", "blockSize", "blockMs", "sampleRate", "reference",
+                "referenceGraphSha256")}
+            for key in ("expectedVoiceProvider", "voiceProvider"):
+                if key in data:
+                    backend[key] = data[key]
+        except (OSError, ValueError):
+            backend["voice"] = None
+    return backend
+
+
+def backend_gpu_issues(backend, inference, gpu, case="tracked_soak", mode=None):
     if not isinstance(backend, dict):
-        return ["GPU 驗證欠缺後端與渲染器回報"]
+        return ["GPU 驗證欠缺後端與渲染器回報"] if inference == "auto" else []
     issues = []
+    voice = backend.get("voice") if isinstance(backend.get("voice"), dict) else {}
+    requested_cuda = any(source.get(key) == "CUDAExecutionProvider"
+                         for source in (backend, voice) for key in ("expectedVoiceProvider", "voiceProvider"))
+    provider = voice.get("provider")
+    if requested_cuda and provider != "CUDAExecutionProvider":
+        voice["qualification"] = "gpu-provider-mismatch"
+        backend["voice"] = voice
+        issues.append("Expected CUDAExecutionProvider for voice, received " + str(provider))
+    elif case in LLVC_CASES:
+        # The legacy LLVC health endpoint identifies its engine but omits provider.
+        if str(voice.get("engine", "")).upper() != "LLVC":
+            if inference == "auto" or requested_cuda:
+                issues.append("Missing or unexpected voice engine")
+        elif provider in (None, "CPUExecutionProvider"):
+            voice["qualification"] = "historical-cpu-llvc"
+        elif provider != "CUDAExecutionProvider" and inference == "auto":
+            issues.append("Missing or unexpected voice provider")
+    if case == "motion_path":
+        backend["detectorQualification"] = "synthetic-not-real-gpu"
+    if inference != "auto":
+        return issues
     if backend.get("cpuOverrideInUrl") is not False:
         issues.append("GPU 驗證出現或未確認 inference=cpu 網址覆寫")
-    renderer = str(backend.get("webglRenderer") or "").strip()
-    if gpu != "software":
-        if not renderer:
-            issues.append("GPU 驗證欠缺 WebGL 渲染器資訊")
-        elif "swiftshader" in renderer.lower():
-            issues.append(f"GPU 驗證退回軟件渲染 ({renderer})")
-    delegates = backend.get("delegates")
-    if isinstance(delegates, dict):
-        cpu_detectors = [k for k, v in delegates.items() if str(v).upper() == "CPU"]
-        if cpu_detectors:
-            issues.append("MediaPipe 偵測器退回 CPU: " + ", ".join(sorted(cpu_detectors)))
+    renderer = backend.get("webglRenderer")
+    if (gpu == "software" or backend.get("webgl2") is False
+            or (case == "motion_path" and backend.get("webgl2") is not True) or not isinstance(renderer, str)
+            or not renderer.strip() or re.search("swiftshader|llvmpipe|software|basic render", renderer, re.I)):
+        issues.append(f"GPU 驗證欠缺硬件 WebGL2 渲染器 ({renderer})")
+    if case in CAMERA_CASES:
+        history = detector_history([backend])
+        active = history["delegates"] or {}
+        required = MODE_DETECTORS.get(mode or backend.get("mode"), set())
+        if history["syntheticDelegates"]:
+            issues.append("Synthetic detectors cannot qualify MediaPipe GPU inference")
+        if not active or not required.issubset(active) or any(v != "GPU" for v in active.values()):
+            issues.append("Missing or non-GPU MediaPipe delegates")
+        if history["fallbackObserved"]:
+            issues.append("MediaPipe CPU fallback observed")
     return issues
 
 
-def assess(case, folder, standing_sha=STANDING_SHA, inference="cpu", gpu="default"):
+def case_backends(case, folder, inference):
+    """Yield the backend for each camera mode, or the single case backend."""
+    results = folder / "results"
+    if case == "tracked_soak":
+        report = json.loads((results / "tracked.json").read_bytes())
+        for mode, row in report["runs"].items():
+            yield mode, row.get("backend")
+    elif case == "landmarks":
+        for mode in TARGETS:
+            metrics = json.loads((results / mode / "summary.json").read_bytes())["metrics"]
+            yield mode, metrics.get("detector", {}).get("backend", metrics.get("backend"))
+    elif case in LLVC_CASES or case == "motion_path":
+        location = results if case in LOCAL else folder
+        report = json.loads((location / "summary.json").read_bytes())
+        metrics = report["metrics"]
+        key = {"motion_path": "motion", "voice_trim": "voiceTrim"}.get(case, case)
+        # A failed exercise may have captured the backend before it produced
+        # its normal per-case or per-mode measurements.
+        measurement = metrics.get(key, {})
+        for mode in TARGETS if case == "soak" else (case,):
+            row = measurement.get(mode, {}) if case == "soak" else measurement
+            backend = row.get("backend", measurement.get("backend", metrics.get("backend")))
+            if backend is None and inference == "cpu" and case in ("latency", "soak"):
+                # Legacy CPU-only exercises predate provider telemetry.
+                backend = {"voice": {"engine": "LLVC", "provider": None}}
+            for source in (report, metrics, measurement, row):
+                for field in ("expectedVoiceProvider", "voiceProvider"):
+                    if source.get(field) == "CUDAExecutionProvider":
+                        backend = {**(backend or {}), field: source[field]}
+            yield mode, backend
+
+
+def qualify_backends(case, folder, inference, gpu, evidence):
+    issues = []
+    for mode, backend in case_backends(case, folder, inference):
+        issues.extend(f"{mode} · {msg}" for msg in backend_gpu_issues(backend, inference, gpu, case, mode))
+        if evidence is not None:
+            if mode == case:
+                evidence["backend"] = backend
+            else:
+                evidence.setdefault("backends", {})[mode] = backend
+    return issues
+
+
+def assess(case, folder, standing_sha=STANDING_SHA, inference="cpu", gpu="default", evidence=None):
+    status, notes = assess_measurements(case, folder, standing_sha)
+    if status == "failed":
+        return status, notes
+    issues = qualify_backends(case, folder, inference, gpu, evidence)
+    return ("failed", notes + issues) if issues else (status, notes)
+
+
+def assess_measurements(case, folder, standing_sha):
     if case == "standing":
         return assess_standing(folder / "results")
     if case == "motion_path":
-        status, notes = assess_motion(folder / "results")
-        if status != "failed":
-            motion = local_measurement(folder / "results", "motion")
-            gpu_issues = backend_gpu_issues(motion.get("backend"), inference, gpu)
-            if gpu_issues:
-                return "failed", gpu_issues
-        return status, notes
+        return assess_motion(folder / "results")
     if case == "voice_trim":
-        status, notes = assess_trim(folder / "results")
-        if status != "failed":
-            trim = local_measurement(folder / "results", "voiceTrim")
-            gpu_issues = backend_gpu_issues(trim.get("backend"), inference, gpu)
-            if gpu_issues:
-                return "failed", gpu_issues
-        return status, notes
+        return assess_trim(folder / "results")
     if case == "tracked_soak":
-        status, notes = assess_tracked(folder / "results", standing_sha)
-        if status != "failed":
-            data = json.loads((folder / "results" / "tracked.json").read_bytes())
-            gpu_issues = []
-            for mode, row in data.get("runs", {}).items():
-                for issue in backend_gpu_issues(row.get("backend"), inference, gpu):
-                    gpu_issues.append(f"{mode} · {issue}")
-            if gpu_issues:
-                return "failed", gpu_issues
-        return status, notes
+        return assess_tracked(folder / "results", standing_sha)
     if case == "whole":
         return assess_whole(folder / "results")
     if case in LOCAL_PAGES:
@@ -768,6 +880,7 @@ def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA,
     start = time.monotonic()
     code = None
     status, notes = "blocked", issues
+    evidence = {}
     with (folder / "run.log").open("x", encoding="utf-8") as log:
         if not issues:
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONOPTIMIZE="0",
@@ -780,8 +893,14 @@ def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA,
                     status, notes = "interrupted", ["已中斷"]
                 elif code and not (code == 3 and case in LOCAL):
                     status, notes = "failed", [f"子程序結束碼 {code}，請查閱 run.log"]
+                    # A child can fail its own GPU assertions after recording
+                    # telemetry. Keep that evidence in the programme summary.
+                    try:
+                        notes += qualify_backends(case, folder, inference, gpu, evidence)
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                        pass
                 else:
-                    status, notes = assess(case, folder, standing_sha, inference=inference, gpu=gpu)
+                    status, notes = assess(case, folder, standing_sha, inference=inference, gpu=gpu, evidence=evidence)
                     if code == 3 and status == "passed":
                         status, notes = "review", ["子程序要求覆核，請查閱 run.log"]
             except KeyboardInterrupt:
@@ -791,7 +910,7 @@ def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA,
         for note in notes:
             print(note, file=log)
     result = dict(case=case, status=status, returnCode=code, seconds=round(time.monotonic()-start, 2),
-                  notes=notes, log=f"{case}/run.log")
+                  notes=notes, log=f"{case}/run.log", **evidence)
     write_new(folder / "status.json", result)
     return result
 

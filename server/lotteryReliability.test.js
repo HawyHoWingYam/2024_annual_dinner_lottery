@@ -1032,3 +1032,63 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   assert.equal(closed.timedOut, true);
   assert.ok(elapsedMs < 600, `closeMirror should honor bounded timeout, took ${elapsedMs}ms`);
 });
+
+for (const swapAt of ["before open", "before rename", "state link"]) {
+  test("USB mirror preserves the last snapshot after a junction swap " + swapAt, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-swap-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const dataDir = path.join(root, "data");
+    const cacheDir = path.join(root, "cache");
+    const mirrorDir = path.join(root, "mirror");
+    const previous = path.join(root, "previous");
+    fs.mkdirSync(dataDir);
+    fs.mkdirSync(cacheDir);
+    for (const [kind, content] of Object.entries({ participants, prizes, pool_quotas: quotas, awards })) {
+      fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
+    }
+    function redirect() {
+      fs.renameSync(mirrorDir, previous);
+      fs.symlinkSync(dataDir, mirrorDir, "junction");
+    }
+    let swapOnClose = false;
+    const mirrorFs = {
+      ...fs.promises,
+      async open(...args) {
+        const handle = await fs.promises.open(...args);
+        if (swapOnClose) {
+          const close = handle.close.bind(handle);
+          handle.close = async () => {
+            await close();
+            redirect();
+          };
+        }
+        return handle;
+      }
+    };
+    const data = csvData.loadDataFiles(dataDir);
+    const store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorFs });
+    t.after(() => store.closeMirror());
+    store.commit({ selectedPrizeId: "P01" }, data);
+    const first = (await store.flushMirror()).status;
+    assert.equal(first.status, "synced");
+    const original = fs.readdirSync(dataDir);
+    if (swapAt === "before open") redirect();
+    else if (swapAt === "before rename") swapOnClose = true;
+    else {
+      fs.mkdirSync(previous);
+      fs.renameSync(path.join(mirrorDir, help.STATE_FILENAME), path.join(previous, help.STATE_FILENAME));
+      fs.symlinkSync(dataDir, path.join(mirrorDir, help.STATE_FILENAME), "junction");
+    }
+    store.commit({ selectedPrizeId: "P02" }, data);
+    const { status } = await store.flushMirror();
+    assert.equal(status.status, "error");
+    assert.match(status.error, /disjoint|identity|regular file/);
+    assert.equal(status.lastSyncedDigest, first.lastSyncedDigest);
+    assert.equal(status.lastSyncedAt, first.lastSyncedAt);
+    assert.equal(status.syncedSeq, first.syncedSeq);
+    assert.equal(status.lagCommits, 1);
+    assert.deepEqual(fs.readdirSync(dataDir), original);
+    assert.equal(require("./lotteryState").digest(fs.readFileSync(path.join(previous, help.STATE_FILENAME))),
+      first.lastSyncedDigest);
+  });
+}

@@ -2,6 +2,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const { randomUUID } = require("node:crypto");
 const help = require("./help");
+const { checkMirrorPath, assertSafeMirrorDestination } = require("./scripts/eventPaths.cjs");
 const lottery = require("./lotteryState");
 const { findNextPrizeId } = require("../product/src/lottery/lotteryEngine.cjs");
 
@@ -14,10 +15,11 @@ function sleepMs(ms) {
   });
 }
 
-async function renameAsyncWithRetry(fsp, srcPath, destPath) {
+async function renameAsyncWithRetry(fsp, srcPath, destPath, validate) {
   const maxAttempts = 4;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
+      await validate();
       await fsp.rename(srcPath, destPath);
       return;
     } catch (err) {
@@ -34,14 +36,21 @@ async function renameAsyncWithRetry(fsp, srcPath, destPath) {
 // async USB mirror are derived from authoritative committed bytes. No mirror
 // failure may ever block or undo a locally committed draw.
 class LotteryStore {
-  constructor(cacheDir, data, { mirrorDir = null, mirrorRetryMs = DEFAULT_MIRROR_RETRY_MS, mirrorFs = null, onMirrorStatus = null } = {}) {
+  constructor(cacheDir, data, { mirrorDir = null, dataDir = data?.dataDir, mirrorRetryMs = DEFAULT_MIRROR_RETRY_MS, mirrorFs = null, onMirrorStatus = null } = {}) {
     this.cacheDir = cacheDir;
     this.error = null;
     this.auditPending = false;
     this.backupAvailable = false;
     this.state = help.createDefaultState();
     this.commitSeq = 0;
-    this.mirrorDir = mirrorDir ? path.resolve(mirrorDir) : null;
+    this.mirrorDir = null;
+    if (mirrorDir) {
+      const checked = checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: mirrorDir });
+      this.mirrorDir = checked.mirror;
+      this.expectedMirrorDir = checked.mirror;
+      this.mirrorProtectedRoots = checked.protectedRoots;
+      this.mirrorIdentity = fs.lstatSync(this.mirrorDir, { bigint: true, throwIfNoEntry: false });
+    }
     this.mirrorRetryMs = Number.isFinite(mirrorRetryMs) && mirrorRetryMs > 0 ? mirrorRetryMs : DEFAULT_MIRROR_RETRY_MS;
     this._mirrorFs = mirrorFs || fs.promises;
     this._onMirrorStatus = typeof onMirrorStatus === "function" ? onMirrorStatus : null;
@@ -61,6 +70,7 @@ class LotteryStore {
       lastSyncedAt: null,
       lastAttemptAt: null,
       lastError: null,
+      error: null,
       consecutiveFailures: 0
     };
 
@@ -173,25 +183,42 @@ class LotteryStore {
 
   async _writeMirrorAtomic(job) {
     const fsp = this._mirrorFs;
-    await fsp.mkdir(this.mirrorDir, { recursive: true });
+    const validate = async () => {
+      this.mirrorIdentity = await assertSafeMirrorDestination(
+        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, this.mirrorIdentity);
+    };
+    if (!this.mirrorIdentity) {
+      await validate();
+      if (!this.mirrorIdentity) await fsp.mkdir(this.mirrorDir, { recursive: true });
+    }
     const destPath = path.join(this.mirrorDir, help.STATE_FILENAME);
     const suffix = `${process.pid}.${job.seq}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
     const tmpPath = path.join(this.mirrorDir, `.${help.STATE_FILENAME}.${suffix}.tmp`);
     let handle = null;
+    let created = false;
     try {
+      await validate();
+      if (!this.mirrorIdentity) throw new Error("USB mirror directory disappeared");
       handle = await fsp.open(tmpPath, "wx");
+      created = true;
+      await validate();
       await handle.writeFile(job.bytes);
       if (typeof handle.sync === "function") {
         await handle.sync();
       }
       await handle.close();
       handle = null;
-      await renameAsyncWithRetry(fsp, tmpPath, destPath);
+      await renameAsyncWithRetry(fsp, tmpPath, destPath, validate);
     } catch (err) {
       if (handle) {
         try { await handle.close(); } catch (_) {}
       }
-      try { await fsp.unlink(tmpPath); } catch (_) {}
+      if (created) {
+        try {
+          await validate();
+          await fsp.unlink(tmpPath);
+        } catch { /* Never clean up through a redirected path. */ }
+      }
       throw err;
     }
   }
@@ -216,16 +243,16 @@ class LotteryStore {
             this.mirrorStatus.lastSyncedDigest = job.digest;
             this.mirrorStatus.lastSyncedAt = nowIso;
             this.mirrorStatus.lastAttemptAt = nowIso;
-            this.mirrorStatus.lastError = null;
+            this.mirrorStatus.error = this.mirrorStatus.lastError = null;
             this.mirrorStatus.consecutiveFailures = 0;
             this.mirrorStatus.lagCommits = Math.max(0, this.commitSeq - this.mirrorStatus.syncedSeq);
             this.mirrorStatus.status = this._pendingMirror ? "syncing" : "synced";
             this._notifyMirrorStatus();
           } catch (err) {
             const nowIso = new Date().toISOString();
-            const message = err?.code ? `${err.code}: ${err.message}` : (err?.message || "USB 鏡像寫入失敗");
+            const message = err?.reason || (err?.code ? `${err.code}: ${err.message}` : (err?.message || "USB 鏡像寫入失敗"));
             this.mirrorStatus.lastAttemptAt = nowIso;
-            this.mirrorStatus.lastError = message;
+            this.mirrorStatus.error = this.mirrorStatus.lastError = message;
             this.mirrorStatus.consecutiveFailures += 1;
             this.mirrorStatus.status = "error";
             // Retain the failed snapshot if no newer commit superseded it so replug recovers automatically.

@@ -9,7 +9,6 @@ const CHECKSUM = "manifest.sha256";
 const RESTORED = "restore-complete.json";
 const SYNTHETIC = ".synthetic-testing";
 const stat = (folder, name) => fs.lstatSync(path.join(folder, name), { throwIfNoEntry: false });
-const realpathNative = typeof fs.realpathSync.native === "function" ? fs.realpathSync.native : fs.realpathSync;
 
 function canonicalPath(targetPath) {
   const resolved = path.resolve(targetPath);
@@ -17,14 +16,16 @@ function canonicalPath(targetPath) {
   let cursor = resolved;
   while (true) {
     try {
-      const real = realpathNative(cursor);
+      const real = fs.realpathSync.native(cursor);
       return missingSegments.length ? path.join(real, ...missingSegments.reverse()) : real;
     } catch (err) {
-      if (err && err.code !== "ENOENT" && err.code !== "ENOTDIR") {
-        return resolved;
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") {
+        reject("INVALID_MIRROR_PATH", "Cannot resolve mirror or protected path: " + (err?.code || "realpath failed"));
       }
       const parent = path.dirname(cursor);
-      if (!parent || parent === cursor) return resolved;
+      if (parent === cursor || fs.lstatSync(cursor, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        reject("INVALID_MIRROR_PATH", "Cannot resolve mirror volume or dangling link");
+      }
       missingSegments.push(path.basename(cursor));
       cursor = parent;
     }
@@ -40,35 +41,36 @@ const same = (a, b) => path.relative(normalizeForCompare(a), normalizeForCompare
 function isSameOrNested(a, b) {
   const na = normalizeForCompare(a);
   const nb = normalizeForCompare(b);
-  const relAB = path.relative(na, nb);
-  if (relAB === "" || (!relAB.startsWith("..") && !path.isAbsolute(relAB))) return true;
-  const relBA = path.relative(nb, na);
-  return relBA === "" || (!relBA.startsWith("..") && !path.isAbsolute(relBA));
+  const contained = rel => rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
+  return contained(path.relative(na, nb)) || contained(path.relative(nb, na));
 }
 
 function reject(code, reason) {
   throw Object.assign(new Error(code), { code, reason });
 }
 
-function checkMirrorPath({ data, cache, mirror }) {
-  if (typeof mirror !== "string" || !mirror.trim()) {
-    reject("INVALID_MIRROR_PATH", "Mirror directory path must be a non-empty path");
+function checkProtectedRoots(mirror, protectedRoots) {
+  for (const root of protectedRoots) {
+    if (isSameOrNested(mirror, root)) {
+      reject("INVALID_MIRROR_PATH", "Mirror directory must be disjoint from data, cache and repository paths");
+    }
   }
-  const canonMirror = canonicalPath(mirror);
-  const canonData = data ? canonicalPath(data) : null;
-  const canonCache = cache ? canonicalPath(cache) : null;
+}
 
-  const existing = fs.lstatSync(canonMirror, { throwIfNoEntry: false });
-  if (existing && !existing.isDirectory()) {
-    reject("INVALID_MIRROR_PATH", "Mirror path must be a directory, not a file or symlink");
+function checkMirrorAncestors(dir) {
+  // Walk from the volume down so a junction cannot hide a protected parent
+  // or redirect even the marker lookups into an unrelated tree.
+  const ancestors = [];
+  for (let root = dir; ; root = path.dirname(root)) {
+    ancestors.push(root);
+    if (root === path.dirname(root)) break;
   }
-  if (canonData && isSameOrNested(canonMirror, canonData)) {
-    reject("INVALID_MIRROR_PATH", "Mirror directory must be disjoint from the data directory");
-  }
-  if (canonCache && isSameOrNested(canonMirror, canonCache)) {
-    reject("INVALID_MIRROR_PATH", "Mirror directory must be disjoint from the cache directory");
-  }
-  for (const root of new Set([canonMirror, path.dirname(canonMirror)])) {
+  for (const root of ancestors.reverse()) {
+    const entry = fs.lstatSync(root, { throwIfNoEntry: false });
+    if (!entry) break;
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      reject("INVALID_MIRROR_PATH", "Mirror path must contain only directories, without symlinks or junctions");
+    }
     if (stat(root, "synthetic.only") || stat(root, SYNTHETIC)) {
       reject("INVALID_MIRROR_PATH", "Mirror directory must not point inside a rehearsal folder");
     }
@@ -79,7 +81,61 @@ function checkMirrorPath({ data, cache, mirror }) {
       reject("INVALID_MIRROR_PATH", "Mirror directory must not point inside a restored event folder");
     }
   }
-  return { mirror: canonMirror };
+}
+
+function checkMirrorPath({ data, cache, mirror }) {
+  if (typeof mirror !== "string" || !mirror.trim()) {
+    reject("INVALID_MIRROR_PATH", "Mirror directory path must be a non-empty path");
+  }
+  const requested = path.resolve(mirror);
+  const roots = [data, cache, path.resolve(__dirname, "../..")].filter(Boolean);
+  checkProtectedRoots(requested, roots.map(dir => path.resolve(dir)));
+  checkMirrorAncestors(requested);
+
+  const canonMirror = canonicalPath(requested);
+  const protectedRoots = roots.map(canonicalPath);
+  checkProtectedRoots(canonMirror, protectedRoots);
+  if (canonMirror !== requested) checkMirrorAncestors(canonMirror);
+  return { mirror: canonMirror, protectedRoots };
+}
+
+// Keep USB I/O off the synchronous lottery commit path. A missing destination
+// is allowed, but its parent must resolve to the directory approved at startup.
+async function assertSafeMirrorDestination(mirrorDir, protectedRoots, expectedCanonicalDir, identity) {
+  let real;
+  try {
+    real = await fs.promises.realpath(mirrorDir);
+  } catch (err) {
+    if (identity || err.code !== "ENOENT") throw err;
+    let parent = mirrorDir;
+    while (true) {
+      try {
+        const stat = await fs.promises.lstat(parent);
+        if (!stat.isDirectory()) reject("INVALID_MIRROR_PATH", "Unsafe mirror ancestor");
+        break;
+      } catch (error) {
+        if (error.code !== "ENOENT" || parent === path.dirname(parent)) throw error;
+        parent = path.dirname(parent);
+      }
+    }
+    const candidate = path.join(await fs.promises.realpath(parent), path.relative(parent, mirrorDir));
+    checkProtectedRoots(candidate, protectedRoots);
+    if (!same(candidate, expectedCanonicalDir)) reject("INVALID_MIRROR_PATH", "USB mirror ancestor changed");
+    return null;
+  }
+  checkProtectedRoots(real, protectedRoots);
+  const dir = await fs.promises.lstat(mirrorDir, { bigint: true });
+  if (!same(real, expectedCanonicalDir) || !dir.isDirectory() ||
+      (identity && (dir.dev !== identity.dev || dir.ino !== identity.ino))) {
+    reject("INVALID_MIRROR_PATH", "USB mirror directory identity changed");
+  }
+  const target = await fs.promises.lstat(path.join(mirrorDir, "state.json")).catch(err => {
+    if (err.code !== "ENOENT") throw err;
+  });
+  if (target && !target.isFile()) {
+    reject("INVALID_MIRROR_PATH", "USB mirror state.json must be a regular file, not a link");
+  }
+  return { dev: dir.dev, ino: dir.ino };
 }
 
 // Also check outside the requested backup scope. A data-only copy otherwise
@@ -137,5 +193,6 @@ module.exports = {
   isSameOrNested,
   rejectRehearsal,
   checkMirrorPath,
+  assertSafeMirrorDestination,
   checkEventPaths
 };

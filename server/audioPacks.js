@@ -301,7 +301,7 @@ async function acquireChange(root, channel) {
   };
 }
 
-function createPackStore(cacheDir) {
+function createPackStore(cacheDir, { preflight = false } = {}) {
   const root = path.join(cacheDir, "packs");
   const pointer = channel => path.join(root, channel + ".json");
   const directory = (channel, version) => path.join(root, channel + "-" + versionId(version));
@@ -338,7 +338,7 @@ function createPackStore(cacheDir) {
       prior = previous;
       const folder = directory(channel, active.version);
       const manifest = installedManifest(channel, active);
-      requireFolder(path.join(folder, "audio"));
+      if (!preflight) requireFolder(path.join(folder, "audio"));
       manifest.roles = manifest.roles.map(selectRole);
       const entries = new Map();
       for (const row of manifest.entries) {
@@ -380,6 +380,41 @@ function createPackStore(cacheDir) {
   function handles(req) {
     const selected = state[channelFor(req)];
     return Boolean(req.edgeOnly || selected.active || selected.error);
+  }
+
+  // Inspect the complete active manifest, including takes outside today's
+  // plan. Legacy manifests bind the file length only through SHA-256.
+  function inspectAudio(edgeOnly) {
+    const {entries, folder} = state[edgeOnly ? "edge" : "roles"];
+    const files = new Map();
+    const audio = path.join(folder, "audio");
+    for (const row of entries.values()) {
+      const name = audioFileName(row);
+      if (!files.has(name)) {
+        try {
+          requireFolder(audio);
+          const file = path.join(audio, name);
+          const stat = fs.lstatSync(file);
+          requireThat(stat.isFile() && stat.size > 0 && stat.size <= MAX_AUDIO_BYTES);
+          const bytes = fs.readFileSync(file);
+          requireThat(bytes.length === stat.size && digest(bytes) === row.sha256);
+          files.set(name, stat.size);
+        } catch (err) {
+          files.set(name, err.code === "ENOENT" ? "missing" : "corrupt");
+        }
+      }
+      const size = files.get(name);
+      if (typeof size === "number" && ["bytes", "byteLength", "sizeBytes"].some(
+        key => Object.hasOwn(row, key) && row[key] !== size)) files.set(name, "corrupt");
+    }
+    const sizes = [...files.values()];
+    const verifiedFiles = sizes.filter(size => typeof size === "number").length;
+    const missingFiles = sizes.filter(size => size === "missing").length;
+    return {
+      verified: row => typeof files.get(audioFileName(row)) === "number",
+      counts: {uniqueFiles: files.size, verifiedFiles, missingFiles,
+        corruptFiles: files.size - verifiedFiles - missingFiles}
+    };
   }
 
   function lookup(req, audio = true) {
@@ -485,7 +520,7 @@ function createPackStore(cacheDir) {
   }
 
   refreshPacks();
-  return {root, handles, lookup, refreshPacks, getPackStatus, importPack, rollbackPack, verifyPack,
+  return {root, handles, lookup, inspectAudio, refreshPacks, getPackStatus, importPack, rollbackPack, verifyPack,
     exportPack: (destination, data) => verifyPack(data, destination)};
 }
 

@@ -5,10 +5,12 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 import wave
 
 if __package__:
@@ -360,6 +362,147 @@ class ProgrammeTests(unittest.TestCase):
                 start, end = graph["worklet"]
                 check("review", graph, worklet=[start, dict(start, reason="gap"), end])
 
+    def gpu_backend(self, **changes):
+        return {**dict(webglRenderer="ANGLE NVIDIA D3D11", webgl2=True, cpuOverrideInUrl=False,
+                       delegates={"face": "GPU", "hand": "GPU", "pose": "GPU"},
+                       voice={"engine": "LLVC", "provider": "CPUExecutionProvider"}),
+                **changes}
+
+    def test_tracking_requires_nonempty_real_gpu_delegates(self):
+        for case in matrix.CAMERA_CASES:
+            with self.subTest(case=case):
+                self.assertFalse(matrix.backend_gpu_issues(self.gpu_backend(), "auto", "default", case))
+                for invalid in [dict(delegates=None), dict(delegates={}), dict(delegates={"face": None}),
+                                dict(delegates={"pose": "GPU", "hand": "CPU"}), dict(synthetic=True),
+                                dict(syntheticDelegates=True), dict(delegateSource="synthetic")]:
+                    self.assertTrue(matrix.backend_gpu_issues(self.gpu_backend(**invalid), "auto", "default", case))
+                self.assertFalse(matrix.backend_gpu_issues(None, "cpu", "default", case))
+
+    def test_face_mode_ignores_inactive_detectors_but_requires_active_gpu(self):
+        face = dict(face="GPU", hand=None, pose=None)
+        backend = self.gpu_backend(delegates=face)
+        for case in matrix.CAMERA_CASES:
+            for mode in ("face", None):
+                self.assertFalse(matrix.backend_gpu_issues(backend, "auto", "default", case, mode))
+            for mode in ("upper", "full"):
+                self.assertTrue(matrix.backend_gpu_issues(backend, "auto", "default", case, mode))
+                self.assertFalse(matrix.backend_gpu_issues(self.gpu_backend(), "auto", "default", case, mode))
+            hand_only = self.gpu_backend(delegates=dict(hand="GPU", face=None))
+            self.assertTrue(matrix.backend_gpu_issues(hand_only, "auto", "default", case, "face"))
+        history = matrix.detector_history([dict(delegates=face), dict(delegates={"face": None})])
+        self.assertEqual(history["delegates"], {"face": "GPU"})
+
+    def test_face_fallback_and_synthetic_delegate_values_are_latched(self):
+        for value, flag in [("CPU", "fallbackObserved"), ("synthetic", "syntheticDelegates")]:
+            rows = [dict(delegates=dict(face=v, hand=None, pose=None)) for v in ("GPU", value, None)]
+            history = matrix.detector_history(rows)
+            self.assertEqual(history["delegates"], {"face": value})
+            self.assertTrue(history[flag])
+            for samples in (rows, rows + [rows[0]]):
+                backend = self.gpu_backend(**matrix.detector_history(samples))
+                self.assertTrue(backend[flag])
+                self.assertTrue(matrix.backend_gpu_issues(backend, "auto", "default", "tracked_soak", "face"))
+
+    def test_fallback_survives_later_gpu_samples(self):
+        for earlier in [dict(delegates={"face": "CPU"}), dict(fallbackObserved=True)]:
+            history = matrix.detector_history([earlier, dict(delegates={"face": "GPU"})])
+            self.assertEqual(history["delegates"], {"face": "GPU"})
+            self.assertTrue(history["fallbackObserved"])
+            for case in matrix.CAMERA_CASES:
+                self.assertTrue(matrix.backend_gpu_issues(self.gpu_backend(**history), "auto", "default", case))
+
+    def test_motion_qualifies_only_the_hardware_renderer(self):
+        backend = self.gpu_backend(synthetic=True, delegates={"face": "synthetic"})
+        self.assertFalse(matrix.backend_gpu_issues(backend, "auto", "default", "motion_path"))
+        self.assertEqual(backend["detectorQualification"], "synthetic-not-real-gpu")
+        for changes in [dict(webglRenderer=""), dict(webglRenderer="ANGLE SwiftShader"), dict(webgl2=False),
+                        dict(cpuOverrideInUrl=True), dict(cpuOverrideInUrl=None)]:
+            self.assertTrue(matrix.backend_gpu_issues({**backend, **changes}, "auto", "default", "motion_path"))
+        self.assertTrue(matrix.backend_gpu_issues(backend, "auto", "software", "motion_path"))
+
+    def test_auto_voice_cases_require_known_engine_and_provider(self):
+        for case in matrix.LLVC_CASES:
+            for voice in (None, {}, {"provider": "CPUExecutionProvider"},
+                          {"engine": "other", "provider": "CPUExecutionProvider"},
+                          {"engine": "LLVC", "provider": "unknown"}):
+                with self.subTest(case=case, voice=voice):
+                    backend = self.gpu_backend(voice=voice)
+                    self.assertTrue(matrix.backend_gpu_issues(backend, "auto", "default", case))
+                    self.assertNotIn("qualification", voice or {})
+            legacy = self.gpu_backend(voice={"engine": "LLVC"})
+            self.assertFalse(matrix.backend_gpu_issues(legacy, "auto", "default", case))
+            self.assertEqual(legacy["voice"]["qualification"], "historical-cpu-llvc")
+
+    def test_historical_llvc_and_cuda_voice_mismatch(self):
+        for case in matrix.LLVC_CASES:
+            backend = self.gpu_backend()
+            if case not in matrix.CAMERA_CASES:
+                backend["delegates"] = None
+            self.assertFalse(matrix.backend_gpu_issues(backend, "auto", "default", case))
+            self.assertEqual(backend["voice"]["qualification"], "historical-cpu-llvc")
+            for request in ("expectedVoiceProvider", "voiceProvider"):
+                for provider in (None, "CPUExecutionProvider", "CUDAExecutionProvider"):
+                    voice = {"engine": "LLVC", "provider": provider}
+                    row = {**backend, request: "CUDAExecutionProvider", "voice": voice}
+                    errors = matrix.backend_gpu_issues(row, "auto", "default", case)
+                    self.assertEqual(bool(errors), provider != "CUDAExecutionProvider")
+                    if errors:
+                        self.assertEqual(voice["qualification"], "gpu-provider-mismatch")
+                    else:
+                        self.assertNotIn("qualification", voice)
+
+    def test_failed_exercises_capture_backend_before_reporting(self):
+        self.root.mkdir(parents=True)
+        rows = [{"delegates": {"face": "GPU", "hand": None, "pose": None}}]
+        for suite in ("landmarks", "latency", "soak"):
+            with self.subTest(suite=suite):
+                # Exercise the real reporting context without Playwright or services.
+                modules = {name: MagicMock() for name in
+                           ("playwright.sync_api", "landmarks", "rehearsal", "soak", "vc_latency")}
+                modules["programme"] = matrix
+                modules["landmarks"].CASES = {"face": ("portrait.jpg", ())}
+                exercise = {"landmarks": modules["landmarks"].probe, "latency": modules["vc_latency"].run_latency,
+                            "soak": modules["soak"].run_soak}[suite]
+                exercise.side_effect = AssertionError("exercise failed")
+                show = modules["rehearsal"].Show.return_value
+                show.out = self.root
+                show.stage.evaluate.return_value = rows
+                show.measurements = {}
+                if suite == "soak":
+                    show.measurements["soak"] = {"face": {"raw": "partial.jsonl"}}
+                    raw = {"stage": {"tracking": rows}}
+                    (show.out / "partial.jsonl").write_text(json.dumps(raw), encoding="utf-8")
+                reported = []
+                show.report.side_effect = lambda ok: reported.append((ok, dict(show.measurements)))
+                backend = self.gpu_backend(delegates=None)
+                with patch.dict("sys.modules", modules), patch.object(matrix, "inspect_backend", return_value=backend):
+                    runner = runpy.run_path(str(Path(__file__).with_name("tracked_soak.py")))
+                    with self.assertRaisesRegex(AssertionError, "exercise failed"):
+                        runner["run_with_telemetry"](SimpleNamespace(suite=suite, out=self.root / suite))
+                self.assertEqual(len(reported), 1)
+                ok, metrics = reported[0]
+                self.assertFalse(ok)
+                self.assertEqual(metrics["backend"], backend)
+                if suite == "landmarks":
+                    self.assertEqual(json.loads((show.out / "channels.json").read_bytes()), rows)
+                if suite == "soak":
+                    self.assertEqual(metrics["soak"]["face"]["backend"]["delegates"], {"face": "GPU"})
+
+    def test_auto_soak_summary_checks_each_camera_mode_and_keeps_voice_scope(self):
+        self.local_inputs()
+        self.actions["soak"] = modes = {mode: dict(status="ok", backend=self.gpu_backend())
+                                       for mode in ("face", "upper", "full", "live", "manual", "auto")}
+        modes["face"]["backend"]["delegates"] = dict(face="GPU", hand=None, pose=None)
+        modes["upper"]["backend"]["fallbackObserved"] = True
+        modes["live"]["backend"]["delegates"] = None
+        self.assertEqual(self.invoke("--case", "soak", "--inference", "auto"), 1)
+        case = self.report()["cases"][0]
+        self.assertEqual(case["status"], "failed")
+        self.assertIn("upper", case["notes"][0])
+        self.assertEqual(case["backends"]["face"]["voice"]["qualification"], "historical-cpu-llvc")
+        modes["upper"]["backend"]["fallbackObserved"] = False
+        self.assertEqual(self.invoke("--case", "soak", "--inference", "auto", out=self.artifacts/"retry"), 0)
+
     def test_tracked_review_exit_preserves_evidence_and_rejects_missing_or_short_runs(self):
         self.local_inputs()
         mic = self.synthetic()
@@ -617,6 +760,15 @@ class ProgrammeTests(unittest.TestCase):
             data = dict(success=True,metrics={"detector":record})
             (folder/mode/"summary.json").write_text(json.dumps(data),encoding="utf-8")
         verify("landmarks","passed","full/summary.json",data)
+        self.assertEqual(matrix.assess("landmarks", self.out, inference="auto")[0], "failed")
+        for mode in matrix.TARGETS:
+            path = folder / mode / "summary.json"
+            report = json.loads(path.read_bytes())
+            report["metrics"]["backend"] = self.gpu_backend()
+            if mode == "face":
+                report["metrics"]["backend"]["delegates"] = dict(face="GPU", hand=None, pose=None)
+            path.write_text(json.dumps(report), encoding="utf-8")
+        self.assertEqual(matrix.assess("landmarks", self.out, inference="auto")[0], "passed")
         record["regions"]["leftFoot"] = 1
         verify("landmarks","failed","full/summary.json",data)
         panel = dict(testOnly=True,decoded=9,reload=True,sameExport=True)

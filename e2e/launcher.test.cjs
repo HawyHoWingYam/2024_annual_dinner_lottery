@@ -109,6 +109,10 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
   const dir = fixture(t);
   const p = await available();
   const base = options(p, dir, offline);
+  const builds = path.join(ROOT, "artifacts", "show-dist");
+  const snapshot = () => [builds, path.join(builds, ".leases")].map(dir =>
+    fs.existsSync(dir) ? [fs.statSync(dir).mtimeMs, fs.readdirSync(dir)] : null);
+  const before = snapshot();
   assert.equal(invoke([...base, "--check-only"], 0).event, "check");
   if (process.platform === "win32") {
     const event = invoke(["-Rehearsal", "-CheckOnly", "-NoVoice", "-NoStudio", "-RehearsalDir", dir,
@@ -116,6 +120,7 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
     assert.equal(event.rehearsal, true);
     assert.deepEqual(event.ports, [p[0]]);
   }
+  assert.deepEqual(snapshot(), before, "check-only must not register, release or prune builds");
   for (const flag of ["--demo-voices","--demo-backup","--enable-devices"]) {
     assert.match(invoke([flag, "--check-only", ...offline]).reason, /--rehearsal/);
   }
@@ -583,7 +588,7 @@ test("real local Studio and LLVC combinations, no browser or device", { skip: !i
   }
 });
 
-test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enforces disjoint paths", async t => {
+function eventFixture(t) {
   const root = fixture(t);
   const data = path.join(root, "data");
   const cache = path.join(root, "cache");
@@ -600,6 +605,11 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
   for (const [name, lines] of Object.entries(rows)) {
     fs.writeFileSync(path.join(data, name + ".csv"), lines.join("\r\n") + "\r\n", { flag: "wx" });
   }
+  return { data, cache, mirror };
+}
+
+test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enforces disjoint paths", async t => {
+  const { data, cache, mirror } = eventFixture(t);
   const ports = await available();
 
   // Rehearsal forbids --mirror-dir
@@ -675,4 +685,121 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
     assert.equal(exit, 0);
     await available(ports);
   }
+});
+
+test("live PID leases protect old builds and Vite caches while dead and unleased builds are pruned", async t => {
+  const root = fixture(t);
+  const live = "0123456789abcdef-live", vite = "vite-6.1.0-live";
+  const { leaseBuild } = require(ENTRY);
+  const lease = await leaseBuild(root, () => ({ dir: path.join(root, live, "dist") }), vite);
+  t.after(lease.release);
+  const leases = path.join(root, ".leases");
+  const dead = "0123456789abcdef-dead", unused = "vite-6.2.0-unused";
+  const old = new Date(Date.now() - 3600000);
+  for (const name of [live, vite, dead, unused, "other"]) {
+    fs.mkdirSync(path.join(root, name));
+    fs.utimesSync(path.join(root, name), old, old);
+  }
+  const exited = spawnSync(process.execPath, ["-e", ""]);
+  fs.writeFileSync(path.join(leases, "dead.json"), JSON.stringify({ pid: exited.pid, distName: dead }));
+  const result = spawnSync(process.execPath, ["-e",
+    "require(process.argv[1]).leaseBuild(process.argv[2], () => ({dir: process.cwd()})).then(l => l.release())",
+    ENTRY, root], cwd);
+  assert.equal(result.status, 0, String(result.stderr));
+  for (const name of [live, vite, "other"]) assert.ok(fs.existsSync(path.join(root, name)));
+  for (const name of [dead, unused]) assert.ok(!fs.existsSync(path.join(root, name)));
+  lease.release();
+  assert.deepEqual(fs.readdirSync(leases), []);
+});
+
+test("primitive JSON leases suspend pruning without blocking a new launcher", async t => {
+  const { leaseBuild } = require(ENTRY);
+  const root = fixture(t);
+  const leases = path.join(root, ".leases");
+  const old = path.join(root, "0123456789abcdef-unknown");
+  fs.mkdirSync(leases);
+  fs.mkdirSync(old);
+  fs.utimesSync(old, 1, 1);
+  for (const malformed of [null, 123, "x", false]) {
+    fs.writeFileSync(path.join(leases, "bad.json"), JSON.stringify(malformed));
+    const lease = await leaseBuild(root, () => ({ dir: path.join(root, "current", "dist") }));
+    try {
+      assert.ok(fs.existsSync(old), "unknown ownership must suspend pruning");
+      assert.equal(fs.readdirSync(leases).length, 2);
+    } finally {
+      lease.release();
+    }
+    assert.deepEqual(fs.readdirSync(leases), ["bad.json"]);
+  }
+});
+
+test("legacy wrapper falls back to -NoVoice with a broken python.exe", {skip:process.platform !== "win32"}, t => {
+  const root = fixture(t);
+  const wrapper = path.join(root, "start-with-aimc.ps1");
+  fs.copyFileSync(path.join(ROOT, path.basename(wrapper)), wrapper);
+  fs.writeFileSync(path.join(root, "start-show.ps1"),
+    "param([int]$LotteryPort,[switch]$NoStudio,[switch]$NoVoice,[switch]$CheckOnly,[switch]$Offline)\n" +
+    "if ($NoVoice -and $CheckOnly -and $Offline) { exit 0 }; exit 2");
+  const python = path.join(root, "artifacts/mc-onnx/Scripts/python.exe");
+  fs.mkdirSync(path.dirname(python), {recursive:true});
+  fs.writeFileSync(python, "broken interpreter");
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly"],
+    {...cwd, timeout:15000, encoding:"utf8"});
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /-NoVoice/);
+});
+
+test("check-only distinguishes manifest coverage from missing and corrupt WAV files", async t => {
+  const { data, cache } = eventFixture(t);
+  const { prepareJobs, reviewToken } = require("../server/audioPacks");
+  const { timedSegments } = require("../server/audioFormat");
+  const digest = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+  const jobs = prepareJobs(require("../server/csvData").loadDataFiles(data),
+    { version:"test", model:"test", roles:[{voiceId:"female_lively"}] });
+  const packs = path.join(data, "audio_cache/packs");
+  const folder = path.join(packs, "roles-test");
+  fs.mkdirSync(path.join(folder, "audio"), {recursive:true});
+  const bytes = Buffer.alloc(16044);
+  bytes.write("RIFF");
+  bytes.writeUInt32LE(bytes.length - 8, 4);
+  bytes.write("WAVEfmt ", 8);
+  bytes.writeUInt32LE(16, 16);
+  bytes.writeUInt16LE(1, 20);
+  bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(8000, 24);
+  bytes.writeUInt32LE(16000, 28);
+  bytes.writeUInt16LE(2, 32);
+  bytes.writeUInt16LE(16, 34);
+  bytes.write("data", 36);
+  bytes.writeUInt32LE(bytes.length - 44, 40);
+  const sha256 = digest(bytes);
+  for (const row of jobs.entries) {
+    Object.assign(row, {sha256, ext:"wav", bytes:bytes.length, durationMs:1000,
+      timingSource:"estimated", segments:timedSegments(row.spokenText, 1000)});
+    row.approval = reviewToken(row);
+  }
+  const manifest = JSON.stringify(jobs);
+  fs.writeFileSync(path.join(folder, "manifest.json"), manifest);
+  fs.writeFileSync(path.join(packs, "roles.json"), JSON.stringify({active:{version:"test",hash:digest(manifest)}}));
+  const file = path.join(folder, "audio", sha256 + ".wav");
+  const [port] = await available();
+  const check = () => invoke([...offline, "--check-only", "--lottery-port", String(port),
+    "--data-dir", data, "--cache-dir", cache], 0).eventData.packs.rolesCoverage;
+  for (const fault of ["missingFiles", "corruptFiles"]) {
+    if (fault === "corruptFiles") fs.writeFileSync(file, Buffer.alloc(bytes.length, 1));
+    const report = check();
+    assert.equal(report.manifestAllReady, true);
+    assert.equal(report.uniqueFiles, 1);
+    assert.equal(report[fault], 1);
+    assert.equal(report.verifiedAllReady, false);
+    assert.equal(report.allReady, false);
+    assert.equal(fs.existsSync(file), fault === "corruptFiles");
+  }
+  fs.writeFileSync(file, bytes);
+  assert.equal(check().allReady, true);
+  jobs.entries.at(-1).bytes += 1;
+  const wrongLength = JSON.stringify(jobs);
+  fs.writeFileSync(path.join(folder, "manifest.json"), wrongLength);
+  fs.writeFileSync(path.join(packs, "roles.json"), JSON.stringify({active:{version:"test",hash:digest(wrongLength)}}));
+  assert.equal(check().corruptFiles, 1);
 });

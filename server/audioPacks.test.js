@@ -659,3 +659,26 @@ test("H1 canonicalized zero-PII visemes preserve legacy tokens and reject tamper
   openEntry.choreography = { scene: "hacked", motionPreset: "greet_wave", fallbackPreset: "greet_wave", expression: "happy", props: [] };
   assert.throws(() => verifyEntry(openEntry), /編排/);
 });
+
+test("read-only Edge verification hashes shared takes once and detects missing or damaged MP3s", async t => {
+  const job = await prepared(temporary(t), "e1", true);
+  await job.build();
+  const store = require("./audioPacks").createPackStore(job.cache);
+  await store.importPack(job.pack, {...fixture(), edgeOnly:true});
+  const audio = path.join(job.cache, "packs", "edge-e1", "audio");
+  const [name] = fs.readdirSync(audio);
+  const file = path.join(audio, name);
+  const bytes = fs.readFileSync(file);
+  const spy = t.mock.method(fs, "readFileSync");
+  const {counts} = store.inspectAudio(true);
+  assert.ok(job.jobs.entries.length > counts.uniqueFiles);
+  assert.equal(counts.verifiedFiles, counts.uniqueFiles);
+  assert.equal(spy.mock.calls.filter(call => call.arguments[0] === file).length, 1);
+  bytes[100] ^= 1;
+  fs.writeFileSync(file, bytes);
+  assert.equal(store.inspectAudio(true).counts.corruptFiles, 1);
+  fs.unlinkSync(file);
+  assert.equal(store.inspectAudio(true).counts.missingFiles, 1);
+  fs.mkdirSync(file);
+  assert.equal(store.inspectAudio(true).counts.corruptFiles, 1);
+});

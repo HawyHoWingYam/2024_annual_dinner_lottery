@@ -1,17 +1,15 @@
 """Two real consoles and an isolated projection, using a public WAV and CPU LLVC only."""
 import argparse
 from hashlib import sha256
-import json
 from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
-from urllib.request import urlopen
 
 from playwright.sync_api import sync_playwright
 
 from continuity import CONTROL, posted
 from dress import PROBE, check_routes, read_audio
-from programme import PILOT_SHA, mic_sample
+from programme import PILOT_SHA, backend_gpu_issues, inspect_backend, mic_sample
 from rehearsal import ROOT, Show
 
 
@@ -59,47 +57,6 @@ def values(stage):
     return {voice: stage["voiceTrim"].get(voice, 0) for voice in (FEMALE, MALE)}
 
 
-def inspect_backend(show):
-    embed_url = show.stage.evaluate("() => document.querySelector('#avatarIframe')?.src || ''")
-    gl_info = show.rig().evaluate("""() => {
-      const c = document.createElement('canvas');
-      const gl = c.getContext('webgl2') || c.getContext('webgl');
-      if (!gl) return { renderer: null, vendor: null };
-      const ext = gl.getExtension('WEBGL_debug_renderer_info');
-      return {
-        renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
-        vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)
-      };
-    }""")
-    voice_health = None
-    try:
-        with urlopen(f"http://127.0.0.1:{show.vc_port}/health", timeout=4) as resp:
-            data = json.load(resp)
-        voice_health = {
-            "engine": data.get("engine"),
-            "provider": data.get("provider", "CPUExecutionProvider"),
-            "protocol": data.get("protocol"),
-            "blockSize": data.get("blockSize"),
-            "blockMs": data.get("blockMs"),
-            "sampleRate": data.get("sampleRate"),
-            "reference": data.get("reference"),
-            "referenceGraphSha256": data.get("referenceGraphSha256"),
-        }
-    except Exception:
-        voice_health = None
-    stage_state = show.api()["director"]["stage"]
-    return {
-        "requestedGpu": show.args.gpu,
-        "requestedInference": show.args.inference,
-        "embedUrl": embed_url,
-        "cpuOverrideInUrl": "inference=cpu" in embed_url,
-        "webglRenderer": gl_info.get("renderer"),
-        "webglVendor": gl_info.get("vendor"),
-        "delegates": stage_state.get("delegates") if isinstance(stage_state.get("delegates"), dict) else None,
-        "voice": voice_health,
-    }
-
-
 def exercise(show):
     root = show.temp.resolve(strict=True)
     if (not __debug__ or show.args.suite != "voice" or urlsplit(show.url).hostname != "127.0.0.1"
@@ -117,13 +74,10 @@ def exercise(show):
     stage.evaluate(OBSERVE)
     results = show.measurements["voiceTrim"] = dict(
         synthetic=True, sourceSha256=digest, applied=[], rejected=[], streams=[], resets=[], review=[],
-        backend=inspect_backend(show))
+        backend=inspect_backend(show, "voice_trim"))
     show.measurements["backend"] = results["backend"]
-    if show.args.inference == "auto":
-        assert not results["backend"]["cpuOverrideInUrl"], results["backend"]
-        renderer = str(results["backend"].get("webglRenderer") or "").strip()
-        if show.args.gpu != "software":
-            assert renderer and "swiftshader" not in renderer.lower(), results["backend"]
+    issues = backend_gpu_issues(results["backend"], show.args.inference, show.args.gpu, "voice_trim")
+    assert not issues, issues
     zero = {FEMALE: 0, MALE: 0}
 
     def current():
@@ -270,7 +224,8 @@ def exercise(show):
         page.locator("#mc-trim").wait_for(state="visible")
     start = current()
     assert not start["selected"]["input"] and values(start) == zero and start["trimRevision"]
-    show.click("refresh-devices", a)
+    cmd, _ = posted(a, CONTROL, lambda: show.click("refresh-devices", a))
+    assert cmd["action"] == "refresh-devices"
     stage.wait_for_function("window.testTracks?.length && testTracks.every(t=>t.readyState==='ended')")
 
     def fake(s, kind):

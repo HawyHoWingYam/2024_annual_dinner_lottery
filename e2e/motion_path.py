@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright
 from landmarks import CAPTURE
-from programme import programme_output
+from programme import backend_gpu_issues, inspect_backend, programme_output
 from rehearsal import ROOT, Show
 
 
@@ -271,36 +271,6 @@ def dropout(show, rig):
     assert not show.get_log("media") and not show.get_log("levels")
 
 
-def inspect_backend(show, rig, tracking):
-    embed_url = show.stage.evaluate("() => document.querySelector('#avatarIframe')?.src || ''")
-    gl_info = rig.evaluate("""() => {
-      const c = document.createElement('canvas');
-      const gl = c.getContext('webgl2') || c.getContext('webgl');
-      if (!gl) return { renderer: null, vendor: null };
-      const ext = gl.getExtension('WEBGL_debug_renderer_info');
-      return {
-        renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
-        vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)
-      };
-    }""")
-    delegates = {}
-    for row in tracking or []:
-        if isinstance(row.get("delegates"), dict):
-            delegates.update(row["delegates"])
-    stage_state = show.api()["director"]["stage"]
-    if isinstance(stage_state.get("delegates"), dict):
-        delegates.update(stage_state["delegates"])
-    return {
-        "requestedGpu": show.args.gpu,
-        "requestedInference": show.args.inference,
-        "embedUrl": embed_url,
-        "cpuOverrideInUrl": "inference=cpu" in embed_url,
-        "webglRenderer": gl_info.get("renderer"),
-        "webglVendor": gl_info.get("vendor"),
-        "delegates": delegates or None,
-    }
-
-
 def exercise(show):
     assert show.args.suite == "modes" and not show.args.default_camera
     assert (show.temp / "synthetic.only").read_text() == "isolated"
@@ -340,28 +310,18 @@ def exercise(show):
         dropout(show, rig)
     finally:
         trace = rig.evaluate("motionPath.finish()")
-        trace["tracking"] = show.stage.evaluate("trackSeries")
+        trace.update(synthetic=True, delegateSource="synthetic", tracking=show.stage.evaluate("trackSeries"))
         (show.out / "motion-trace.json").write_text(json.dumps(trace, separators=(",", ":")), encoding="utf-8")
         results = analyse(trace)
         results["scope"] = ("Synthetic landmarks and blendshapes in fake-camera workers. Signal, frame, "
                             "model output and worker reply to first matching completed WebGL render call. "
                             "Excludes recognition, camera hardware, display latency and physical motion.")
-        backend = inspect_backend(show, rig, trace["tracking"])
+        backend = inspect_backend(show, "motion_path", trace["tracking"])
+        backend.update(synthetic=True, syntheticDelegates=True, delegateSource="synthetic")
         results["backend"] = backend
         show.measurements["backend"] = backend
-        if show.args.inference == "auto":
-            if backend["cpuOverrideInUrl"]:
-                results["errors"].append([0, "expected auto inference without inference=cpu in embed URL"])
-            renderer = str(backend.get("webglRenderer") or "").strip()
-            if show.args.gpu != "software":
-                if not renderer:
-                    results["errors"].append([0, "missing WebGL renderer info under GPU auto inference"])
-                elif "swiftshader" in renderer.lower():
-                    results["errors"].append([0, f"unexpected software WebGL fallback: {renderer}"])
-            if isinstance(backend.get("delegates"), dict):
-                cpu_detectors = [k for k, v in backend["delegates"].items() if str(v).upper() == "CPU"]
-                if cpu_detectors:
-                    results["errors"].append([0, "MediaPipe detector fell back to CPU: " + ",".join(sorted(cpu_detectors))])
+        for issue in backend_gpu_issues(backend, show.args.inference, show.args.gpu, "motion_path"):
+            results["errors"].append([0, issue])
         show.measurements["motion"] = results
         show.note("Software response", targetMs=TARGET, stats=results["times"], missed=results["missed"],
                   byMode=results["byMode"], backend=backend, failures=results["errors"])
