@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import wave
 
 import numpy as np
@@ -133,48 +134,37 @@ def cantonese_to_visemes(text: str, jyutping_fn=None) -> list[tuple[str, str]]:
         except ImportError:
             jyutping_fn = None
 
-    units: list[tuple[str, str]] = []
-    if jyutping_fn is not None:
-        pairs = jyutping_fn(text)
-        for chars, jp in pairs:
-            if jp:
-                syls = re.findall(r"[a-z]+[1-6]?", str(jp).lower())
-                for idx, syl in enumerate(syls):
-                    ch = chars[idx] if idx < len(chars) else chars[-1]
-                    units.append((ch, jyutping_to_viseme(syl)))
-            else:
-                for ch in chars:
-                    if ch in PAUSE_PUNCT:
-                        units.append((ch, "REST"))
-                    elif ch.isascii() and ch.isalpha():
-                        for v in english_to_visemes(ch):
-                            units.append((ch, v))
-        return units
-
-    # If pycantonese is unavailable, do NOT guess Mandarin readings for Han chars!
-    for ch in text:
-        if ch in PAUSE_PUNCT:
-            units.append((ch, "REST"))
-        elif ch.isascii() and ch.isalpha():
-            for v in english_to_visemes(ch):
-                units.append((ch, v))
-    return units
+    # Punctuation can swallow several readings (e.g. 三、二、一) in one
+    # unpronounced word. Isolate the Cantonese runs before segmentation.
+    runs = re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]+", text)
+    if not runs:
+        return chunk_to_viseme_units("en", text)
+    if jyutping_fn is None:
+        return []
+    units = []
+    for chars, jp in jyutping_fn(" ".join(runs)):
+        if not chars.isalpha():
+            continue
+        syllables = re.findall(r"[a-z]+[1-6]?", (jp or "").lower())
+        if len(syllables) != len(chars):
+            return []
+        units.extend((ch, jyutping_to_viseme(syl)) for ch, syl in zip(chars, syllables))
+    # Never silently lose an unknown Cantonese character.
+    return units if "".join(ch for ch, _ in units) == "".join(runs) else []
 
 
 def chunk_to_viseme_units(lang: str, text: str, jyutping_fn=None) -> list[tuple[str, str]]:
     if lang == "yue":
         return cantonese_to_visemes(text, jyutping_fn=jyutping_fn)
     if lang == "en":
-        return [(v, v) for v in english_to_visemes(text)]
+        # Preserve acoustic labels instead of substituting the mouth shape.
+        return [(ch, english_to_visemes(ch)[0]) for ch in re.findall("[a-zA-Z]", text)]
     if lang == "ja":
         units: list[tuple[str, str]] = []
         for ch in text:
-            if ch in PAUSE_PUNCT:
-                units.append((ch, "REST"))
-            else:
-                v = kana_to_viseme(ch)
-                if v:
-                    units.append((ch, v))
+            v = kana_to_viseme(ch)
+            if v:
+                units.append((ch, v))
         return units
     return []
 
@@ -335,6 +325,9 @@ class CtcCantoneseAligner:
             logits = self.model(inputs.input_values.to(self.device)).logits[0]
             log_probs = self.torch.nn.functional.log_softmax(logits, dim=-1).cpu().numpy()
 
+        return self.align_emissions(log_probs, duration_ms, chunks)
+
+    def align_emissions(self, log_probs: np.ndarray, duration_ms: int, chunks: list[dict]) -> dict:
         n_frames = log_probs.shape[0]
         ms_per_frame = duration_ms / max(1, n_frames)
 
@@ -344,57 +337,51 @@ class CtcCantoneseAligner:
             if not units:
                 return {"ok": False, "confidence": 0.0, "reason": f"no-phonetic-units:{chunk['lang']}"}
             for ch, viseme in units:
-                tid = self.vocab.get(ch.lower()) or self.vocab.get(ch)
+                tid = self.vocab.get(ch.lower())
                 if tid is None:
+                    tid = self.vocab.get(ch)
+                if tid is None or tid == self.blank_id:
                     return {"ok": False, "confidence": 0.0, "reason": "oov-token"}
                 all_units.append((seg_idx, viseme, int(tid)))
 
         spans, mean_conf = viterbi_ctc_align(log_probs, [tid for _, _, tid in all_units], blank_id=self.blank_id)
-        if not spans:
+        if not spans or not np.isfinite(mean_conf):
             return {"ok": False, "confidence": 0.0, "reason": "ctc-alignment-failed"}
 
-        grouped: dict[int, list[tuple[int, int, str, float]]] = {i: [] for i in range(len(chunks))}
-        for (seg_idx, viseme, _), (f_start, f_end, conf) in zip(all_units, spans):
-            ms_start = max(0, min(duration_ms - 1, round(f_start * ms_per_frame)))
-            ms_end = max(ms_start + 1, min(duration_ms, round(f_end * ms_per_frame)))
-            grouped[seg_idx].append((ms_start, ms_end, viseme, conf))
+        grouped = [[] for _ in chunks]
+        for (index, viseme, _), (start, end, conf) in zip(all_units, spans):
+            grouped[index].append((start, end, viseme, conf))
+
+        blank = np.argmax(log_probs, axis=1) == self.blank_id
+
+        def ms(frame):
+            return round(frame * ms_per_frame)
+
+        def add_gap(marks, first, stop):
+            # Forced blank states alone are insufficient evidence of silence.
+            if ms(stop) - ms(first) >= 60 and blank[first:stop].all():
+                marks.append({"startMs": ms(first), "endMs": ms(stop), "viseme": "REST"})
 
         segments = []
         cursor = 0
-        min_seg_conf = 1.0
-        for seg_idx, chunk in enumerate(chunks):
-            items = grouped[seg_idx]
-            if not items:
-                return {"ok": False, "confidence": 0.0, "reason": "empty-segment-alignment"}
-            seg_conf = float(np.mean([c for _, _, _, c in items]))
-            min_seg_conf = min(min_seg_conf, seg_conf)
-            seg_start = max(cursor, items[0][0]) if seg_idx > 0 else 0
-            seg_end = duration_ms if seg_idx == len(chunks) - 1 else max(seg_start + 1, min(duration_ms, items[-1][1]))
-            visemes = []
-            v_cursor = seg_start
-            for v_start, v_end, v_code, _ in items:
-                s = max(v_cursor, min(seg_end - 1, v_start))
-                e = max(s + 1, min(seg_end, v_end))
-                if s >= seg_end:
-                    break
-                visemes.append({"startMs": s, "endMs": e, "viseme": v_code})
-                v_cursor = e
-            if not visemes:
-                return {"ok": False, "confidence": 0.0, "reason": "collapsed-visemes"}
-            segments.append({
-                "lang": chunk["lang"],
-                "text": chunk["text"],
-                "startMs": seg_start,
-                "endMs": seg_end,
-                "visemes": visemes,
-            })
-            cursor = seg_end
-
-        return {
-            "ok": True,
-            "confidence": round(min(mean_conf, min_seg_conf), 4),
-            "segments": segments,
-        }
+        confidence = mean_conf
+        for index, (chunk, items) in enumerate(zip(chunks, grouped)):
+            confidence = min(confidence, float(np.mean([item[3] for item in items])))
+            start = cursor
+            end = n_frames if index == len(chunks) - 1 else items[-1][1]
+            marks = []
+            for first, last, code, _ in items:
+                add_gap(marks, cursor, first)
+                if code != "REST":
+                    marks.append({"startMs": ms(first), "endMs": ms(last), "viseme": code})
+                cursor = last
+            add_gap(marks, cursor, end)
+            cursor = end
+            if not any(mark["viseme"] != "REST" for mark in marks):
+                return {"ok": False, "confidence": 0.0, "reason": "no-vowel-marks"}
+            segments.append({"lang": chunk["lang"], "text": chunk["text"],
+                             "startMs": ms(start), "endMs": ms(end), "visemes": marks})
+        return {"ok": True, "confidence": confidence, "segments": segments}
 
 
 def load_aligner(args: argparse.Namespace):
@@ -402,6 +389,35 @@ def load_aligner(args: argparse.Namespace):
         checked(args.model_dir is not None, "Supply --model-dir with local offline Cantonese CTC model")
         return CtcCantoneseAligner(args.model_dir, device=args.device)
     raise ValueError(f"Unsupported aligner backend: {args.backend}")
+
+
+def write_sidecar(path: Path, data: dict) -> None:
+    raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write(raw)
+    try:
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def invalidate_stale(path: Path, dry_run: bool) -> dict:
+    if not path.exists():
+        return {}
+    data = json.loads(read_bounded(path, MAX_AUDIO_BYTES))
+    segments = data.get("segments", [])
+    if data.get("timingSource") != "aligned" and not any("visemes" in seg for seg in segments):
+        return {}
+    if dry_run:
+        return {"wouldRemoveStaleSidecar": True}
+    if data.get("timingSource") == "measured":
+        for seg in segments:
+            seg.pop("visemes", None)
+        write_sidecar(path, data)
+        return {"staleVisemesCleared": True}
+    path.unlink()
+    return {"staleSidecarRemoved": True}
 
 
 def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
@@ -450,54 +466,41 @@ def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
             rec = json.loads(read_bounded(receipt_path, 4096))
             checked(rec.get("sha256") == wav_sha, f"WAV SHA mismatch against render receipt for {take_id}")
 
-        if active_aligner is None:
-            # H5: NEVER mark estimated timings as "aligned" when acoustic aligner is unavailable!
-            results.append({
-                "takeId": take_id,
-                "status": "fallback-envelope",
-                "reason": f"aligner-unavailable: {aligner_error}",
-                "confidence": 0.0,
-            })
-            fallback_count += 1
-            continue
-
-        chunks = row.get("chunks") or [{"lang": "yue", "text": row["text"]}]
-        outcome = active_aligner.align_take(samples, rate, duration_ms, chunks)
-        conf = float(outcome.get("confidence", 0.0))
-
-        if not outcome.get("ok") or conf < float(args.min_confidence):
-            # H5: Confidence gate failed -> NEVER write timingSource="aligned"!
-            results.append({
-                "takeId": take_id,
-                "status": "fallback-envelope",
-                "reason": outcome.get("reason") or "below-min-confidence",
-                "confidence": round(conf, 4),
-            })
-            fallback_count += 1
-            continue
-
-        try:
-            canonical_segments = canonicalize_aligned_segments(chunks, outcome["segments"], duration_ms)
-        except ValueError as exc:
-            results.append({
-                "takeId": take_id,
-                "status": "fallback-envelope",
-                "reason": f"canonical-validation-failed: {exc}",
-                "confidence": round(conf, 4),
-            })
-            fallback_count += 1
-            continue
-
         sidecar = wav_path.with_suffix(".segments.json")
+        chunks = row.get("chunks") or [{"lang": "yue", "text": row["text"]}]
+        if active_aligner is None:
+            outcome = {"ok": False, "reason": f"aligner-unavailable: {aligner_error}"}
+        else:
+            try:
+                outcome = active_aligner.align_take(samples, rate, duration_ms, chunks)
+            except (OSError, RuntimeError, ValueError) as exc:
+                outcome = {"ok": False, "reason": f"alignment-failed: {type(exc).__name__}"}
+        conf = float(outcome.get("confidence", 0.0))
+        if not np.isfinite(conf):
+            conf = 0.0
+        reason = None
+        if not outcome.get("ok") or not float(args.min_confidence) <= conf <= 1:
+            reason = outcome.get("reason") or "below-min-confidence"
+        else:
+            try:
+                canonical_segments = canonicalize_aligned_segments(chunks, outcome["segments"], duration_ms)
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                reason = f"canonical-validation-failed: {exc}"
+        if reason:
+            results.append({
+                "takeId": take_id, "status": "fallback-envelope", "reason": reason,
+                "confidence": round(conf, 4), **invalidate_stale(sidecar, args.dry_run),
+            })
+            fallback_count += 1
+            continue
+
         payload = {
             "sha256": wav_sha,
             "timingSource": "aligned",
             "segments": canonical_segments,
         }
         if not args.dry_run:
-            tmp = sidecar.with_suffix(".segments.tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8", newline="\n")
-            tmp.replace(sidecar)
+            write_sidecar(sidecar, payload)
         aligned_count += 1
         results.append({
             "takeId": take_id,

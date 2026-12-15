@@ -5,10 +5,10 @@ Enforces the strict H3 6-step provenance order:
   2. Synthesize or ingest per-take audio via pluggable offline backend
      (`cosyvoice2-yue`, `qwen3-tts`, `voxcpm2-cuda`, `human-rvc`, `human-ingest`).
   3. Convert every take to mono 24 kHz float32 and loudness-normalize to -16 LUFS
-     (with -1.0 dBFS peak ceiling) BEFORE writing final PCM16 WAV bytes or hashing.
+     (with -1.0 dBTP ceiling) BEFORE writing final PCM16 WAV bytes or hashing.
   4. Write mono 24 kHz PCM16 WAV (`takes/<takeId>.wav`) and compute final SHA-256.
   5. Claim/verify `render-origin.json` (`voice-render-1`) with `batch.configSha256`
-     and distinct per-voice `anchors/<voiceId>.wav` SHAs.
+     and distinct per-voice or per-mood reference hashes.
   6. Write per-take `render-receipts/<takeId>.json` (`voice-take-1`).
 
 Strict offline guarantee: never downloads models, never phones home, never sends PII online.
@@ -19,11 +19,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import inspect
 import json
 import math
 import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 from types import SimpleNamespace
 import wave
 
@@ -87,6 +90,7 @@ def read_wav_float32(path: Path) -> tuple[np.ndarray, int]:
             checked(comptype == "NONE" and channels in (1, 2) and rate >= 8000 and frames > 0,
                     f"Unsupported WAV parameters in {path.name}")
             pcm = w.readframes(frames)
+            checked(len(pcm) == frames * channels * sampwidth, f"Truncated WAV: {path.name}")
         if sampwidth == 2:
             data = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
         elif sampwidth == 3:
@@ -256,6 +260,50 @@ def measure_lufs(signal: np.ndarray, rate: int = TARGET_RATE) -> float:
     return -0.691 + 10.0 * math.log10(max(float(np.mean(gated)), 1e-12))
 
 
+def true_peak_envelope(x: np.ndarray) -> np.ndarray:
+    """Maximum absolute 4x reconstructed level in each sample interval."""
+    try:
+        from scipy.signal import resample_poly
+        return np.max(np.abs(resample_poly(x, 4, 1)).reshape(-1, 4), axis=1)
+    except ImportError:
+        # Polyphase windowed sinc for NumPy-only installations.
+        t = np.arange(-40, 41) / 4
+        kernel = np.sinc(t) * np.kaiser(len(t), 5)
+        kernel *= 4 / kernel.sum()
+        return np.maximum.reduce([
+            np.abs(np.convolve(x, kernel[i::4], "full")[10:10 + len(x)])
+            for i in range(4)
+        ])
+
+
+def limit_true_peak(x: np.ndarray, rate: int, ceiling: float) -> np.ndarray:
+    # Look ahead 4 ms. Smooth the gain over 4 ms inside the peak hold,
+    # so the full reduction is in effect before each transient arrives.
+    radius = max(1, round(rate * 0.004))
+    for _ in range(2):
+        peaks = true_peak_envelope(x)
+        if peaks.max() <= ceiling * 0.998:
+            break
+        padded = np.pad(peaks, radius, mode="edge")
+        held = np.lib.stride_tricks.sliding_window_view(padded, 2 * radius + 1).max(axis=1)
+        gain = (ceiling * 0.995) / np.maximum(held, ceiling * 0.995)
+        half = radius // 2
+        smooth = np.convolve(np.pad(gain, half, mode="edge"), np.ones(2 * half + 1) / (2 * half + 1), "valid")
+        x = x * smooth
+    return x
+
+
+def pcm16(signal: np.ndarray) -> np.ndarray:
+    return np.clip(np.round(signal.astype(np.float32) * 32768.0), -32768, 32767).astype("<i2")
+
+
+def audio_levels(x: np.ndarray, rate: int) -> dict:
+    loudness = measure_lufs(x, rate)
+    peak = float(true_peak_envelope(x).max())
+    return {"lufsAfter": loudness if math.isfinite(loudness) else None,
+            "truePeakDbtp": 20 * math.log10(max(peak, 1e-9))}
+
+
 def normalize_lufs(
     signal: np.ndarray,
     rate: int = TARGET_RATE,
@@ -269,22 +317,22 @@ def normalize_lufs(
     peak_before = float(np.max(np.abs(x)))
     checked(peak_before >= 1e-4, "Empty or silent recording")
     lufs_before = measure_lufs(x, rate)
-    if math.isfinite(lufs_before):
-        gain_db = target_lufs - lufs_before
-        gain = 10.0 ** (gain_db / 20.0)
-    else:
-        gain = 1.0
-    y = x.astype(np.float64) * gain
-    peak_after = float(np.max(np.abs(y)))
-    if peak_after > peak_ceiling:
-        y = y * (peak_ceiling / peak_after)
-        peak_after = float(np.max(np.abs(y)))
-    y32 = np.clip(y, -1.0, 1.0).astype(np.float32)
-    lufs_after = measure_lufs(y32, rate)
-    return y32, {
-        "lufsBefore": round(lufs_before, 3) if math.isfinite(lufs_before) else None,
-        "lufsAfter": round(lufs_after, 3) if math.isfinite(lufs_after) else None,
-        "peakDbfs": round(20.0 * math.log10(max(peak_after, 1e-9)), 3),
+    checked(math.isfinite(lufs_before), "Cannot measure generated audio")
+    y = x.astype(np.float64)
+    correction = target_lufs - lufs_before
+    for _ in range(3):
+        limited = limit_true_peak(y * 10 ** (correction / 20), rate, peak_ceiling)
+        y = pcm16(limited).astype(np.float32) / 32768.0
+        levels = audio_levels(y, rate)
+        checked(levels["lufsAfter"] is not None, "Silent PCM16 output")
+        correction = target_lufs - levels["lufsAfter"]
+        if abs(correction) < 0.1:
+            break
+    checked(levels["truePeakDbtp"] <= 20 * math.log10(peak_ceiling), "True peak exceeds ceiling")
+    return y, {
+        "lufsBefore": round(lufs_before, 3),
+        "peakDbfs": round(20 * math.log10(float(np.max(np.abs(y)))), 3),
+        **levels,
     }
 
 
@@ -292,7 +340,7 @@ def write_wav_mono_24k_pcm16(path: Path, signal: np.ndarray) -> dict:
     """Write strictly mono 24 kHz 16-bit PCM WAV exclusively and return metadata."""
     x = np.asarray(signal, dtype=np.float32).reshape(-1)
     checked(len(x) > 0 and bool(np.all(np.isfinite(x))), "Cannot write empty or non-finite WAV")
-    pcm = np.clip(np.round(x * 32767.0), -32768, 32767).astype("<i2")
+    pcm = pcm16(x)
     checked(bool(np.any(pcm != 0)), "Normalized PCM16 WAV would be silent")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -341,14 +389,67 @@ def load_origin(work: Path) -> dict:
     return doc
 
 
+def anchor_name(key: str) -> str:
+    checked(bool(re.fullmatch(r"[a-z_]+(?::[a-z0-9_-]+)?", key)), "Invalid anchor ID")
+    return key.replace(":", ".") + ".wav"
+
+
+def anchor_key(row: dict, available: dict) -> str:
+    mood = f"{row['voiceId']}:{row['emotion']}"
+    return mood if mood in available else row["voiceId"]
+
+
+def anchor_inputs(args, rows):
+    def assignments(option):
+        values = {}
+        for item in getattr(args, option, []) or []:
+            key, sep, value = item.partition("=")
+            checked(sep and value.strip() and key not in values, f"Invalid or duplicate --{option.replace('_', '-')}")
+            values[key] = value.strip()
+        return values
+
+    sources = {k: Path(v) for k, v in assignments("anchor").items()}
+    texts = assignments("anchor_text")
+    files = assignments("anchor_text_file")
+    voices = {row["voiceId"] for row in rows}
+    roles = {f"{row['voiceId']}:{row['emotion']}" for row in rows}
+    checked(sources.keys() <= voices | roles, "Anchor does not match a planned voice or mood")
+    keys = voices | sources.keys()
+    checked((texts.keys() | files.keys()) <= keys and not texts.keys() & files.keys(),
+            "Unexpected or duplicate anchor transcript")
+    for key in sorted(keys):
+        name = anchor_name(key)
+        if key not in sources and args.anchor_dir is not None:
+            sources[key] = args.anchor_dir / name
+        ref = sources.get(key, args.work / "anchors" / name)
+        required = args.backend in ("qwen3-tts", "cosyvoice2-yue")
+        if required or key in sources:
+            checked(ref.is_file() and not ref.is_symlink(), f"Missing reference WAV for {key}")
+        if key not in texts:
+            path = Path(files[key]) if key in files else ref.with_suffix(".txt")
+            if key in files or (required and path.is_file()):
+                texts[key] = read_bounded(path, 65536).decode("utf-8-sig").strip()
+        if required or key in texts:
+            checked(bool(texts.get(key)), f"Supply --anchor-text or --anchor-text-file for {key}")
+    return sources, texts
+
+
 def anchors_for(work: Path, voices: list[str]) -> dict[str, str]:
     values = {}
     for v in voices:
-        anchor_path = work / "anchors" / f"{v}.wav"
+        anchor_path = work / "anchors" / anchor_name(v)
         info = verify_wav_mono_24k_pcm16(anchor_path)
         values[v] = info["sha256"]
     checked(len(set(values.values())) == len(values), "Voices require distinct reference recordings")
     return values
+
+
+def verify_anchors(work: Path, rows: list[dict], batch: dict) -> None:
+    voices = {row["voiceId"] for row in rows}
+    roles = {f"{row['voiceId']}:{row['emotion']}" for row in rows}
+    keys = set(batch["anchors"])
+    checked(voices <= keys <= voices | roles and batch["anchors"] == anchors_for(work, sorted(keys)),
+            "Voice references changed. Prepare a new workspace.")
 
 
 def build_receipt(batch_sha: str, row: dict, anchor_sha: str, wav_sha: str) -> dict:
@@ -385,35 +486,71 @@ def pending_rows(work: Path, rows: list[dict], batch: dict | None) -> list[dict]
             continue
         try:
             info = verify_wav_mono_24k_pcm16(wav_path)
-            valid = bool(batch) and json.loads(read_bounded(proof_path, 4096)) == build_receipt(
-                batch_sha, row, batch["anchors"][row["voiceId"]], info["sha256"]
+            proof = json.loads(read_bounded(proof_path, 4096))
+            if batch and batch.get("truePeakLimitDbtp") is not None:
+                for field in ("lufsAfter", "truePeakDbtp"):
+                    checked(math.isfinite(proof.pop(field)), "Invalid audio measurement")
+            valid = bool(batch) and proof == build_receipt(
+                batch_sha, row, batch["anchors"][anchor_key(row, batch["anchors"])], info["sha256"]
             )
-        except (ValueError, OSError, KeyError):
+        except (ValueError, OSError, KeyError, TypeError):
             valid = False
         checked(valid, "Unverified or changed WAV. Check the original take and its receipt: " + row["takeId"])
     return pending
 
 
-def compute_config_sha(args: argparse.Namespace) -> str:
+def gguf_assets(args):
+    if args.backend != "voxcpm2-cuda":
+        return None
+    files = list(args.model_dir.resolve().glob("*.gguf"))
+    binary = getattr(args, "llama_bin", None)
+    if not files and not binary:
+        return None
+    models = [p for p in files if not p.name.lower().startswith("mmproj")]
+    projectors = [p for p in files if p.name.lower().startswith("mmproj")]
+    checked(len(models) == len(projectors) == 1, "Expected one GGUF model and one mmproj*.gguf")
+    binary = binary or Path(__file__).resolve().parents[2] / "artifacts/tts-models/llama-cuda/llama-tts.exe"
+    checked(args.device in ("cpu", "cuda"), "llama-tts supports CPU or CUDA")
+    assets = (binary.resolve(), models[0], projectors[0])
+    checked(all(p.is_file() and p.stat().st_size for p in assets), "Missing llama-tts executable or GGUF")
+    return assets
+
+
+def file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
     """Compute deterministic provenance configSha256 for the selected backend and parameters."""
     payload: dict = {
         "backend": args.backend,
         "targetRate": TARGET_RATE,
         "targetChannels": TARGET_CHANNELS,
         "targetLufs": float(args.target_lufs),
-        "peakCeilingDbfs": PEAK_CEILING_DBFS,
+        "truePeakLimitDbtp": PEAK_CEILING_DBFS,
+        "limiter": "lookahead-4x-v1",
     }
     if args.backend in ("cosyvoice2-yue", "qwen3-tts", "voxcpm2-cuda"):
         checked(args.model_dir is not None, f"Supply --model-dir with local offline {args.backend} assets")
         model_dir = args.model_dir.resolve()
         checked(model_dir.is_dir(), f"Model directory does not exist: {model_dir}")
-        for candidate in ("config.json", "cosyvoice2.yaml", "cosyvoice.yaml", "generation_config.json"):
-            cfg = model_dir / candidate
-            if cfg.is_file():
-                payload["modelConfigFile"] = candidate
-                payload["modelConfigSha256"] = sha256_bytes(read_bounded(cfg.resolve(), 4 * 1024 * 1024))
-                break
-        checked("modelConfigSha256" in payload, f"Missing model config file in {model_dir}")
+        if text_hashes is None:
+            _, texts = anchor_inputs(args, load_plan(args.work))
+            text_hashes = {k: sha256_bytes(v.encode()) for k, v in texts.items()}
+        payload["anchorTextSha256"] = text_hashes
+        assets = gguf_assets(args)
+        if assets:
+            payload["llamaTtsSha256"], payload["modelSha256"], payload["mmprojSha256"] = map(file_digest, assets)
+            payload["device"] = args.device
+        else:
+            for candidate in ("config.json", "cosyvoice2.yaml", "cosyvoice.yaml", "generation_config.json"):
+                cfg = model_dir / candidate
+                if cfg.is_file():
+                    payload["modelConfigFile"] = candidate
+                    payload["modelConfigSha256"] = sha256_bytes(read_bounded(cfg.resolve(), 4 * 1024 * 1024))
+                    break
+            checked("modelConfigSha256" in payload, f"Missing model config file in {model_dir}")
     elif args.backend == "human-rvc":
         checked(args.input_dir is not None, "Supply --input-dir with native HK Cantonese human WAV recordings")
         checked(args.model_dir is not None, "Supply --model-dir with local offline RVC v2 checkpoint")
@@ -471,7 +608,7 @@ def _load_cosyvoice2_backend(args: argparse.Namespace) -> SimpleNamespace:
     from cosyvoice.cli.cosyvoice import CosyVoice2
     import torch
 
-    model = CosyVoice2(str(args.model_dir.resolve()), load_jit=False, load_trt=False, fp16=(args.device == "cuda"))
+    model = CosyVoice2(str(args.model_dir.resolve()), load_jit=False, load_trt=False, fp16=False)
     rate = int(getattr(model, "sample_rate", TARGET_RATE))
 
     def synthesize(text: str, instruction: str, key: str, ref: Path | None = None, row: dict | None = None) -> tuple[np.ndarray, int]:
@@ -481,7 +618,7 @@ def _load_cosyvoice2_backend(args: argparse.Namespace) -> SimpleNamespace:
             torch.cuda.manual_seed_all(seed)
         checked(ref is not None and ref.is_file(), "CosyVoice2-Yue requires a per-voice reference anchor WAV")
         chunks = []
-        stream = model.inference_instruct2(text, instruction, str(ref), stream=False)
+        stream = model.inference_zero_shot(text, row["anchorText"], str(ref), stream=False, text_frontend=False)
         for out in stream:
             tensor = out["tts_speech"] if isinstance(out, dict) else out
             chunks.append(tensor.detach().cpu().numpy().reshape(-1).astype(np.float32))
@@ -505,14 +642,65 @@ def _load_qwen3_tts_backend(args: argparse.Namespace) -> SimpleNamespace:
     def synthesize(text: str, instruction: str, key: str, ref: Path | None = None, row: dict | None = None) -> tuple[np.ndarray, int]:
         seed = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:7], 16)
         torch.manual_seed(seed)
-        if ref is not None and ref.is_file() and hasattr(model, "generate_voice_clone"):
-            wavs, sr = model.generate_voice_clone(
-                text=text, language="Cantonese", ref_audio=str(ref), ref_text=ANCHOR_LINE, instruct=instruction
-            )
-        else:
-            wavs, sr = model.generate_voice_design(text=text, language="Cantonese", instruct=instruction)
+        checked(ref is not None and ref.is_file(), "Qwen Base cloning requires a reference WAV")
+        wavs, sr = clone(text, ref, row["anchorText"])
         signal = np.asarray(wavs[0] if isinstance(wavs, (list, tuple)) else wavs, dtype=np.float32).reshape(-1)
         return signal, int(sr)
+
+    clone = qwen_clone(model)
+    return SimpleNamespace(rate=TARGET_RATE, synthesize=synthesize, needs_anchor_synth=False)
+
+
+def qwen_clone(model):
+    """Bind the Base clone interface once. **kwargs is not instruction support."""
+    generate = model.generate_voice_clone
+    params = inspect.signature(generate).parameters
+    create = getattr(model, "create_voice_clone_prompt", None)
+    reuse = (callable(create) and "voice_clone_prompt" in params
+             and {"ref_audio", "ref_text"} <= inspect.signature(create).parameters.keys())
+    languages = getattr(model, "get_supported_languages", lambda: None)() or []
+    language = "Cantonese" if "cantonese" in {s.lower() for s in languages} else "Auto"
+    prompts = {}
+
+    def clone(text, ref, transcript):
+        checked(bool(transcript.strip()), "Empty Qwen reference transcript")
+        kwargs = {"text": text}
+        if "language" in params:
+            kwargs["language"] = language
+        if reuse:
+            key = (ref, transcript)
+            if key not in prompts:
+                prompts[key] = create(ref_audio=str(ref), ref_text=transcript)
+            kwargs["voice_clone_prompt"] = prompts[key]
+        else:
+            checked({"ref_audio", "ref_text"} <= params.keys(), "Unsupported Qwen clone signature")
+            kwargs.update(ref_audio=str(ref), ref_text=transcript)
+        return generate(**kwargs)
+
+    return clone
+
+
+def _load_llama_tts(args, binary, model, projector):
+    def synthesize(text, instruction, key, ref=None, row=None):
+        seed = int(hashlib.sha256(key.encode()).hexdigest()[:7], 16)
+        with tempfile.TemporaryDirectory(prefix="voxcpm2-") as tmp:
+            output = Path(tmp) / "speech.wav"
+            command = [str(binary), "-m", str(model), "-mm", str(projector),
+                       "-ngl", "99" if args.device == "cuda" else "0"]
+            if args.device == "cpu":
+                command.append("--no-mmproj-offload")
+            if ref is not None:
+                command.extend(["--tts-speaker-file", str(ref.resolve())])
+            command.extend(["--seed", str(seed), "-p", f"({instruction}){text}", "-o", str(output)])
+            try:
+                subprocess.run(command, cwd=tmp, check=True, capture_output=True, timeout=600)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                # Do not dump the full command (which can include names) to logs.
+                raise RuntimeError(f"llama-tts failed: {type(exc).__name__}") from None
+            signal, rate = read_wav_float32(output)
+            checked(rate >= 8000 and 0 < len(signal) <= 120 * rate and np.isfinite(signal).all(),
+                    "Invalid llama-tts output")
+            return signal, rate
 
     return SimpleNamespace(rate=TARGET_RATE, synthesize=synthesize, needs_anchor_synth=True)
 
@@ -520,19 +708,20 @@ def _load_qwen3_tts_backend(args: argparse.Namespace) -> SimpleNamespace:
 def _load_voxcpm2_backend(args: argparse.Namespace) -> SimpleNamespace:
     """Local offline VoxCPM2 CUDA/CPU backend."""
     _enforce_offline_env()
+    assets = gguf_assets(args)
+    if assets:
+        return _load_llama_tts(args, *assets)
     from voxcpm import VoxCPM
+    import torch
 
-    model = VoxCPM.from_pretrained(
-        str(args.model_dir.resolve()),
-        device=args.device,
-        optimize=False,
-        local_files_only=True,
-        load_denoiser=False,
-    )
+    options = {"device": args.device, "optimize": False, "local_files_only": True, "load_denoiser": False}
+    params = inspect.signature(VoxCPM.from_pretrained).parameters
+    model = VoxCPM.from_pretrained(str(args.model_dir.resolve()), **{k: v for k, v in options.items() if k in params})
     rate = int(model.tts_model.sample_rate)
 
     def synthesize(text: str, instruction: str, key: str, ref: Path | None = None, row: dict | None = None) -> tuple[np.ndarray, int]:
         seed = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:7], 16)
+        torch.manual_seed(seed)
         audio = model.generate(
             text=f"({instruction}){text}",
             reference_wav_path=str(ref) if ref else None,
@@ -540,7 +729,6 @@ def _load_voxcpm2_backend(args: argparse.Namespace) -> SimpleNamespace:
             inference_timesteps=10,
             normalize=False,
             denoise=False,
-            seed=seed,
         )
         return np.asarray(audio, dtype=np.float32).reshape(-1), rate
 
@@ -633,19 +821,22 @@ def prepare_anchor(
     args: argparse.Namespace,
     backend: SimpleNamespace,
     target_lufs: float,
+    source: Path | None,
 ) -> None:
     """Install or synthesize a normalized mono 24 kHz PCM16 anchor for one voice."""
-    if dest.exists():
-        verify_wav_mono_24k_pcm16(dest)
-        return
-    if args.anchor_dir is not None:
-        src = (args.anchor_dir.resolve() / f"{voice}.wav").resolve()
-        checked(args.anchor_dir.resolve() in src.parents and src.is_file() and not src.is_symlink(),
-                f"Missing reference anchor for {voice} in {args.anchor_dir}")
-        raw_sig, raw_rate = read_wav_float32(src)
+    if source is not None:
+        raw_sig, raw_rate = read_wav_float32(source)
         sig24 = resample_to_24k(raw_sig, raw_rate)
         norm_sig, _ = normalize_lufs(sig24, TARGET_RATE, target_lufs)
-        write_wav_mono_24k_pcm16(dest, norm_sig)
+        if dest.exists():
+            verify_wav_mono_24k_pcm16(dest)
+            checked(np.array_equal(read_wav_float32(dest)[0], norm_sig),
+                    f"Changed reference audio for {voice}. Prepare a new workspace.")
+        else:
+            write_wav_mono_24k_pcm16(dest, norm_sig)
+        return
+    if dest.exists():
+        verify_wav_mono_24k_pcm16(dest)
         return
     checked(
         getattr(backend, "needs_anchor_synth", False),
@@ -657,22 +848,32 @@ def prepare_anchor(
     write_wav_mono_24k_pcm16(dest, norm_sig)
 
 
-def audit_workspace(work: Path) -> dict:
+def audit_workspace(work: Path, tolerance: float = 1.5) -> dict:
     """Read-only provenance and 24 kHz mono PCM16 verification of a rendered workspace."""
     rows = load_plan(work)
     doc = load_origin(work)
     batch = doc["batch"]
     checked(batch is not None, "Workspace has not been rendered yet (batch is null)")
     voices = sorted({row["voiceId"] for row in rows})
-    checked(batch["anchors"] == anchors_for(work, voices), "Voice anchor SHAs do not match render-origin.json")
+    checked(math.isfinite(tolerance) and tolerance >= 0, "Invalid --lufs-tolerance")
+    verify_anchors(work, rows, batch)
     pending = pending_rows(work, rows, batch)
     lufs_values = []
+    target = float(batch.get("targetLufs", TARGET_LUFS))
+    measurements = []
+    failures = []
     for row in rows:
         wav_path = work / "takes" / f"{row['takeId']}.wav"
         if wav_path.exists():
             sig, rate = read_wav_float32(wav_path)
             checked(rate == TARGET_RATE, f"Take {row['takeId']} is not 24 kHz")
-            lufs_values.append(round(measure_lufs(sig, rate), 2))
+            levels = audio_levels(sig, rate)
+            measurements.append({"takeId": row["takeId"], **levels})
+            loudness = levels["lufsAfter"]
+            if loudness is not None:
+                lufs_values.append(loudness)
+            if loudness is None or abs(loudness - target) > tolerance or levels["truePeakDbtp"] > PEAK_CEILING_DBFS:
+                failures.append(row["takeId"])
     return {
         "total": len(rows),
         "completed": len(rows) - len(pending),
@@ -680,7 +881,10 @@ def audit_workspace(work: Path) -> dict:
         "voices": voices,
         "backend": batch.get("backend"),
         "sampleRate": batch.get("sampleRate"),
-        "targetLufs": batch.get("targetLufs"),
+        "targetLufs": target,
+        "lufsTolerance": tolerance,
+        "takes": measurements,
+        "outOfTolerance": failures,
         "minLufs": min(lufs_values) if lufs_values else None,
         "maxLufs": max(lufs_values) if lufs_values else None,
     }
@@ -700,8 +904,9 @@ def run(args: argparse.Namespace) -> dict:
     checked(-30.0 <= float(args.target_lufs) <= -6.0, "Target LUFS must be in [-30, -6]")
 
     if args.audit:
-        summary = audit_workspace(work)
-        print(json.dumps(summary, ensure_ascii=False))
+        summary = audit_workspace(work, getattr(args, "lufs_tolerance", 1.5))
+        print(json.dumps(summary, ensure_ascii=False, allow_nan=False))
+        checked(not summary["outOfTolerance"], f"Audio out of tolerance: {summary['outOfTolerance']}")
         return summary
 
     rows = load_plan(work)
@@ -715,24 +920,29 @@ def run(args: argparse.Namespace) -> dict:
     doc = load_origin(work)
     batch = doc["batch"]
     if batch is not None:
-        checked(batch and batch["anchors"] == anchors_for(work, voices),
-                "Voice references changed. Prepare a new workspace.")
+        verify_anchors(work, rows, batch)
     pending = pending_rows(work, rows, batch)
     print(f"{len(rows)} takes, {len(pending)} pending, {len(voices)} voices [{args.backend}]")
     if args.dry_run and not args.model_dir and args.backend in ("cosyvoice2-yue", "qwen3-tts", "voxcpm2-cuda"):
         return {"total": len(rows), "pending": len(pending), "completed": len(rows) - len(pending), "dryRun": True}
 
-    config_sha = compute_config_sha(args)
+    sources, texts = anchor_inputs(args, rows)
+    keys = sorted(set(voices) | sources.keys())
+    text_hashes = {k: sha256_bytes(v.encode()) for k, v in texts.items()}
+    config_sha = compute_config_sha(args, text_hashes)
     settings = {
         "seed": int(args.seed),
         "splitLanguages": bool(args.split_languages),
         "configSha256": config_sha,
+        "anchorTextSha256": text_hashes,
+        "truePeakLimitDbtp": PEAK_CEILING_DBFS,
         "backend": args.backend,
         "sampleRate": TARGET_RATE,
         "channels": TARGET_CHANNELS,
         "targetLufs": float(args.target_lufs),
     }
     if batch is not None:
+        checked(keys == sorted(batch["anchors"]), "Anchor selection changed. Prepare a new workspace.")
         for k, v in settings.items():
             checked(batch.get(k) == v, f"Batch setting changed ({k}). Prepare a new workspace.")
         if args.anchors_only or not pending:
@@ -742,12 +952,12 @@ def run(args: argparse.Namespace) -> dict:
 
     backend = load_backend(args)
     anchors.mkdir(exist_ok=True)
-    for voice in voices:
-        prepare_anchor(voice, anchors / f"{voice}.wav", args, backend, float(args.target_lufs))
+    for key in keys:
+        prepare_anchor(key, anchors / anchor_name(key), args, backend, float(args.target_lufs), sources.get(key))
 
     if batch is None:
         receipts.mkdir()
-        batch = doc["batch"] = {**settings, "anchors": anchors_for(work, voices)}
+        batch = doc["batch"] = {**settings, "anchors": anchors_for(work, keys)}
         tmp = receipts / "origin.tmp"
         write_json_exclusive(tmp, doc)
         tmp.replace(work / "render-origin.json")
@@ -758,8 +968,10 @@ def run(args: argparse.Namespace) -> dict:
     batch_sha = sha256_bytes(read_bounded(work / "render-origin.json", 32768))
     completed_now = 0
     for row in pending[:args.limit]:
-        ref = anchors / f"{row['voiceId']}.wav"
-        anchor_sha = batch["anchors"][row["voiceId"]]
+        key = anchor_key(row, batch["anchors"])
+        ref = anchors / anchor_name(key)
+        anchor_sha = batch["anchors"][key]
+        row = {**row, "anchorText": texts.get(key)}
         checked(audio_sha(ref) == anchor_sha, "Voice reference changed during rendering")
         wav_path = takes / f"{row['takeId']}.wav"
         chunks = row.get("chunks") or []
@@ -783,27 +995,25 @@ def run(args: argparse.Namespace) -> dict:
                 end_ms = max(start_ms + 1, round(1000 * total_samples / TARGET_RATE))
                 segments.append({"lang": chunk["lang"], "text": chunk["text"], "startMs": start_ms, "endMs": end_ms})
                 signals.append(sig24)
-            combined = np.concatenate(signals)
-            # H3: Normalize final PCM bytes to -16 LUFS BEFORE writing WAV and hashing receipt/sidecar!
-            norm_sig, _ = normalize_lufs(combined, TARGET_RATE, float(args.target_lufs))
-            info = write_wav_mono_24k_pcm16(wav_path, norm_sig)
-            segments[-1]["endMs"] = info["durationMs"]
-            write_json_exclusive(
-                wav_path.with_suffix(".segments.json"),
-                {"sha256": info["sha256"], "timingSource": "measured", "segments": segments},
-            )
+            sig24 = np.concatenate(signals)
         else:
             raw_sig, raw_rate = backend.synthesize(
                 row["text"], row["instruction"], f"{row['takeId']}:{args.seed}", ref, row
             )
             sig24 = resample_to_24k(raw_sig, raw_rate)
-            # H3: Normalize final PCM bytes to -16 LUFS BEFORE writing WAV and computing receipt SHA-256!
-            norm_sig, _ = normalize_lufs(sig24, TARGET_RATE, float(args.target_lufs))
-            info = write_wav_mono_24k_pcm16(wav_path, norm_sig)
+        norm_sig, levels = normalize_lufs(sig24, TARGET_RATE, float(args.target_lufs))
+        info = write_wav_mono_24k_pcm16(wav_path, norm_sig)
+        if measured:
+            segments[-1]["endMs"] = info["durationMs"]
+            write_json_exclusive(
+                wav_path.with_suffix(".segments.json"),
+                {"sha256": info["sha256"], "timingSource": "measured", "segments": segments},
+            )
         checked(audio_sha(ref) == anchor_sha, "Voice reference changed during rendering")
         write_json_exclusive(
             receipts / f"{row['takeId']}.json",
-            build_receipt(batch_sha, row, anchor_sha, info["sha256"]),
+            {**build_receipt(batch_sha, row, anchor_sha, info["sha256"]),
+             "lufsAfter": levels["lufsAfter"], "truePeakDbtp": levels["truePeakDbtp"]},
         )
         completed_now += 1
         print(f"Completed {row['takeId'][:12]} ({info['durationMs']} ms, 24kHz mono PCM16)")
@@ -825,6 +1035,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-dir", type=Path, help="Local offline model checkpoint directory")
     parser.add_argument("--input-dir", type=Path, help="Directory of native HK Cantonese human WAV recordings")
     parser.add_argument("--source-map", type=Path, help="Optional JSON mapping takeId -> relative WAV path inside --input-dir")
+    parser.add_argument("--llama-bin", type=Path, help="Local llama-tts executable for VoxCPM2 GGUF")
+    parser.add_argument("--anchor", action="append", metavar="VOICE[:MOOD]=WAV")
+    parser.add_argument("--anchor-text", action="append", metavar="VOICE[:MOOD]=TEXT")
+    parser.add_argument("--anchor-text-file", action="append", metavar="VOICE[:MOOD]=PATH")
+    parser.add_argument("--lufs-tolerance", type=float, default=1.5, help="Maximum audit deviation in LU")
     parser.add_argument("--anchor-dir", type=Path, help="Optional directory containing clean per-voice <voiceId>.wav anchors")
     parser.add_argument("--device", default="cuda", choices=["cuda", "cpu", "mps"])
     parser.add_argument("--seed", type=int, default=42)
@@ -842,4 +1057,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 if __name__ == "__main__":
-    run(build_parser().parse_args())
+    parser = build_parser()
+    try:
+        run(parser.parse_args())
+    except (ValueError, RuntimeError) as exc:
+        parser.exit(1, f"{exc}\n")

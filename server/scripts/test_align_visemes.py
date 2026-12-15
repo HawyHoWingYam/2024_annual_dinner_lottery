@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -89,7 +91,102 @@ class AlignVisemesTest(unittest.TestCase):
             return [("恭喜", "gung1hei2"), ("晒", "saai3"), ("！", None)]
 
         units = av.cantonese_to_visemes("恭喜晒！", jyutping_fn=fake_pycantonese)
-        self.assertEqual([v for _, v in units], ["U", "E", "A", "REST"])
+        self.assertEqual([v for _, v in units], ["U", "E", "A"])
+
+    def test_punctuated_countdown_only_marks_verified_blank_gaps(self):
+        text = "好啦！跟住落嚟，三、二、一，開獎！"
+        chars = "好啦跟住落嚟三二一開獎"
+        aligner = av.CtcCantoneseAligner.__new__(av.CtcCantoneseAligner)
+        aligner.vocab = {ch: i for i, ch in enumerate(chars)}
+        aligner.jyutping_fn = lambda s: [(ch, "aa1") for ch in s if ch.isalpha()]
+        blank = aligner.blank_id = len(chars)
+        path = [blank] * 3 + [0, 1, 2] + [blank] * 4 + list(range(3, blank)) + [blank] * 3
+        probs = np.full((len(path), blank + 1), -20.)
+        probs[np.arange(len(path)), path] = 0.
+        duration = len(path) * 20
+        for sentence in (text, "MC 123★ " + text):
+            chunks = [{"lang": "yue", "text": sentence}]
+            result = aligner.align_emissions(probs, duration, chunks)
+            self.assertTrue(result["ok"], result)
+            marks = av.canonicalize_aligned_segments(chunks, result["segments"], duration)[0]["visemes"]
+            self.assertEqual(len(marks), len(chars) + 3)
+            self.assertEqual([(m["startMs"], m["endMs"]) for m in marks if m["viseme"] == "REST"],
+                             [(0, 60), (120, 200), (duration - 60, duration)])
+        # Another acoustic label wins inside the forced blank interval.
+        noisy = np.pad(probs, ((0, 0), (0, 1)), constant_values=-20.)
+        noisy[7, -1] = 1.
+        result = aligner.align_emissions(noisy, duration, chunks)
+        self.assertNotIn({"startMs": 120, "endMs": 200, "viseme": "REST"},
+                         result["segments"][0]["visemes"])
+        del aligner.vocab["獎"]
+        self.assertEqual(aligner.align_emissions(probs, duration, chunks)["reason"], "oov-token")
+
+    def test_lowercase_token_zero_is_not_oov(self):
+        aligner = av.CtcCantoneseAligner.__new__(av.CtcCantoneseAligner)
+        aligner.vocab, aligner.blank_id, aligner.jyutping_fn = {"a": 0}, 1, None
+        result = aligner.align_emissions(np.array([[0., -10.]]), 20, [{"lang": "en", "text": "A!"}])
+        self.assertTrue(result["ok"])
+
+    def test_real_punctuated_cantonese_workspace(self):
+        artifacts = Path(__file__).resolve().parents[2] / "artifacts"
+        model = artifacts / "tts-models/wav2vec2-cantonese-ctc"
+        audition = artifacts / "gpu-tts-audition-01"
+        audio = audition / "audio/voxcpm2-cuda/02_countdown.wav"
+        if not (model / "pytorch_model.bin").is_file() or not audio.is_file():
+            self.skipTest("Local Cantonese CTC or audition WAV unavailable")
+        lines = json.loads((audition / "lines.json").read_bytes())["lines"]
+        text = next(line["text"] for line in lines if line["id"] == audio.stem)
+        self.wav_path.write_bytes(audio.read_bytes())
+        receipt = self.work / "render-receipts" / f"{self.take_id}.json"
+        receipt.write_text(json.dumps({"sha256": av.sha256_bytes(audio.read_bytes())}))
+        (self.work / "render.json").write_text(json.dumps([{"takeId": self.take_id, "text": text}]))
+        python = artifacts / "tts-gpu-env/Scripts/python.exe"
+        subprocess.run([str(python if python.exists() else sys.executable), "-B", "-X", "utf8",
+                        av.__file__, "--work", str(self.work), "--model-dir", str(model)], check=True)
+        report = json.loads((self.work / "alignment-report.json").read_bytes())
+        self.assertEqual(report["aligned"], 1, report)
+        data = json.loads(self.wav_path.with_suffix(".segments.json").read_bytes())
+        self.assertEqual(data["segments"][0]["text"], text)
+        self.assertTrue(any(m["viseme"] == "REST" for m in data["segments"][0]["visemes"]))
+
+    def test_stale_sidecar_cleanup_and_dry_run(self):
+        class Low:
+            def align_take(self, *args):
+                return {"ok": True, "confidence": 0.64999}
+
+        class Failed:
+            def align_take(self, *args):
+                raise RuntimeError("inference unavailable")
+
+        class BadTiming:
+            def align_take(self, *args):
+                return {"ok": True, "confidence": 0.9, "segments": []}
+
+        sidecar = self.wav_path.with_suffix(".segments.json")
+        for aligner in (Low(), None, Failed(), BadTiming()):
+            raw = json.dumps({"sha256": self.wav_sha, "timingSource": "aligned", "segments": []})
+            sidecar.write_text(raw)
+            report = av.align_workspace(self.make_args(dry_run=True), aligner)
+            self.assertTrue(report["takes"][0]["wouldRemoveStaleSidecar"])
+            self.assertEqual(sidecar.read_text(), raw)
+            report = av.align_workspace(self.make_args(), aligner)
+            self.assertTrue(report["takes"][0]["staleSidecarRemoved"])
+            self.assertFalse(sidecar.exists())
+
+    def test_measured_timing_survives_fallback(self):
+        sidecar = self.wav_path.with_suffix(".segments.json")
+        data = {"sha256": self.wav_sha, "timingSource": "measured",
+                "segments": [{"startMs": 0, "endMs": 800}]}
+        raw = json.dumps(data, indent=2)
+        sidecar.write_text(raw)
+        av.align_workspace(self.make_args())
+        self.assertEqual(sidecar.read_text(), raw)
+        stale = json.loads(raw)
+        stale["segments"][0]["visemes"] = [{"viseme": "U"}]
+        sidecar.write_text(json.dumps(stale))
+        report = av.align_workspace(self.make_args())
+        self.assertTrue(report["takes"][0]["staleVisemesCleared"])
+        self.assertEqual(json.loads(sidecar.read_bytes()), data)
 
     def test_viterbi_ctc_align_computes_monotonic_spans_and_confidence(self):
         # 20 frames, vocab size 4 (0=blank, 1=A, 2=I, 3=O)

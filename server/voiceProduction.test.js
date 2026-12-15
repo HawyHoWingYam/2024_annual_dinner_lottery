@@ -26,7 +26,7 @@ function write(file,value) { fs.writeFileSync(file,JSON.stringify(value)); }
 
 // No render engine in the Node suite. The Python test can also produce these
 // receipts through the real CLI contract using its temporary fake engine.
-function directFixture(work) {
+function directFixture(work, moodAnchor=false) {
   const marker=path.join(work,"render-origin.json");
   const jobs=read(path.join(work,"jobs.json"));
   const rows=read(path.join(work,"render.json"));
@@ -51,6 +51,12 @@ function directFixture(work) {
     fs.writeFileSync(path.join(anchors,voice+".wav"),bytes);
     batch.anchors[voice]=digest(bytes);
   }
+  if (moodAnchor) {
+    const {voiceId,emotion}=rows[0];
+    const bytes=wav("mood");
+    fs.writeFileSync(path.join(anchors,voiceId+"."+emotion+".wav"),bytes);
+    batch.anchors[voiceId+":"+emotion]=digest(bytes);
+  }
   write(marker,{...read(marker),batch});
   const batchSha256=digest(fs.readFileSync(marker));
   for (const row of rows) {
@@ -59,10 +65,22 @@ function directFixture(work) {
     fs.writeFileSync(audio(row),bytes);
     write(receipt(row),{format:"voice-take-1",batchSha256,takeId,voiceId,personality,emotion,
       textSha256:digest(row.text),instructionSha256:digest(row.instruction),
-      anchorSha256:batch.anchors[voiceId],sha256:digest(bytes)});
+      anchorSha256:batch.anchors[voiceId+":"+emotion] ?? batch.anchors[voiceId],sha256:digest(bytes)});
   }
   return {jobs,marker,anchors,rows,audio,receipt};
 }
+
+test("mood-specific receipts must match the selected reference",async t=>{
+  const work=temporary(t)("render");
+  await cli(["prepare","--fixture","--version","test","--emotions","neutral,happy",
+    "--model","local-fixture","--out",work]);
+  const {rows,receipt,marker}=directFixture(work,true);
+  const coverage=()=>cli(["coverage","--work",work]);
+  assert.equal((await coverage()).totals.sourceMatched,rows.length);
+  const first=rows[0], proof=receipt(first);
+  write(proof,{...read(proof),anchorSha256:read(marker).batch.anchors[first.voiceId]});
+  assert.deepEqual((await coverage()).issues.map(i=>i.reason),["origin-mismatch"]);
+});
 
 test("direct renderer checks each take against its original role, language plan and batch",async t=>{
   const file=temporary(t),work=file("render"),other=file("second");

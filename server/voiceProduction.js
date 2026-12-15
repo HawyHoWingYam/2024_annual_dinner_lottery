@@ -315,15 +315,19 @@ function renderOrigins(work, jobs, remember) {
   }
   const anchors = path.join(work,"anchors");
   const voices = new Set(rows.map(row=>row.voiceId));
+  const moodKey = row => row.voiceId+":"+row.emotion;
+  const allowed = new Set([...voices,...rows.map(moodKey)]);
   requireOrigin(batch && Number.isSafeInteger(batch.seed) && typeof batch.splitLanguages==="boolean" &&
-    ID.test(batch.configSha256) && batch.anchors && Object.keys(batch.anchors).length===voices.size &&
-    new Set(Object.values(batch.anchors)).size===voices.size);
+    ID.test(batch.configSha256) && batch.anchors &&
+    [...voices].every(voice=>Object.hasOwn(batch.anchors,voice)) &&
+    new Set(Object.values(batch.anchors)).size===Object.keys(batch.anchors).length);
   for (const dir of [anchors,receipts]) {
     const stat = fs.lstatSync(dir);
     requireOrigin(stat.isDirectory() && !stat.isSymbolicLink());
   }
-  for (const voice of voices) {
-    requireOrigin(batch.anchors[voice]===digest(readBytes(path.join(anchors,voice+".wav"))));
+  for (const key of Object.keys(batch.anchors)) {
+    requireOrigin(allowed.has(key) && /^[a-z_]+(?::[a-z0-9_-]+)?$/.test(key));
+    requireOrigin(batch.anchors[key]===digest(readBytes(path.join(anchors,key.replace(":",".")+".wav"))));
   }
   const batchSha256 = digest(bytes), invalid = new Map();
   invalid.requireMono24k = batch.sampleRate === 24000;
@@ -338,7 +342,7 @@ function renderOrigins(work, jobs, remember) {
       requireOrigin(r.format==="voice-take-1" && r.batchSha256===batchSha256 && r.takeId===row.takeId &&
         ID.test(r.sha256) && r.voiceId===row.voiceId && r.personality===row.personality && r.emotion===row.emotion &&
         r.textSha256===digest(row.text) && r.instructionSha256===digest(row.instruction) &&
-        r.anchorSha256===batch.anchors[row.voiceId]);
+        r.anchorSha256===(batch.anchors[moodKey(row)] ?? batch.anchors[row.voiceId]));
       remember(r);
     } catch {
       invalid.set(row.takeId,"origin-mismatch");
