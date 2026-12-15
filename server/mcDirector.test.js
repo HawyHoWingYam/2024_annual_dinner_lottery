@@ -45,6 +45,7 @@ function setup(t, options = {}) {
   });
   const service = {
     cacheDir,
+    ...(options.packStatus ? { getPackStatus: () => (typeof options.packStatus === "function" ? options.packStatus() : options.packStatus) } : {}),
     resolveCachedClip(data) {
       lookups.push(data);
       return options.resolve ? options.resolve(data) : goodClip;
@@ -53,7 +54,7 @@ function setup(t, options = {}) {
   };
   const director = createDirector({
     service, channel, initial: options.initial, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
-    interruptedRoundId: options.interruptedRoundId,
+    interruptedRoundId: options.interruptedRoundId, blankNameSpeechText: options.blankNameSpeechText,
     getShow: () => state, setShow: next => { state = next; }, getAwards: () => sections, changed() {}
   });
   t.after(() => { director.close(); channel.close(); });
@@ -1856,4 +1857,137 @@ scenario("A10 a name keeps its pose through load and playback, then accepts the 
   h.control("set-expression",photo);
   assert.equal(h.last("config").config.motionPreset,"photo");
   assert.equal(h.view().progress.completed,1);
+});
+
+scenario("C1 atomic set-preset queues complete tuple, validates installed pack coverage and reconciles refreshes", async t => {
+  let activePack = {
+    activeVersion: "v1",
+    roles: [
+      { voiceId: "female_lively", personality: "lively", emotion: "neutral" },
+      { voiceId: "female_lively", personality: "lively", emotion: "excited" },
+      { voiceId: "female_lively", personality: "lively", emotion: "tense" },
+      { voiceId: "female_lively", personality: "playful", emotion: "playful" },
+      { voiceId: "male_host", personality: "lively", emotion: "neutral" },
+      { voiceId: "male_host", personality: "playful", emotion: "playful" }
+    ],
+    edgeVersion: "e1",
+    edgeRoles: [
+      { voiceId: "female_lively", personality: "lively", emotion: "neutral" },
+      { voiceId: "male_host", personality: "lively", emotion: "neutral" }
+    ]
+  };
+  // Invalid persisted initial preferences auto-reconcile to installed default
+  const h = setup(t, {
+    packStatus: () => activePack,
+    initial: { avatar: { voiceId: "female_warm" }, personality: "formal", emotion: "touched" }
+  });
+  assert.deepEqual(h.director.role(), { voiceId: "female_lively", personality: "lively", emotion: "neutral" });
+
+  // Unsupported preset tuple is rejected cleanly
+  const bad = h.cmd("set-preset", { voiceId: "male_host", personality: "lively", emotion: "excited" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /未包含/);
+
+  // During a draw, set-preset queues ALL 3 fields atomically without splitting active emotion
+  h.director.round("saved", draw);
+  h.control("set-preset", { voiceId: "male_host", personality: "playful", emotion: "playful" });
+  assert.deepEqual(h.director.role(), { voiceId: "female_lively", personality: "lively", emotion: "neutral" });
+  assert.deepEqual(h.view().pendingRole, { voiceId: "male_host", personality: "playful", emotion: "playful" });
+  // Cannot split a queued preset with set-emotion while restricted pack is active
+  assert.equal(h.cmd("set-emotion", { emotion: "excited" }).ok, false);
+  // Cancel pending preset with exact roleId
+  const roleId = h.view().pendingRoleId;
+  h.control("cancel-role", { expectedRoleId: roleId });
+  assert.equal(h.view().pendingRole, null);
+
+  // Re-queue atomic preset, finish draw -> transitions atomically in one configure()
+  h.control("set-preset", { voiceId: "male_host", personality: "playful", emotion: "playful" });
+  h.director.round("completed", draw);
+  assert.deepEqual(h.director.role(), { voiceId: "male_host", personality: "playful", emotion: "playful" });
+  assert.equal(h.view().pendingRole, null);
+  const cfg = h.last("config").config;
+  assert.equal(cfg.voiceId, "male_host");
+  assert.equal(cfg.personality, "playful");
+  assert.equal(cfg.emotion, "playful");
+
+  // Pack refresh removing male_host/playful/playful reconciles active role cleanly when idle
+  activePack = {
+    ...activePack,
+    activeVersion: "v2",
+    roles: [
+      { voiceId: "female_lively", personality: "lively", emotion: "neutral" },
+      { voiceId: "male_host", personality: "lively", emotion: "neutral" }
+    ]
+  };
+  assert.equal(h.director.reconcilePackRoles(), true);
+  assert.deepEqual(h.director.role(), { voiceId: "male_host", personality: "lively", emotion: "neutral" });
+});
+
+scenario("H1+H2 director forwards canonical visemes, blanks optional top-level name text and preserves colloquial choreography", async t => {
+  const visemeClip = {
+    ...goodClip,
+    spokenText: "跟住落嚟開獎喇！睇下邊位咁幸運，帶走 禮券 返屋企！",
+    choreography: {
+      scene: "colloquial_open", motionPreset: "roof_open_hype", fallbackPreset: "greet_wave",
+      expression: "starry", props: ["prop_matsuri_fan"]
+    },
+    segments: [{
+      lang: "yue", startMs: 0, endMs: 400, text: "測試文字",
+      visemes: [
+        { startMs: 0, endMs: 180, viseme: "A" },
+        { startMs: 200, endMs: 400, viseme: "I" }
+      ]
+    }]
+  };
+  const h = setup(t, {
+    blankNameSpeechText: true,
+    resolve: () => visemeClip
+  });
+
+  // Name cue: segments text is blanked, visemes forwarded, top-level play.text blanked, public caption intact
+  h.page();
+  const playName = h.last("play");
+  assert.equal(playName.nameReading, true);
+  assert.equal(playName.text, "");
+  assert.equal(playName.segments[0].text, "");
+  assert.deepEqual(playName.segments[0].visemes, [
+    { startMs: 0, endMs: 180, viseme: "A" },
+    { startMs: 200, endMs: 400, viseme: "I" }
+  ]);
+  assert.equal(playName.choreography, undefined);
+  assert.match(h.view().active.text, /測試部，同名/);
+  h.ack("started", playName);
+  assert.match(h.avatar().speakingText, /測試部，同名/);
+  h.ack("ended", playName);
+  h.leave();
+
+  // Colloquial opening cue retains choreography & keyframes even though automaticPhrase is undefined
+  h.director.round("saved", draw);
+  h.director.round("started", draw);
+  const playOpen = h.last("play");
+  assert.equal(playOpen.phrase, undefined);
+  assert.equal(playOpen.choreography.scene, "colloquial_open");
+  assert.equal(playOpen.motionPreset, "roof_open_hype");
+  assert.ok(playOpen.keyframes.length > 0);
+  assert.equal(playOpen.text, visemeClip.spokenText);
+});
+
+scenario("AEC/NS toggle plumbs cleanly through director and stageChannel while enforcing idle guard", t => {
+  const h = setup(t);
+  h.control("set-devices", { input: "mic-1", output: "spk-1", camera: "", aecNs: false });
+  assert.equal(h.last("operator").aecNs, false);
+  h.control("set-aec-ns", { aecNs: true });
+  assert.equal(h.last("operator").action, "set-aec-ns");
+  assert.equal(h.last("operator").aecNs, true);
+  assert.equal(h.cmd("set-aec-ns", { aecNs: "yes" }).ok, false);
+
+  const beforeRev = h.channel.view().revision;
+  h.channel.presence({ stageId: "main", stats: { selected: { input: "mic-1", output: "spk-1", camera: "", aecNs: false } } });
+  assert.equal(h.channel.view().selected.aecNs, false);
+  assert.ok(h.channel.view().revision > beforeRev);
+
+  // Blocked while live mic is active
+  h.control("takeover");
+  h.ack("live-started", h.last("live-start"));
+  assert.equal(h.cmd("set-aec-ns", { aecNs: true }).ok, false);
 });

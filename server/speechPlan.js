@@ -1,5 +1,8 @@
 const crypto = require("node:crypto");
-const { publicText } = require("./edgeScripts");
+const { publicText, colloquialChoreography } = require("./edgeScripts");
+
+// ADR-0001: forbid tier/rank words in stage speech (preserving proper nouns like "Grand Hyatt" or "Small World").
+const RANKING_WORD_PATTERN = /(?:特\s*別\s*大|特\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等|大|小)\s*[獎奖]|(?:特等|(?<!等)[一二三]等)|\b(?:grand|first|second|third|fourth|fifth|small|medium|large)\s*(?:prize|pool|tier)\b|\b(?:grand|small|medium|large)\b(?![ \t]+[A-Za-z])/i;
 
 const VOICE_PROFILES = Object.freeze({
   female_lively: Object.freeze({
@@ -126,7 +129,7 @@ function sanitizeNonTieredText(rawText) {
     .replace(/(?:\b(?:ticket[\s_-]*(?:no|id|number)|participant[\s_-]*id|winner[\s_-]*quota|allowed[\s_-]*tiers?|pool[\s_-]*id)\b|票(?:號|号)|抽獎券編號|抽獎券號碼|抽獎券號)\s*[:：=#-]?\s*[\w./-]+/gi, "")
     .replace(/\b(?:group|role|tier|pool)\s*[:：=#]\s*[a-z0-9_|./-]+/gi, "")
     .replace(/(?:\b(?:FT|PT|Guest|grand|small|medium|large)[_-])+(?:FT|PT|Guest|grand|small|medium|large|pool|tier)\b/gi, "")
-    .replace(/(?:特\s*別\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等)\s*[獎奖]/gi, tier)
+    .replace(/(?:特\s*別\s*大|特\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等|大|小)\s*[獎奖]/gi, tier)
     .replace(/\b(?:grand|first|second|third|fourth|fifth|small|medium|large)\s*(?:prize|pool|tier)\b/gi, tier)
     .replace(/\b(?:grand|small|medium|large)(?:\s*[/|、]\s*(?:grand|small|medium|large))+\b/gi, tier)
     .replace(/\b(?:grand|small|medium|large)\b(?![ \t]+[A-Za-z])/gi, tier)
@@ -361,6 +364,54 @@ function planSignature(plan) {
   return digest(rows.sort().join("\n"));
 }
 
+// Reviewed colloquial Hong Kong Cantonese scripts (ADR-0001 non-tiered, zero rank words).
+const COLLOQUIAL_SOUNDBOARD = Object.freeze({
+  soundboard_welcome: "哈囉大家好！各位百農社同華御結嘅同事、嘉賓朋友晚安！[JA]皆様、こんばんは！[/JA]祝大家今晚食得開心、拎晒好禮返屋企！",
+  soundboard_countdown: "各位準備好未呀？跟住落嚟，三、二、一，開獎！",
+  soundboard_congrats: "嘩，恭喜晒呀！全場畀啲熱烈掌聲鼓勵下各位得獎同事啦！",
+  soundboard_claim_remind: "請得獎嘅同事快啲上台領獎，同我哋一齊影返張靚相留念啦！",
+  soundboard_void_redraw: "哎呀，呢位同事暫時唔喺現場喎！機會留返畀下一位好運同事，準備補抽！",
+  soundboard_bonus_hype: "嘩！多謝特別加碼呀！全場嘅掌聲同歡呼聲喺邊度呀？"
+});
+
+function buildColloquialText(item) {
+  switch (item.category) {
+    case "soundboard":
+      return Object.hasOwn(COLLOQUIAL_SOUNDBOARD, item.key) ? COLLOQUIAL_SOUNDBOARD[item.key] : item.text;
+    case "award-cover": {
+      const m = /^接下來係頒獎環節，(.+?)！(恭喜晒各位得獎同事！|(.+?)，請大家掌聲鼓勵！)$/u.exec(item.text);
+      if (m) {
+        const [, title, , subtitle] = m;
+        return subtitle
+          ? `跟住落嚟到頒獎環節喇，${title}！${subtitle}，大家畀啲熱烈掌聲鼓勵下佢哋啦！`
+          : `跟住落嚟到頒獎環節喇，${title}！恭喜晒各位得獎同事呀！`;
+      }
+      return item.text.replace(/^接下來/u, "跟住落嚟");
+    }
+    case "lottery-open": {
+      const m = /^屋頂打開喇！一齊睇下邊位好運同事帶走 (.+)！$/u.exec(item.text);
+      return m
+        ? `跟住落嚟開獎喇！睇下邊位咁幸運，帶走 ${sanitizeNonTieredText(m[1])} 返屋企！`
+        : "跟住落嚟開獎喇！睇下邊位咁幸運！";
+    }
+    case "lottery-redraw": {
+      const m = /^補抽開始喇！睇下今次 (.+) 花落誰家！$/u.exec(item.text);
+      return m
+        ? `跟住落嚟補抽喇！睇下今次邊位咁幸運，帶走 ${sanitizeNonTieredText(m[1])} 返屋企！`
+        : "跟住落嚟補抽喇！睇下今次邊位咁幸運！";
+    }
+    case "lottery-congrats": {
+      const single = /^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u.exec(item.text);
+      if (single) return `恭喜晒呀！抽中 ${sanitizeNonTieredText(single[1])} 嘅好運同事，拎晒好禮返屋企啦！`;
+      const multi = /^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u.exec(item.text);
+      if (multi) return `恭喜晒以上各位好運同事呀！一齊帶走 ${sanitizeNonTieredText(multi[1])}，拎晒好禮返屋企啦！`;
+      return item.text;
+    }
+    default:
+      return item.spokenText || item.text;
+  }
+}
+
 // Short, complete utterances for the role packs. Edge stays compatible with the
 // original public script. Numbers, winner names and product names are never guessed.
 function performance(item, options, mode = "roles", style = "expressive") {
@@ -375,21 +426,25 @@ function performance(item, options, mode = "roles", style = "expressive") {
   let direction = "自然連貫，收尾清晰";
   let motionPreset = "greet_wave";
   const revision = !edge && style === "expressive";
+  const colloquial = !edge && style === "colloquial";
   switch (item.category) {
     case "award-winner":
       direction = "清楚平穩宣讀，部門之後稍停，姓名連貫，唔好加字";
       motionPreset = "award_announce";
       break;
     case "award-cover":
+      if (colloquial) spokenText = buildColloquialText(item);
       direction = "講出獎項後稍停，再真誠邀請觀眾鼓掌";
       break;
     case "lottery-open":
       if (revision) spokenText = "開獎喇！邊位咁好彩呢？";
+      else if (colloquial) spokenText = buildColloquialText(item);
       direction = "先帶動氣氛，問完留位，等揭曉";
       motionPreset = "roof_open_hype";
       break;
     case "lottery-redraw":
       if (revision) spokenText = "補抽喇！今次會係邊位呢？";
+      else if (colloquial) spokenText = buildColloquialText(item);
       direction = "輕快起句，再帶期待，唔好責怪缺席者";
       motionPreset = "roof_open_hype";
       break;
@@ -397,10 +452,12 @@ function performance(item, options, mode = "roles", style = "expressive") {
       if (revision) spokenText = item.text
         .replace(/^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u, "恭喜晒！$1 係你㗎喇！")
         .replace(/^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u, "恭喜晒各位！一齊攞走 $1！");
+      else if (colloquial) spokenText = buildColloquialText(item);
       direction = "有笑意，重音落獎品名，真誠送上祝賀";
       motionPreset = "congrats_bow";
       break;
     case "soundboard":
+      if (colloquial) spokenText = buildColloquialText(item);
       if (item.key === "soundboard_countdown") {
         direction = "先問台下，留一拍等回應，三二一逐拍加強，開獎時釋放";
         motionPreset = "roof_open_hype";
@@ -419,11 +476,13 @@ function performance(item, options, mode = "roles", style = "expressive") {
   const gender = VOICE_PROFILES[role.voiceId].gender === "male" ? "男聲" : "女聲";
   const voice = role.voiceId === "female_warm" ? "溫潤中音" : "明亮清晰";
   const instruction = ["香港粵語", gender, voice, ...(name ? [] : [personality.direction, emotion.direction]), direction].join("，");
-  return { ...role, spokenText, instruction, motionPreset };
+  const choreography = colloquial && !name ? colloquialChoreography(item) : null;
+  return choreography ? { ...role, spokenText, instruction, motionPreset, choreography } : { ...role, spokenText, instruction, motionPreset };
 }
 
 module.exports = {
-  VOICE_PROFILES, SOUNDBOARD_PRESETS, DEFAULT_VOICE_ID, DEFAULT_PERSONALITY, DEFAULT_EMOTION,
+  VOICE_PROFILES, SOUNDBOARD_PRESETS, COLLOQUIAL_SOUNDBOARD, RANKING_WORD_PATTERN,
+  DEFAULT_VOICE_ID, DEFAULT_PERSONALITY, DEFAULT_EMOTION,
   PERSONALITIES, EMOTIONS, normalizeVoiceId, selectRole, listVoiceProfiles, digest, computeClipHash,
   sanitizeNonTieredText, sanitizeDepartment, publicCaption, splitMultilingualSegments, scriptHash, getPronunciation,
   buildAwardCoverKey, buildAwardWinnerKey, buildAwardCoverScript, buildAwardWinnerScript,

@@ -5,10 +5,12 @@ const fsp = fs.promises;
 const path = require("node:path");
 const crypto = require("node:crypto");
 const os = require("node:os");
+const { isDeepStrictEqual } = require("node:util");
 const {
   digest, selectRole, performance, scriptHash, getPronunciation, buildExpectedClipPlan, planSignature,
   DEFAULT_PERSONALITY, DEFAULT_EMOTION, publicCaption
 } = require("./speechPlan");
+const { colloquialChoreography } = require("./edgeScripts");
 const { audioInfo, validateSegments, MAX_AUDIO_BYTES } = require("./audioFormat");
 
 const CHANNELS = ["roles", "edge"];
@@ -51,7 +53,7 @@ function planRows({awardsSections = [], prizes = []}) {
 // post-processing, or pronunciation method. A take can cover multiple cue keys.
 function prepareJobs(data, {version, channel = "roles", model, roles, style = "expressive"}) {
   versionId(version);
-  requireThat(CHANNELS.includes(channel) && ["original", "expressive", "edge-beats"].includes(style));
+  requireThat(CHANNELS.includes(channel) && ["original", "expressive", "edge-beats", "colloquial"].includes(style));
   if (style === "edge-beats") model = "edge-beats-1";
   if (channel === "edge") {
     style = "original";
@@ -114,12 +116,27 @@ function reviewScopes(entries) {
   return grouped;
 }
 
+function cloneCanonicalSegments(segments, blankText = false) {
+  return segments.map(s => {
+    const out = { lang: s.lang, text: blankText ? "" : s.text, startMs: s.startMs, endMs: s.endMs };
+    if (Array.isArray(s.visemes) && s.visemes.length > 0) {
+      out.visemes = s.visemes.map(v => ({ startMs: v.startMs, endMs: v.endMs, viseme: v.viseme }));
+    }
+    return out;
+  });
+}
+
 function verifyEntry(entry) {
   audioFileName(entry);
   requireThat(Number.isInteger(entry.durationMs) && entry.durationMs > 0 && entry.durationMs <= 120000);
   requireThat(["measured", "estimated", "aligned"].includes(entry.timingSource));
+  if (Object.hasOwn(entry, "choreography")) {
+    const expectedChoreo = colloquialChoreography(entry);
+    requireThat(expectedChoreo && isDeepStrictEqual(entry.choreography, expectedChoreo), "動作編排中繼資料未經核准。");
+  }
   const segments = validateSegments(entry.spokenText, entry.segments, entry.durationMs);
   requireThat(entry.approval === reviewToken({ ...entry, segments }), "錄音或時間軸未核准，請重新試聽。");
+  return segments;
 }
 
 function validateManifest(manifest, data) {
@@ -141,14 +158,15 @@ function validateManifest(manifest, data) {
   for (const row of manifest.entries) {
     const key = entryKey(row.key, row);
     const intended = byRole.get(key);
-    requireThat(intended && Object.keys(intended).every(k => row[k] === intended[k]),
+    requireThat(intended && Object.keys(intended).every(k => isDeepStrictEqual(row[k], intended[k])),
       "稿件、角色或讀音版本不一致。");
     byRole.delete(key);
-    verifyEntry(row);
+    const canonicalSegments = verifyEntry(row);
     requireThat(manifest.channel !== "edge" || row.ext === "mp3", "Edge 備援只接受已核音的 MP3。");
+    const canonicalRow = { ...row, segments: canonicalSegments };
     const existing = unique.get(row.takeId);
     requireThat(!existing || existing.approval === row.approval, "同一句不同音檔，請明確指定音色版本。");
-    unique.set(row.takeId, row);
+    unique.set(row.takeId, canonicalRow);
   }
   // Existing installed schema 1 and synthetic packs have no use receipts.
   // Do not change the runtime lookup path or legacy clip identity.
@@ -324,11 +342,11 @@ function createPackStore(cacheDir) {
       manifest.roles = manifest.roles.map(selectRole);
       const entries = new Map();
       for (const row of manifest.entries) {
-        verifyEntry(row);
+        const canonicalSegments = verifyEntry(row);
         requireThat(row.scriptHash === scriptHash(row.text, row.pronunciation));
         const key = entryKey(row.key, selectRole(row), channel === "edge");
         requireThat(!entries.has(key));
-        entries.set(key,row);
+        entries.set(key, { ...row, segments: canonicalSegments });
       }
       // A copied name can have identical bytes in the two independent packs.
       // Quarantine only the copy in this specific channel and revision.
@@ -382,8 +400,9 @@ function createPackStore(cacheDir) {
         buffer, filePath, audioMime: item.ext === "wav" ? "audio/wav" : "audio/mpeg",
         source: req.edgeOnly ? "edge" : "pack", version: active.version, verified: true,
         sha256: item.sha256, durationMs: item.durationMs,
-        segments: item.pronunciation ? item.segments.map(s => ({...s,text:""})) : item.segments,
+        segments: cloneCanonicalSegments(item.segments, Boolean(item.pronunciation)),
         timingSource: item.timingSource, motionPreset: item.motionPreset,
+        ...(item.choreography ? { choreography: { ...item.choreography, props: [...item.choreography.props] } } : {}),
         // The public caption always keeps the original name, never its reading.
         spokenText: isName(item.key) ? item.text : publicCaption(item.spokenText)
       };
@@ -471,5 +490,6 @@ function createPackStore(cacheDir) {
 }
 
 module.exports = {
-  createPackStore, prepareJobs, validateManifest, reviewToken, reviewScopes, audioFileName, stageFolder, readBytes, EDGE_MODEL
+  createPackStore, prepareJobs, validateManifest, verifyEntry, reviewToken, reviewScopes,
+  audioFileName, stageFolder, readBytes, EDGE_MODEL
 };

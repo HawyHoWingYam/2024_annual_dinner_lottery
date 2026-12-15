@@ -528,3 +528,130 @@ test("prize and award CSV loader skips participant data and uses only matching c
   fs.writeFileSync(path.join(cache,voiceId,computeClipHash(voiceId,"示範部，測試乙！")+".mp3"),mp3());
   assert.equal((await cli([...args,"--out",file("second")])).copied,1);
 });
+
+test("H1 canonicalized zero-PII visemes preserve legacy tokens and reject tampered timings or private fields", async t => {
+  const { MAX_CUE_VISEMES } = require("./audioFormat");
+  const { reviewToken, verifyEntry } = require("./audioPacks");
+  const line = "多謝 Demo Team 支持！[JA]ありがとう！[/JA]開獎喇！";
+  const legacy = timedSegments(line, 2000);
+  const validatedLegacy = validateSegments(line, legacy, 2000);
+  // Byte-equivalent legacy serialization: NO empty visemes arrays injected!
+  assert.equal(JSON.stringify(validatedLegacy), JSON.stringify(legacy));
+  assert.equal(validatedLegacy.every(s => !Object.hasOwn(s, "visemes")), true);
+
+  // Valid clip-relative monotonic non-overlapping visemes across mixed languages
+  const withVisemes = legacy.map(seg => {
+    const mid = Math.floor((seg.startMs + seg.endMs) / 2);
+    return {
+      ...seg,
+      visemes: [
+        { startMs: seg.startMs, endMs: mid, viseme: "A" },
+        { startMs: mid, endMs: seg.endMs, viseme: "REST" }
+      ]
+    };
+  });
+  const canonical = validateSegments(line, withVisemes, 2000);
+  assert.deepEqual(canonical, withVisemes);
+
+  // Reject tampered viseme timings, invalid enum, empty array, extra nested/top-level properties, whole-cue overflow
+  const first = legacy[0];
+  const badCases = [
+    [{ ...first, visemes: [] }, ...legacy.slice(1)],
+    [{ ...first, visemes: [{ startMs: first.startMs - 1, endMs: first.endMs, viseme: "A" }] }, ...legacy.slice(1)],
+    [{ ...first, visemes: [{ startMs: first.startMs, endMs: first.endMs + 1, viseme: "A" }] }, ...legacy.slice(1)],
+    [{ ...first, visemes: [{ startMs: first.startMs + 10, endMs: first.startMs + 10, viseme: "A" }] }, ...legacy.slice(1)],
+    [{ ...first, visemes: [{ startMs: first.startMs + 10.5, endMs: first.endMs, viseme: "A" }] }, ...legacy.slice(1)],
+    [{ ...first, visemes: [
+      { startMs: first.startMs, endMs: first.startMs + 30, viseme: "A" },
+      { startMs: first.startMs + 20, endMs: first.startMs + 50, viseme: "I" }
+    ] }, ...legacy.slice(1)],
+    [{ ...first, visemes: [{ startMs: first.startMs, endMs: first.endMs, viseme: "X" }] }, ...legacy.slice(1)],
+    [{ ...first, visemes: [{ startMs: first.startMs, endMs: first.endMs, viseme: "A", jyutping: "secret" }] }, ...legacy.slice(1)],
+    [{ ...first, pronunciation: "secret", visemes: [{ startMs: first.startMs, endMs: first.endMs, viseme: "A" }] }, ...legacy.slice(1)],
+    [{ ...first, extraField: 1 }, ...legacy.slice(1)]
+  ];
+  for (const bad of badCases) {
+    assert.throws(() => validateSegments(line, bad, 2000));
+  }
+
+  // Whole-cue viseme cap enforcement
+  const denseSpan = { lang: "yue", text: "你好", startMs: 0, endMs: 5000 };
+  const tooMany = Array.from({ length: MAX_CUE_VISEMES + 1 }, (_, i) => ({ startMs: i * 2, endMs: i * 2 + 1, viseme: "A" }));
+  assert.throws(() => validateSegments("你好", [{ ...denseSpan, visemes: tooMany }], 5000));
+
+  // End-to-end aligned visemes on name cue with pronunciation alias + verifyEntry returns canonicalized segments
+  const file = temporary(t);
+  const work = file("viseme-work");
+  const pack = file("viseme-pack");
+  const receipt = file("viseme-receipt.json");
+  const cache = file("viseme-cache");
+  await cli(["prepare", "--out", work, "--version", "vis1", "--fixture", "--style", "colloquial",
+    "--voices", "female_lively", "--model", "viseme-v1"]);
+  const jobs = load(path.join(work, "jobs.json"));
+  const takes = uniqueTakes(jobs.entries);
+  const approved = [], scopes = {}, expectedScopes = reviewScopes(jobs.entries);
+  let i = 0;
+  for (const entry of takes) {
+    const bytes = wav(++i);
+    const prefix = path.join(work, "takes", entry.takeId);
+    fs.writeFileSync(prefix + ".wav", bytes);
+    if (entry.category === "award-winner") {
+      const baseSegs = timedSegments(entry.spokenText, 1000);
+      const visSegs = baseSegs.map(s => ({
+        ...s,
+        visemes: [
+          { startMs: s.startMs, endMs: Math.min(s.endMs, s.startMs + 20), viseme: "I" },
+          { startMs: Math.min(s.endMs, s.startMs + 20), endMs: s.endMs, viseme: "O" }
+        ]
+      }));
+      save(prefix + ".segments.json", { sha256: digest(bytes), timingSource: "aligned", segments: visSegs });
+    }
+    const token = readTake(work, entry).token;
+    approved.push(token);
+    scopes[token] = expectedScopes.get(entry.takeId);
+  }
+  save(receipt, { schema: 2, approved, scopes });
+  await cli(["build", "--work", work, "--review", receipt, "--out", pack, "--fixture"]);
+
+  const svc = createTtsService({ cacheDir: cache, synthesizeSegment: async () => mp3() });
+  const data = fixture();
+  await svc.importPack(pack, { ...data, fixture: true });
+
+  // Winner with pronunciation alias keeps canonical visemes while stripping private reading text
+  const winner = data.awardsSections[0].winners[1];
+  const nameClip = svc.resolveCachedClip({
+    clipKey: buildAwardWinnerKey("demo", 1, winner),
+    text: buildAwardWinnerScript(winner),
+    winner
+  });
+  assert.equal(nameClip.verified, true);
+  assert.equal(nameClip.timingSource, "aligned");
+  assert.equal(nameClip.spokenText, buildAwardWinnerScript(winner));
+  assert.ok(!JSON.stringify(nameClip.segments).includes(winner.pronunciation));
+  assert.ok(nameClip.segments.every(s => s.text === "" && Array.isArray(s.visemes) && s.visemes.length === 2));
+
+  // Mutating returned clip segments must never mutate stored pack entries
+  nameClip.segments[0].visemes[0].viseme = "REST";
+  const again = svc.resolveCachedClip({
+    clipKey: buildAwardWinnerKey("demo", 1, winner),
+    text: buildAwardWinnerScript(winner),
+    winner
+  });
+  assert.equal(again.segments[0].visemes[0].viseme, "I");
+
+  // Colloquial opening cue returns reviewed choreography metadata & has NO empty visemes array
+  const openCue = takes.find(row => row.category === "lottery-open");
+  const openClip = svc.resolveCachedClip({ clipKey: openCue.key, text: openCue.text });
+  assert.equal(openClip.choreography.scene, "colloquial_open");
+  assert.equal(openClip.choreography.motionPreset, "roof_open_hype");
+  assert.equal(openClip.segments.every(s => !Object.hasOwn(s, "visemes")), true);
+
+  // Tampering choreography metadata in manifest fails verification
+  const manifest = load(path.join(pack, "manifest.json"));
+  const openEntry = manifest.entries.find(e => e.category === "lottery-open");
+  const validSegs = verifyEntry(openEntry);
+  assert.deepEqual(validSegs, openEntry.segments);
+  assert.equal(openEntry.approval, reviewToken({ ...openEntry, segments: validSegs }));
+  openEntry.choreography = { scene: "hacked", motionPreset: "greet_wave", fallbackPreset: "greet_wave", expression: "happy", props: [] };
+  assert.throws(() => verifyEntry(openEntry), /編排/);
+});

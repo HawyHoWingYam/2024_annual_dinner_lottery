@@ -147,3 +147,89 @@ test("cut is synchronous and stale worker callbacks cannot update the next sessi
   for(const fn of timers) fn();
   assert.ok(workers.every(w=>w.terminated));
 });
+
+test("worker accepts LLVC, MeanVC2, and RVC engines, forwards engine in ready message, and rejects unknown engines", () => {
+  for (const engine of ["LLVC", "MeanVC2", "RVC", "UnknownEngine", ""]) {
+    let socket, closed = false;
+    const messages = [];
+    class Socket {
+      static OPEN = 1;
+      constructor(url, protocol) { socket = this; this.protocol = protocol; this.readyState = 1; }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    const context = {
+      ArrayBuffer, DataView, Float32Array, Uint8Array, WebSocket: Socket,
+      performance: { now: () => 0 }, self: { close: () => { closed = true; } },
+      postMessage: m => messages.push(m), setInterval() {}, clearInterval() {}, setTimeout() {}, clearTimeout() {}
+    };
+    vm.runInNewContext(source("voiceWorker"), context);
+    context.onmessage({ data: { type: "open", port: 19982, voiceId, sessionId: 7, checkOnly: false } });
+    socket.onopen();
+    socket.onmessage({ data: JSON.stringify({ engine, ready: true, voiceId, sampleRate: 16000, blockSize: 416, profile: "CUDA" }) });
+    if (["LLVC", "MeanVC2", "RVC"].includes(engine)) {
+      assert.equal(closed, false);
+      assert.equal(messages[0].type, "ready");
+      assert.equal(messages[0].engine, engine);
+      assert.equal(messages[0].profile, "CUDA");
+    } else {
+      assert.equal(closed, true);
+      assert.equal(messages[0].type, "error");
+    }
+  }
+});
+
+test("voiceInput accepts 48 kHz and 44.1 kHz contexts, forwards engine label, and applies aecNs constraint toggle", async () => {
+  const constraints = [];
+  class Worker {
+    postMessage(m) {
+      if (m.type === "open") {
+        this.onmessage({ data: { type: "ready", sessionId: m.sessionId, blockSize: 416, engine: "RVC", profile: "CUDA" } });
+      }
+    }
+    terminate() {}
+  }
+  class AudioWorkletNode {
+    constructor() { this.port = { postMessage() {} }; }
+    disconnect() {}
+  }
+  const context = {
+    Worker, AudioWorkletNode, MessageChannel: class { constructor() { this.port1 = {}; this.port2 = {}; } },
+    setTimeout: () => 1, clearTimeout: () => {},
+    navigator: { mediaDevices: { async getUserMedia(opts) {
+      constraints.push(opts.audio);
+      const track = { readyState: "live", stop() { this.readyState = "ended"; } };
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    } } }
+  };
+  vm.runInNewContext(source("voiceInput").replace("export async function", "async function"), context);
+
+  // 44.1 kHz context + aecNs=false
+  const res44 = await context.openConvertedInput({
+    ctx: { sampleRate: 44100, createMediaStreamSource: () => ({ connect() {}, disconnect() {} }) },
+    cue: { voiceId }, input: "default", aecNs: false, signal: new AbortController().signal,
+    onMetrics() {}, onError: assert.fail
+  });
+  assert.equal(res44.engine, "RVC · CUDA");
+  assert.equal(constraints[0].echoCancellation, false);
+  assert.equal(constraints[0].noiseSuppression, false);
+  assert.equal(constraints[0].autoGainControl, false);
+  res44.close();
+
+  // 48 kHz context + default aecNs=true
+  const res48 = await context.openConvertedInput({
+    ctx: { sampleRate: 48000, createMediaStreamSource: () => ({ connect() {}, disconnect() {} }) },
+    cue: { voiceId }, input: "default", signal: new AbortController().signal,
+    onMetrics() {}, onError: assert.fail
+  });
+  assert.equal(constraints[1].echoCancellation, true);
+  assert.equal(constraints[1].noiseSuppression, true);
+  res48.close();
+
+  // Unsupported 32 kHz context rejected
+  await assert.rejects(context.openConvertedInput({
+    ctx: { sampleRate: 32000, createMediaStreamSource: () => ({ connect() {}, disconnect() {} }) },
+    cue: { voiceId }, input: "default", signal: new AbortController().signal,
+    onMetrics() {}, onError: assert.fail
+  }), /48 kHz 或 44\.1 kHz/);
+});

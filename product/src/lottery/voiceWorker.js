@@ -97,7 +97,8 @@ onmessage = ({ data }) => {
     socket.onmessage = e => {
       let m;
       try { m = JSON.parse(e.data); } catch { return fail(); }
-      if (m.engine !== "LLVC" || m.voiceId !== voiceId || !m.ready ||
+      const ALLOWED_ENGINES = ["LLVC", "MeanVC2", "RVC"];
+      if (!ALLOWED_ENGINES.includes(m.engine) || m.voiceId !== voiceId || !m.ready ||
           m.sampleRate !== 16000 || !Number.isInteger(m.blockSize) ||
           m.blockSize < 80 || m.blockSize > 3200 || socket.protocol !== protocol) {
         return release("無對應聲線，或模型未通過自檢");
@@ -105,7 +106,11 @@ onmessage = ({ data }) => {
       clearTimeout(deadline);
       size = m.blockSize;
       socket.onmessage = receive;
-      postMessage({ type: "ready", sessionId, blockSize: size, profile: String(m.profile || "CPU").slice(0, 48) });
+      postMessage({
+        type: "ready", sessionId, blockSize: size,
+        engine: m.engine,
+        profile: String(m.profile || "CPU").slice(0, 48)
+      });
     };
   }
   if (data.type === "link" && size) {

@@ -1,0 +1,538 @@
+"""Cantonese acoustic viseme aligner with explicit confidence gating and zero-PII canonical output.
+
+Implements H1 + H5 requirements:
+  - Uses explicit Cantonese acoustic CTC alignment (local offline wav2vec2/MMS CTC model)
+    paired with `pycantonese` Jyutping -> AIUEO viseme mapping (plus English vowel-group
+    and Japanese Kana -> AIUEO mapping).
+  - Embeds the exact SHA-256 of the FINAL normalized WAV in `<takeId>.segments.json`.
+  - Strictly gates on acoustic alignment confidence (`--min-confidence`, default 0.65).
+  - NEVER marks estimated or low-confidence timings as `"aligned"`; falls back cleanly
+    to envelope-driven playback and logs non-PII diagnostics to `alignment-report.json`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import wave
+
+import numpy as np
+
+
+VALID_VISEMES = ("A", "I", "U", "E", "O", "REST")
+VALID_VISEME_SET = frozenset(VALID_VISEMES)
+MAX_CUE_VISEMES = 2048
+MAX_AUDIO_BYTES = 16 * 1024 * 1024
+ID_RE = re.compile(r"[a-f0-9]{64}")
+
+KANA_MAP = {
+    **{c: "A" for c in "あぁかがさざただなはばぱまやゃらわ"},
+    **{c: "I" for c in "いぃきぎしじちぢにひびぴみり"},
+    **{c: "U" for c in "うぅくぐすずつづぬふぶぷむゆゅる"},
+    **{c: "E" for c in "えぇけげせぜてでねへべぺめれ"},
+    **{c: "O" for c in "おぉこごそぞとどのほぼぽもよょろを"},
+}
+
+PAUSE_PUNCT = set("，、,.!?。！？…；;：\n")
+
+
+def checked(ok: bool, message: str) -> None:
+    if not ok:
+        raise ValueError(message)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_bounded(path: Path, limit: int) -> bytes:
+    checked(
+        not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= limit,
+        f"Missing, linked or oversized file: {path.name}",
+    )
+    return path.read_bytes()
+
+
+def read_wav_info(path: Path) -> tuple[np.ndarray, int, int, str]:
+    raw = read_bounded(path, MAX_AUDIO_BYTES)
+    wav_sha = sha256_bytes(raw)
+    with wave.open(io.BytesIO(raw), "rb") as w:
+        channels = w.getnchannels()
+        sampwidth = w.getsampwidth()
+        rate = w.getframerate()
+        frames = w.getnframes()
+        checked(w.getcomptype() == "NONE" and channels in (1, 2) and sampwidth == 2 and frames > 0,
+                f"Expected PCM16 WAV: {path.name}")
+        pcm = w.readframes(frames)
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    if channels == 2:
+        samples = samples.reshape(-1, 2).mean(axis=1, dtype=np.float32)
+    duration_ms = round(frames * 1000 / rate)
+    return samples, rate, duration_ms, wav_sha
+
+
+def jyutping_to_viseme(syllable: str) -> str:
+    """Map a Cantonese Jyutping syllable to canonical AIUEO/REST viseme."""
+    syl = re.sub(r"[0-9]+$", "", str(syllable or "").strip().lower())
+    if not syl:
+        return "REST"
+    if syl == "m":
+        return "REST"
+    if syl == "ng":
+        return "O"
+    m = re.search(r"(aa|yu|oe|eo|[aiueo])", syl)
+    if not m:
+        return "REST"
+    v = m.group(1)
+    if v in ("aa", "a"):
+        return "A"
+    if v == "i":
+        return "I"
+    if v in ("u", "yu"):
+        return "U"
+    if v == "e":
+        return "E"
+    if v in ("o", "oe", "eo"):
+        return "O"
+    return "REST"
+
+
+def kana_to_viseme(ch: str) -> str | None:
+    code = ord(ch)
+    if 0x30A1 <= code <= 0x30F6:
+        ch = chr(code - 96)
+    return KANA_MAP.get(ch)
+
+
+def english_to_visemes(text: str) -> list[str]:
+    visemes: list[str] = []
+    for token in re.findall(r"[A-Za-z]+|[，、,.!?。！？…]", text):
+        if token[0].isalpha():
+            groups = re.findall(r"[aeiouyAEIOUY]+", token)
+            if not groups:
+                visemes.append("A")
+            for g in groups:
+                first = g[0].upper()
+                visemes.append("I" if first == "Y" else first)
+        elif token in PAUSE_PUNCT:
+            visemes.append("REST")
+    return visemes
+
+
+def cantonese_to_visemes(text: str, jyutping_fn=None) -> list[tuple[str, str]]:
+    """Convert Cantonese text into [(unit_label, viseme), ...] using pycantonese when available."""
+    if jyutping_fn is None:
+        try:
+            import pycantonese
+            jyutping_fn = pycantonese.characters_to_jyutping
+        except ImportError:
+            jyutping_fn = None
+
+    units: list[tuple[str, str]] = []
+    if jyutping_fn is not None:
+        pairs = jyutping_fn(text)
+        for chars, jp in pairs:
+            if jp:
+                syls = re.findall(r"[a-z]+[1-6]?", str(jp).lower())
+                for idx, syl in enumerate(syls):
+                    ch = chars[idx] if idx < len(chars) else chars[-1]
+                    units.append((ch, jyutping_to_viseme(syl)))
+            else:
+                for ch in chars:
+                    if ch in PAUSE_PUNCT:
+                        units.append((ch, "REST"))
+                    elif ch.isascii() and ch.isalpha():
+                        for v in english_to_visemes(ch):
+                            units.append((ch, v))
+        return units
+
+    # If pycantonese is unavailable, do NOT guess Mandarin readings for Han chars!
+    for ch in text:
+        if ch in PAUSE_PUNCT:
+            units.append((ch, "REST"))
+        elif ch.isascii() and ch.isalpha():
+            for v in english_to_visemes(ch):
+                units.append((ch, v))
+    return units
+
+
+def chunk_to_viseme_units(lang: str, text: str, jyutping_fn=None) -> list[tuple[str, str]]:
+    if lang == "yue":
+        return cantonese_to_visemes(text, jyutping_fn=jyutping_fn)
+    if lang == "en":
+        return [(v, v) for v in english_to_visemes(text)]
+    if lang == "ja":
+        units: list[tuple[str, str]] = []
+        for ch in text:
+            if ch in PAUSE_PUNCT:
+                units.append((ch, "REST"))
+            else:
+                v = kana_to_viseme(ch)
+                if v:
+                    units.append((ch, v))
+        return units
+    return []
+
+
+def viterbi_ctc_align(
+    log_probs: np.ndarray,
+    token_ids: list[int],
+    blank_id: int = 0,
+) -> tuple[list[tuple[int, int, float]], float]:
+    """Monotonic CTC Viterbi forced alignment over frame log-probabilities.
+
+    Returns ([(start_frame, end_frame, confidence), ...], mean_confidence).
+    """
+    probs = np.asarray(log_probs, dtype=np.float64)
+    checked(probs.ndim == 2 and probs.shape[0] > 0, "Invalid CTC emission matrix")
+    n_frames, vocab_size = probs.shape
+    if not token_ids:
+        return [], 0.0
+    checked(all(0 <= tid < vocab_size for tid in token_ids), "Token ID out of CTC vocabulary")
+
+    # Build blank-interleaved state sequence: [b, t0, b, t1, b, ..., t_{k-1}, b]
+    states = [blank_id]
+    for tid in token_ids:
+        states.append(tid)
+        states.append(blank_id)
+    n_states = len(states)
+    if n_frames < len(token_ids):
+        return [], 0.0
+
+    neg_inf = -1e18
+    dp = np.full((n_frames, n_states), neg_inf, dtype=np.float64)
+    back = np.zeros((n_frames, n_states), dtype=np.int32)
+    dp[0, 0] = probs[0, states[0]]
+    if n_states > 1:
+        dp[0, 1] = probs[0, states[1]]
+
+    for t in range(1, n_frames):
+        for s in range(n_states):
+            best_score = dp[t - 1, s]
+            best_prev = s
+            if s > 0 and dp[t - 1, s - 1] > best_score:
+                best_score = dp[t - 1, s - 1]
+                best_prev = s - 1
+            if s > 1 and states[s] != blank_id and states[s] != states[s - 2]:
+                if dp[t - 1, s - 2] > best_score:
+                    best_score = dp[t - 1, s - 2]
+                    best_prev = s - 2
+            dp[t, s] = best_score + probs[t, states[s]]
+            back[t, s] = best_prev
+
+    end_state = n_states - 1 if dp[n_frames - 1, n_states - 1] >= dp[n_frames - 1, n_states - 2] else n_states - 2
+    if dp[n_frames - 1, end_state] <= neg_inf / 2:
+        return [], 0.0
+
+    path = [0] * n_frames
+    cur = end_state
+    for t in range(n_frames - 1, -1, -1):
+        path[t] = cur
+        cur = int(back[t, cur])
+
+    spans: list[tuple[int, int, float]] = []
+    for idx in range(len(token_ids)):
+        target_state = 2 * idx + 1
+        frames = [t for t, st in enumerate(path) if st == target_state]
+        if not frames:
+            return [], 0.0
+        start_f = frames[0]
+        end_f = frames[-1] + 1
+        frame_probs = np.exp(np.clip(probs[start_f:end_f, token_ids[idx]], -50.0, 0.0))
+        conf = float(np.mean(frame_probs))
+        spans.append((start_f, end_f, conf))
+
+    mean_conf = float(np.mean([c for _, _, c in spans])) if spans else 0.0
+    return spans, mean_conf
+
+
+def canonicalize_aligned_segments(
+    chunks: list[dict],
+    raw_segments: list[dict],
+    duration_ms: int,
+) -> list[dict]:
+    """Enforce exact H1 canonical zero-PII segment and viseme schema matching audioFormat.js."""
+    checked(isinstance(raw_segments, list) and len(raw_segments) == len(chunks) and 0 < len(raw_segments) <= 256,
+            "Segment count does not match languageChunks")
+    last_seg_end = 0
+    total_visemes = 0
+    canonical = []
+    for chunk, seg in zip(chunks, raw_segments):
+        s_start = int(seg["startMs"])
+        s_end = int(seg["endMs"])
+        checked(
+            seg.get("lang") == chunk["lang"]
+            and seg.get("text") == chunk["text"]
+            and last_seg_end <= s_start < s_end <= duration_ms,
+            "Invalid canonical segment bounds",
+        )
+        last_seg_end = s_end
+        raw_visemes = seg.get("visemes")
+        checked(isinstance(raw_visemes, list) and len(raw_visemes) > 0, "Aligned segment must contain visemes")
+        total_visemes += len(raw_visemes)
+        checked(total_visemes <= MAX_CUE_VISEMES, "Exceeded whole-cue viseme cap")
+        prev_end = s_start
+        visemes = []
+        for mark in raw_visemes:
+            v_start = int(mark["startMs"])
+            v_end = int(mark["endMs"])
+            v_code = str(mark["viseme"])
+            checked(
+                prev_end <= v_start < v_end <= s_end and v_code in VALID_VISEME_SET,
+                "Invalid viseme bounds or label",
+            )
+            prev_end = v_end
+            # Strictly 3 canonical keys only — zero private/extra fields!
+            visemes.append({"startMs": v_start, "endMs": v_end, "viseme": v_code})
+        canonical.append({
+            "lang": chunk["lang"],
+            "text": chunk["text"],
+            "startMs": s_start,
+            "endMs": s_end,
+            "visemes": visemes,
+        })
+    return canonical
+
+
+class CtcCantoneseAligner:
+    """Offline Cantonese CTC forced aligner (wav2vec2 / MMS CTC + pycantonese)."""
+
+    def __init__(self, model_dir: Path, device: str = "cpu", jyutping_fn=None):
+        os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+        import torch
+        from transformers import AutoModelForCTC, AutoProcessor
+
+        self.torch = torch
+        self.device = device
+        self.jyutping_fn = jyutping_fn
+        self.processor = AutoProcessor.from_pretrained(str(model_dir.resolve()), local_files_only=True)
+        self.model = AutoModelForCTC.from_pretrained(str(model_dir.resolve()), local_files_only=True).to(device)
+        self.model.eval()
+        self.vocab = self.processor.tokenizer.get_vocab()
+        self.blank_id = int(getattr(self.processor.tokenizer, "pad_token_id", 0) or 0)
+
+    def align_take(self, samples: np.ndarray, rate: int, duration_ms: int, chunks: list[dict]) -> dict:
+        # Resample to 16 kHz for wav2vec2/MMS CTC if needed
+        if rate != 16000:
+            try:
+                from scipy.signal import resample_poly
+                import math
+                g = math.gcd(16000, rate)
+                wav16 = resample_poly(samples, 16000 // g, rate // g).astype(np.float32)
+            except ImportError:
+                idx = np.linspace(0, len(samples) - 1, max(1, round(len(samples) * 16000 / rate)))
+                wav16 = np.interp(idx, np.arange(len(samples)), samples).astype(np.float32)
+        else:
+            wav16 = samples
+
+        inputs = self.processor(wav16, sampling_rate=16000, return_tensors="pt")
+        with self.torch.no_grad():
+            logits = self.model(inputs.input_values.to(self.device)).logits[0]
+            log_probs = self.torch.nn.functional.log_softmax(logits, dim=-1).cpu().numpy()
+
+        n_frames = log_probs.shape[0]
+        ms_per_frame = duration_ms / max(1, n_frames)
+
+        all_units: list[tuple[int, str, int]] = []
+        for seg_idx, chunk in enumerate(chunks):
+            units = chunk_to_viseme_units(chunk["lang"], chunk["text"], jyutping_fn=self.jyutping_fn)
+            if not units:
+                return {"ok": False, "confidence": 0.0, "reason": f"no-phonetic-units:{chunk['lang']}"}
+            for ch, viseme in units:
+                tid = self.vocab.get(ch.lower()) or self.vocab.get(ch)
+                if tid is None:
+                    return {"ok": False, "confidence": 0.0, "reason": "oov-token"}
+                all_units.append((seg_idx, viseme, int(tid)))
+
+        spans, mean_conf = viterbi_ctc_align(log_probs, [tid for _, _, tid in all_units], blank_id=self.blank_id)
+        if not spans:
+            return {"ok": False, "confidence": 0.0, "reason": "ctc-alignment-failed"}
+
+        grouped: dict[int, list[tuple[int, int, str, float]]] = {i: [] for i in range(len(chunks))}
+        for (seg_idx, viseme, _), (f_start, f_end, conf) in zip(all_units, spans):
+            ms_start = max(0, min(duration_ms - 1, round(f_start * ms_per_frame)))
+            ms_end = max(ms_start + 1, min(duration_ms, round(f_end * ms_per_frame)))
+            grouped[seg_idx].append((ms_start, ms_end, viseme, conf))
+
+        segments = []
+        cursor = 0
+        min_seg_conf = 1.0
+        for seg_idx, chunk in enumerate(chunks):
+            items = grouped[seg_idx]
+            if not items:
+                return {"ok": False, "confidence": 0.0, "reason": "empty-segment-alignment"}
+            seg_conf = float(np.mean([c for _, _, _, c in items]))
+            min_seg_conf = min(min_seg_conf, seg_conf)
+            seg_start = max(cursor, items[0][0]) if seg_idx > 0 else 0
+            seg_end = duration_ms if seg_idx == len(chunks) - 1 else max(seg_start + 1, min(duration_ms, items[-1][1]))
+            visemes = []
+            v_cursor = seg_start
+            for v_start, v_end, v_code, _ in items:
+                s = max(v_cursor, min(seg_end - 1, v_start))
+                e = max(s + 1, min(seg_end, v_end))
+                if s >= seg_end:
+                    break
+                visemes.append({"startMs": s, "endMs": e, "viseme": v_code})
+                v_cursor = e
+            if not visemes:
+                return {"ok": False, "confidence": 0.0, "reason": "collapsed-visemes"}
+            segments.append({
+                "lang": chunk["lang"],
+                "text": chunk["text"],
+                "startMs": seg_start,
+                "endMs": seg_end,
+                "visemes": visemes,
+            })
+            cursor = seg_end
+
+        return {
+            "ok": True,
+            "confidence": round(min(mean_conf, min_seg_conf), 4),
+            "segments": segments,
+        }
+
+
+def load_aligner(args: argparse.Namespace):
+    if args.backend == "ctc":
+        checked(args.model_dir is not None, "Supply --model-dir with local offline Cantonese CTC model")
+        return CtcCantoneseAligner(args.model_dir, device=args.device)
+    raise ValueError(f"Unsupported aligner backend: {args.backend}")
+
+
+def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
+    """Align rendered takes with strict confidence gating and exact final WAV SHA binding."""
+    work = args.work.absolute()
+    takes = work / "takes"
+    receipts = work / "render-receipts"
+    checked(
+        not work.drive.startswith("\\\\")
+        and work.resolve() == work
+        and takes.is_dir()
+        and not takes.is_symlink(),
+        "Use a local prepared workspace directory",
+    )
+    checked(0.0 < float(args.min_confidence) <= 1.0, "--min-confidence must be in (0, 1]")
+    rows = json.loads(read_bounded(work / "render.json", 64 * 1024 * 1024))
+    checked(isinstance(rows, list) and len(rows) > 0, "Missing render.json entries")
+
+    active_aligner = aligner
+    aligner_error = None
+    if active_aligner is None:
+        try:
+            active_aligner = load_aligner(args)
+        except Exception as exc:
+            aligner_error = str(exc)
+
+    results = []
+    aligned_count = 0
+    fallback_count = 0
+
+    for row in rows[:args.limit]:
+        take_id = row["takeId"]
+        checked(bool(ID_RE.fullmatch(take_id)), f"Invalid takeId: {take_id}")
+        wav_path = takes / f"{take_id}.wav"
+        if not wav_path.exists():
+            results.append({"takeId": take_id, "status": "missing-wav", "confidence": 0.0})
+            fallback_count += 1
+            continue
+
+        samples, rate, duration_ms, wav_sha = read_wav_info(wav_path)
+
+        # H3: If render receipts exist, ensure WAV matches the exact final normalized receipt SHA!
+        receipt_path = receipts / f"{take_id}.json"
+        if receipts.is_dir():
+            checked(receipt_path.is_file(), f"Missing render receipt for take {take_id}")
+            rec = json.loads(read_bounded(receipt_path, 4096))
+            checked(rec.get("sha256") == wav_sha, f"WAV SHA mismatch against render receipt for {take_id}")
+
+        if active_aligner is None:
+            # H5: NEVER mark estimated timings as "aligned" when acoustic aligner is unavailable!
+            results.append({
+                "takeId": take_id,
+                "status": "fallback-envelope",
+                "reason": f"aligner-unavailable: {aligner_error}",
+                "confidence": 0.0,
+            })
+            fallback_count += 1
+            continue
+
+        chunks = row.get("chunks") or [{"lang": "yue", "text": row["text"]}]
+        outcome = active_aligner.align_take(samples, rate, duration_ms, chunks)
+        conf = float(outcome.get("confidence", 0.0))
+
+        if not outcome.get("ok") or conf < float(args.min_confidence):
+            # H5: Confidence gate failed -> NEVER write timingSource="aligned"!
+            results.append({
+                "takeId": take_id,
+                "status": "fallback-envelope",
+                "reason": outcome.get("reason") or "below-min-confidence",
+                "confidence": round(conf, 4),
+            })
+            fallback_count += 1
+            continue
+
+        try:
+            canonical_segments = canonicalize_aligned_segments(chunks, outcome["segments"], duration_ms)
+        except ValueError as exc:
+            results.append({
+                "takeId": take_id,
+                "status": "fallback-envelope",
+                "reason": f"canonical-validation-failed: {exc}",
+                "confidence": round(conf, 4),
+            })
+            fallback_count += 1
+            continue
+
+        sidecar = wav_path.with_suffix(".segments.json")
+        payload = {
+            "sha256": wav_sha,
+            "timingSource": "aligned",
+            "segments": canonical_segments,
+        }
+        if not args.dry_run:
+            tmp = sidecar.with_suffix(".segments.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding="utf-8", newline="\n")
+            tmp.replace(sidecar)
+        aligned_count += 1
+        results.append({
+            "takeId": take_id,
+            "status": "aligned",
+            "confidence": round(conf, 4),
+            "visemeCount": sum(len(s["visemes"]) for s in canonical_segments),
+        })
+
+    # Write non-PII diagnostic alignment report (no winner names or text!)
+    report = {
+        "format": "viseme-align-1",
+        "minConfidence": float(args.min_confidence),
+        "aligned": aligned_count,
+        "fallbackEnvelope": fallback_count,
+        "total": len(results),
+        "takes": results,
+    }
+    if not args.dry_run:
+        report_path = work / "alignment-report.json"
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
+    return report
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Cantonese acoustic viseme aligner with strict confidence gate")
+    parser.add_argument("--work", type=Path, required=True, help="Rendered voice_pack workspace")
+    parser.add_argument("--backend", default="ctc", choices=["ctc"])
+    parser.add_argument("--model-dir", type=Path, help="Local offline Cantonese wav2vec2/MMS CTC model directory")
+    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda", "mps"])
+    parser.add_argument("--min-confidence", type=float, default=0.65)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--limit", type=int)
+    return parser
+
+
+if __name__ == "__main__":
+    summary = align_workspace(build_parser().parse_args())
+    print(json.dumps({k: v for k, v in summary.items() if k != "takes"}, ensure_ascii=False))

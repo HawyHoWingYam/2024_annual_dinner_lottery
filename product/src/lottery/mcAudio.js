@@ -1,25 +1,54 @@
 import { openConvertedInput } from "./voiceInput";
 const { decodedMotion } = require("./cueBeats.cjs");
 
-// Every audible MC source terminates at one gain. Video and venue music
-// deliberately do not use this graph. An iframe never opens a speaker.
+const SFX_DUCK_GAIN = 10 ** (-8 / 20); // -8 dB ducking during MC speech
+const SAFE_SFX_NAME = /^[a-z0-9][a-z0-9_-]{0,63}(?:\.(?:wav|mp3|ogg))?$/i;
+
+function createAudioContext() {
+  try {
+    return new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
+  } catch {
+    try {
+      return new AudioContext({ latencyHint: "interactive", sampleRate: 44100 });
+    } catch {
+      return new AudioContext({ latencyHint: "interactive" });
+    }
+  }
+}
+
+// Separated 3-branch Web Audio graph:
+//   (a) speechSource / live -> limiter -> speechGain -> speechAnalyser (mouth RMS ONLY) -> emergencyOutputGain
+//   (b) sfxSource -> sfxGain (independent volume/mute, -8 dB speech ducking) -> emergencyOutputGain
+//   (c) emergencyOutputGain -> outputMonitor -> ctx.destination
+// SFX NEVER feeds speechAnalyser, and panicCut() unconditionally silences all branches.
 export function createMcAudio({ report, frame, status, selected, isOutput }) {
   let ctx;
-  let master;
-  let monitor;
+  let speechGain;
+  let speechAnalyser;
+  let sfxGain;
+  let emergencyOutputGain;
+  let outputMonitor;
   let sink = "";
   let current = null;
   let generation = 0;
   let workletLoaded = null;
   let testedRoute = "";
+  let panicked = false;
+  let sfxMuted = false;
+  let sfxVolume = 0.75;
+  let sfxGen = 0;
+  const activeSfx = new Set();
+  const pendingSfx = new Set();
+  const sfxCache = new Map();
   const routeId = voiceId => {
-    const { port, input, output, voiceTrim } = selected();
-    return JSON.stringify([voiceId, port, input, output, voiceTrim?.[voiceId] ?? 0]);
+    const { port, input, output, voiceTrim, aecNs } = selected();
+    return JSON.stringify([voiceId, port, input, output, voiceTrim?.[voiceId] ?? 0, aecNs !== false]);
   };
   let raf = 0;
   let timer = 0;
   const outputActive = () => ctx && ctx.state === "running";
   const isCurrent = item => current === item && item.gen === generation && isOutput();
+  const speechAudible = () => Boolean(current && !current.cue.silent);
   const samples = new Float32Array(512);
   const S = { audioReady: false, silent: true, engine: "LLVC · CPU" };
   const update = info => {
@@ -27,19 +56,36 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     status(S);
   };
 
+  function targetSfxLevel() {
+    if (panicked || sfxMuted || activeSfx.size === 0 || sfxVolume <= 0) return 0;
+    return sfxVolume * (speechAudible() ? SFX_DUCK_GAIN : 1);
+  }
+
+  function applySfxGain(immediate = false) {
+    if (!sfxGain || !ctx) return;
+    const now = ctx.currentTime;
+    const target = targetSfxLevel();
+    sfxGain.gain.cancelScheduledValues(now);
+    if (immediate || target === 0 || typeof sfxGain.gain.setTargetAtTime !== "function") {
+      sfxGain.gain.value = target;
+    } else {
+      sfxGain.gain.setTargetAtTime(target, now, 0.03);
+    }
+  }
+
   function invalidateCheck(voiceId) {
     if (voiceId && testedRoute === routeId(voiceId)) return;
     if (current?.checking && current.route !== routeId(voiceId)) cut();
     testedRoute = "";
-    if (S.liveReady) update({ liveReady:false, glitches:undefined, vcMs:undefined, vcPeakMs:undefined });
+    if (S.liveReady) update({ liveReady: false, glitches: undefined, vcMs: undefined, vcPeakMs: undefined });
   }
 
-  function cut(keepLive = false) {
+  function cutSpeech(keepLive = false) {
     if (keepLive && current?.live) return;
-    // Close the physical route before cancelling requests, animation or status.
-    if (master) {
-      master.gain.cancelScheduledValues(ctx.currentTime);
-      master.gain.value = 0;
+    // Close the speech branch synchronously before cancelling requests, animation or status.
+    if (speechGain && ctx) {
+      speechGain.gain.cancelScheduledValues(ctx.currentTime);
+      speechGain.gain.value = 0;
     }
     const previous = current;
     current = null;
@@ -55,6 +101,61 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     }
     if (previous && !previous.done) frame(previous.cue, "interrupted", 0, 0, 0);
     if (previous) update({ silent: true });
+    if (!panicked) applySfxGain();
+  }
+
+  // Routine speech replacement / completion. Never kills active SFX stingers.
+  function cut(keepLive = false) {
+    cutSpeech(keepLive);
+  }
+
+  function stopSfx() {
+    sfxGen++;
+    if (sfxGain && ctx) {
+      sfxGain.gain.cancelScheduledValues(ctx.currentTime);
+      sfxGain.gain.value = 0;
+    }
+    for (const pending of [...pendingSfx]) {
+      clearTimeout(pending.timer);
+      pending.abort.abort();
+    }
+    pendingSfx.clear();
+    for (const source of [...activeSfx]) {
+      source.onended = null;
+      try { source.stop(); } catch { /* Already ended */ }
+      try { source.disconnect(); } catch { /* Already disconnected */ }
+    }
+    activeSfx.clear();
+  }
+
+  // Unconditional emergency mute: synchronously zeroes emergencyOutputGain, sfxGain,
+  // and speechGain, stops active SFX & live mic, cancels automation/decodes/callbacks.
+  function panicCut() {
+    panicked = true;
+    const now = ctx ? ctx.currentTime : 0;
+    if (emergencyOutputGain) {
+      emergencyOutputGain.gain.cancelScheduledValues(now);
+      emergencyOutputGain.gain.value = 0;
+    }
+    if (sfxGain) {
+      sfxGain.gain.cancelScheduledValues(now);
+      sfxGain.gain.value = 0;
+    }
+    if (speechGain) {
+      speechGain.gain.cancelScheduledValues(now);
+      speechGain.gain.value = 0;
+    }
+    stopSfx();
+    cutSpeech(false);
+    if (!S.silent) update({ silent: true });
+  }
+
+  function clearPanic() {
+    panicked = false;
+    if (emergencyOutputGain && ctx) {
+      emergencyOutputGain.gain.cancelScheduledValues(ctx.currentTime);
+      emergencyOutputGain.gain.value = 1;
+    }
   }
 
   function fail(item, error) {
@@ -68,23 +169,31 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
   function unlock() {
     if (!isOutput()) return;
     if (!ctx) {
-      ctx = new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
-      master = ctx.createGain();
-      master.gain.value = 0;
-      monitor = ctx.createAnalyser();
-      monitor.fftSize = samples.length;
+      ctx = createAudioContext();
+      speechGain = ctx.createGain();
+      speechGain.gain.value = 0;
+      speechAnalyser = ctx.createAnalyser();
+      speechAnalyser.fftSize = samples.length;
+      sfxGain = ctx.createGain();
+      sfxGain.gain.value = 0;
+      emergencyOutputGain = ctx.createGain();
+      emergencyOutputGain.gain.value = panicked ? 0 : 1;
+      outputMonitor = ctx.createAnalyser();
+      outputMonitor.fftSize = samples.length;
       const limiter = ctx.createDynamicsCompressor();
       limiter.threshold.value = -6;
       limiter.knee.value = 3;
       limiter.ratio.value = 14;
       limiter.attack.value = 0.002;
       limiter.release.value = 0.12;
-      limiter.connect(master).connect(monitor).connect(ctx.destination);
+      limiter.connect(speechGain).connect(speechAnalyser).connect(emergencyOutputGain);
+      sfxGain.connect(emergencyOutputGain);
+      emergencyOutputGain.connect(outputMonitor).connect(ctx.destination);
       ctx.onstatechange = () => {
         if (!outputActive() && current && !current.cue.silent) fail(current, new Error("音效裝置已暫停，請在投影重新啟用"));
         update({ audioReady: outputActive() });
       };
-      master.input = limiter;
+      speechGain.input = limiter;
     }
     if (!outputActive()) void ctx.resume().catch(() => update({ warning: "未能啟動音效裝置" }));
     else if (!S.audioReady) update({ audioReady: true });
@@ -106,7 +215,8 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     const t = item.cue.silent ? performance.now() - item.start : (ctx.currentTime - item.start) * 1000;
     let level = 0;
     if (!item.cue.silent) {
-      monitor.getFloatTimeDomainData(samples);
+      // ONLY speechAnalyser feeds mascot mouth RMS; SFX never animates the mouth.
+      speechAnalyser.getFloatTimeDomainData(samples);
       let sum = 0;
       for (const sample of samples) sum += sample * sample;
       level = Math.min(1, Math.sqrt(sum / samples.length) * 5.2);
@@ -116,6 +226,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
   }
 
   function begin(cue, live = false) {
+    clearPanic();
     cut();
     const item = { gen: generation, abort: new AbortController(), cue, live, done: false };
     current = item;
@@ -137,7 +248,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
         if (!outputActive() || buffer.length < 1) throw new Error("未能啟動播音");
         item.source = ctx.createBufferSource();
         item.source.buffer = buffer;
-        item.source.connect(master.input);
+        item.source.connect(speechGain.input);
         item.durationMs = Math.round(buffer.duration * 1000);
         // Plan once on the decoded signal, before the audio clock starts.
         // An unrecognised cadence keeps the usual authored gesture.
@@ -161,7 +272,8 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
       } else {
         item.source.onended = finish;
         item.start = ctx.currentTime;
-        master.gain.value = 1;
+        speechGain.gain.value = 1;
+        applySfxGain();
         item.source.start(item.start);
       }
       update({ silent: !!cue.silent, warning: "" });
@@ -172,12 +284,95 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     } catch (err) { fail(item, err); }
   }
 
+  function resolveSfxUrl(nameOrUrl) {
+    if (typeof nameOrUrl !== "string") return null;
+    const raw = nameOrUrl.trim();
+    if (!raw) return null;
+    if (SAFE_SFX_NAME.test(raw)) {
+      const file = /\.(wav|mp3|ogg)$/i.test(raw) ? raw.toLowerCase() : raw.toLowerCase() + ".wav";
+      return new URL("/api/sfx/" + encodeURIComponent(file), location.href);
+    }
+    try {
+      const url = new URL(raw, location.href);
+      if (url.origin === location.origin && url.pathname.startsWith("/api/sfx/") && !url.pathname.includes("..")) {
+        return url;
+      }
+    } catch { /* Invalid URL */ }
+    return null;
+  }
+
+  async function playSfx(nameOrUrl, { replay = false, delayMs = 0 } = {}) {
+    if (!isOutput() || panicked || replay || sfxMuted || sfxVolume <= 0 || !outputActive()) {
+      return { ok: false, skipped: true };
+    }
+    const url = resolveSfxUrl(nameOrUrl);
+    if (!url) return { ok: false, error: "無效的音效路徑" };
+    const token = sfxGen;
+    const entry = { abort: new AbortController(), timer: null };
+    pendingSfx.add(entry);
+    const valid = () => token === sfxGen && !panicked && isOutput() && !sfxMuted && sfxVolume > 0 && outputActive();
+    try {
+      if (delayMs > 0) {
+        await new Promise((resolve, reject) => {
+          entry.abort.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+          entry.timer = setTimeout(resolve, Math.min(delayMs, 10000));
+        });
+        if (!valid()) return { ok: false, skipped: true };
+      }
+      let buffer = sfxCache.get(url.pathname);
+      if (!buffer) {
+        const res = await fetch(url, { signal: entry.abort.signal, cache: "force-cache" });
+        if (!res.ok) return { ok: false, error: "讀取音效失敗" };
+        const rawBytes = await res.arrayBuffer();
+        if (!valid()) return { ok: false, skipped: true };
+        buffer = await ctx.decodeAudioData(rawBytes);
+        if (!valid()) return { ok: false, skipped: true };
+        if (buffer && buffer.length > 0) sfxCache.set(url.pathname, buffer);
+      }
+      if (!valid() || !buffer || buffer.length < 1) return { ok: false, skipped: true };
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(sfxGain);
+      activeSfx.add(source);
+      source.onended = () => {
+        activeSfx.delete(source);
+        try { source.disconnect(); } catch { /* Already disconnected */ }
+        if (activeSfx.size === 0 && sfxGain && ctx) {
+          sfxGain.gain.cancelScheduledValues(ctx.currentTime);
+          sfxGain.gain.value = 0;
+        }
+      };
+      applySfxGain(true);
+      source.start(ctx.currentTime);
+      return { ok: true, durationMs: Math.round(buffer.duration * 1000) };
+    } catch {
+      return { ok: false, skipped: true };
+    } finally {
+      clearTimeout(entry.timer);
+      pendingSfx.delete(entry);
+    }
+  }
+
+  function setSfxMuted(muted) {
+    sfxMuted = Boolean(muted);
+    if (sfxMuted) stopSfx();
+    else applySfxGain(true);
+    return { sfxMuted, sfxVolume };
+  }
+
+  function setSfxVolume(volume) {
+    if (Number.isFinite(volume)) sfxVolume = Math.max(0, Math.min(1, volume));
+    if (sfxVolume === 0) stopSfx();
+    else applySfxGain(true);
+    return { sfxMuted, sfxVolume };
+  }
+
   async function live(cue, checkOnly = false) {
     if (checkOnly && current) return;
     const item = begin({ ...cue, live: true }, true);
     item.checking = checkOnly;
     item.route = routeId(cue.voiceId);
-    update({ glitches:0, vcMs:undefined, vcPeakMs:undefined, maxGapMs:0, queueDrops:0, reserveMs:undefined });
+    update({ glitches: 0, vcMs: undefined, vcPeakMs: undefined, maxGapMs: 0, queueDrops: 0, reserveMs: undefined });
     try {
       await route();
       if (!isCurrent(item)) return;
@@ -203,9 +398,10 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
       }
       item.durationMs = 0;
       item.start = ctx.currentTime;
-      liveInput.converted.connect(master.input);
+      liveInput.converted.connect(speechGain.input);
       if (!await liveInput.primed || !isCurrent(item)) return;
-      master.gain.value = 1;
+      speechGain.gain.value = 1;
+      applySfxGain();
       testedRoute = item.route;
       update({ silent: false, liveReady: true, warning: "", engine: liveInput.engine });
       frame(item.cue, "started", 0, 0, 0);
@@ -232,8 +428,18 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     update({ liveReady: false, warning: "指定裝置已離線" });
   }
 
-  return { unlock, cut, play, live, endLive, deviceLost, route, invalidateCheck,
-    active: () => current, quiet: () => !current && (!master || master.gain.value === 0),
-    hide: () => { cut(); if (ctx?.state === "running") void ctx.suspend().catch(() => {}); }
+  return {
+    unlock, cut, panicCut, clearPanic, play, playSfx, stopSfx, setSfxMuted, setSfxVolume,
+    live, endLive, deviceLost, route, invalidateCheck,
+    active: () => current,
+    sfxState: () => ({ muted: sfxMuted, volume: sfxVolume, activeCount: activeSfx.size, pendingCount: pendingSfx.size }),
+    quiet: () =>
+      !current &&
+      activeSfx.size === 0 &&
+      pendingSfx.size === 0 &&
+      (!speechGain || speechGain.gain.value === 0) &&
+      (!sfxGain || sfxGain.gain.value === 0) &&
+      (!panicked || !emergencyOutputGain || emergencyOutputGain.gain.value === 0),
+    hide: () => { panicCut(); if (ctx?.state === "running") void ctx.suspend().catch(() => {}); }
   };
 }

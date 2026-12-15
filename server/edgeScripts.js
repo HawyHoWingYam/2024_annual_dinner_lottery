@@ -114,4 +114,72 @@ function score(row) {
   }));
 }
 
-module.exports = {phrases, publicText, score, automaticPhrase};
+// Explicit, reviewed public choreography metadata for colloquial cues so prize-aware
+// Cantonese takes retain stage motion when automaticPhrase() does not match legacy Edge text.
+// Contains only reviewed public presets and props, never prize names or participant data.
+const COLLOQUIAL_CHOREOGRAPHY = Object.freeze({
+  welcome: Object.freeze({
+    scene: "colloquial_welcome", motionPreset: "greet_wave", fallbackPreset: "greet_wave",
+    expression: "happy", props: Object.freeze([])
+  }),
+  countdown: Object.freeze({
+    scene: "colloquial_countdown", motionPreset: "roof_open_hype", fallbackPreset: "anticipation",
+    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
+  }),
+  congrats: Object.freeze({
+    scene: "colloquial_congrats", motionPreset: "greet_wave", fallbackPreset: "congrats_bow",
+    expression: "happy", props: Object.freeze([])
+  }),
+  claim_remind: Object.freeze({
+    scene: "colloquial_claim_remind", motionPreset: "greet_wave", fallbackPreset: "photo",
+    expression: "wink", props: Object.freeze([])
+  }),
+  void_redraw: Object.freeze({
+    scene: "colloquial_void_redraw", motionPreset: "void_shrug", fallbackPreset: "listening",
+    expression: "pout", props: Object.freeze(["prop_void_sweat"])
+  }),
+  bonus_hype: Object.freeze({
+    scene: "colloquial_bonus_hype", motionPreset: "roof_open_hype", fallbackPreset: "greet_wave",
+    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
+  }),
+  "lottery-open": Object.freeze({
+    scene: "colloquial_open", motionPreset: "roof_open_hype", fallbackPreset: "greet_wave",
+    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
+  }),
+  "lottery-redraw": Object.freeze({
+    scene: "colloquial_redraw", motionPreset: "roof_open_hype", fallbackPreset: "greet_wave",
+    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
+  }),
+  "lottery-single": Object.freeze({
+    scene: "colloquial_single", motionPreset: "congrats_bow", fallbackPreset: "greet_wave",
+    expression: "happy", props: Object.freeze(["prop_golden_onigiri"])
+  }),
+  "lottery-multi": Object.freeze({
+    scene: "colloquial_multi", motionPreset: "congrats_bow", fallbackPreset: "greet_wave",
+    expression: "happy", props: Object.freeze([])
+  }),
+  "award-cover": Object.freeze({
+    scene: "colloquial_cover", motionPreset: "greet_wave", fallbackPreset: "introduce",
+    expression: "happy", props: Object.freeze(["prop_matsuri_fan"])
+  })
+});
+
+function colloquialChoreography({category, key} = {}) {
+  if (!category || category === "award-winner") return null;
+  let code = category;
+  if (category === "soundboard") code = String(key || "").slice("soundboard_".length);
+  if (category === "lottery-congrats") {
+    code = String(key || "").startsWith("lottery_congrats_single_") ? "lottery-single" : "lottery-multi";
+  }
+  if (!Object.hasOwn(COLLOQUIAL_CHOREOGRAPHY, code)) return null;
+  const spec = COLLOQUIAL_CHOREOGRAPHY[code];
+  return {
+    scene: spec.scene,
+    motionPreset: spec.motionPreset,
+    fallbackPreset: spec.fallbackPreset,
+    expression: spec.expression,
+    props: [...spec.props]
+  };
+}
+
+module.exports = {phrases, publicText, score, automaticPhrase, COLLOQUIAL_CHOREOGRAPHY, colloquialChoreography};

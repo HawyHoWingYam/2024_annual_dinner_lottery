@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const {randomBytes} = require("node:crypto");
+const {isDeepStrictEqual} = require("node:util");
 const {parseAwardsCsv, parsePrizesCsv} = require("./csvData");
 const {digest, computeClipHash, selectRole, scriptHash, DEFAULT_PERSONALITY, DEFAULT_EMOTION, splitMultilingualSegments} = require("./speechPlan");
 const {audioInfo, timedSegments, validateSegments, languageChunks} = require("./audioFormat");
@@ -40,9 +41,54 @@ function loadShow({data, fixture, pilot}) {
   return {prizes: prizes.rows, awardsSections: awards.sections};
 }
 
-function roleChoices({
-  voices = "female_lively,male_host", personalities = DEFAULT_PERSONALITY, emotions = DEFAULT_EMOTION
-}) {
+const RECOMMENDED_ROLE_PAIRS = Object.freeze([
+  Object.freeze({ personality: "lively", emotion: "neutral" }),
+  Object.freeze({ personality: "lively", emotion: "excited" }),
+  Object.freeze({ personality: "lively", emotion: "tense" }),
+  Object.freeze({ personality: "playful", emotion: "playful" })
+]);
+
+function parseRoleTuple(entry) {
+  if (typeof entry === "string") {
+    const parts = entry.split("/").map(s => s.trim());
+    if (parts.length !== 3) throw new Error("角色矩陣字串須為 voiceId/personality/emotion 格式。");
+    return selectRole({ voiceId: parts[0], personality: parts[1], emotion: parts[2] });
+  }
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error("角色矩陣項目格式無效。");
+  }
+  return selectRole(entry);
+}
+
+function loadRoleMatrix(source) {
+  const raw = typeof source === "string" ? readJson(source) : source;
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.roles) ? raw.roles : null;
+  if (!list || !list.length || list.length > 105) {
+    throw new Error("角色矩陣必須包含 1 至 105 個有效角色組合。");
+  }
+  const seen = new Set();
+  const roles = [];
+  for (const item of list) {
+    const role = parseRoleTuple(item);
+    const id = `${role.voiceId}/${role.personality}/${role.emotion}`;
+    if (seen.has(id)) throw new Error("角色矩陣包含重複角色組合：" + id);
+    seen.add(id);
+    roles.push(role);
+  }
+  return roles;
+}
+
+function roleChoices(options = {}) {
+  const matrix = options["role-matrix"] ?? options.roleMatrix;
+  if (matrix) {
+    if (options.voices || options.personalities || options.emotions) {
+      throw new Error("--role-matrix 不可與 --voices、--personalities 或 --emotions 同時使用。");
+    }
+    return loadRoleMatrix(matrix);
+  }
+  const {
+    voices = "female_lively,male_host", personalities = DEFAULT_PERSONALITY, emotions = DEFAULT_EMOTION
+  } = options;
   const roles = [];
   for (const voiceId of voices.split(",")) {
     for (const personality of personalities.split(",")) {
@@ -52,6 +98,30 @@ function roleChoices({
     }
   }
   return roles;
+}
+
+function resolveStyle(options) {
+  const explicit = options.style ? String(options.style).trim() : "";
+  if (explicit && !["original", "expressive", "edge-beats", "colloquial"].includes(explicit)) {
+    throw new Error("不支援的對白風格：" + explicit);
+  }
+  const beats = Boolean(options["edge-beats"]) || explicit === "edge-beats";
+  if (explicit && options.original && explicit !== "original") {
+    throw new Error("--style 與 --original 不可混用。");
+  }
+  if (explicit && options["edge-beats"] && explicit !== "edge-beats") {
+    throw new Error("--style 與 --edge-beats 不可混用。");
+  }
+  if (beats && (options.pilot || options.edge || options.original)) {
+    throw new Error("節拍版不可與其他模式混用。");
+  }
+  if (explicit === "colloquial" && (options.pilot || options.edge)) {
+    throw new Error("--style colloquial 不可與 --edge 或 --pilot 混用。");
+  }
+  return {
+    beats,
+    style: explicit || (beats ? "edge-beats" : options.pilot || options.original ? "original" : "expressive")
+  };
 }
 
 function uniqueTakes(entries) {
@@ -82,8 +152,10 @@ function renderRow({takeId, voiceId, personality, emotion, instruction, spokenTe
 async function prepare(options) {
   const {out, version, model, edge, pilot, fixture, cache} = options;
   if (pilot && edge) throw new Error("試音需同時比較兩個方案，請移除 --edge。");
-  const beats = options["edge-beats"];
-  if (beats && (pilot || edge || options.original)) throw new Error("節拍版不可與其他模式混用。");
+  if (pilot && (options["role-matrix"] || options.roleMatrix)) {
+    throw new Error("試音模式請使用預設聲線對照，不可指定 --role-matrix。");
+  }
+  const {beats, style} = resolveStyle(options);
   const publicOnly = options["public-only"];
   if (publicOnly && (!fixture || !beats || options.data || cache)) {
     throw new Error("純公開對白請只用 --fixture --edge-beats，不要指定演出資料或快取。");
@@ -92,8 +164,7 @@ async function prepare(options) {
   const data = loadShow(options);
   if (publicOnly) data.awardsSections[0].winners = [];
   const jobs = prepareJobs(data, {
-    version, model, roles, channel: edge ? "edge" : "roles",
-    style: beats ? "edge-beats" : pilot || options.original ? "original" : "expressive"
+    version, model, roles, channel: edge ? "edge" : "roles", style
   });
   if (pilot) {
     jobs.pilot = true;
@@ -151,7 +222,7 @@ function readTake(work, row, baseline = false, pilot = false) {
     "每個編號須有且只有一個 WAV 或 MP3。欠缺或重複的編號 " + row.takeId);
   const [ext] = types;
   const bytes = readBytes(prefix + "." + ext);
-  const {durationMs} = audioInfo(bytes, ext);
+  const {durationMs, rate, channels} = audioInfo(bytes, ext);
   const sha256 = digest(bytes);
   const sidecar = prefix + ".segments.json";
   let segments = timedSegments(row.spokenText, durationMs);
@@ -170,7 +241,7 @@ function readTake(work, row, baseline = false, pilot = false) {
   }
   const metadata = {sha256, ext, durationMs, timingSource, segments};
   const token = reviewToken({...row, ...metadata});
-  return {bytes, metadata, token, relative: kind + "/" + row.takeId + "." + ext};
+  return {bytes, metadata, token, rate, channels, relative: kind + "/" + row.takeId + "." + ext};
 }
 
 function checkSource(jobs, options) {
@@ -186,7 +257,7 @@ function checkSource(jobs, options) {
   const complete = jobs.entries.length === expected.entries.length && jobs.entries.every(row=>{
     const ref = index.get(key(row));
     index.delete(key(row));
-    return ref && Object.keys(ref).every(k=>row[k] === ref[k]);
+    return ref && Object.keys(ref).every(k=>isDeepStrictEqual(row[k], ref[k]));
   });
   if (!complete || expected.planHash !== jobs.planHash || jobs.roles.length !== expected.roles.length) {
     throw new Error("原始稿、名單、角色或讀音已變更，請重新準備工作及核對。");
@@ -202,8 +273,8 @@ function usages(entries) {
     const group = uses.get(row.takeId) || [];
     const first = group[0]?.row;
     if (scriptHash(row.text,row.pronunciation) !== row.scriptHash ||
-      (first && ["category","voiceId","personality","emotion","spokenText","instruction","motionPreset"]
-        .some(key => first[key] !== row[key]))) throw new Error("稿件或共用錄音標記不符。");
+      (first && ["category","voiceId","personality","emotion","spokenText","instruction","motionPreset","choreography"]
+        .some(key => !isDeepStrictEqual(first[key], row[key])))) throw new Error("稿件或共用錄音標記不符。");
     group.push({row,number:number+1});
     uses.set(row.takeId,group);
   }
@@ -250,6 +321,7 @@ function renderOrigins(work, jobs, remember) {
     requireOrigin(batch.anchors[voice]===digest(readBytes(path.join(anchors,voice+".wav"))));
   }
   const batchSha256 = digest(bytes), invalid = new Map();
+  invalid.requireMono24k = batch.sampleRate === 24000;
   for (const row of rows) {
     const receipt = path.join(receipts,row.takeId+".json");
     if (!fs.existsSync(receipt)) {
@@ -312,6 +384,9 @@ function takeReader(work,jobs,cache) {
       if (known && !known.has(row.voiceId)) throw issue("wrong-voice","整句錄音與已知聲線不符。編號 "+row.takeId);
       if (raw.ext!=="wav" || byTake.get(row.takeId)?.sha256!==raw.sha256) {
         throw issue("wrong-take","整句錄音與原始 WAV 摘要不符。編號 "+row.takeId);
+      }
+      if (direct.requireMono24k && !jobs.pilot && (result.rate !== 24000 || result.channels !== 1)) {
+        throw issue("invalid-audio","新批次錄音須為單聲道 24 kHz PCM16 WAV。編號 "+row.takeId);
       }
     }
     if (jobs.pilot || (jobs.publicOnly && !metrics.length)) return result;
@@ -412,7 +487,8 @@ function coverage(options) {
       if (err.other) Object.assign(items.get(err.other),{state:item.state,reason:item.reason,asset:null});
     }
   }
-  const targets=options.voices || options.personalities || options.emotions ? roleChoices(options) : jobs.roles;
+  const targets=options["role-matrix"] || options.roleMatrix || options.voices || options.personalities || options.emotions
+    ? roleChoices(options) : jobs.roles;
   const edge=jobs.channel==="edge";
   const roles=targets.map(role=>{
     const matches=row=>row.voiceId===role.voiceId &&
@@ -542,4 +618,6 @@ async function build(options) {
   });
 }
 
-module.exports = { loadShow, roleChoices, prepare, review, coverage, build, readTake, uniqueTakes, takeReader };
+module.exports = {
+  loadShow, loadRoleMatrix, RECOMMENDED_ROLE_PAIRS, roleChoices, prepare, review, coverage, build, readTake, uniqueTakes, takeReader
+};

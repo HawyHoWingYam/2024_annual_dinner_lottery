@@ -34,14 +34,71 @@ test("splitMultilingualSegments keeps Cantonese+English together and splits Japa
 });
 
 test("ADR-0001 non-tiered speech sanitizer strips forbidden prize rank words", () => {
-  const clean = sanitizeNonTieredText("抽中今年嘅特等獎、頭獎、A等獎同 Grand / Small MacBook Pro");
+  const {
+    VOICE_PROFILES: profiles, PERSONALITIES, EMOTIONS, SOUNDBOARD_PRESETS,
+    COLLOQUIAL_SOUNDBOARD, RANKING_WORD_PATTERN, performance
+  } = require("./speechPlan");
+  const { phrases, publicText } = require("./edgeScripts");
+
+  assert.equal(Object.keys(profiles).length, 3);
+  assert.equal(PERSONALITIES.length, 5);
+  assert.equal(EMOTIONS.length, 7);
+
+  const clean = sanitizeNonTieredText("抽中今年嘅特等獎、頭獎、大獎、小獎、大奖、小奖、特大獎、A等獎同 Grand / Small MacBook Pro");
   assert.ok(!clean.includes("特等獎"));
   assert.ok(!clean.includes("頭獎"));
+  assert.ok(!clean.includes("大獎"));
+  assert.ok(!clean.includes("小獎"));
+  assert.ok(!clean.includes("大奖"));
+  assert.ok(!clean.includes("小奖"));
   assert.ok(!clean.includes("A等獎"));
   assert.ok(!/\b(?:Grand|Small)\b/i.test(clean));
+  assert.equal(sanitizeNonTieredText("恭喜中獎！"), "恭喜中獎！");
+
   const openLine = buildLotteryOpenScript({ itemName: "MacBook Pro 14 吋", isRedraw: false });
   assert.ok(openLine.includes("MacBook Pro 14 吋"));
-  assert.ok(!/特等獎|頭獎|一等獎|Grand/i.test(openLine));
+  assert.ok(!RANKING_WORD_PATTERN.test(openLine));
+
+  // Enforce ADR-0001 rankingWordPattern across ALL soundboard presets, edgeScripts, and colloquial templates
+  for (const preset of SOUNDBOARD_PRESETS) {
+    assert.equal(RANKING_WORD_PATTERN.test(preset.text), false, `preset ${preset.id} leaked tier word`);
+  }
+  for (const [id, text] of Object.entries(COLLOQUIAL_SOUNDBOARD)) {
+    assert.equal(RANKING_WORD_PATTERN.test(text), false, `colloquial ${id} leaked tier word`);
+  }
+  for (const [id, parts] of Object.entries(phrases)) {
+    const joined = parts.map(p => p[0]).join("");
+    assert.equal(RANKING_WORD_PATTERN.test(joined), false, `edge phrase ${id} leaked tier word`);
+  }
+
+  const samplePlan = buildExpectedClipPlan({
+    awardsSections: [{
+      sectionId: "S1", title: "長期服務獎", subtitle: "十年同行",
+      winners: [{ winnerId: "W1", name: "陳志明", department: "營運部" }]
+    }],
+    prizes: [{ prizeId: "P1", itemName: "旅遊禮券" }]
+  });
+  for (const item of samplePlan) {
+    if (item.category !== "award-winner") {
+      const edgeLine = publicText(item);
+      assert.equal(RANKING_WORD_PATTERN.test(edgeLine), false, `edge publicText ${item.key} leaked tier word`);
+    }
+    for (const style of ["original", "expressive", "edge-beats", "colloquial"]) {
+      const perf = performance(item, { voiceId: "female_lively", personality: "lively", emotion: "neutral" }, "roles", style);
+      assert.equal(RANKING_WORD_PATTERN.test(perf.spokenText), false, `${style} ${item.key} leaked tier word: ${perf.spokenText}`);
+    }
+  }
+
+  // Verify colloquial templates use authentic HK Cantonese phrasing and prize-aware lines
+  const openCol = performance(samplePlan.find(c => c.category === "lottery-open"), {}, "roles", "colloquial");
+  assert.match(openCol.spokenText, /跟住落嚟/);
+  assert.match(openCol.spokenText, /旅遊禮券/);
+  assert.ok(openCol.choreography && openCol.choreography.motionPreset === "roof_open_hype");
+  const welcomeCol = performance(samplePlan.find(c => c.key === "soundboard_welcome"), {}, "roles", "colloquial");
+  assert.match(welcomeCol.spokenText, /大家好/);
+  assert.match(welcomeCol.spokenText, /晚安/);
+  assert.match(welcomeCol.spokenText, /拎晒好禮返屋企/);
+  assert.match(welcomeCol.spokenText, /\[JA\]皆様、こんばんは！\[\/JA\]/);
 });
 
 test("createTtsService synthesizes multilingual segments with matching gender voices, caches, and respects overrides", async () => {
