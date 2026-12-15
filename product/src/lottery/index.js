@@ -29,7 +29,7 @@ const {
   resolveAvatarStageViewModel
 } = require("./stageStateMachine.cjs");
 
-const STAGE_POLL_SSE_OPEN_MS = 12000;
+const STAGE_POLL_SSE_OPEN_MS = 4500;
 
 const app = document.querySelector("#app");
 const state = {
@@ -75,7 +75,8 @@ const state = {
   avatarGazeTimer: null,
   rainCanvas: null,
   rainContext: null,
-  rainScene: null
+  rainScene: null,
+  panicSeq: 0
 };
 
 app.innerHTML = `
@@ -258,6 +259,9 @@ const projection = createProjection({
     syncAvatarLayer();
   },
   onRefresh: pollStageState,
+  onPanic() {
+    state.panicSeq += 1;
+  },
   onDismiss(roundId, attempt) {
     const ticket = rounds.activeTicket;
     if (ticket && ticket.roundId === roundId && ticket.attempt === attempt) dismissReveal();
@@ -914,6 +918,14 @@ function buildAwardKey(award) {
   return `${award.sectionId}:${award.step}:${award.page}:${award.title}:${award.subtitle}:${names}`;
 }
 
+function triggerStageSfx(name, { replay = false, panicSeq = state.panicSeq } = {}) {
+  if (replay || panicSeq !== state.panicSeq || !projection.owns()) return;
+  const stageState = state.machine.stageState;
+  if (!stageState || stageState.avatar?.enabled === false) return;
+  if (stageState.video?.active || ["video", "human"].includes(stageState.director?.mode)) return;
+  void projection.playSfx(name, { replay });
+}
+
 function syncAwardLayer(stageState) {
   const shouldShow =
     state.machine.phase === STAGE_PHASES.STANDBY &&
@@ -981,6 +993,7 @@ function syncAwardLayer(stageState) {
     dom.awardCoverMeta.textContent = `得獎人數 ${award.totalWinners} 位`;
 
     gsap.set(dom.awardCover, { autoAlpha: 0, y: 18, scale: .96 });
+    triggerStageSfx("award_chime");
     const tl = gsap.timeline({ onComplete: () => { state.awardTimeline = null; } });
     tl.to(dom.awardCover, { autoAlpha: 1, y: 0, scale: 1, duration: reduced ? .16 : .48, ease: "power2.out" }, wasVisible ? 0 : .08);
     state.awardTimeline = tl;
@@ -1480,6 +1493,9 @@ function openReveal(prize, winners, ticket) {
   gsap.killTweensOf(dom.revealBottom);
   pauseRestockAnimations();
   dom.hatch.classList.add("is-open");
+  const isReplay = Boolean(ticket?.attempt > 1);
+  const revealPanicSeq = state.panicSeq;
+  triggerStageSfx("roof_open", { replay: isReplay, panicSeq: revealPanicSeq });
   state.revealWinnerCount = Array.isArray(winners) ? winners.length : 0;
   state.revealSubStage = "roof";
   syncAvatarLayer();
@@ -1554,12 +1570,14 @@ function openReveal(prize, winners, ticket) {
     .call(() => {
       state.revealSubStage = "rain";
       syncAvatarLayer();
+      triggerStageSfx("rain_swoosh", { replay: isReplay, panicSeq: revealPanicSeq });
     }, [], rainStart)
     .to(dom.drawWash, { autoAlpha: 1, duration: reducedMotion ? .12 : .48, ease: "power1.out" }, rainStart)
     .to(dom.rainField, { autoAlpha: 0, duration: reducedMotion ? .12 : .46, ease: "power2.out" }, rainEnd)
     .call(() => {
       state.revealSubStage = "cards";
       syncAvatarLayer();
+      triggerStageSfx("winner_reveal", { replay: isReplay, panicSeq: revealPanicSeq });
     }, [], cardsStart)
     .to(dom.winnerReveal, { autoAlpha: 1, duration: reducedMotion ? .12 : .28, ease: "power1.out" }, cardsStart)
     .to(dom.winnerGrid.children, { y: 0, scale: 1, autoAlpha: 1, duration: settleDuration, stagger: settleStagger, ease: reducedMotion ? "power1.out" : "back.out(1.65)" }, cardsStart)

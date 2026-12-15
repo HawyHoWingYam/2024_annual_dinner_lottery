@@ -23,14 +23,14 @@ const wave = { expression:"amused", props:{prop_trophy:true}, replaceGesture:tru
   motionPreset:"greet_wave", keyframes:[{t:0},{t:1}], durationMs:1000 };
 
 async function projection(runs = [[120,660],[920,2060]]) {
-  const posts = [], reports = [], callbacks = {}, sources = [];
-  let now = 0, seq = 0, uuid = 0, raf, release, opens = 0;
+  const posts = [], reports = [], callbacks = {}, sources = [], liveCalls = [], presences = [];
+  let now = 0, seq = 0, uuid = 0, raf, release, opens = 0, panicEvents = 0;
   const gate = new Promise(done => { release = done; });
   const samples = new Float32Array((runs.at(-1)[1]+340)*16);
   for (const [from,to] of runs) samples.fill(.08, from*16, to*16);
   const buffer = { sampleRate:16000, length:samples.length, duration:samples.length/16000,
     numberOfChannels:1, getChannelData:()=>samples };
-  const node = () => ({ connect:to=>to, disconnect(){}, gain:{ cancelScheduledValues(){} } });
+  const node = () => ({ connect:to=>to, disconnect(){}, gain:{ value:1, cancelScheduledValues(){}, setTargetAtTime(v){ this.value = v; } } });
   class AudioContext {
     state = "running";
     get currentTime() { return now/1000; }
@@ -54,23 +54,30 @@ async function projection(runs = [[120,660],[920,2060]]) {
     sessionStorage:{removeItem(){}}, location:{origin:"https://stage.invalid", href:"https://stage.invalid/"},
     crypto:{randomUUID:()=>String(++uuid)}, URL, URLSearchParams, AbortController, AbortSignal, AudioContext,
     performance:{ now:()=>now, getEntriesByType:()=>[] },
-    setInterval(){}, setTimeout(){}, clearTimeout(){},
+    setInterval(){}, setTimeout:fn=>{ fn(); return 0; }, clearTimeout(){},
     requestAnimationFrame:cb=>{ raf=cb; }, cancelAnimationFrame:()=>{ raf=null; },
-    async openConvertedInput() { opens++; return {converted:node(), primed:gate, close(){}}; },
+    async openConvertedInput(opts) { opens++; liveCalls.push(opts); return {converted:node(), primed:gate, close(){}}; },
     async fetch(url, options) {
       if (url instanceof URL) {
+        if (url.pathname.startsWith("/api/sfx/")) {
+          return {ok:true, async arrayBuffer(){ return new ArrayBuffer(16); }};
+        }
         assert.equal(url.href, "https://stage.invalid"+opening.audioUrl);
         await gate;
         return {ok:true, async arrayBuffer(){ return new ArrayBuffer(0); }};
       }
       if (url === "/api/stage/mc") reports.push(JSON.parse(options.body));
-      else assert.equal(url,"/api/stage/presence");
+      else {
+        assert.equal(url,"/api/stage/presence");
+        presences.push(JSON.parse(options.body));
+      }
       return { ok:true, json:()=>({primary:true, instanceId:"server", seq:0, leaseMs:5200, accepted:true}) };
     }
   };
   vm.runInNewContext(source("mcAudio.js")+"\n"+source("projection.js"), context);
   const stage = context.createProjection({
-    iframe, phase:()=>"idle", onOwner(){}, onRig(){}, onRefresh(){}, onDismiss(){}
+    iframe, phase:()=>"idle", onOwner(){}, onRig(){}, onRefresh(){}, onDismiss(){},
+    onPanic() { panicEvents++; }
   });
   stage.connect({addEventListener:listen});
   callbacks.connected();
@@ -88,7 +95,9 @@ async function projection(runs = [[120,660],[920,2060]]) {
     type, ...fields, stageId:stage.stageId, instanceId:"server", seq:++seq
   })});
   return {
-    posts, reports, sources, opens:()=>opens, send, restore,
+    stage, posts, reports, sources, liveCalls, presences,
+    opens:()=>opens, panicEvents:()=>panicEvents, send, restore,
+    rig,
     lose:()=>rig("AVATAR_STAGE_NOT_READY","context-lost"),
     step(ms) { now+=ms; raf?.(); },
     config: fields=>send("config",{config:{...role,...fields}}),
@@ -205,4 +214,65 @@ test("a static choice survives recovery and a stop cancels pending visual and so
   assert.equal(h.configs().at(-1).props,undefined);
   assert.deepEqual(h.reports,[]);
   assert.deepEqual(h.starts(),[]);
+});
+
+test("zero-PII name cues blank top-level text at Studio iframe boundary while forwarding canonical visemes", async () => {
+  const h = await projection();
+  const visemes = [{ startMs: 0, endMs: 180, viseme: "A" }, { startMs: 180, endMs: 360, viseme: "REST" }];
+  h.play({
+    nameReading: true,
+    text: "恭喜 陳大文",
+    expression: "focused",
+    phrase: null,
+    motionPreset: "name_read",
+    props: { arm_L: true },
+    segments: [{ lang: "yue", text: "陳大文", startMs: 0, endMs: 400, visemes, secret: "leak" }]
+  });
+  await h.release();
+  const [name] = h.starts();
+  assert.equal(name.nameReading, true);
+  assert.equal(name.text, "");
+  assert.equal(name.segments.length, 1);
+  assert.equal(name.segments[0].text, "");
+  assert.deepEqual(name.segments[0].visemes, visemes);
+  assert.equal("secret" in name.segments[0], false);
+});
+
+test("panic stop kills active SFX via panicCut and reports muted, while routine stop preserves SFX", async () => {
+  const h = await projection();
+  const played = await h.stage.playSfx("roof_open");
+  assert.equal(played.ok, true);
+  assert.equal(h.stage.sfxState().activeCount, 1);
+
+  // Routine non-panic stop keeps SFX playing
+  h.send("stop", { panic: false, keepLive: false });
+  assert.equal(h.stage.sfxState().activeCount, 1);
+  assert.equal(h.panicEvents(), 0);
+
+  // Panic stop cuts SFX unconditionally and confirms muted
+  h.send("stop", { panic: true, keepLive: false });
+  await settle();
+  assert.equal(h.stage.sfxState().activeCount, 0);
+  assert.equal(h.panicEvents(), 1);
+  assert.equal(h.reports.at(-1).event, "muted");
+});
+
+test("operator set-aec-ns, set-sfx, and Studio delegate telemetry propagate through projection", async () => {
+  const h = await projection();
+  h.send("operator", { action: "set-sfx", sfxMuted: true, sfxVolume: 0.4 });
+  await settle();
+  assert.equal(h.stage.sfxState().muted, true);
+  assert.equal(h.stage.sfxState().volume, 0.4);
+
+  h.send("operator", { action: "set-aec-ns", aecNs: false });
+  await settle();
+  h.live();
+  await settle();
+  assert.equal(h.liveCalls.at(-1).aecNs, false);
+
+  h.rig("AVATAR_STAGE_STATUS", "tracking");
+  // Emit a tracking payload carrying per-detector GPU/CPU delegates
+  h.stage.sync({ avatar: { enabled: true }, director: { ...role, sfxMuted: false, sfxVolume: 0.6 } });
+  assert.equal(h.stage.sfxState().muted, false);
+  assert.equal(h.stage.sfxState().volume, 0.6);
 });

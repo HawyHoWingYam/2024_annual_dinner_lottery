@@ -9,6 +9,7 @@ const opn = require("opn");
 const { createStageChannel } = require("./stageChannel");
 const { createDirector } = require("./mcDirector");
 const { preferences } = require("./mcPreferences");
+const { mountSfxRoutes } = require("./sfxStore");
 const { isDeepStrictEqual } = require("node:util");
 
 const csvData = require("./csvData");
@@ -548,11 +549,12 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
-    const { mode, noRig, personality, emotion, revision, progress, active, failed, live, liveRevision } = director.view();
+    const { mode, noRig, personality, emotion, revision, progress, active, failed, live, liveRevision, sfxMuted, sfxVolume } = director.view();
 
     return {
       director: { mode, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
         live, liveRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
+        sfxMuted, sfxVolume,
         vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
       version: state.version,
       showSeq: showState.showSeq,
@@ -1575,14 +1577,14 @@ function createApp({
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
     if (rehearsal && !rehearsal.enableDevices && (
-      ["takeover", "sound-check", "refresh-devices", "set-devices", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
+      ["takeover", "sound-check", "refresh-devices", "set-devices", "set-aec-ns", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
       (command === "set-mode" && ["live", "face", "upper", "full"].includes(body.mode)))) {
       return res.status(409).json({ok:false, error:"隔離綵排未開放裝置，請用 -Rehearsal -EnableDevices 重新啟動"});
     }
     if (rehearsal?.demoVoices && body.voiceId === "female_warm") {
       return res.status(409).json({ok:false, error:"試聽包只提供活潑女聲及男聲，性格與情緒可獨立選擇"});
     }
-    if (voiceDisabled && (["takeover", "sound-check", "set-live-trim"].includes(command) ||
+    if (voiceDisabled && (["takeover", "sound-check", "set-live-trim", "set-aec-ns"].includes(command) ||
         (command === "set-mode" && body.mode === "live"))) {
       return res.status(409).json({ ok: false, error: "本場未啟用即時變聲" });
     }
@@ -1598,6 +1600,7 @@ function createApp({
       const d = director.view();
       if (d.segment || d.active || d.live !== "off") return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
       activeTtsService.refreshPacks?.();
+      director.reconcilePackRoles?.({ notifyChange: false, sendConfig: true });
       broadcastStateChange("mc-pack");
     } else {
       const result = director.control(body);
@@ -1713,6 +1716,9 @@ function createApp({
     }
     return res.sendFile(target);
   });
+
+  // 15. Local CC0 SFX stinger endpoints (/api/sfx, /api/sfx/:name)
+  mountSfxRoutes(apiRouter);
 
   // Unknown /api routes -> clean 404 JSON
   apiRouter.use((req, res) => {

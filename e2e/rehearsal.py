@@ -69,10 +69,12 @@ if (location.protocol === "about:") {
     },opts);
   };
   const masters = new WeakSet();
+  const emergencyMasters = new WeakSet();
+  const gainByAnalyser = new WeakMap();
   const param = Object.getOwnPropertyDescriptor(AudioParam.prototype,'value');
   Object.defineProperty(AudioParam.prototype, 'value', {...param, set(v) {
     param.set.call(this,v);
-    if (v===0 && masters.has(this)) log.muted.push({ms:Date.now()});
+    if (v===0 && masters.has(this)) log.muted.push({ms:Date.now(), emergency:emergencyMasters.has(this)});
   }});
   const connect = AudioNode.prototype.connect;
   AudioNode.prototype.connect = function(dest, ...more) {
@@ -80,18 +82,28 @@ if (location.protocol === "about:") {
       log.media.push("DRY BYPASS");
       throw Error("Raw microphone connected to an unconverted output");
     }
-    if (this instanceof GainNode && dest instanceof AnalyserNode) masters.add(this.gain);
+    if (this instanceof GainNode && dest instanceof AnalyserNode) {
+      masters.add(this.gain);
+      gainByAnalyser.set(dest, this.gain);
+    }
     if (this instanceof AnalyserNode && dest instanceof AudioDestinationNode) {
-      const bins = new Float32Array(256);
+      const emergencyGain = gainByAnalyser.get(this);
+      if (emergencyGain) emergencyMasters.add(emergencyGain);
+      const bins = new Float32Array(this.fftSize || 512);
       let positive = false;
       const node = this;
       window.masterMonitor = node;
+      window.mixedMonitor = node;
       const timer=setInterval(() => {
         if(node.context.state==='closed') return clearInterval(timer);
         node.getFloatTimeDomainData(bins);
         const audible=bins.some(x=>Math.abs(x)>0.001);
-        const cut=log.muted.at(-1);
-        if (!audible && cut && !cut.zero) cut.zero=Date.now();
+        if (!audible) {
+          const now = Date.now();
+          for (let i = log.muted.length - 1; i >= 0 && !log.muted[i].zero; i--) {
+            log.muted[i].zero = now;
+          }
+        }
         if(audible !== positive) {log.levels.push({ms:Date.now(),audible});positive=audible;}
         if(log.levels.length>5000) log.levels.splice(0,500);
       },8);

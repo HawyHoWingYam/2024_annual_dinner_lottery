@@ -1604,3 +1604,82 @@ test("video delete rejects same-filename replacement during async confirmation, 
   assert.equal(freshDel.body.state.videos.items.some(v => v.filename === "clip.mp4"), false);
   assert.equal(fs.existsSync(path.join(fixture.dataDir, "videos", "clip.mp4")), false);
 });
+
+test("Wave-2 integration: /api/sfx routes, set-sfx, set-preset, set-aec-ns, and GPU delegate presence work end-to-end", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // 1. /api/sfx catalog & bundled CC0 WAV serving
+  const sfxList = await fetchJson(`${srv.baseUrl}/api/sfx`);
+  assert.equal(sfxList.status, 200);
+  assert.equal(sfxList.body.ok, true);
+  const ids = sfxList.body.items.map(i => i.id).sort();
+  assert.deepEqual(ids, ["award_chime", "rain_swoosh", "roof_open", "winner_reveal"]);
+
+  const wavRes = await fetch(`${srv.baseUrl}/api/sfx/roof_open.wav`);
+  assert.equal(wavRes.status, 200);
+  assert.equal(wavRes.headers.get("content-type"), "audio/wav");
+  const wavBuf = Buffer.from(await wavRes.arrayBuffer());
+  assert.equal(wavBuf.subarray(0, 4).toString("ascii"), "RIFF");
+
+  // 2. Register primary stage with per-detector GPU delegates + AEC/NS
+  const pres = await fetchJson(`${srv.baseUrl}/api/stage/presence`, {
+    method: "POST",
+    body: JSON.stringify({
+      stageId: "stage-w2",
+      claim: true,
+      stats: {
+        audioReady: true,
+        rigReady: true,
+        selected: { input: "mic-1", output: "out-1", camera: "", aecNs: true },
+        delegates: { face: "GPU", hand: "GPU", pose: "GPU" },
+        requestedDelegate: "GPU"
+      }
+    })
+  });
+  assert.equal(pres.status, 200);
+  assert.equal(pres.body.primary, true);
+
+  const adminBefore = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  assert.deepEqual(adminBefore.body.director.stage.delegates, { face: "GPU", hand: "GPU", pose: "GPU" });
+  assert.equal(adminBefore.body.director.stage.requestedDelegate, "GPU");
+  assert.equal(adminBefore.body.director.stage.selected.aecNs, true);
+
+  // 3. set-sfx updates both admin and stage views cleanly
+  const sfxCtrl = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-sfx", sfxMuted: true, sfxVolume: 0.45 })
+  });
+  assert.equal(sfxCtrl.status, 200);
+  assert.equal(sfxCtrl.body.state.director.sfxMuted, true);
+  assert.equal(sfxCtrl.body.state.director.sfxVolume, 0.45);
+  const stageAfterSfx = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assert.equal(stageAfterSfx.body.director.sfxMuted, true);
+  assert.equal(stageAfterSfx.body.director.sfxVolume, 0.45);
+
+  // 4. Atomic set-preset switches full (voiceId, personality, emotion) tuple
+  const presetCtrl = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-preset", voiceId: "male_host", personality: "playful", emotion: "playful" })
+  });
+  assert.equal(presetCtrl.status, 200);
+  assert.equal(presetCtrl.body.state.avatar.voiceId, "male_host");
+  assert.equal(presetCtrl.body.state.director.personality, "playful");
+  assert.equal(presetCtrl.body.state.director.emotion, "playful");
+
+  // 5. set-aec-ns accepted when stage connected and idle
+  const aecCtrl = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+    method: "POST",
+    body: JSON.stringify({ action: "set-aec-ns", aecNs: false })
+  });
+  assert.equal(aecCtrl.status, 200);
+  assert.equal(aecCtrl.body.ok, true);
+});

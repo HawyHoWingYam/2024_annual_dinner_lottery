@@ -5,7 +5,8 @@ WORKDIR /app/server
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY server/*.js ./
-COPY server/scripts/container-health.js ./scripts/
+COPY server/assets/sfx/*.wav ./assets/sfx/
+COPY server/scripts/container-health.js server/scripts/eventPaths.cjs ./scripts/
 COPY product/src/lottery/lotteryEngine.cjs /app/product/src/lottery/
 RUN node -e "require('./server.js')"
 

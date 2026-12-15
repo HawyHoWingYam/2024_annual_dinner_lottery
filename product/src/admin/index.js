@@ -6,7 +6,7 @@ const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
 let director;
 
 const POLL_INTERVAL_DISCONNECTED_MS = 2000;
-const POLL_INTERVAL_SSE_OPEN_MS = 12000;
+const POLL_INTERVAL_SSE_OPEN_MS = 4500;
 
 const DESK_VIEWS = [
   { id: "all", label: "全覽", sections: ["dashboard", "awards", "aimc", "videos", "prizes", "records", "csv-manager"] },

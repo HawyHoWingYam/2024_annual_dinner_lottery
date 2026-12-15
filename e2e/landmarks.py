@@ -51,9 +51,10 @@ CAPTURE = """() => {
         d.status!=='tracking' || !d.tracking) return;
     // Keep state and timing, never camera pixels.
     const {face,pose,leftHand,rightHand,leftFoot,rightFoot,frameAgeMs,faceAgeMs,poseAgeMs,leftHandAgeMs,
-           rightHandAgeMs,faceFps,poseFps,handFps,fps,warning,rearm}=d.tracking;
+           rightHandAgeMs,faceFps,poseFps,handFps,fps,warning,rearm,delegates,requestedDelegate}=d.tracking;
     trackSeries.push({at:Date.now(), mode:d.mode, face,pose,leftHand,rightHand,leftFoot,rightFoot,frameAgeMs,
-      faceAgeMs,poseAgeMs,leftHandAgeMs,rightHandAgeMs,faceFps,poseFps,handFps,fps,warning,rearm});
+      faceAgeMs,poseAgeMs,leftHandAgeMs,rightHandAgeMs,faceFps,poseFps,handFps,fps,warning,rearm,
+      ...(delegates ? {delegates} : {}), ...(requestedDelegate ? {requestedDelegate} : {})});
   });
 }"""
 OBSERVE = """() => {

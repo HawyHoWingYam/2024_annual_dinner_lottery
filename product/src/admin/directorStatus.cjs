@@ -28,6 +28,50 @@ function cameraNotice(signal) {
   return messages.join("。");
 }
 
+const QUICK_PRESETS = Object.freeze([
+  Object.freeze({ id: "lively-neutral", personality: "lively", emotion: "neutral", label: "自然主持", detail: "活潑 · 自然" }),
+  Object.freeze({ id: "lively-excited", personality: "lively", emotion: "excited", label: "熱烈歡呼", detail: "活潑 · 興奮" }),
+  Object.freeze({ id: "lively-tense", personality: "lively", emotion: "tense", label: "開獎緊張", detail: "活潑 · 緊張" }),
+  Object.freeze({ id: "playful-playful", personality: "playful", emotion: "playful", label: "搞怪互動", detail: "鬼馬 · 鬼馬" })
+]);
+const AMBIGUOUS_DEVICE_IDS = new Set(["", "default", "communications"]);
+const AMBIGUOUS_LABEL_RE = /^(?:default|communications|預設|系統預設)\b/i;
+
+function presetAvailable(d, voiceId, preset) {
+  if (!d || !voiceId || !preset) return false;
+  if (d.mode === "audio") return true;
+  const roles = d.pack?.activeVersion && Array.isArray(d.pack.roles) && d.pack.roles.length
+    ? d.pack.roles : null;
+  if (!roles) return true;
+  return roles.some(r => r.voiceId === voiceId && r.personality === preset.personality && r.emotion === preset.emotion);
+}
+
+function resolveUniqueDeviceLabel(devices, kind, deviceId) {
+  if (!Array.isArray(devices) || typeof deviceId !== "string" || AMBIGUOUS_DEVICE_IDS.has(deviceId)) return "";
+  const concrete = devices.filter(d => d && d.kind === kind && typeof d.id === "string" && !AMBIGUOUS_DEVICE_IDS.has(d.id));
+  const match = concrete.find(d => d.id === deviceId);
+  const label = String(match?.label || "").trim();
+  if (!label || AMBIGUOUS_LABEL_RE.test(label)) return "";
+  if (concrete.filter(d => String(d.label || "").trim() === label).length !== 1) return "";
+  return label;
+}
+
+function trimSuggestionKey({ voiceId, stage }) {
+  if (typeof voiceId !== "string" || !voiceId || !stage?.selected) return null;
+  const inputLabel = resolveUniqueDeviceLabel(stage.devices, "audioinput", stage.selected.input);
+  const outputLabel = resolveUniqueDeviceLabel(stage.devices, "audiooutput", stage.selected.output);
+  const engineRev = String(stage.engine || "").trim();
+  if (!inputLabel || !outputLabel || !engineRev) return null;
+  const aecNs = stage.selected.aecNs !== false;
+  return JSON.stringify([voiceId, inputLabel, outputLabel, engineRev, aecNs]);
+}
+
+function formatTrimSuggestionLabel(db) {
+  if (!Number.isFinite(db)) return "";
+  const sign = db >= 0 ? "+" : "";
+  return `套用上次校準 (${sign}${db.toFixed(1)} dB)`;
+}
+
 // Selecting a mood must never choose a different voice. The operator can use
 // every expression even when only a subset of performances has been recorded.
 function roleNotice(d, a) {
@@ -35,12 +79,13 @@ function roleNotice(d, a) {
   if (mode === "video" || mode === "human") return "";
   const voiceId = pendingRole?.voiceId || a.voiceId;
   const personality = pendingRole?.personality || d.personality;
+  const emotion = pendingRole?.emotion || d.emotion;
   const warning = pendingRole ? "待切角色" : "目前角色";
   if (mode === "audio") {
     return pack.edgeRoles?.some(r => r.voiceId === voiceId) ? "" : warning + "未有已核音 Edge 備援，唔會改播其他聲線";
   }
   if (!pack.activeVersion) return "使用原有聲線，性格及情緒控制表演。分句演繹音庫待核音及安裝";
-  const found = pack.roles?.some(r => r.voiceId === voiceId && r.personality === personality && r.emotion === d.emotion);
+  const found = pack.roles?.some(r => r.voiceId === voiceId && r.personality === personality && r.emotion === emotion);
   return found ? "" : warning + "嘅聲線、性格及情緒未有完整錄音。缺句會停聲，請先核對音庫";
 }
 
@@ -96,4 +141,7 @@ function roleChoices() {
   };
 }
 
-module.exports = {cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices};
+module.exports = {
+  QUICK_PRESETS, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
+  cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
+};

@@ -19,24 +19,29 @@ WEBM = """async () => {
   tone.frequency.value=250; attenuate.gain.value=.015;
   tone.connect(attenuate).connect(dest); tone.start();
   stream.addTrack(dest.stream.getAudioTracks()[0]);
-  const recorder = new MediaRecorder(stream, {mimeType:'video/webm;codecs=vp8,opus',videoBitsPerSecond:420000});
+  const mimeType = 'video/webm';
+  const recorder = new MediaRecorder(stream, {mimeType, videoBitsPerSecond:420000});
   const chunks=[];
   const end = new Promise((ok, fail) => {
     recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
     recorder.onstop = ok;
     recorder.onerror = () => fail(Error('WebM recording failed'));
   });
-  recorder.start();
-  for (let i=0; i<65; ++i) {
-    c.fillStyle='#143a35'; c.fillRect(0,0,640,360);
-    c.font='bold 44px sans-serif'; c.fillStyle='#fff8ed'; c.textAlign='center';
-    c.fillText('頒獎影片',320,174);
-    c.font='22px sans-serif'; c.fillText('綵排  /  '+String(i).padStart(2,'0'),320,222);
-    c.fillStyle='#e5ac56'; c.fillRect(0,340,640*i/64,20);
-    await new Promise(r=>setTimeout(r,40));
+  try {
+    recorder.start();
+    for (let i=0; i<65; ++i) {
+      c.fillStyle='#143a35'; c.fillRect(0,0,640,360);
+      c.font='bold 44px sans-serif'; c.fillStyle='#fff8ed'; c.textAlign='center';
+      c.fillText('頒獎影片',320,174);
+      c.font='22px sans-serif'; c.fillText('綵排  /  '+String(i).padStart(2,'0'),320,222);
+      c.fillStyle='#e5ac56'; c.fillRect(0,340,640*i/64,20);
+      await new Promise(r=>setTimeout(r,40));
+    }
+    recorder.stop(); await end;
+  } finally {
+    stream.getTracks().forEach(t=>t.stop());
+    await bus.close();
   }
-  recorder.stop(); await end;
-  stream.getTracks().forEach(t=>t.stop()); await bus.close();
   const file = new Blob(chunks,{type:'video/webm'});
   const response = await fetch('/api/admin/videos/upload', {
     method:'POST',headers:{'X-File-Name':'demo.webm','Content-Type':'application/octet-stream'},body:file
@@ -300,12 +305,13 @@ class StageCases:
                   const {events,muted,levels}=measurements;
                   const stop=events.filter(e=>e.panic).at(-1);
                   const ack=events.filter(e=>e.event==='muted' && e.seq===stop.seq).at(-1);
-                  const route=muted.filter(e=>e.ms>=press).at(0);
+                  const route=muted.filter(e=>e.ms>=press && e.emergency===true).at(0) || muted.filter(e=>e.ms>=press).at(0);
                   const lastBurst=levels.filter(e=>e.audible && e.ms<=press).at(-1);
                   return {receive:stop.ms-press,confirm:ack.ms-press,gain:route?.ms-press,
-                          observed:route?.zero-press,lastBurst:press-lastBurst?.ms,seq:stop.seq};
+                          observed:route?.zero-press,lastBurst:press-lastBurst?.ms,seq:stop.seq,
+                          emergency:Boolean(route?.emergency)};
                 }""", press)
-                assert detail["observed"] is not None and detail["observed"] >= detail["gain"] >= 0, detail
+                assert detail["emergency"] is True and detail["observed"] is not None and detail["observed"] >= detail["gain"] >= 0, detail
                 points.append(detail)
                 times[path] = {"samples":points, **{k:dist([p[k] for p in points if p[k] is not None])
                                     for k in ["receive","confirm","gain","observed"]}}

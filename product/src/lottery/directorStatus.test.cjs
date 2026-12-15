@@ -1,6 +1,9 @@
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
-const {cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices} = require("../admin/directorStatus.cjs");
+const {
+  QUICK_PRESETS, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
+  cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
+} = require("../admin/directorStatus.cjs");
 const {mcShortcut} = require("./mcKeys.cjs");
 
 test("the dock warns on exactly the targets where transport keys are ignored", () => {
@@ -95,4 +98,67 @@ test("operator event tag is separate from offline audio and never asserts live d
   }
   assert.equal(showContext(null).kind, "unknown");
   assert.equal(showContext({}).kind, "unknown");
+});
+
+test("quick mood presets scope cleanly to installed pack.roles and roleNotice tracks pending emotion", () => {
+  assert.deepEqual(
+    QUICK_PRESETS.map(p => [p.personality, p.emotion]),
+    [["lively", "neutral"], ["lively", "excited"], ["lively", "tense"], ["playful", "playful"]]
+  );
+  const packed = {
+    mode: "auto",
+    personality: "lively",
+    emotion: "neutral",
+    pack: {
+      activeVersion: "v2",
+      roles: [
+        { voiceId: "female_lively", personality: "lively", emotion: "neutral" },
+        { voiceId: "female_lively", personality: "lively", emotion: "excited" },
+        { voiceId: "male_host", personality: "playful", emotion: "playful" }
+      ]
+    }
+  };
+  assert.equal(presetAvailable(packed, "female_lively", QUICK_PRESETS[0]), true);
+  assert.equal(presetAvailable(packed, "female_lively", QUICK_PRESETS[1]), true);
+  assert.equal(presetAvailable(packed, "female_lively", QUICK_PRESETS[2]), false);
+  assert.equal(presetAvailable(packed, "male_host", QUICK_PRESETS[3]), true);
+  assert.equal(presetAvailable({ ...packed, pack: {} }, "female_lively", QUICK_PRESETS[2]), true);
+  assert.equal(presetAvailable({ ...packed, mode: "audio" }, "female_lively", QUICK_PRESETS[2]), true);
+  assert.equal(
+    roleNotice({ ...packed, pendingRole: { voiceId: "male_host", personality: "playful", emotion: "playful" } }, { voiceId: "female_lively" }),
+    ""
+  );
+  assert.match(
+    roleNotice({ ...packed, pendingRole: { voiceId: "male_host", personality: "lively", emotion: "tense" } }, { voiceId: "female_lively" }),
+    /待切角色/
+  );
+});
+
+test("voiceTrim suggestion key requires unambiguous unique device labels and includes engine + AEC/NS", () => {
+  const devices = [
+    { id: "default", kind: "audioinput", label: "Default - USB Headset" },
+    { id: "mic-1", kind: "audioinput", label: "Shure MV7 Headset" },
+    { id: "mic-dup-a", kind: "audioinput", label: "USB Microphone" },
+    { id: "mic-dup-b", kind: "audioinput", label: "USB Microphone" },
+    { id: "out-1", kind: "audiooutput", label: "Focusrite PA Out" },
+    { id: "out-default", kind: "audiooutput", label: "Default - Speakers" }
+  ];
+  const baseStage = {
+    engine: "LLVC · CUDA",
+    devices,
+    selected: { input: "mic-1", output: "out-1", camera: "", aecNs: true }
+  };
+  const k1 = trimSuggestionKey({ voiceId: "female_lively", stage: baseStage });
+  const k2 = trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, aecNs: false } } });
+  const k3 = trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, engine: "RVC · CUDA" } });
+  assert.ok(k1 && k2 && k3);
+  assert.notEqual(k1, k2);
+  assert.notEqual(k1, k3);
+  // Suppress ambiguous default, blank, or duplicate labels
+  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, input: "default" } } }), null);
+  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, output: "" } } }), null);
+  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, input: "mic-dup-a" } } }), null);
+  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, output: "out-default" } } }), null);
+  assert.equal(formatTrimSuggestionLabel(2.5), "套用上次校準 (+2.5 dB)");
+  assert.equal(formatTrimSuggestionLabel(-1), "套用上次校準 (-1.0 dB)");
 });

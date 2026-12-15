@@ -1,7 +1,36 @@
 import "./director.css";
-const { cameraNotice, roleNotice, roundNotice, editingField, roleChoices } = require("./directorStatus.cjs");
+const {
+  QUICK_PRESETS, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
+  cameraNotice, roleNotice, roundNotice, editingField, roleChoices
+} = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
+
+const TRIM_STORAGE_KEY = "onigiri.admin.voiceTrimSuggestions.v1";
+const isValidTrimDb = db => Number.isFinite(db) && Math.abs(db) <= 6 && Number.isInteger(db * 2);
+
+function readTrimSuggestions() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(TRIM_STORAGE_KEY) || "{}");
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeTrimSuggestion(key, db) {
+  if (!key || !isValidTrimDb(db)) return;
+  try {
+    const map = readTrimSuggestions();
+    if (map[key] === db) return;
+    map[key] = db;
+    const keys = Object.keys(map);
+    if (keys.length > 40) {
+      for (const old of keys.slice(0, keys.length - 40)) delete map[old];
+    }
+    localStorage.setItem(TRIM_STORAGE_KEY, JSON.stringify(map));
+  } catch { /* Storage unavailable in private mode */ }
+}
 
 const $ = id => document.getElementById(id);
 const text = (id, label) => {
@@ -81,6 +110,24 @@ function mount(root) {
           <span id="mc-role-next"></span>${action("cancel-role", "取消待切", 'id="mc-cancel-role"')}
         </div>
       </div>
+      <div class="mc-presets-sfx">
+        <div class="mc-quick-presets" role="group" aria-label="快速語氣預設">
+          <span class="mc-label">快捷預設</span>
+          ${QUICK_PRESETS.map(p => `
+            <button type="button" class="btn btn-secondary btn-sm mc-preset-btn" data-direct="set-preset"
+              data-personality="${p.personality}" data-emotion="${p.emotion}" aria-pressed="false"
+              title="${p.detail}">${p.label}</button>`).join("")}
+        </div>
+        <div class="mc-sfx-controls" aria-label="舞台音效控制">
+          <span class="mc-label">舞台音效</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="mc-sfx-mute" data-direct="toggle-sfx-mute" aria-pressed="false">音效開啟</button>
+          <label class="mc-sfx-slider">音量
+            <input type="range" id="mc-sfx-volume" min="0" max="100" step="5" value="75" aria-label="舞台音效音量">
+            <span id="mc-sfx-volume-label">75%</span>
+          </label>
+          <small class="mc-sfx-note">播音時自動壓低 −8 dB</small>
+        </div>
+      </div>
       <div class="mc-reading">
         <div class="mc-spot">
           <span class="mc-label" id="mc-step">播報</span><strong id="mc-speech"></strong>
@@ -117,9 +164,20 @@ function mount(root) {
           ${action("retry-rig", "重試角色")}
         </div>
         <p id="mc-device-report" class="cell-sub"></p>
+        <div class="mc-aec-row">
+          <label class="mc-checkbox-label">
+            <input type="checkbox" id="mc-aec-ns" checked>
+            <span>啟用 WebRTC 回音消除與降噪（AEC/NS）</span>
+          </label>
+          <span id="mc-aec-status" class="cell-sub"></span>
+        </div>
+        <p class="cell-sub">耳麥建議：請使用有線 USB / 3.5mm 頭戴式耳麥或獨立聲卡；藍牙耳麥 HFP 通話模式可能降質，且瀏覽器無法單憑取樣率準確偵測。現場 PA 有回音時請保持開啟 AEC/NS；切換後須重新進行「變聲自檢」。</p>
         <div class="mc-routes mc-calibration">
           <label>接咪音量調整<select id="mc-trim" class="inline-select" aria-describedby="mc-trim-report"></select></label>
-          <div class="mc-actions">${action("set-live-trim", "套用接咪音量")}</div>
+          <div class="mc-actions">
+            ${action("set-live-trim", "套用接咪音量")}
+            <button type="button" class="btn btn-secondary btn-sm" id="mc-trim-recall" data-direct="apply-trim-suggestion" hidden></button>
+          </div>
           <p class="mc-next" id="mc-trim-report" role="status"></p>
         </div>
         <p class="cell-sub">只調整目前聲線下次接咪的變聲音量。先由 0 dB 試聲，每格 0.5 dB。更換咪、輸出或重開主投影後要重新校準。</p>
@@ -188,7 +246,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     syncChoice("aimc-voice-select", a.voices.filter(v => !d.rehearsal?.demoVoices || v.id !== "female_warm")
       .map(v => [v.id, voice[v.id] || v.label]), d.pendingRole?.voiceId ?? a.voiceId);
     syncChoice("mc-personality", d.personalities.map(v => [v.id, v.label]), d.pendingRole?.personality ?? d.personality);
-    syncChoice("mc-emotion", d.emotions.map(v => [v.id, v.label]), d.emotion);
+    syncChoice("mc-emotion", d.emotions.map(v => [v.id, v.label]), d.pendingRole?.emotion ?? d.emotion);
   }
   async function choose(id, value, cmd) {
     const finish = choices.begin(id, value);
@@ -310,9 +368,28 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     display("mc-restore", disabled);
     syncRoles(s);
     for (const id of ["aimc-voice-select", "mc-personality", "mc-emotion"]) $(id).disabled = disabled;
-    text("mc-role-next", pending ? "待切換　" + voice[pending.voiceId] + " · " + mood(d.personalities, pending.personality)
+    const targetVoice = pending?.voiceId ?? a.voiceId;
+    const targetPersonality = pending?.personality ?? d.personality;
+    const targetEmotion = pending?.emotion ?? d.emotion;
+    text("mc-role-next", pending ? "待切換　" + voice[pending.voiceId] + " · " + mood(d.personalities, pending.personality) +
+      (pending.emotion ? " · " + mood(d.emotions, pending.emotion) : "")
       : "聲線、性格在整輪結束後切換。姓名維持清晰穩定。");
     display("mc-cancel-role", !!pending);
+    const sfxMuted = Boolean(d.sfxMuted);
+    const sfxVolume = Number.isFinite(d.sfxVolume) ? Math.max(0, Math.min(1, d.sfxVolume)) : 0.75;
+    const sfxMuteBtn = $("mc-sfx-mute");
+    if (sfxMuteBtn) {
+      sfxMuteBtn.setAttribute("aria-pressed", String(sfxMuted));
+      const nextMuteLabel = sfxMuted ? "音效已靜音" : "音效開啟";
+      if (sfxMuteBtn.textContent !== nextMuteLabel) sfxMuteBtn.textContent = nextMuteLabel;
+    }
+    const sfxSlider = $("mc-sfx-volume");
+    const sfxPct = Math.round(sfxVolume * 100);
+    if (sfxSlider) {
+      sfxSlider.disabled = disabled || sfxMuted;
+      if (document.activeElement !== sfxSlider && sfxSlider.value !== String(sfxPct)) sfxSlider.value = String(sfxPct);
+    }
+    text("mc-sfx-volume-label", sfxMuted ? "靜音" : `${sfxPct}%`);
     const position = progress ? `位置 ${p.next + 1}` : "頁末";
     text("mc-step", p ? `本頁本次已完成 ${p.completed ?? 0} / ${p.total} · ${position}${p.displayOnly ? " · 只顯示" : ""}`
       : d.segment === "draw" ? "抽獎氣氛" : "播報");
@@ -351,17 +428,41 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       deviceSignature = fingerprint;
       previousDevices = devices;
     }
+    const aecNs = selected.aecNs !== false;
+    const aecEl = $("mc-aec-ns");
+    if (aecEl) {
+      aecEl.disabled = !active || busy || pendingMic || devicesBlocked || d.voiceDisabled;
+      if (document.activeElement !== aecEl) aecEl.checked = aecNs;
+    }
+    text("mc-aec-status", aecNs ? "已開啟（防回音與環境降噪）" : "已關閉（直通原始收音，請先試聲）");
     const applied = st.voiceTrim?.[a.voiceId] ?? 0;
     const signature = JSON.stringify([a.voiceId, st.trimRevision, applied]);
     if (signature !== trimSignature) {
       trimSignature = signature;
       setOptions("mc-trim", trimSteps, String(applied), signature);
     }
+    const trimKey = trimSuggestionKey({ voiceId: a.voiceId, stage: st });
+    if (trimKey && Object.hasOwn(st.voiceTrim || {}, a.voiceId) && isValidTrimDb(st.voiceTrim[a.voiceId])) {
+      writeTrimSuggestion(trimKey, st.voiceTrim[a.voiceId]);
+    }
+    const savedTrimDb = trimKey ? readTrimSuggestions()[trimKey] : undefined;
     const routeMatches = () => ["input","output"].every(k => $("mc-" + k).value === (selected[k] || ""));
     const trimEnabled = active && !devicesBlocked && !busy && !pendingMic && !d.voiceDisabled &&
       !!selected.input && !!st.trimRevision && routeMatches();
     const draft = Number($("mc-trim").value);
     $("mc-trim").disabled = !trimEnabled;
+    const recallBtn = $("mc-trim-recall");
+    if (recallBtn) {
+      const showRecall = Boolean(trimKey && isValidTrimDb(savedTrimDb) && savedTrimDb !== applied);
+      recallBtn.hidden = !showRecall;
+      if (showRecall) {
+        recallBtn.dataset.trimDb = String(savedTrimDb);
+        const recallText = formatTrimSuggestionLabel(savedTrimDb);
+        if (recallBtn.textContent !== recallText) recallBtn.textContent = recallText;
+      } else {
+        delete recallBtn.dataset.trimDb;
+      }
+    }
     const hint = !selected.input || !routeMatches() ? "請先套用裝置" : busy || pendingMic ? "停聲後可調整"
       : draft !== applied ? "未套用 " + dbLabel(draft) : "已套用";
     text("mc-trim-report", `${voice[a.voiceId]}　${dbLabel(applied)}　·　${hint}`);
@@ -377,9 +478,13 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       unavailable: "未能預載，仍可手動啟動追蹤" };
     text("mc-preload", st.cameraActive ? "鏡頭使用中" :
       Object.hasOwn(preload, st.trackerPreload) ? preload[st.trackerPreload] : "開場前可預載，毋須開鏡頭");
+    const delegateSummary = st.delegates && Object.keys(st.delegates).length
+      ? "　·　運算 " + Object.entries(st.delegates).map(([k, v]) => `${k}:${v}`).join(" / ") +
+        (st.requestedDelegate === "GPU" && Object.values(st.delegates).includes("CPU") ? "（已降級 CPU）" : "")
+      : "";
     text("mc-tracking", camera ? "鏡頭 " + format(st.cameraFps) + " fps　·　已略過 " + format(st.dropped) +
       " 幀　·　分析 fps　臉 " + format(st.faceFps) + "　身體 " + format(st.poseFps) + "　手 " + format(st.handFps) +
-      "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge : "鏡頭停用");
+      "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge + delegateSummary : "鏡頭停用");
     text("mc-voice-ms", (st.engine || "LLVC") + " · 回傳 " + format(st.vcMs) + " ms · 近期最慢 " + format(st.vcPeakMs) +
       " ms · 緩衝 " + format(st.reserveMs) + " ms · 預計輸出 " + format(st.audioLatencyMs) +
       " ms · 緩衝中斷 " + format(st.glitches) + " 次" +
@@ -414,12 +519,14 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       dismiss: r?.status === "started" && !!r.revealedAt && st.phase === "holding",
       redisplay: !!opened && !rounds.busy && !!st.connected && !pendingMic && !d.pendingMode,
       repair: !!s.auditPending,
-      "set-mode": !disabled, "stop-camera": !!st.connected && camera,
+      "set-mode": !disabled, "set-preset": !disabled, "toggle-sfx-mute": !disabled,
+      "stop-camera": !!st.connected && camera,
       "preload-tracking": active && !busy && !camera && !d.noRig && st.rigReady && !st.cameraActive &&
         !s.videos?.active?.active && !d.studioDisabled && st.trackerPreload !== "loading",
       calibrate: !!st.cameraActive && camera, "reconnect-camera": camera && active && !d.studioDisabled,
       "refresh-pack": !busy && !d.segment, "retry-rig": active && !d.noRig && !d.studioDisabled,
       "set-live-trim": trimEnabled && applied !== draft,
+      "apply-trim-suggestion": trimEnabled && isValidTrimDb(savedTrimDb) && savedTrimDb !== applied,
       "refresh-devices": active && !busy, "set-devices": active && !busy, "sound-check": active && !busy && !!selected.input && !d.voiceDisabled,
       takeover: active && !d.noRig && d.live === "off" && !pendingMic && !d.voiceDisabled,
       return: active && (pendingMic || ["on", "starting"].includes(d.live)),
@@ -431,9 +538,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     root.querySelectorAll("[data-direct]").forEach(btn => {
       const id = btn.dataset.direct;
       if (id === "set-mode") btn.setAttribute("aria-pressed", String(d.mode === btn.dataset.mode));
-      const needsDevice = ["takeover", "sound-check", "refresh-devices", "set-devices", "calibrate", "reconnect-camera", "preload-tracking"].includes(id) ||
+      let presetBlocked = false;
+      if (id === "set-preset") {
+        const p = { personality: btn.dataset.personality, emotion: btn.dataset.emotion };
+        const covered = presetAvailable(d, targetVoice, p);
+        presetBlocked = !covered;
+        btn.setAttribute("aria-pressed", String(targetPersonality === p.personality && targetEmotion === p.emotion));
+        btn.title = covered ? `${mood(d.personalities, p.personality)} · ${mood(d.emotions, p.emotion)}` : "目前音庫未安裝此聲線的預設組合";
+      }
+      const needsDevice = ["takeover", "sound-check", "refresh-devices", "set-devices", "apply-trim-suggestion", "calibrate", "reconnect-camera", "preload-tracking"].includes(id) ||
         (id === "set-mode" && ["live", "face", "upper", "full"].includes(btn.dataset.mode));
-      btn.disabled = !allowed[id] || (devicesBlocked && needsDevice) || (id === "set-mode" &&
+      btn.disabled = !allowed[id] || presetBlocked || (devicesBlocked && needsDevice) || (id === "set-mode" &&
         ((d.voiceDisabled && btn.dataset.mode === "live") ||
          (d.studioDisabled && ["face", "upper", "full"].includes(btn.dataset.mode))));
     });
@@ -503,6 +618,24 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       cmd.expectedPosition = p?.next ?? null;
       cmd.revision = p?.revision ?? null;
     }
+    if (action === "set-preset") {
+      return control({
+        action: "set-preset",
+        voiceId: s.director.pendingRole?.voiceId ?? s.avatar.voiceId,
+        personality: cmd.personality,
+        emotion: cmd.emotion
+      });
+    }
+    if (action === "toggle-sfx-mute") {
+      return control({ action: "set-sfx", sfxMuted: !s.director.sfxMuted });
+    }
+    if (action === "apply-trim-suggestion") {
+      const stage = s.director.stage, voiceId = s.avatar.voiceId;
+      const applied = stage.voiceTrim?.[voiceId] ?? 0;
+      const trimDb = Number(cmd.trimDb);
+      if (!isValidTrimDb(trimDb) || trimSignature !== JSON.stringify([voiceId, stage.trimRevision, applied])) return render(s);
+      return control({ action: "set-live-trim", voiceId, trimRevision: stage.trimRevision, trimDb });
+    }
     if (action === "set-live-trim") {
       const stage = s.director.stage, voiceId = s.avatar.voiceId;
       const applied = stage.voiceTrim?.[voiceId] ?? 0;
@@ -520,10 +653,28 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     if (!btn || btn.disabled) return;
     const cmd = { action: btn.dataset.direct };
     if (btn.dataset.mode) cmd.mode = btn.dataset.mode;
+    if (btn.dataset.personality) cmd.personality = btn.dataset.personality;
+    if (btn.dataset.emotion) cmd.emotion = btn.dataset.emotion;
+    if (btn.dataset.trimDb !== undefined) cmd.trimDb = btn.dataset.trimDb;
     void apply(cmd);
+  });
+  root.addEventListener("input", event => {
+    if (event.target?.id === "mc-sfx-volume") {
+      const pct = Number(event.target.value);
+      if (Number.isFinite(pct)) text("mc-sfx-volume-label", `${Math.round(pct)}%`);
+    }
   });
   root.addEventListener("change", event => {
     const { id, value } = event.target;
+    if (id === "mc-aec-ns") {
+      void apply({ action: "set-aec-ns", aecNs: Boolean(event.target.checked) });
+      return;
+    }
+    if (id === "mc-sfx-volume") {
+      const pct = Number(value);
+      if (Number.isFinite(pct)) void apply({ action: "set-sfx", sfxVolume: Math.max(0, Math.min(1, pct / 100)) });
+      return;
+    }
     if (["mc-trim","mc-input","mc-output","mc-position"].includes(id)) return render();
     if (!value) return;
     if (id === "aimc-voice-select") void choose(id, value, { action: "set-voice", voiceId: value });

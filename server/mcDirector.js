@@ -55,6 +55,8 @@ function createDirector({
   let muteDeadline = null;
   let stopLease = null;
   let closed = false;
+  let sfxMuted = false;
+  let sfxVolume = 0.75;
   const av = () => getShow().avatar;
   const role = () => ({ voiceId: av().voiceId, personality, emotion });
   const blocked = () => !av().enabled || av().slotOverride === "hidden" || getShow().video.active;
@@ -66,6 +68,7 @@ function createDirector({
     mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole, pendingRoleId,
     live, liveRevision, pendingLive, pendingMode, paused, revision, message,
     segment: segment?.kind || null, mute: mute.status, panicRevision, lastEnded,
+    sfxMuted, sfxVolume,
     active: active ? { id: active.id, kind: active.item.kind, status: active.status, text: active.item.text } : null,
     failed: lastFailed ? { id: lastFailed.id, text: lastFailed.item.text,
       kind: lastFailed.item.kind, atPosition: failureAtPosition() } : null,
@@ -167,7 +170,6 @@ function createDirector({
     return updated;
   }
   function applyRole(sendConfig = true) {
-    reconcilePackRoles({ notifyChange: false, sendConfig: false });
     if (!pendingRole || segment || active || live !== "off" || pendingLive) return;
     const next = pendingRole;
     pendingRole = null;
@@ -180,7 +182,6 @@ function createDirector({
     if (sendConfig) configure();
   }
   function setRole(cmd) {
-    reconcilePackRoles({ notifyChange: false, sendConfig: false });
     const base = pendingRole || role();
     const next = {
       voiceId: cmd.voiceId ?? base.voiceId,
@@ -188,10 +189,6 @@ function createDirector({
     };
     if (!Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
         !tts.PERSONALITIES?.some(p => p.id === next.personality)) return fail("無效聲線或性格");
-    const effectiveEmotion = pendingRole?.emotion ?? emotion;
-    if (!isRoleCovered({ ...next, emotion: effectiveEmotion })) {
-      return fail("目前音庫未包含此聲線及角色組合，請選擇已安裝預設組合");
-    }
     const nextPending = pendingRole && Object.hasOwn(pendingRole, "emotion")
       ? { ...next, emotion: pendingRole.emotion }
       : next;
@@ -838,12 +835,8 @@ function createDirector({
         pendingRoleId = null;
         break;
       case "set-emotion":
-        reconcilePackRoles({ notifyChange: false, sendConfig: false });
         if (!tts.EMOTIONS?.some(v => v.id === cmd.emotion)) return fail("無效情緒");
-        if (!isRoleCovered({ voiceId: av().voiceId, personality, emotion: cmd.emotion })) {
-          return fail("目前音庫未包含此聲線及角色組合，請使用已安裝預設組合");
-        }
-        if (pendingRole && activePackRoles() && mode !== "audio") {
+        if (pendingRole && Object.hasOwn(pendingRole, "emotion") && activePackRoles() && mode !== "audio") {
           return fail("待切角色組合仍在排隊，請使用完整預設切換");
         }
         emotion = cmd.emotion;
@@ -942,6 +935,21 @@ function createDirector({
           roundId: String(cmd.roundId || "").slice(0, 100), attempt: cmd.attempt
         });
         return ok();
+      case "set-sfx": {
+        if (Object.hasOwn(cmd, "sfxMuted")) {
+          if (typeof cmd.sfxMuted !== "boolean") return fail("無效音效靜音設定");
+          sfxMuted = cmd.sfxMuted;
+        }
+        if (Object.hasOwn(cmd, "sfxVolume")) {
+          const volume = Number(cmd.sfxVolume);
+          if (!Number.isFinite(volume) || volume < 0 || volume > 1) return fail("音效音量須介乎 0% 至 100%");
+          sfxVolume = Math.round(volume * 100) / 100;
+        }
+        if (channel.view().connected) {
+          channel.send("operator", { action: "set-sfx", sfxMuted, sfxVolume });
+        }
+        break;
+      }
       case "set-slot":
       case "set-award-presenter":
       case "set-lottery-mute":

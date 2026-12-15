@@ -6,7 +6,7 @@ const hidden = new Set(["audio", "video", "human"]);
 
 const { frameMeter } = require("./frameMeter.cjs");
 
-export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, phase }) {
+export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, onPanic, phase }) {
   const stageId = crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
   const preview = new URLSearchParams(location.search).has("preview");
   const MANUAL_CLAIM_WINDOW_MS = 6000;
@@ -36,7 +36,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     sessionStorage.removeItem(primaryTab);
   } catch { /* Storage can be unavailable in a private window. */ }
   let latest;
-  let selected = { input: "", output: "", camera: "" };
+  let selected = { input: "", output: "", camera: "", aecNs: true };
+  let isPanicked = false;
   let mounted = "";
   let frameLoaded = false;
   let rigReady = false;
@@ -157,11 +158,25 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     }
     if (status === "started") activeVisual = { seq: ++localSeq, cueId: cue.cueId };
     if (!activeVisual || activeVisual.cueId !== cue.cueId) return;
+    const isName = !!cue.nameReading;
+    const rawSegments = (rejoin ? audio.active()?.motion : phrase)?.segments || cue.segments;
+    const segments = isName && Array.isArray(rawSegments)
+      ? rawSegments.map(seg => ({
+          lang: seg.lang,
+          startMs: seg.startMs,
+          endMs: seg.endMs,
+          text: "",
+          ...(Array.isArray(seg.visemes) && seg.visemes.length > 0
+            ? { visemes: seg.visemes.map(({ startMs, endMs, viseme }) => ({ startMs, endMs, viseme })) }
+            : {})
+        }))
+      : rawSegments;
     const start = status === "started" ? {
-      text: cue.text || "", live: !!cue.live, silent: !!cue.silent, nameReading: !!cue.nameReading,
+      text: isName || cue.blankNameSpeechText ? "" : (cue.text || ""),
+      live: !!cue.live, silent: !!cue.silent, nameReading: isName,
       // A replacement renderer may rejoin the current mouth clock. Do not
       // start its gesture again or send a second playback acknowledgement.
-      segments: (rejoin ? audio.active()?.motion : phrase)?.segments || cue.segments,
+      segments,
       ...(rejoin ? { rejoin: true } : acting)
     } : {};
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });
@@ -227,7 +242,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     Object.assign(stats, { cameraActive: false, cameraState: "", cameraMode: "",
       cameraWarning: "", cameraFps: null, faceFps: null, handFps: null, poseFps: null, frameAgeMs: null,
       faceAgeMs: null, poseAgeMs: null, leftHandAgeMs: null, rightHandAgeMs: null,
-      leftFootAgeMs: null, rightFootAgeMs: null, dropped: null,
+      leftFootAgeMs: null, rightFootAgeMs: null, dropped: null, delegates: null, requestedDelegate: "",
       fps: null, p95: null, p99: null, maxFrame: null, stalls: null });
     markRig(false, warning);
   }
@@ -335,13 +350,27 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       const tr = m.tracking || {};
       const problem = m.detail || tr.warning || "";
       const changed = stats.cameraWarning !== problem;
+      const nextDelegates = tr.delegates && typeof tr.delegates === "object"
+        ? Object.fromEntries(["face", "hand", "pose"]
+            .filter(k => tr.delegates[k] === "GPU" || tr.delegates[k] === "CPU")
+            .map(k => [k, tr.delegates[k]]))
+        : null;
+      const delegatesPayload = nextDelegates && Object.keys(nextDelegates).length > 0
+        ? nextDelegates
+        : (m.status === "camera-stopped" ? (stats.delegates || null) : null);
+      const nextRequestedDelegate = tr.requestedDelegate === "GPU" || tr.requestedDelegate === "CPU"
+        ? tr.requestedDelegate
+        : (m.status === "camera-stopped" ? (stats.requestedDelegate || "") : "");
+      const delegatesChanged = JSON.stringify(stats.delegates || null) !== JSON.stringify(delegatesPayload) ||
+        stats.requestedDelegate !== nextRequestedDelegate;
       Object.assign(stats, {
         cameraWarning: problem, cameraFps: tr.fps, leftFootAgeMs: tr.leftFootAgeMs, rightFootAgeMs: tr.rightFootAgeMs,
         cameraState: m.status, cameraMode: m.mode, frameAgeMs: tr.frameAgeMs, dropped: tr.dropped,
         faceAgeMs: tr.faceAgeMs, poseAgeMs: tr.poseAgeMs, leftHandAgeMs: tr.leftHandAgeMs,
-        rightHandAgeMs: tr.rightHandAgeMs, faceFps: tr.faceFps, poseFps: tr.poseFps, handFps: tr.handFps
+        rightHandAgeMs: tr.rightHandAgeMs, faceFps: tr.faceFps, poseFps: tr.poseFps, handFps: tr.handFps,
+        delegates: delegatesPayload, requestedDelegate: nextRequestedDelegate
       });
-      if (m.status !== "tracking" || changed) announce();
+      if (m.status !== "tracking" || changed || delegatesChanged) announce();
     }
   });
 
@@ -580,15 +609,31 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         }
         announce();
         break;
-      case "set-devices":
-        if (cue.input !== selected.input || cue.output !== selected.output) resetTrim();
-        selected = { input: cue.input, output: cue.output, camera: cue.camera };
+      case "set-devices": {
+        const nextAecNs = typeof cue.aecNs === "boolean" ? cue.aecNs : selected.aecNs;
+        if (cue.input !== selected.input || cue.output !== selected.output || nextAecNs !== selected.aecNs) resetTrim();
+        selected = { input: cue.input, output: cue.output, camera: cue.camera, aecNs: nextAecNs };
         stats.voiceDevice = stats.devices?.find(d => d.id === cue.input)?.label || "";
         stats.output = stats.devices?.find(d => d.id === cue.output)?.label || "";
         audio.invalidateCheck();
         deviceWarning = "";
         try { await audio.route(); } catch (err) { deviceWarning = err.message; }
         announce();
+        break;
+      }
+      case "set-aec-ns":
+        if (typeof cue.aecNs !== "boolean") break;
+        if (cue.aecNs !== selected.aecNs) {
+          selected = { ...selected, aecNs: cue.aecNs };
+          resetTrim();
+          audio.invalidateCheck();
+          deviceWarning = "";
+        }
+        announce();
+        break;
+      case "set-sfx":
+        if (typeof cue.sfxMuted === "boolean") audio.setSfxMuted(cue.sfxMuted);
+        if (Number.isFinite(cue.sfxVolume)) audio.setSfxVolume(cue.sfxVolume);
         break;
       case "sound-check":
         deviceWarning = "";
@@ -604,17 +649,24 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     lastSeq = m.seq;
     switch (m.type) {
       case "stop":
-        audio.cut(m.keepLive);
-        if (!(m.keepLive && audio.active()?.live)) stopVisual(!!m.panic);
-        if (m.panic) void report(m, audio.quiet() ? "muted" : "mute-failed");
+        if (m.panic) {
+          isPanicked = true;
+          audio.panicCut();
+          stopVisual(true);
+          onPanic?.();
+          void report(m, audio.quiet() ? "muted" : "mute-failed");
+        } else {
+          audio.cut(m.keepLive);
+          if (!(m.keepLive && audio.active()?.live)) stopVisual(false);
+        }
         break;
       case "config":
         if (m.config.noRig) stopVisual(true);
         else config(m.config, m.seq);
         break;
-      case "live-start": void audio.live(m); break;
+      case "live-start": isPanicked = false; void audio.live(m); break;
       case "live-end": audio.endLive(m); break;
-      case "play": void audio.play(m); break;
+      case "play": isPanicked = false; void audio.play(m); break;
       case "operator": void operator(m); break;
       case "revoke": lose(); break;
     }
@@ -637,8 +689,27 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     latest = view;
     if (!owns()) return;
     audio.invalidateCheck(view.avatar?.voiceId);
-    if (!view.avatar?.enabled || view.video?.active || view.avatar.slotOverride === "hidden" ||
-        ["human", "video"].includes(view.director?.mode)) {
+    if (typeof view.director?.sfxMuted === "boolean" && audio.sfxState().muted !== view.director.sfxMuted) {
+      audio.setSfxMuted(view.director.sfxMuted);
+    }
+    if (Number.isFinite(view.director?.sfxVolume) && Math.abs(audio.sfxState().volume - view.director.sfxVolume) > 0.001) {
+      audio.setSfxVolume(view.director.sfxVolume);
+    }
+    const enabledNow = view.avatar?.enabled !== false;
+    if (!enabledNow) {
+      if (!isPanicked || !audio.quiet()) {
+        isPanicked = true;
+        audio.panicCut();
+        onPanic?.();
+      }
+    } else if (isPanicked) {
+      isPanicked = false;
+      audio.clearPanic();
+    }
+    if (view.video?.active || ["human", "video"].includes(view.director?.mode)) {
+      if (audio.active()) audio.cut();
+      audio.stopSfx();
+    } else if (view.avatar?.slotOverride === "hidden") {
       if (audio.active()) audio.cut();
     }
     if (hidden.has(view.director?.mode)) rigWarning = "";
@@ -646,9 +717,12 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
 
   return {
     stageId, preview, owns, post, connect, sync, embed, claimPrimary, unlock: audio.unlock,
+    playSfx: audio.playSfx, stopSfx: audio.stopSfx, sfxState: audio.sfxState,
     panic() {
-      audio.cut();
+      isPanicked = true;
+      audio.panicCut();
       stopVisual(true);
+      onPanic?.();
     }
   };
 }

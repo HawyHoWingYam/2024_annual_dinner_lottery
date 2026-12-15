@@ -16,7 +16,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
   let revision = 0;
   let connected = false;
   const LEASE_FIELDS = ["audioReady", "rigReady", "cameraActive", "liveReady", "silent"];
-  const TEXT_FIELDS = ["warning", "cameraWarning", "output", "voiceDevice", "engine", "cameraState", "cameraMode", "phase", "trackerPreload"];
+  const TEXT_FIELDS = ["warning", "cameraWarning", "output", "voiceDevice", "engine", "cameraState", "cameraMode", "phase", "trackerPreload", "requestedDelegate"];
   const NUMBER_FIELDS = ["fps", "cameraFps", "frameAgeMs", "dropped", "audioLatencyMs", "p95", "maxFrame", "stalls", "p99",
     "glitches", "vcMs", "vcPeakMs", "maxGapMs", "queueDrops", "reserveMs", "faceAgeMs", "leftHandAgeMs", "rightHandAgeMs",
     "leftFootAgeMs", "rightFootAgeMs", "poseAgeMs", "stageFps", "stageP95", "stageP99", "stageMax", "stageStalls", "poseFps", "handFps", "faceFps"];
@@ -75,6 +75,14 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
     next.selected = {};
     for (const key of ["input", "output", "camera"]) next.selected[key] = String(data.selected?.[key] || "").slice(0, 180);
     if (typeof data.selected?.aecNs === "boolean") next.selected.aecNs = data.selected.aecNs;
+    if (data.delegates && typeof data.delegates === "object") {
+      const delegates = {};
+      for (const key of ["face", "hand", "pose"]) {
+        const val = data.delegates[key];
+        if (val === "GPU" || val === "CPU") delegates[key] = val;
+      }
+      if (Object.keys(delegates).length > 0) next.delegates = delegates;
+    }
     next.trimRevision = typeof data.trimRevision === "string" ? data.trimRevision.slice(0, 80) : "";
     next.voiceTrim = {};
     for (const id of Object.keys(VOICE_PROFILES)) {
@@ -85,7 +93,8 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
       next.trimRevision !== stats.trimRevision ||
       JSON.stringify(next.voiceTrim) !== JSON.stringify(stats.voiceTrim) ||
       JSON.stringify(next.devices) !== JSON.stringify(stats.devices) ||
-      JSON.stringify(next.selected) !== JSON.stringify(stats.selected);
+      JSON.stringify(next.selected) !== JSON.stringify(stats.selected) ||
+      JSON.stringify(next.delegates || null) !== JSON.stringify(stats.delegates || null);
     stats = next;
     if (flagged || first) {
       revision++;

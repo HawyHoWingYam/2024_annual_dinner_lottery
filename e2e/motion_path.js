@@ -51,26 +51,49 @@ export function installModels(Tracker) {
         side === 'Left' ? .32 : .68, height() - ((side === 'Left' ? liftL() : liftR()) ? .25 : 0)))),
     };
   }
-  Tracker.prototype.prepareModels = async function() {
+  Tracker.prototype.prepareModels = async function(_session, options = {}) {
     const detector = this.detector;
-    const model = (method, produce) => ({
+    const reportedBy = { face: -1, hand: -1, pose: -1 };
+    const delegate = options?.cpuOnly ? 'CPU' : 'GPU';
+    const model = (which, method, produce) => ({
       close() {},
       [method]() {
         const result = produce();
-        if (reported !== pulse.id) {
-          reported = pulse.id;
+        if (reportedBy[which] !== pulse.id) {
+          reportedBy[which] = pulse.id;
           // Separate clocks share an epoch. No synthetic tracking result is
           // posted here. The real worker sends its own filtered measurements.
-          self.postMessage({type:'test-motion-sampled', id:reported, detector,
+          self.postMessage({type:'test-motion-sampled', id:pulse.id, detector:which,
             at:performance.timeOrigin + performance.now()});
         }
         return result;
       },
     });
-    if (detector === 'face') this.faceLandmarker = model('detectForVideo', face);
-    else if (detector === 'hand') this.gestureRecognizer = model('recognizeForVideo', hands);
-    else if (detector === 'pose') this.poseLandmarker = model('detectForVideo', pose);
-    else throw Error('Expected three independent CPU detector workers');
+    if (!detector) {
+      if (!this.faceLandmarker) {
+        this.faceLandmarker = model('face', 'detectForVideo', face);
+        if (this.delegates) this.delegates.face = delegate;
+      }
+      if (!options?.faceOnly) {
+        if (!this.gestureRecognizer) {
+          this.gestureRecognizer = model('hand', 'recognizeForVideo', hands);
+          if (this.delegates) this.delegates.hand = delegate;
+        }
+        if (!this.poseLandmarker) {
+          this.poseLandmarker = model('pose', 'detectForVideo', pose);
+          if (this.delegates) this.delegates.pose = delegate;
+        }
+      }
+    } else if (detector === 'face') {
+      this.faceLandmarker = model('face', 'detectForVideo', face);
+      if (this.delegates) this.delegates.face = delegate;
+    } else if (detector === 'hand') {
+      this.gestureRecognizer = model('hand', 'recognizeForVideo', hands);
+      if (this.delegates) this.delegates.hand = delegate;
+    } else if (detector === 'pose') {
+      this.poseLandmarker = model('pose', 'detectForVideo', pose);
+      if (this.delegates) this.delegates.pose = delegate;
+    } else throw Error('Unexpected detector worker: ' + detector);
   };
 }
 
@@ -98,9 +121,19 @@ export async function observe() {
       }
       if (data.type === 'result' && data.measurements) {
         const m = data.measurements;
-        samples.push({id:current, detector:m.detector, at:data.at, received:performance.now(),
-          face:m.face, pose:m.pose, hands:m.hands, guided:m.focused===true,
-          armL:m.params.ParamArmL, armR:m.params.ParamArmR, legL:m.params.ParamLegL, legR:m.params.ParamLegR});
+        const detectors = m.detector && m.detector !== 'all'
+          ? [m.detector]
+          : [
+              ...(m.face != null ? ['face'] : []),
+              ...(m.hands != null ? ['hand'] : []),
+              ...(m.pose != null ? ['pose'] : [])
+            ];
+        const received = performance.now();
+        for (const det of detectors) {
+          samples.push({id:current, detector:det, at:data.at, received,
+            face:m.face, pose:m.pose, hands:m.hands, guided:m.focused===true,
+            armL:m.params.ParamArmL, armR:m.params.ParamArmR, legL:m.params.ParamLegL, legR:m.params.ParamLegR});
+        }
       }
     });
     const post = worker.postMessage, terminate = worker.terminate;
