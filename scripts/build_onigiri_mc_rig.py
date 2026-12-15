@@ -14,6 +14,11 @@ from PIL import Image, ImageDraw, ImageFilter
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE_PROFILE = pathlib.Path(__file__).with_name("onigiri_mc_manifest.json")
+V21_PROFILE = pathlib.Path(__file__).with_name("onigiri_mc_v21_manifest.json")
+PROFILES = {
+    "v2": SOURCE_PROFILE,
+    "v2.1": V21_PROFILE,
+}
 PACK_REL = pathlib.Path("public/characters/onigiri_mc")
 DESCRIPTOR_REL = pathlib.Path("src/characters/onigiri_mc/pack.json")
 
@@ -397,6 +402,7 @@ def save_padded_part(
     opacity: float = 1.0,
     clip_by: str | None = None,
     pose_tag: str | None = None,
+    grip_anchor: tuple[float, float] | None = None,
     pad: int = 6,
 ):
     w, h = part_img.size
@@ -428,7 +434,75 @@ def save_padded_part(
         entry["clipBy"] = clip_by
     if pose_tag:
         entry["poseTag"] = pose_tag
+    if grip_anchor is not None:
+        entry["gripAnchor"] = [round(float(grip_anchor[0]), 1), round(float(grip_anchor[1]), 1)]
     return entry, padded, (int(dest_x - pad), int(dest_y - pad))
+
+
+def expand_back_shoulder_cap(
+    part_img: Image.Image,
+    dest_x: int,
+    dest_y: int,
+    pivot: tuple[float, float],
+    is_left: bool,
+) -> tuple[Image.Image, int, int]:
+    """Extend the tucked inner shoulder sleeve cap behind face_base so wide swings never expose a gap."""
+    w, h = part_img.size
+    px, py = pivot
+    # Keep the shoulder cap tucked strictly inward behind the tuxedo band (y in [562, 636])
+    # so zero dark pixels ever peek onto the white rice silhouette at rest.
+    cap_rx = 24.0
+    cap_top = max(dest_y + 2, 562)
+    cap_bot = min(dest_y + h - 2, 636)
+    if cap_bot - cap_top < 24:
+        cap_top, cap_bot = int(round(py - 10)), int(round(py + 46))
+    cap_cy = (cap_top + cap_bot) * 0.5
+    cap_ry = max(14.0, (cap_bot - cap_top) * 0.5)
+    cap_cx = px - 22.0 if is_left else px + 22.0
+
+    cap_x0 = int(math.floor(cap_cx - cap_rx - 2))
+    cap_x1 = int(math.ceil(cap_cx + cap_rx + 2))
+    cap_y0 = int(math.floor(cap_cy - cap_ry - 2))
+    cap_y1 = int(math.ceil(cap_cy + cap_ry + 2))
+
+    new_x0 = min(dest_x, cap_x0)
+    new_y0 = min(dest_y, cap_y0)
+    new_x1 = max(dest_x + w, cap_x1)
+    new_y1 = max(dest_y + h, cap_y1)
+    new_w = new_x1 - new_x0
+    new_h = new_y1 - new_y0
+
+    # Sample median dark sleeve tone near shoulder root for seamless tuxedo color match
+    arr = np.array(part_img, dtype=np.uint8)
+    ly_grid, lx_grid = np.mgrid[0:h, 0:w]
+    near = (
+        (arr[:, :, 3] > 180)
+        & ((dest_x + lx_grid - px) ** 2 + (dest_y + ly_grid - py) ** 2 < 46.0 ** 2)
+    )
+    lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    dark_near = near & (lum < 95)
+    if dark_near.any():
+        r_col = int(round(float(np.median(arr[:, :, 0][dark_near]))))
+        g_col = int(round(float(np.median(arr[:, :, 1][dark_near]))))
+        b_col = int(round(float(np.median(arr[:, :, 2][dark_near]))))
+    else:
+        r_col, g_col, b_col = 26, 28, 34
+
+    yy, xx = np.mgrid[0:new_h, 0:new_w]
+    ex = ((new_x0 + xx - cap_cx) / cap_rx) ** 2 + ((new_y0 + yy - cap_cy) / cap_ry) ** 2
+    alpha = np.clip((1.0 - np.sqrt(ex)) / 0.08, 0.0, 1.0)
+    cap_arr = np.zeros((new_h, new_w, 4), dtype=np.uint8)
+    cap_arr[:, :, 0] = r_col
+    cap_arr[:, :, 1] = g_col
+    cap_arr[:, :, 2] = b_col
+    cap_arr[:, :, 3] = np.round(alpha * 255.0).astype(np.uint8)
+
+    # Composite original painted sleeve OVER the cap so zero original pixels are altered
+    base = Image.fromarray(cap_arr, "RGBA")
+    overlay = Image.new("RGBA", (new_w, new_h), (0, 0, 0, 0))
+    overlay.paste(part_img, (dest_x - new_x0, dest_y - new_y0), part_img)
+    merged = Image.alpha_composite(base, overlay)
+    return merged, new_x0, new_y0
 
 
 def fit_prop_to_max(im: Image.Image, max_w: int, max_h: int) -> Image.Image:
@@ -437,7 +511,8 @@ def fit_prop_to_max(im: Image.Image, max_w: int, max_h: int) -> Image.Image:
     return im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
 
 
-def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: bool) -> dict:
+def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: bool, profile_name: str = "v2") -> dict:
+    is_v21 = profile_name == "v2.1"
     public_dir = output / PACK_REL
     parts_dir = public_dir / "parts"
     descriptor = output / DESCRIPTOR_REL
@@ -510,11 +585,13 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
         opacity: float = 1.0,
         clip_by: str | None = None,
         pose_tag: str | None = None,
+        grip_anchor: tuple[float, float] | None = None,
     ):
         entry, padded, pos = save_padded_part(
             parts_dir, part_img, part_id, name, name_zh, group, z_index,
             dest_x, dest_y, pivot, mesh_cols, mesh_rows,
             visible=visible, opacity=opacity, clip_by=clip_by, pose_tag=pose_tag,
+            grip_anchor=grip_anchor,
         )
         parts_manifest.append(entry)
         part_images[part_id] = (z_index, padded, pos)
@@ -535,7 +612,12 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
     # === 2-7: Back-tucked Swappable Left Arms (arm_L slot) ===
     arm_l_ids: list[str] = []
     al_wave_img, al_wave_x, al_wave_y = crop_and_scale_canvas_layer(im_arm_l_wave)
-    add_part(al_wave_img, "arm_L", "Left Waving Arm", "左手擺手", "body", 2, al_wave_x, al_wave_y, dst_sh_l, 10, 12, visible=True, pose_tag="wave")
+    al_wave_palm = (al_wave_x + al_wave_img.width * 0.72, al_wave_y + al_wave_img.height * 0.28)
+    if is_v21:
+        al_wave_out, al_wave_ox, al_wave_oy = expand_back_shoulder_cap(al_wave_img, al_wave_x, al_wave_y, dst_sh_l, is_left=True)
+        add_part(al_wave_out, "arm_L", "Left Waving Arm", "左手擺手", "body", 2, al_wave_ox, al_wave_oy, dst_sh_l, 10, 12, visible=True, pose_tag="wave", grip_anchor=al_wave_palm)
+    else:
+        add_part(al_wave_img, "arm_L", "Left Waving Arm", "左手擺手", "body", 2, al_wave_x, al_wave_y, dst_sh_l, 10, 12, visible=True, pose_tag="wave")
     arm_l_ids.append("arm_L")
 
     optional_arm_l = [
@@ -548,15 +630,29 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
     for fn, pid, nm, nm_zh, z, tag, dx_adj, dy_adj in optional_arm_l:
         im_opt = load_rgba_png(fn, required=False)
         if im_opt is not None:
-            img_s, px, py = crop_and_scale_canvas_layer(im_opt)
-            add_part(img_s, pid, nm, nm_zh, "body", z, px + dx_adj, py + dy_adj, dst_sh_l, 10, 12, visible=False, pose_tag=tag)
+            grip_pt = None
+            if is_v21 and pid == "arm_L_idle":
+                # Normalize 1.58x idle overhang (~0.76x anchored at left shoulder)
+                img_s, px, py = crop_and_scale_canvas_layer(
+                    im_opt, extra_scale=0.76, anchor_src=(1822.0, 800.0), target_src=shoulder_l_src
+                )
+                dx_adj, dy_adj = 0, 0
+            else:
+                img_s, px, py = crop_and_scale_canvas_layer(im_opt)
+            if is_v21 and pid == "arm_L_cheer":
+                grip_pt = (px + dx_adj + img_s.width * 0.69, py + dy_adj + img_s.height * 0.28)
+            if is_v21:
+                img_s, px, py = expand_back_shoulder_cap(img_s, px + dx_adj, py + dy_adj, dst_sh_l, is_left=True)
+                add_part(img_s, pid, nm, nm_zh, "body", z, px, py, dst_sh_l, 10, 12, visible=False, pose_tag=tag, grip_anchor=grip_pt)
+            else:
+                add_part(img_s, pid, nm, nm_zh, "body", z, px + dx_adj, py + dy_adj, dst_sh_l, 10, 12, visible=False, pose_tag=tag)
             arm_l_ids.append(pid)
 
     # === 8-12: Back-tucked Swappable Right Arms (non-mic variants sit cleanly behind tuxedo!) ===
     arm_r_ids: list[str] = ["arm_R"]
     optional_arm_r_back = [
         ("03b_arm_R_idle.png", "arm_R_idle", "Right Idle Arm", "右手待機", 8, 1.0, None, "idle", 0, -12),
-        # Match arm_L_cheer height symmetrically (scale 0.73x & lower 32px around right shoulder)
+        # Match arm_L_cheer height symmetrically (scale 0.73x in v2; equalized 0.688x in v2.1)
         ("03c_arm_R_cheer.png", "arm_R_cheer", "Right Cheer Fist", "右手握拳加油", 9, 0.73, (908.0, 845.0), "cheer", 4, 32),
         ("03d_arm_R_thumbsup.png", "arm_R_thumbsup", "Right Thumbs Up", "右手比讚", 10, 1.0, None, "thumbsup", 0, 0),
         ("03e_arm_R_wave.png", "arm_R_wave", "Right Waving Arm", "右手擺手", 11, 1.0, None, "wave", 0, 0),
@@ -564,11 +660,29 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
     for fn, pid, nm, nm_zh, z, escale, anchor, tag, dx_adj, dy_adj in optional_arm_r_back:
         im_opt = load_rgba_png(fn, required=False)
         if im_opt is not None:
-            if anchor is not None:
+            grip_pt = None
+            if is_v21 and pid == "arm_R_idle":
+                # Normalize 1.56x idle overhang (~0.76x anchored symmetrically at right shoulder)
+                img_s, px, py = crop_and_scale_canvas_layer(
+                    im_opt, extra_scale=0.76, anchor_src=(882.0, 855.0), target_src=shoulder_r_src
+                )
+                dx_adj, dy_adj = 0, 0
+            elif is_v21 and pid == "arm_R_cheer":
+                # Equalize arm_R_cheer length to arm_L_cheer (224.8px vs 224.6px)
+                img_s, px, py = crop_and_scale_canvas_layer(
+                    im_opt, extra_scale=0.688, anchor_src=(908.0, 845.0), target_src=shoulder_r_src
+                )
+                dx_adj, dy_adj = 4, 34
+                grip_pt = (px + dx_adj + img_s.width * 0.35, py + dy_adj + img_s.height * 0.28)
+            elif anchor is not None:
                 img_s, px, py = crop_and_scale_canvas_layer(im_opt, extra_scale=escale, anchor_src=anchor, target_src=shoulder_r_src)
             else:
                 img_s, px, py = crop_and_scale_canvas_layer(im_opt, extra_scale=escale)
-            add_part(img_s, pid, nm, nm_zh, "body", z, px + dx_adj, py + dy_adj, dst_sh_r, 10, 12, visible=False, pose_tag=tag)
+            if is_v21:
+                img_s, px, py = expand_back_shoulder_cap(img_s, px + dx_adj, py + dy_adj, dst_sh_r, is_left=False)
+                add_part(img_s, pid, nm, nm_zh, "body", z, px, py, dst_sh_r, 10, 12, visible=False, pose_tag=tag, grip_anchor=grip_pt)
+            else:
+                add_part(img_s, pid, nm, nm_zh, "body", z, px + dx_adj, py + dy_adj, dst_sh_r, 10, 12, visible=False, pose_tag=tag)
             arm_r_ids.append(pid)
 
     # === 14: Unified 3D Rice-Ball & Nori Tuxedo Body (with bow tie & AI MC badge intact!) ===
@@ -954,7 +1068,7 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
     rig_manifest = {
         "schema": 2,
         "modelName": "hyakunousha-onigiri-mc-3d-v2",
-        "version": "2.0.0",
+        "version": "2.1.0" if is_v21 else "2.0.0",
         "canvasWidth": CANVAS_W,
         "canvasHeight": CANVAS_H,
         "headPivot": [round(float(dst_center_x), 1), round(float(dst_collar_y + 10), 1)],
@@ -1077,7 +1191,8 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
             qa.paste(bg.convert("RGB"), (c * tw, r * th))
             draw.rectangle([c * tw, r * th, c * tw + tw - 1, r * th + 24], fill=(12, 16, 24))
             draw.text((c * tw + 6, r * th + 5), title, fill=(255, 224, 130))
-        qa.save(output / "onigiri_mc_v2_8tile_qa.png", "PNG")
+        qa_name = "onigiri_mc_v21_8tile_qa.png" if is_v21 else "onigiri_mc_v2_8tile_qa.png"
+        qa.save(output / qa_name, "PNG")
 
     return {
         "sourceSize": [SRC_W, SRC_H],
@@ -1173,12 +1288,15 @@ def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: 
 
 
 def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | None = None,
-          *, backup_sources: bool = False, qa: bool = False) -> dict:
+          *, backup_sources: bool = False, qa: bool = False, profile: str = "v2") -> dict:
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown rig profile {profile!r}; expected one of {', '.join(sorted(PROFILES))}")
+    profile_path = PROFILES[profile]
     validate_destination(output, source, reference)
-    profile = json.loads(SOURCE_PROFILE.read_text(encoding="utf-8"))
-    files = input_files(source, profile["sources"])
+    manifest_data = json.loads(profile_path.read_text(encoding="utf-8"))
+    files = input_files(source, manifest_data["sources"])
     if reference:
-        compare(profile["products"], product_fingerprints(reference), "Reference Studio")
+        compare(manifest_data["products"], product_fingerprints(reference), "Reference Studio")
     output.mkdir(parents=True, exist_ok=False)
     if backup_sources:
         backup = output / "private-backup"
@@ -1186,23 +1304,26 @@ def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | 
         (backup / "scripts").mkdir()
         for name, src in files.items():
             shutil.copyfile(src, backup / "aimc" / name)
-        for src in (SOURCE_PROFILE, pathlib.Path(__file__), SOURCE_PROFILE.with_name("requirements-rig.txt")):
-            shutil.copyfile(src, backup / "scripts" / src.name)
-        files = input_files(backup / "aimc", profile["sources"])
-    geometry = json.loads(json.dumps(build_layers(files, output, qa), allow_nan=False))
-    if geometry != profile["geometry"]:
+        kit_files = {SOURCE_PROFILE, profile_path, pathlib.Path(__file__), SOURCE_PROFILE.with_name("requirements-rig.txt")}
+        for src in sorted(kit_files):
+            if src.exists():
+                shutil.copyfile(src, backup / "scripts" / src.name)
+        files = input_files(backup / "aimc", manifest_data["sources"])
+    geometry = json.loads(json.dumps(build_layers(files, output, qa, profile_name=profile), allow_nan=False))
+    if geometry != manifest_data["geometry"]:
         raise ValueError("Source anchors or exported part pivots differ from the reference")
     products = product_fingerprints(output)
-    compare(profile["products"], products, "Rebuilt character")
-    compare(profile["sources"], {name: digest(src) for name, src in files.items()}, "Input after rebuild")
+    compare(manifest_data["products"], products, "Rebuilt character")
+    compare(manifest_data["sources"], {name: digest(src) for name, src in files.items()}, "Input after rebuild")
     report = {
         "schema": 1,
+        "profile": profile,
         "verified": True,
-        "referenceStudio": profile["referenceStudio"],
+        "referenceStudio": manifest_data["referenceStudio"],
         "referenceChecked": bool(reference),
         "toolchain": {"python": platform.python_version(), "numpy": np.__version__, "Pillow": PIL.__version__},
         "scriptSha256": digest(pathlib.Path(__file__)),
-        "sources": profile["sources"],
+        "sources": manifest_data["sources"],
         "products": products,
         "geometry": geometry,
     }
@@ -1219,16 +1340,18 @@ def main() -> int:
     parser.add_argument("--output-root", type=pathlib.Path, required=True,
                         help="New isolated directory. Never point at the live Studio.")
     parser.add_argument("--reference-root", type=pathlib.Path, help="Read-only Studio checkout to compare")
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="v2",
+                        help="Rig build profile (canonical 'v2' default or opt-in candidate 'v2.1')")
     parser.add_argument("--backup-sources", action="store_true", help="Include a private offline rebuild kit")
     parser.add_argument("--qa", action="store_true", help="Also render a contact sheet inside the output")
     args = parser.parse_args()
     try:
         build(args.input_root, args.output_root, args.reference_root,
-              backup_sources=args.backup_sources, qa=args.qa)
+              backup_sources=args.backup_sources, qa=args.qa, profile=args.profile)
     except (OSError, ValueError, KeyError, TypeError) as err:
         print(f"Rebuild failed. Do not deploy this directory. {err}", file=sys.stderr)
         return 1
-    print("Verified 35 source layers, 65 parts, 15 props, avatar, rig and pack. See verified-rig.json.")
+    print(f"Verified 35 source layers, 65 parts, 15 props, avatar, rig and pack (profile {args.profile}). See verified-rig.json.")
     return 0
 
 
