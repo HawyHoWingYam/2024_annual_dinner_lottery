@@ -3194,6 +3194,11 @@ function computeSectionKeys(state) {
   const av = state.avatar || {};
   const vid = state.videos || {};
   const awards = state.awards || {};
+  const prizesList = Array.isArray(state.stats?.prizes) ? state.stats.prizes : [];
+  const nextPrize = prizesList.find(p => p.prizeId === state.selectedPrizeId) || null;
+  const currentRoundPrize = state.currentRoundPrizeId
+    ? prizesList.find(p => p.prizeId === state.currentRoundPrizeId) || null
+    : null;
   const round = state.round
     ? [state.round.roundId, state.round.attempt, state.round.status, state.round.revealedAt]
     : null;
@@ -3206,15 +3211,18 @@ function computeSectionKeys(state) {
       state.stats?.poolWarnings?.length || 0,
       (state.stats?.pools || []).filter(p => p.shortageWarning).length,
       state.health?.errors?.length || 0,
-      (state.stats?.prizes || []).filter(p => p.status === "needs_redraw").length,
-      (state.stats?.prizes || []).filter(p => p.remaining > 0).length,
+      prizesList.length,
+      prizesList.filter(p => p.status === "needs_redraw").length,
+      prizesList.filter(p => p.remaining > 0).length,
       state.records?.length || 0,
       awards.sections?.length || 0,
       vid.items?.length || 0, vid.active?.active || false, vid.active?.mode || "",
       av.enabled, av.suppressedByVideo, av.live2dHealth?.online
     ]),
     liveBanner: JSON.stringify([
-      state.serverEpoch, state.stageMode, state.selectedPrizeId, state.currentRoundPrizeId,
+      state.serverEpoch, state.version, state.stageMode, state.selectedPrizeId, state.currentRoundPrizeId,
+      nextPrize?.itemName || "", nextPrize?.label || "", nextPrize?.orderNumber ?? null, nextPrize?.nextDrawCount ?? null,
+      currentRoundPrize?.itemName || "",
       round, awards.active?.sectionId, awards.active?.step, awards.active?.page, awards.active?.totalPages,
       awards.active?.title, vid.active, vid.items?.length || 0
     ]),
@@ -3232,7 +3240,7 @@ function computeSectionKeys(state) {
     aimc: JSON.stringify([
       state.serverEpoch, av.enabled, av.mode, av.slotOverride, av.suppressedByVideo,
       av.lotteryVoiceMuted, av.speakingText, av.live2dHealth?.online, av.live2dHealth?.studioUrl,
-      av.cacheCoverage, state.director?.studioDisabled, state.director?.offline
+      av.cacheCoverage, av.soundboard?.length || 0, state.director?.studioDisabled, state.director?.offline
     ]),
     videos: JSON.stringify([
       state.serverEpoch, vid.items, vid.active, Number(vid.telemetry?.duration) || 0
