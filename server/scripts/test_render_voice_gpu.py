@@ -11,7 +11,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import wave
 
 import numpy as np
@@ -232,6 +232,126 @@ class RenderVoiceGpuTest(unittest.TestCase):
             backend.synthesize("好！", "instruction", "key", ref, {"anchorText": "早晨"})
         model.inference_zero_shot.assert_called_once_with("好！", "早晨", str(ref), stream=False, text_frontend=False)
 
+    def test_chunk_cantonese_text(self):
+        self.assertEqual(rgpu.chunk_cantonese_text("  大家好！ "), ["大家好！"])
+        clauses = ["甲" * 20 + "，", "乙" * 22 + "！", "丙" * 25 + "、", "丁" * 18 + "?"]
+        chunks = rgpu.chunk_cantonese_text("".join(clauses))
+        self.assertEqual(chunks, [clauses[0] + clauses[1], clauses[2] + clauses[3]])
+        self.assertTrue(all(len(chunk) <= 45 for chunk in chunks))
+        self.assertEqual(rgpu.chunk_cantonese_text("好" * 99), ["好" * 45, "好" * 45, "好" * 9])
+        with self.assertRaises(ValueError):
+            rgpu.chunk_cantonese_text("好", 0)
+
+    def test_cosyvoice3_yaml_frontend_and_cantonese_instruction(self):
+        args = self.make_args(backend="cosyvoice3-yue", cosy_no_frontend=False)
+        cfg = self.model_dir / "cosyvoice3.yaml"
+        cfg.write_bytes(b"v1")
+        before = rgpu.compute_config_sha(args)
+        cfg.write_bytes(b"v2")
+        after = rgpu.compute_config_sha(args)
+        self.assertNotEqual(before, after)
+        args.cosy_no_frontend = True
+        self.assertNotEqual(after, rgpu.compute_config_sha(args))
+        ref = self.anchor_dir / "female_lively.wav"
+        ref.with_suffix(".txt").unlink()
+        self.assertEqual(rgpu.anchor_inputs(args, self.rows)[1], {})
+        model = Mock(sample_rate=24000)
+        model.inference_instruct2.return_value = [{"tts_speech": np.ones(12000)}]
+        factory = Mock(return_value=model)
+        modules = {"torch": Mock(), "cosyvoice.cli.cosyvoice": SimpleNamespace(AutoModel=factory)}
+        with patch.dict("sys.modules", modules):
+            for disabled in (False, True):
+                args.cosy_no_frontend = disabled
+                backend = rgpu.load_backend(args)
+                factory.assert_called_with(model_dir=str(self.model_dir))
+                backend.synthesize("你好", "instruction", "key", ref)
+                model.inference_instruct2.assert_called_with(
+                    "你好", "You are a helpful assistant. 请用广东话表达。<|endofprompt|>", str(ref),
+                    stream=False, text_frontend=not disabled,
+                )
+
+    def test_hk_qwen_custom_speaker_and_stitching(self):
+        args = rgpu.build_parser().parse_args([
+            "--work", str(self.work), "--backend", "hk-qwen3-tts", "--model-dir", str(self.model_dir),
+        ])
+        self.assertEqual(args.hk_speaker, "hk_voice_343")
+        self.assertIsNone(args.max_duration_sec)
+        original = rgpu.compute_config_sha(args)
+        args.hk_speaker = "hk_voice_123"
+        self.assertNotEqual(original, rgpu.compute_config_sha(args))
+        args.hk_speaker = "hk_voice_343"
+        (self.model_dir / "config.json").write_bytes(b"{}")
+        changed = rgpu.compute_config_sha(args)
+        self.assertNotEqual(original, changed)
+        (self.model_dir / "adapter_config.json").write_bytes(b"{}")
+        self.assertNotEqual(changed, rgpu.compute_config_sha(args))
+
+        torch, factory = Mock(), Mock()
+        model = factory.from_pretrained.return_value
+        samples = np.pad(np.full(4800, 0.25), 2400)
+        model.generate_custom_voice.return_value = ([samples], 24000)
+        modules = {"torch": torch, "qwen_tts": SimpleNamespace(Qwen3TTSModel=factory)}
+        with patch.dict("sys.modules", modules):
+            backend = rgpu.load_backend(args)
+        self.assertFalse(backend.needs_anchor_synth)
+        factory.from_pretrained.assert_called_once_with(
+            str(self.model_dir), dtype=torch.bfloat16, device_map="cuda", attn_implementation="sdpa",
+            local_files_only=True,
+        )
+        chunks = ["大家好" * 10 + "！", "早晨" * 12 + "。"]
+        audio, rate = backend.synthesize("".join(chunks), "", "key")
+        self.assertEqual(model.generate_custom_voice.call_args_list, [
+            call(text=[chunk], speaker=["hk_voice_343"], language=["chinese"]) for chunk in chunks
+        ])
+        self.assertEqual(rate, 24000)
+        length = 4800 + 2 * 960
+        self.assertEqual(len(audio), 2 * length + 2160)
+        self.assertFalse(audio[length:length + 2160].any())
+        self.assertEqual(np.count_nonzero(audio), 9600)
+
+    def test_hk_qwen_workspace_needs_no_supplied_anchor(self):
+        args = self.make_args(backend="hk-qwen3-tts", anchor_dir=None)
+
+        def synthesize(text, instruction, key, ref=None, row=None):
+            freq = 220 + ord(text[0]) % 300
+            return 0.1 * np.sin(2 * np.pi * freq * np.arange(14400) / 24000), 24000
+
+        backend = SimpleNamespace(synthesize=synthesize, needs_anchor_synth=False)
+        with patch.object(rgpu, "load_backend", return_value=backend):
+            self.assertEqual(rgpu.run(args)["completedNow"], 2)
+            self.assertEqual(rgpu.run(args)["pending"], 0)
+        self.assertEqual(rgpu.audit_workspace(self.work)["completed"], 2)
+
+    def test_duration_ceiling_and_runaway_before_publication(self):
+        self.assertEqual(rgpu.max_allowed_duration_sec("短句"), 18.0)
+        self.assertAlmostEqual(rgpu.max_allowed_duration_sec(" 字\n" * 25), 35.5)
+        self.assertEqual(rgpu.max_allowed_duration_sec("字" * 100), 60.0)
+        self.assertEqual(rgpu.max_allowed_duration_sec("句", 12.5), 12.5)
+        self.assertIsNone(rgpu.max_allowed_duration_sec("句", 0))
+        for invalid in (-1, math.nan, math.inf):
+            with self.assertRaises(ValueError):
+                rgpu.max_allowed_duration_sec("句", invalid)
+        args = self.make_args()
+        backend = Mock()
+        backend.synthesize.return_value = (np.ones(38 * 24000), 24000)
+        with patch.object(rgpu, "load_backend", return_value=backend):
+            with self.assertRaisesRegex(ValueError, r"38\.000s.*18\.000s"):
+                rgpu.run(args)
+        self.assertEqual(list((self.work / "takes").iterdir()), [])
+        self.assertEqual(list((self.work / "render-receipts").iterdir()), [])
+
+    def test_duration_override_applies_to_joined_tts_only(self):
+        args = self.make_args(split_languages=True, max_duration_sec=1.0)
+        row = dict(self.rows[0], chunks=[{"lang": "yue", "text": "早晨"}, {"lang": "en", "text": "Hi"}])
+        backend = Mock()
+        backend.synthesize.return_value = (np.sin(np.arange(14400) * 0.1), 24000)
+        with patch.object(rgpu, "load_plan", return_value=[row]), patch.object(rgpu, "load_backend", return_value=backend):
+            with self.assertRaisesRegex(ValueError, r"1\.200s.*1\.000s"):
+                rgpu.run(args)
+            self.assertFalse(list((self.work / "takes").iterdir()))
+            args.max_duration_sec = 0
+            self.assertEqual(rgpu.run(args)["completedNow"], 1)
+
     def test_native_voxcpm_checkpoint_fallback(self):
         model = Mock()
         model.tts_model.sample_rate = 48000
@@ -330,6 +450,131 @@ class RenderVoiceGpuTest(unittest.TestCase):
         args.lufs_tolerance = 10
         self.assertFalse(rgpu.run(args)["outOfTolerance"])
 
+    def test_rvc_checkpoint_resolution_and_weight_provenance(self):
+        args = self.make_args(backend="human-rvc", input_dir=self.root)
+        with self.assertRaisesRegex(ValueError, "Missing RVC"):
+            rgpu.compute_config_sha(args)
+        first = self.model_dir / "a.pth"
+        first.write_bytes(b"first")
+        self.assertEqual(rgpu._resolve_rvc_checkpoint(self.model_dir, None), first)
+        selected = self.model_dir / "b.onnx"
+        selected.write_bytes(b"second")
+        with self.assertRaisesRegex(ValueError, "Ambiguous RVC checkpoints.*--rvc-checkpoint"):
+            rgpu.compute_config_sha(args)
+        args.rvc_checkpoint = selected
+        self.assertEqual(rgpu._resolve_rvc_checkpoint(self.model_dir, selected), selected)
+        original = rgpu.compute_config_sha(args)
+        first.write_bytes(b"unused")
+        self.assertEqual(original, rgpu.compute_config_sha(args))
+        selected.write_bytes(b"edited")
+        self.assertNotEqual(original, rgpu.compute_config_sha(args))
+        for invalid in (self.model_dir / "config.json", self.root / "absent.pth",
+                        Path("https://example.invalid/voice.pth"), Path("//server/share/model.pth")):
+            with self.assertRaises(ValueError):
+                rgpu._resolve_rvc_checkpoint(self.model_dir, invalid)
+
+    def test_rvc_native_and_ignored_kwargs_formant(self):
+        selected = self.root / "voice.pth"
+        selected.write_bytes(b"weights")
+        args = self.make_args(backend="human-rvc", input_dir=self.root, rvc_checkpoint=selected)
+        row = self.rows[0]
+        make_sine_wav(self.root / f"{row['takeId']}.wav", 24000, 1, 330)
+        converter = Mock()
+        converter.infer_file.side_effect = lambda src, dest: make_sine_wav(Path(dest), 24000, 1, 220)
+        modules = {"rvc_python.infer": SimpleNamespace(RVCInference=Mock(return_value=converter))}
+        with patch.dict("sys.modules", modules), patch.object(rgpu, "_apply_formant_shift") as shift:
+            shift.return_value = np.zeros(14400)
+            backend = rgpu.load_backend(args)
+            converter.load_model.assert_called_once_with(str(selected))
+            self.assertNotIn("formant_shift", converter.set_params.call_args.kwargs)
+            audio, rate = backend.synthesize("", "", "key", row=row)
+            self.assertIs(audio, shift.return_value)
+            shift.assert_called_once()
+            self.assertEqual(shift.call_args.args[1:], (24000, 0.45))
+            shift.reset_mock()
+            received = []
+
+            def native(*, formant_shift, **kwargs):
+                received.append(formant_shift)
+
+            converter.set_params = native
+            rgpu.load_backend(args).synthesize("", "", "key", row=row)
+            self.assertEqual(received, [0.45])
+            shift.assert_not_called()
+
+    def test_mascot_transform_required_and_hashed(self):
+        args = self.make_args(backend="mascot-dsp", model_dir=None, input_dir=self.root,
+                              mascot_pitch=0.0, mascot_formant=0.0)
+        with self.assertRaisesRegex(ValueError, "non-zero"):
+            rgpu.compute_config_sha(args)
+        for pitch, formant in ((0, 0), (0.49, -0.049), (13, 0.35), (6, -2.1)):
+            with self.assertRaises(ValueError):
+                rgpu._apply_mascot_dsp(np.ones(24000), 24000, pitch, formant)
+        args.mascot_pitch = 6.5
+        with patch.object(rgpu, "_dsp_engine", return_value="ffmpeg") as engine:
+            pitch_only = rgpu.compute_config_sha(args)
+            args.mascot_formant = 0.35
+            both = rgpu.compute_config_sha(args)
+            self.assertNotEqual(pitch_only, both)
+            args.mascot_pitch = 7.0
+            higher = rgpu.compute_config_sha(args)
+            self.assertNotEqual(both, higher)
+            engine.return_value = "parselmouth"
+            self.assertNotEqual(higher, rgpu.compute_config_sha(args))
+
+    def test_parselmouth_mascot_sets_range_and_median(self):
+        sound, shifted = Mock(), Mock()
+        original = np.ones(12000, dtype=np.float32) * 0.1
+        result = SimpleNamespace(values=[-original])
+        praat = Mock()
+        praat.call.side_effect = [shifted, 200.0, result]
+        module = SimpleNamespace(Sound=Mock(return_value=sound), praat=praat)
+        with patch.dict("sys.modules", {"parselmouth": module}):
+            output = rgpu._apply_mascot_dsp(original, 24000, 6, 0.5)
+        self.assertEqual(praat.call.call_args_list, [
+            call(sound, "Change gender", 75, 600, 2 ** 0.25, 0, 2 ** 0.5, 1.0),
+            call(sound.to_pitch.return_value, "Get quantile", 0, 0, 0.5, "Hertz"),
+            call(shifted, "Change gender", 75, 600, 1.0, 200 * 2 ** 0.5, 1.0, 1.0),
+        ])
+        np.testing.assert_array_equal(output, -original)
+
+    def test_real_mascot_dsp_changes_pitch_and_stays_finite(self):
+        row = self.rows[0]
+        src = self.root / f"{row['takeId']}.wav"
+        make_sine_wav(src, 24000, 1, 220.0, dur_s=1.0)
+        original, _ = rgpu.read_wav_float32(src)
+        args = self.make_args(backend="mascot-dsp", model_dir=None, input_dir=self.root)
+        audio, rate = rgpu.load_backend(args).synthesize("", "", "key", row=row)
+        self.assertEqual(rate, 24000)
+        self.assertTrue(np.isfinite(audio).all())
+        self.assertLessEqual(np.max(np.abs(audio)), 1.0)
+        self.assertAlmostEqual(len(audio) / rate, 1.0, delta=0.1)
+        n = min(len(audio), len(original))
+        self.assertGreater(np.mean(np.abs(audio[:n] - original[:n])), 0.01)
+        peak_hz = np.argmax(np.abs(np.fft.rfft(audio))) * rate / len(audio)
+        self.assertAlmostEqual(peak_hz, 220 * 2 ** (6.5 / 12), delta=8)
+
+    def test_formant_dsp_moves_spectral_peak_without_changing_pitch_grid(self):
+        # Harmonics of 100 Hz with a vowel-like envelope centred at 1100 Hz.
+        rate = 24000
+        frequencies = np.arange(1, 41) * 100
+        envelope = 0.08 * np.exp(-((frequencies - 1100) / 210) ** 2)
+        tone = np.sin(2 * np.pi * np.arange(rate)[:, None] / rate * frequencies) @ envelope
+        with patch.object(rgpu, "_dsp_engine", return_value="ffmpeg"):
+            for rubberband in {False, rgpu._has_rubberband(rgpu._ffmpeg_path())}:
+                with self.subTest(rubberband=rubberband), patch.object(rgpu, "_has_rubberband", return_value=rubberband):
+                    shifted = rgpu._apply_formant_shift(tone, rate, -1.0)
+                    peak = np.argmax(np.abs(np.fft.rfft(shifted))) * rate / len(shifted)
+                    self.assertLess(peak, 1000)
+                    self.assertAlmostEqual(peak, round(peak / 100) * 100, delta=5)
+
+    def test_mascot_rejects_unchanged_dsp_output(self):
+        x = np.full(12000, 0.25, dtype=np.float32)
+        with patch.object(rgpu, "_dsp_engine", return_value="ffmpeg"), \
+                patch.object(rgpu, "_ffmpeg_shift", return_value=x):
+            with self.assertRaisesRegex(ValueError, "unchanged"):
+                rgpu._apply_mascot_dsp(x, 24000, 6.5, 0.35)
+
     def test_human_ingest_and_human_rvc_backends(self):
         # Human ingest directly converts 44.1 kHz stereo native HK Cantonese recordings into verified 24 kHz mono takes
         input_dir = self.root / "human-raw"
@@ -349,6 +594,7 @@ class RenderVoiceGpuTest(unittest.TestCase):
         rvc_dir = self.root / "rvc-model"
         rvc_dir.mkdir()
         (rvc_dir / "config.json").write_bytes(b'{"rvc":"v2"}')
+        (rvc_dir / "voice.pth").write_bytes(b"fixture weights")
         sha_a = rgpu.compute_config_sha(self.make_args(
             backend="human-rvc", model_dir=rvc_dir, input_dir=input_dir,
             rvc_pitch=7.0, rvc_formant=0.45, rvc_f0_method="rmvpe",

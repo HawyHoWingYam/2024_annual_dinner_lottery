@@ -2,8 +2,7 @@
 
 Enforces the strict H3 6-step provenance order:
   1. Validate local prepared workspace (`jobs.json`, `render.json`, `render-origin.json`).
-  2. Synthesize or ingest per-take audio via pluggable offline backend
-     (`cosyvoice2-yue`, `qwen3-tts`, `voxcpm2-cuda`, `human-rvc`, `human-ingest`).
+  2. Synthesize, transform or ingest per-take audio via a local backend.
   3. Convert every take to mono 24 kHz float32 and loudness-normalize to -16 LUFS
      (with -1.0 dBTP ceiling) BEFORE writing final PCM16 WAV bytes or hashing.
   4. Write mono 24 kHz PCM16 WAV (`takes/<takeId>.wav`) and compute final SHA-256.
@@ -17,6 +16,7 @@ Strict offline guarantee: never downloads models, never phones home, never sends
 from __future__ import annotations
 
 import argparse
+from functools import cache
 import hashlib
 import io
 import inspect
@@ -25,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -40,7 +41,11 @@ PEAK_CEILING_DBFS = -1.0
 PEAK_CEILING_LINEAR = 10.0 ** (PEAK_CEILING_DBFS / 20.0)
 MAX_AUDIO_BYTES = 16 * 1024 * 1024
 
-BACKENDS = ("cosyvoice2-yue", "qwen3-tts", "voxcpm2-cuda", "human-rvc", "human-ingest")
+TTS_BACKENDS = ("cosyvoice2-yue", "cosyvoice3-yue", "qwen3-tts", "hk-qwen3-tts", "voxcpm2-cuda")
+BACKENDS = TTS_BACKENDS + ("human-rvc", "human-ingest", "mascot-dsp")
+HK_CHUNK_CHARS = 45
+HK_SPEAKER = "hk_voice_343"
+COSY3_INSTRUCT = "You are a helpful assistant. 请用广东话表达。<|endofprompt|>"
 ANCHORS = {
     "female_lively": "香港粵語，成年女聲，清澈明亮，親切有笑意，口齒清晰",
     "female_warm": "香港粵語，成年女聲，溫潤中音，大方親切，口齒清晰",
@@ -49,11 +54,51 @@ ANCHORS = {
 ANCHOR_LINE = "大家好呀！今晚一齊食餐好嘅，仲有禮物等緊大家。準備好未？"
 ID_RE = re.compile(r"[a-f0-9]{64}")
 RENDER_ID_RE = re.compile(r"[0-9a-f]{32}")
+REMOTE_PATH_RE = re.compile(r"^(?:[\\/]{2}|[a-zA-Z][\w+.-]+:)")
 
 
 def checked(ok: bool, message: str) -> None:
     if not ok:
         raise ValueError(message)
+
+
+def chunk_cantonese_text(text: str, max_chars: int = HK_CHUNK_CHARS) -> list[str]:
+    """Pack whole clauses, retaining their punctuation and internal spaces."""
+    checked(max_chars > 0, "max_chars must be positive")
+    text = text.strip()
+    if len(text) <= max_chars:
+        return [text]
+    chunks = []
+    current = ""
+    for clause in re.split(r"(?<=[。！？!?；;，,、])", text):
+        if current and len(current) + len(clause) > max_chars:
+            chunks.append(current)
+            current = ""
+        for start in range(0, len(clause), max_chars):
+            part = clause[start:start + max_chars]
+            if len(part) == max_chars:
+                chunks.append(part)
+            else:
+                current += part
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def max_allowed_duration_sec(text: str, override: float | None = None) -> float | None:
+    if override is not None:
+        checked(math.isfinite(override) and override >= 0, "Invalid --max-duration-sec")
+        return float(override) if override else None
+    non_space = len(re.sub(r"\s+", "", text or ""))
+    return max(18.0, min(60.0, non_space * 1.1 + 8.0))
+
+
+def _check_tts_duration(args, text, signal, rate):
+    if args.backend in TTS_BACKENDS:
+        limit = max_allowed_duration_sec(text, getattr(args, "max_duration_sec", None))
+        duration = len(signal) / rate
+        if limit is not None and duration > limit:
+            raise ValueError(f"Runaway TTS duration {duration:.3f}s exceeds maximum {limit:.3f}s (EOS)")
 
 
 def read_bounded(path: Path, limit: int) -> bytes:
@@ -423,7 +468,7 @@ def anchor_inputs(args, rows):
             sources[key] = args.anchor_dir / name
         ref = sources.get(key, args.work / "anchors" / name)
         required = args.backend in ("qwen3-tts", "cosyvoice2-yue")
-        if required or key in sources:
+        if required or args.backend == "cosyvoice3-yue" or key in sources:
             checked(ref.is_file() and not ref.is_symlink(), f"Missing reference WAV for {key}")
         if key not in texts:
             path = Path(files[key]) if key in files else ref.with_suffix(".txt")
@@ -521,6 +566,32 @@ def file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _local_model_dir(path: Path) -> Path:
+    checked(path is not None and not REMOTE_PATH_RE.match(str(path)),
+            "Supply a local offline --model-dir")
+    checked(path.is_dir(), f"Model directory does not exist: {path}")
+    return path.resolve()
+
+
+def _resolve_rvc_checkpoint(model_dir: Path, explicit_checkpoint: Path | None = None) -> Path:
+    model_dir = _local_model_dir(model_dir)
+
+    def valid(path):
+        return path.suffix.lower() in (".pth", ".onnx") and not path.is_symlink() and path.is_file()
+
+    if explicit_checkpoint is not None:
+        path = Path(explicit_checkpoint)
+        checked(not REMOTE_PATH_RE.match(str(explicit_checkpoint))
+                and valid(path), "Expected a local non-symlink .pth/.onnx --rvc-checkpoint")
+    else:
+        weights = [p for p in model_dir.iterdir() if valid(p)]
+        checked(weights, f"Missing RVC .pth/.onnx checkpoint in {model_dir}")
+        checked(len(weights) == 1, "Ambiguous RVC checkpoints, pass --rvc-checkpoint")
+        path = weights[0]
+    checked(path.stat().st_size > 0, "Empty RVC checkpoint")
+    return path.resolve()
+
+
 def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
     """Compute deterministic provenance configSha256 for the selected backend and parameters."""
     payload: dict = {
@@ -531,20 +602,30 @@ def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
         "truePeakLimitDbtp": PEAK_CEILING_DBFS,
         "limiter": "lookahead-4x-v1",
     }
-    if args.backend in ("cosyvoice2-yue", "qwen3-tts", "voxcpm2-cuda"):
-        checked(args.model_dir is not None, f"Supply --model-dir with local offline {args.backend} assets")
-        model_dir = args.model_dir.resolve()
-        checked(model_dir.is_dir(), f"Model directory does not exist: {model_dir}")
-        if text_hashes is None:
+    if args.backend in TTS_BACKENDS:
+        model_dir = _local_model_dir(args.model_dir)
+        if text_hashes is None and args.backend not in ("cosyvoice3-yue", "hk-qwen3-tts"):
             _, texts = anchor_inputs(args, load_plan(args.work))
             text_hashes = {k: sha256_bytes(v.encode()) for k, v in texts.items()}
-        payload["anchorTextSha256"] = text_hashes
+        payload["anchorTextSha256"] = text_hashes or {}
+        candidates = ("config.json", "cosyvoice2.yaml", "cosyvoice.yaml", "generation_config.json")
+        if args.backend == "cosyvoice3-yue":
+            candidates = ("cosyvoice3.yaml",) + candidates
+            payload["cosyNoFrontend"] = getattr(args, "cosy_no_frontend", False)
+            payload["instruct"] = COSY3_INSTRUCT
+        elif args.backend == "hk-qwen3-tts":
+            candidates = ("config.json",)
+            payload["hkSpeaker"] = getattr(args, "hk_speaker", HK_SPEAKER)
+            payload["maxChunkChars"] = HK_CHUNK_CHARS
+            adapter = model_dir / "adapter_config.json"
+            if adapter.is_file():
+                payload["adapterConfigSha256"] = file_digest(adapter)
         assets = gguf_assets(args)
         if assets:
             payload["llamaTtsSha256"], payload["modelSha256"], payload["mmprojSha256"] = map(file_digest, assets)
             payload["device"] = args.device
         else:
-            for candidate in ("config.json", "cosyvoice2.yaml", "cosyvoice.yaml", "generation_config.json"):
+            for candidate in candidates:
                 cfg = model_dir / candidate
                 if cfg.is_file():
                     payload["modelConfigFile"] = candidate
@@ -557,19 +638,22 @@ def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
         checked(-12.0 <= float(args.rvc_pitch) <= 12.0, "RVC pitch shift must be in [-12, +12] semitones")
         checked(-2.0 <= float(args.rvc_formant) <= 2.0, "RVC formant shift must be in [-2.0, +2.0]")
         checked(args.rvc_f0_method in ("rmvpe", "fcpe", "crepe", "harvest"), "Unsupported RVC f0 method")
-        model_dir = args.model_dir.resolve()
-        checked(model_dir.is_dir(), f"RVC model directory does not exist: {model_dir}")
-        rvc_cfg = model_dir / "config.json"
+        checkpoint = _resolve_rvc_checkpoint(args.model_dir, getattr(args, "rvc_checkpoint", None))
+        payload["rvcCheckpointName"] = checkpoint.name
+        payload["rvcCheckpointSha256"] = file_digest(checkpoint)
+        rvc_cfg = args.model_dir / "config.json"
         if rvc_cfg.is_file():
             payload["rvcConfigSha256"] = sha256_bytes(read_bounded(rvc_cfg.resolve(), 4 * 1024 * 1024))
-        else:
-            weights = sorted(p for p in model_dir.iterdir() if p.is_file() and p.suffix.lower() in (".pth", ".onnx"))
-            checked(bool(weights), f"Missing RVC .pth/.onnx weight or config.json in {model_dir}")
-            payload["rvcWeightsSha256"] = sha256_bytes(read_bounded(weights[0].resolve(), 512 * 1024 * 1024))
         payload["rvcPitch"] = float(args.rvc_pitch)
         payload["rvcFormant"] = float(args.rvc_formant)
         payload["rvcF0Method"] = args.rvc_f0_method
         payload["rvcIndexRate"] = float(args.rvc_index_rate)
+    elif args.backend == "mascot-dsp":
+        checked(args.input_dir is not None, "Supply --input-dir with human WAV recordings")
+        pitch, formant = _mascot_params(args)
+        payload.update(mascotPitch=pitch, mascotFormant=formant, mascotEngine=_dsp_engine())
+        if payload["mascotEngine"] == "ffmpeg":
+            payload["mascotFilter"] = "rubberband" if _has_rubberband(_ffmpeg_path()) else "asetrate+atempo"
     elif args.backend == "human-ingest":
         checked(args.input_dir is not None, "Supply --input-dir with native HK Cantonese human WAV recordings")
         payload["humanIngestVersion"] = "1"
@@ -626,6 +710,80 @@ def _load_cosyvoice2_backend(args: argparse.Namespace) -> SimpleNamespace:
         return np.concatenate(chunks), rate
 
     return SimpleNamespace(rate=rate, synthesize=synthesize, needs_anchor_synth=False)
+
+
+def _load_cosyvoice3_backend(args: argparse.Namespace) -> SimpleNamespace:
+    _enforce_offline_env()
+    # AutoModel selects older YAML files first in a mixed model directory.
+    try:
+        from cosyvoice.cli.cosyvoice import CosyVoice3 as Model
+    except ImportError:
+        from cosyvoice.cli.cosyvoice import AutoModel as Model
+    import torch
+
+    model = Model(model_dir=str(_local_model_dir(args.model_dir)))
+    rate = int(getattr(model, "sample_rate", TARGET_RATE))
+    frontend = not getattr(args, "cosy_no_frontend", False)
+
+    def synthesize(text, instruction, key, ref=None, row=None):
+        checked(ref is not None and ref.is_file(), "CosyVoice3 requires a reference WAV")
+        torch.manual_seed(int(hashlib.sha256(key.encode()).hexdigest()[:7], 16))
+        stream = model.inference_instruct2(text, COSY3_INSTRUCT, str(ref), stream=False, text_frontend=frontend)
+        chunks = []
+        for item in stream:
+            audio = item["tts_speech"] if isinstance(item, dict) else item
+            if hasattr(audio, "detach"):
+                audio = audio.detach().cpu().numpy()
+            chunks.append(np.asarray(audio, dtype=np.float32).reshape(-1))
+        checked(chunks, "CosyVoice3 produced no audio")
+        return np.concatenate(chunks), rate
+
+    return SimpleNamespace(rate=rate, synthesize=synthesize, needs_anchor_synth=False)
+
+
+def _trim_hk_chunk(signal, rate):
+    x = np.asarray(signal, dtype=np.float32).reshape(-1)
+    checked(x.size and np.isfinite(x).all(), "Invalid HK Qwen audio")
+    active = np.flatnonzero(np.abs(x) > max(1e-5, np.abs(x).max() * 0.001))
+    checked(active.size, "Silent HK Qwen chunk")
+    margin = math.ceil(rate * 0.040)
+    x = x[max(0, active[0] - margin):active[-1] + 1 + margin].copy()
+    fade = min(round(rate * 0.005), len(x) // 2)
+    if fade:
+        ramp = np.linspace(0, 1, fade, dtype=np.float32)
+        x[:fade] *= ramp
+        x[-fade:] *= ramp[::-1]
+    return x
+
+
+def _load_hk_qwen3_tts_backend(args: argparse.Namespace) -> SimpleNamespace:
+    _enforce_offline_env()
+    import torch
+    from qwen_tts import Qwen3TTSModel
+
+    speaker = getattr(args, "hk_speaker", HK_SPEAKER)
+    checked(speaker.strip(), "Supply a non-empty --hk-speaker")
+    model = Qwen3TTSModel.from_pretrained(
+        str(_local_model_dir(args.model_dir)), dtype=torch.bfloat16 if args.device == "cuda" else torch.float32,
+        device_map=args.device, attn_implementation="sdpa", local_files_only=True,
+    )
+
+    def synthesize(text, instruction, key, ref=None, row=None):
+        torch.manual_seed(int(hashlib.sha256(key.encode()).hexdigest()[:7], 16))
+        parts = []
+        rate = None
+        for chunk in chunk_cantonese_text(text):
+            wavs, sr = model.generate_custom_voice(text=[chunk], speaker=[speaker], language=["chinese"])
+            checked(sr > 0 and rate in (None, sr), "Inconsistent HK Qwen sample rate")
+            rate = int(sr)
+            audio = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+            _check_tts_duration(args, chunk, audio, rate)
+            if parts:
+                parts.append(np.zeros(round(rate * 0.090), dtype=np.float32))
+            parts.append(_trim_hk_chunk(audio, rate))
+        return np.concatenate(parts), rate
+
+    return SimpleNamespace(rate=TARGET_RATE, synthesize=synthesize, needs_anchor_synth=False)
 
 
 def _load_qwen3_tts_backend(args: argparse.Namespace) -> SimpleNamespace:
@@ -748,45 +906,167 @@ def _load_human_ingest_backend(args: argparse.Namespace) -> SimpleNamespace:
     return SimpleNamespace(rate=TARGET_RATE, synthesize=synthesize, needs_anchor_synth=False)
 
 
+def _mascot_params(args):
+    return _validate_mascot(getattr(args, "mascot_pitch", 6.5), getattr(args, "mascot_formant", 0.35))
+
+
+def _validate_mascot(pitch, formant):
+    checked(-12 <= pitch <= 12, "Mascot pitch must be in [-12, 12] semitones")
+    checked(-2 <= formant <= 2, "Mascot formant must be in [-2, 2]")
+    checked(abs(pitch) >= 0.5 or abs(formant) >= 0.05, "Mascot requires a non-zero voice transformation")
+    return float(pitch), float(formant)
+
+
+def _ffmpeg_path():
+    binary = shutil.which("ffmpeg")
+    if not binary:
+        folder = Path(__file__).resolve().parents[2] / "artifacts/capture-deps/imageio_ffmpeg/binaries"
+        binary = next(folder.glob("ffmpeg-win-*.exe"), None)
+    checked(binary is not None, "Voice transformation requires praat-parselmouth or local ffmpeg")
+    return str(binary)
+
+
+def _dsp_engine():
+    try:
+        from parselmouth import Sound, praat
+    except ImportError:
+        _ffmpeg_path()
+        return "ffmpeg"
+    return "parselmouth"
+
+
+def _shift_envelope(x, rate, ratio):
+    """Correct the spectral envelope on FFmpeg builds without Rubber Band."""
+    from scipy.ndimage import gaussian_filter1d
+    from scipy.signal import istft, stft
+
+    size = round(rate * 0.04)
+    _, _, spectrum = stft(x, fs=rate, nperseg=size, noverlap=size * 3 // 4)
+    envelope = gaussian_filter1d(np.log(np.maximum(abs(spectrum), 1e-7)), 5, axis=0)
+    bins = np.arange(len(envelope))
+    for i, column in enumerate(envelope.T):
+        gain = np.interp(bins / ratio, bins, column) - column
+        spectrum[:, i] *= np.exp(np.clip(gain, -2, 2))
+    _, y = istft(spectrum, fs=rate, nperseg=size, noverlap=size * 3 // 4)
+    return y[:len(x)]
+
+
+@cache
+def _has_rubberband(binary):
+    filters = subprocess.run([binary, "-hide_banner", "-filters"], capture_output=True, check=True)
+    return b" rubberband " in filters.stdout
+
+
+def _ffmpeg_shift(x, rate, pitch, formant):
+    binary = _ffmpeg_path()
+    rubberband = _has_rubberband(binary)
+    # Retagging the rate moves both F0 and formants. Restore duration and
+    # adjust F0 independently while preserving the shifted envelope.
+    new_rate = round(rate * (formant if rubberband else pitch))
+    checked(not rubberband or formant == 1 or new_rate != rate, "Formant shift below sample rate resolution")
+    ratio = new_rate / rate
+    effect = (f"rubberband=tempo={1/ratio}:pitch={pitch/ratio}:formant=preserved:pitchq=quality"
+              if rubberband else f"atempo={1/ratio}")
+    with tempfile.TemporaryDirectory(prefix="voice-dsp-") as tmp:
+        source, dest = Path(tmp) / "source.wav", Path(tmp) / "shifted.wav"
+        with wave.open(str(source), "wb") as wav:
+            wav.setparams((1, 2, rate, 0, "NONE", ""))
+            wav.writeframes(pcm16(x).tobytes())
+        subprocess.run([
+            binary, "-nostdin", "-v", "error", "-i", str(source),
+            "-af", f"asetrate={new_rate},aresample={rate},{effect}",
+            "-ac", "1", "-ar", str(rate), "-c:a", "pcm_s16le", str(dest),
+        ], check=True)
+        y, _ = read_wav_float32(dest)
+    if not rubberband and formant != ratio:
+        y = _shift_envelope(y, rate, formant / ratio)
+    return y
+
+
+def _shift_voice(signal, rate, pitch_semitones, formant_shift):
+    x = np.asarray(signal, dtype=np.float32).reshape(-1)
+    checked(x.size and np.isfinite(x).all(), "Invalid DSP input")
+    pitch = 2 ** (pitch_semitones / 12)
+    formant = 2 ** (formant_shift * 0.5)
+    if _dsp_engine() == "parselmouth":
+        from parselmouth import Sound, praat
+        sound = Sound(x, sampling_frequency=rate)
+        shifted = praat.call(sound, "Change gender", 75, 600, formant, 0, pitch, 1.0)
+        if pitch != 1.0:
+            # Praat's range multiplier alone leaves the median unchanged.
+            # Set the requested semitone offset even for a flat delivery.
+            track = sound.to_pitch(pitch_floor=75, pitch_ceiling=600)
+            median = praat.call(track, "Get quantile", 0, 0, 0.5, "Hertz")
+            checked(math.isfinite(median) and median > 0, "Cannot determine voice pitch")
+            shifted = praat.call(shifted, "Change gender", 75, 600, 1.0, median * pitch, 1.0, 1.0)
+        y = shifted.values[0]
+    else:
+        y = _ffmpeg_shift(x, rate, pitch, formant)
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    checked(y.size and np.isfinite(y).all() and np.abs(y).max() > 0, "Invalid DSP output")
+    y = y / max(1.0, float(np.abs(y).max()))
+    checked(not np.array_equal(pcm16(x), pcm16(y)), "Voice transformation left audio unchanged")
+    return y
+
+
+def _apply_formant_shift(signal, rate, formant_shift):
+    return _shift_voice(signal, rate, 0.0, formant_shift)
+
+
+def _apply_mascot_dsp(signal, rate, pitch_semitones, formant_shift):
+    _validate_mascot(pitch_semitones, formant_shift)
+    return _shift_voice(signal, rate, pitch_semitones, formant_shift)
+
+
+def _load_mascot_dsp_backend(args: argparse.Namespace) -> SimpleNamespace:
+    _enforce_offline_env()
+    pitch, formant = _mascot_params(args)
+    source = _load_human_ingest_backend(args)
+
+    def synthesize(text, instruction, key, ref=None, row=None):
+        x, rate = source.synthesize(text, instruction, key, ref, row)
+        return _apply_mascot_dsp(x, rate, pitch, formant), rate
+
+    return SimpleNamespace(rate=TARGET_RATE, synthesize=synthesize, needs_anchor_synth=False)
+
+
 def _load_human_rvc_backend(args: argparse.Namespace) -> SimpleNamespace:
     """Ingest native HK Cantonese human recordings + offline RVC v2 batch conversion (Pitch +6~+9, Formant +0.3~+0.6, RMVPE)."""
     _enforce_offline_env()
     input_dir = args.input_dir.resolve()
-    model_dir = args.model_dir.resolve()
+    checkpoint = _resolve_rvc_checkpoint(args.model_dir, getattr(args, "rvc_checkpoint", None))
     source_map = json.loads(read_bounded(args.source_map.resolve(), 16 * 1024 * 1024)) if args.source_map else None
 
-    # Lazy import RVC inference wrapper (supports rvc_python / applio / local rvc_infer module).
-    converter = None
     try:
         from rvc_python.infer import RVCInference
-        rvc = RVCInference(device=args.device)
-        weights = sorted(p for p in model_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pth")
-        checked(bool(weights), f"Missing .pth checkpoint in {model_dir}")
-        rvc.load_model(str(weights[0]))
-        rvc.set_params(
-            f0method=args.rvc_f0_method,
-            f0up_key=int(round(args.rvc_pitch)),
-            index_rate=float(args.rvc_index_rate),
-            formant_shift=float(args.rvc_formant),
-        )
-
-        def converter(src_wav: Path, voice_id: str) -> tuple[np.ndarray, int]:
-            out_tmp = src_wav.parent / f".rvc-tmp-{os.getpid()}.wav"
-            try:
-                rvc.infer_file(str(src_wav), str(out_tmp))
-                return read_wav_float32(out_tmp)
-            finally:
-                out_tmp.unlink(missing_ok=True)
     except ImportError as exc:
         raise ImportError(
             "RVC v2 offline backend requires `rvc_python` (or inject custom backend in tests). "
             f"Configured pitch={args.rvc_pitch:+.1f}, formant={args.rvc_formant:+.2f}, f0={args.rvc_f0_method}."
         ) from exc
 
-    def synthesize(text: str, instruction: str, key: str, ref: Path | None = None, row: dict | None = None) -> tuple[np.ndarray, int]:
+    rvc = RVCInference(device=args.device)
+    rvc.load_model(str(checkpoint))
+    params = dict(f0method=args.rvc_f0_method, f0up_key=int(round(args.rvc_pitch)),
+                  index_rate=float(args.rvc_index_rate))
+    # rvc_python silently ignores unknown **kwargs. Require explicit support.
+    parameter = inspect.signature(rvc.set_params).parameters.get("formant_shift")
+    native = parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    if native:
+        params["formant_shift"] = float(args.rvc_formant)
+    rvc.set_params(**params)
+
+    def synthesize(text, instruction, key, ref=None, row=None):
         checked(row is not None, "human-rvc requires take metadata row")
         src = _resolve_human_source(input_dir, row, source_map)
-        return converter(src, row["voiceId"])
+        with tempfile.TemporaryDirectory(prefix="voice-rvc-") as tmp:
+            converted = Path(tmp) / "converted.wav"
+            rvc.infer_file(str(src), str(converted))
+            signal, rate = read_wav_float32(converted)
+        if not native and args.rvc_formant != 0:
+            signal = _apply_formant_shift(signal, rate, args.rvc_formant)
+        return signal, rate
 
     return SimpleNamespace(
         rate=TARGET_RATE,
@@ -804,6 +1084,12 @@ def _load_human_rvc_backend(args: argparse.Namespace) -> SimpleNamespace:
 def load_backend(args: argparse.Namespace) -> SimpleNamespace:
     if args.backend == "cosyvoice2-yue":
         return _load_cosyvoice2_backend(args)
+    if args.backend == "cosyvoice3-yue":
+        return _load_cosyvoice3_backend(args)
+    if args.backend == "hk-qwen3-tts":
+        return _load_hk_qwen3_tts_backend(args)
+    if args.backend == "mascot-dsp":
+        return _load_mascot_dsp_backend(args)
     if args.backend == "qwen3-tts":
         return _load_qwen3_tts_backend(args)
     if args.backend == "voxcpm2-cuda":
@@ -838,11 +1124,18 @@ def prepare_anchor(
     if dest.exists():
         verify_wav_mono_24k_pcm16(dest)
         return
-    checked(
-        getattr(backend, "needs_anchor_synth", False),
-        f"Backend {args.backend} requires pre-existing work/anchors/<voiceId>.wav or --anchor-dir",
-    )
-    raw_sig, raw_rate = backend.synthesize(ANCHOR_LINE, ANCHORS[voice], f"{voice}:{args.seed}", None, None)
+    line = ANCHOR_LINE
+    if args.backend == "hk-qwen3-tts":
+        # The pack verifier needs distinct audio proofs even for a built-in speaker.
+        line = {"female_lively": "大家好呀！準備好未？", "female_warm": "今晚一齊食餐好嘅。",
+                "male_host": "今晚仲有禮物等緊大家。"}[voice]
+    else:
+        checked(
+            getattr(backend, "needs_anchor_synth", False),
+            f"Backend {args.backend} requires pre-existing work/anchors/<voiceId>.wav or --anchor-dir",
+        )
+    raw_sig, raw_rate = backend.synthesize(line, ANCHORS[voice], f"{voice}:{args.seed}", None, None)
+    _check_tts_duration(args, line, raw_sig, raw_rate)
     sig24 = resample_to_24k(raw_sig, raw_rate)
     norm_sig, _ = normalize_lufs(sig24, TARGET_RATE, target_lufs)
     write_wav_mono_24k_pcm16(dest, norm_sig)
@@ -902,6 +1195,8 @@ def run(args: argparse.Namespace) -> dict:
     )
     checked(0 <= args.seed <= 2147483647 and (args.limit is None or args.limit >= 0), "Invalid seed or limit")
     checked(-30.0 <= float(args.target_lufs) <= -6.0, "Target LUFS must be in [-30, -6]")
+    if args.backend in TTS_BACKENDS:
+        max_allowed_duration_sec("", getattr(args, "max_duration_sec", None))
 
     if args.audit:
         summary = audit_workspace(work, getattr(args, "lufs_tolerance", 1.5))
@@ -923,10 +1218,14 @@ def run(args: argparse.Namespace) -> dict:
         verify_anchors(work, rows, batch)
     pending = pending_rows(work, rows, batch)
     print(f"{len(rows)} takes, {len(pending)} pending, {len(voices)} voices [{args.backend}]")
-    if args.dry_run and not args.model_dir and args.backend in ("cosyvoice2-yue", "qwen3-tts", "voxcpm2-cuda"):
+    if args.dry_run and not args.model_dir and args.backend in TTS_BACKENDS:
         return {"total": len(rows), "pending": len(pending), "completed": len(rows) - len(pending), "dryRun": True}
 
     sources, texts = anchor_inputs(args, rows)
+    if args.backend == "human-rvc":
+        # Pin the same selection for hashing and model loading.
+        args = argparse.Namespace(**vars(args))
+        args.rvc_checkpoint = _resolve_rvc_checkpoint(args.model_dir, getattr(args, "rvc_checkpoint", None))
     keys = sorted(set(voices) | sources.keys())
     text_hashes = {k: sha256_bytes(v.encode()) for k, v in texts.items()}
     config_sha = compute_config_sha(args, text_hashes)
@@ -977,7 +1276,7 @@ def run(args: argparse.Namespace) -> dict:
         chunks = row.get("chunks") or []
         measured = (
             args.split_languages
-            and args.backend not in ("human-ingest", "human-rvc")
+            and args.backend in TTS_BACKENDS
             and len(chunks) > 1
             and all(any(c.isalnum() for c in block["text"]) for block in chunks)
         )
@@ -989,6 +1288,7 @@ def run(args: argparse.Namespace) -> dict:
                 raw_sig, raw_rate = backend.synthesize(
                     chunk["text"], instruction, f"{row['takeId']}:{index}:{args.seed}", ref, row
                 )
+                _check_tts_duration(args, chunk["text"], raw_sig, raw_rate)
                 sig24 = resample_to_24k(raw_sig, raw_rate)
                 start_ms = round(1000 * total_samples / TARGET_RATE)
                 total_samples += len(sig24)
@@ -996,10 +1296,12 @@ def run(args: argparse.Namespace) -> dict:
                 segments.append({"lang": chunk["lang"], "text": chunk["text"], "startMs": start_ms, "endMs": end_ms})
                 signals.append(sig24)
             sig24 = np.concatenate(signals)
+            _check_tts_duration(args, row["text"], sig24, TARGET_RATE)
         else:
             raw_sig, raw_rate = backend.synthesize(
                 row["text"], row["instruction"], f"{row['takeId']}:{args.seed}", ref, row
             )
+            _check_tts_duration(args, row["text"], raw_sig, raw_rate)
             sig24 = resample_to_24k(raw_sig, raw_rate)
         norm_sig, levels = normalize_lufs(sig24, TARGET_RATE, float(args.target_lufs))
         info = write_wav_mono_24k_pcm16(wav_path, norm_sig)
@@ -1045,6 +1347,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--target-lufs", type=float, default=TARGET_LUFS)
     parser.add_argument("--split-languages", action="store_true")
+    parser.add_argument("--max-duration-sec", type=float, help="TTS duration ceiling (default auto, 0 disables)")
+    parser.add_argument("--hk-speaker", default=HK_SPEAKER)
+    parser.add_argument("--cosy-no-frontend", action="store_true")
+    parser.add_argument("--mascot-pitch", type=float, default=6.5, help="Mascot pitch in semitones")
+    parser.add_argument("--mascot-formant", type=float, default=0.35, help="Mascot formant shift [-2, 2]")
+    parser.add_argument("--rvc-checkpoint", type=Path, help="Explicit local RVC .pth or .onnx file")
     parser.add_argument("--rvc-pitch", type=float, default=7.0, help="RVC v2 pitch shift semitones (recommended +6..+9)")
     parser.add_argument("--rvc-formant", type=float, default=0.45, help="RVC v2 formant shift (recommended +0.3..+0.6)")
     parser.add_argument("--rvc-f0-method", default="rmvpe", choices=["rmvpe", "fcpe", "crepe", "harvest"])
