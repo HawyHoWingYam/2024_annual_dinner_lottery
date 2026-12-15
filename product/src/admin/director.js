@@ -169,7 +169,7 @@ function phaseLabel(s) {
   return "待命";
 }
 
-export function setupDirector({ root, state, request, refresh, error, control, speak, blocked }) {
+export function setupDirector({ root, state, request, refresh, error, control, speak, blocked, confirm }) {
   mount(root);
   function keyboardNotice(el) {
     const note = $("mc-keyboard-note");
@@ -232,6 +232,18 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       btn.hidden = !!d.offline;
       btn.disabled = !!d.offline;
     });
+    root.querySelectorAll('[data-offline-only="true"]').forEach(el => {
+      el.hidden = !d.offline;
+    });
+    text("aimc-adhoc-title", d.offline ? "本機預錄短句插播（離線音庫模式）" : "本機短句插播");
+    text("aimc-adhoc-desc", d.offline
+      ? "僅播放已核對之本機音庫稿件（離線不即時合成）；現場即興發言請按「接手 ⇧ M」。"
+      : "輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。");
+    const unlockNeeded = Boolean(st.connected && !st.audioReady && !noSound);
+    const unlockBanner = $("stage-audio-unlock-banner");
+    if (unlockBanner && unlockBanner.hidden === unlockNeeded) {
+      unlockBanner.hidden = !unlockNeeded;
+    }
     if (d.rehearsal) text("rehearsalNotice", [
       "隔離綵排",
       d.rehearsal.demoBackup ? "男女聲 70 組試聽，3A 粵語備播" :
@@ -444,8 +456,22 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       return refresh();
     }
     if (action === "redisplay") {
-      if (!r || !window.confirm("只重顯已保存結果，不會重抽或重播主持。確定重顯本輪？")) return;
-      await rounds.redisplay(s, true);
+      if (!r) return;
+      const confirmed = typeof confirm === "function"
+        ? await confirm({
+            kind: "redisplay",
+            title: "確認重顯本輪結果",
+            message: "只重顯已保存結果，不會重抽或重播主持。確定重顯本輪？",
+            confirmLabel: "確認重顯",
+            variant: "primary"
+          })
+        : false;
+      if (!confirmed) return;
+      const latest = state();
+      if (!latest?.round || latest.round.roundId !== r.roundId || latest.round.status === "completed") {
+        return refresh();
+      }
+      await rounds.redisplay(latest, true);
       return refresh();
     }
     if (action === "repair") {

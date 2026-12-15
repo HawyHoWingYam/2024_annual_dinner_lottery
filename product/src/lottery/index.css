@@ -72,6 +72,39 @@ button {
   letter-spacing: .2em;
 }
 
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stage-takeover-btn {
+  padding: 6px 12px;
+  border: 1.5px solid #c99848;
+  border-radius: 999px;
+  background: #fff7e4;
+  color: #6b4810;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .15s ease, border-color .15s ease, opacity .15s ease;
+}
+
+.stage-takeover-btn:hover:not(:disabled) {
+  background: #fdecc8;
+  border-color: #a97625;
+}
+
+.stage-takeover-btn:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.stage-takeover-btn[hidden] {
+  display: none !important;
+}
+
 .status-pill {
   display: flex;
   align-items: center;
@@ -85,8 +118,7 @@ button {
   font-weight: 800;
 }
 
-.status-dot,
-.rack-dot {
+.status-dot {
   width: 8px;
   height: 8px;
   display: inline-block;
@@ -223,10 +255,6 @@ button {
   filter: drop-shadow(0 2px 1px #45351d1a);
 }
 
-.rack-readout {
-  display: none;
-}
-
 .stage-prize-board {
   position: absolute;
   z-index: 3;
@@ -300,6 +328,12 @@ button {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+  transition: opacity .22s ease, visibility .22s ease;
+}
+
+.roof-hatch.is-open {
+  opacity: 1;
+  visibility: visible;
 }
 
 .hatch-door {
@@ -389,118 +423,6 @@ button {
   background: #604b3025;
   filter: blur(7px);
   pointer-events: none;
-}
-
-.next-draw-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  min-width: 0;
-  padding: 12px 18px;
-  border: 1px solid #d9cbb5;
-  border-radius: 14px;
-  background: #fbf9f2f2;
-  box-shadow: var(--shadow);
-  transition: border-color .22s ease, background .22s ease;
-}
-
-.next-draw-bar.is-redraw {
-  border-color: #dfae95;
-  background: linear-gradient(90deg, #fff6ef 0%, #fbf9f2 46%);
-}
-
-.next-draw-info {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-  flex: 1;
-}
-
-.next-draw-badge {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 5px 11px;
-  border-radius: 999px;
-  background: #e9f0e9;
-  color: var(--teal-deep);
-  font-size: 11px;
-  font-weight: 900;
-  letter-spacing: .08em;
-}
-
-.next-draw-badge.is-redraw {
-  background: #f9e3d8;
-  color: #a94c31;
-}
-
-.next-draw-label {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 4px 10px;
-  border: 1px solid #decfa9;
-  border-radius: 999px;
-  background: #f8f1de;
-  color: #84623d;
-  font-size: 12px;
-  font-weight: 800;
-  letter-spacing: .04em;
-}
-
-.next-draw-label[hidden],
-.next-draw-count[hidden] {
-  display: none;
-}
-
-.next-draw-item {
-  min-width: 0;
-  margin: 0;
-  color: var(--ink);
-  font-size: clamp(18px, 1.9vw, 26px);
-  font-weight: 900;
-  line-height: 1.2;
-  letter-spacing: .03em;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.next-draw-count {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 5px 12px;
-  border-radius: 999px;
-  background: #f2ead9;
-  color: #6b5239;
-  font-size: 13px;
-  font-weight: 900;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: .03em;
-}
-
-.next-draw-count.is-redraw {
-  background: #f7dfd3;
-  color: #a94c31;
-}
-
-.next-draw-actions {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-}
-
-.next-draw-hint {
-  margin: 0;
-  color: #8f887a;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: .03em;
-  white-space: nowrap;
 }
 
 .primary-button {
@@ -1173,12 +1095,6 @@ button:focus-visible {
   outline-offset: 3px;
 }
 
-@media (max-width: 980px) {
-  .next-draw-hint {
-    display: none;
-  }
-}
-
 @media (max-width: 720px) {
   .app-shell {
     padding: 12px 12px 10px;
@@ -1240,12 +1156,6 @@ button:focus-visible {
     bottom: 1%;
     width: 112%;
     max-width: 650px;
-  }
-  .rack-readout {
-    top: 30%;
-    right: 12%;
-    padding: 4px 7px;
-    font-size: 8px;
   }
   .restock-worker {
     width: 14%;
@@ -1366,10 +1276,6 @@ button:focus-visible {
   .shelf-onigiri {
     width: 6.1%;
     height: 16%;
-  }
-  .rack-readout {
-    top: 48%;
-    right: 27%;
   }
   .roof-hatch {
     top: 8.2%;

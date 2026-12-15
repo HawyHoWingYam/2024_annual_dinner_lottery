@@ -5,15 +5,66 @@ const help = require("./help");
 const lottery = require("./lotteryState");
 const { findNextPrizeId } = require("../product/src/lottery/lotteryEngine.cjs");
 
-// Single-writer, synchronous commit boundary. CSV and backup files are derived
-// from the authoritative state. No exception from them may undo a saved draw.
+const DEFAULT_MIRROR_RETRY_MS = 5000;
+
+function sleepMs(ms) {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+}
+
+async function renameAsyncWithRetry(fsp, srcPath, destPath) {
+  const maxAttempts = 4;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await fsp.rename(srcPath, destPath);
+      return;
+    } catch (err) {
+      const retryable = err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES");
+      if (!retryable || attempt === maxAttempts) {
+        throw err;
+      }
+      await sleepMs(15 * attempt);
+    }
+  }
+}
+
+// Single-writer, synchronous commit boundary. CSV, local .bak, and optional
+// async USB mirror are derived from authoritative committed bytes. No mirror
+// failure may ever block or undo a locally committed draw.
 class LotteryStore {
-  constructor(cacheDir, data) {
+  constructor(cacheDir, data, { mirrorDir = null, mirrorRetryMs = DEFAULT_MIRROR_RETRY_MS, mirrorFs = null, onMirrorStatus = null } = {}) {
     this.cacheDir = cacheDir;
     this.error = null;
     this.auditPending = false;
     this.backupAvailable = false;
     this.state = help.createDefaultState();
+    this.commitSeq = 0;
+    this.mirrorDir = mirrorDir ? path.resolve(mirrorDir) : null;
+    this.mirrorRetryMs = Number.isFinite(mirrorRetryMs) && mirrorRetryMs > 0 ? mirrorRetryMs : DEFAULT_MIRROR_RETRY_MS;
+    this._mirrorFs = mirrorFs || fs.promises;
+    this._onMirrorStatus = typeof onMirrorStatus === "function" ? onMirrorStatus : null;
+    this._pendingMirror = null;
+    this._mirrorInFlight = null;
+    this._mirrorRetryTimer = null;
+    this._mirrorClosed = false;
+    this._lastNotifiedMirrorKey = "";
+    this.mirrorStatus = {
+      enabled: Boolean(this.mirrorDir),
+      dir: this.mirrorDir,
+      status: this.mirrorDir ? "idle" : "disabled",
+      commitSeq: 0,
+      syncedSeq: 0,
+      lagCommits: 0,
+      lastSyncedDigest: null,
+      lastSyncedAt: null,
+      lastAttemptAt: null,
+      lastError: null,
+      consecutiveFailures: 0
+    };
+
+    let initialRawBytes = null;
     try {
       const snapshot = help.readSnapshot(cacheDir);
       this.hash = snapshot.hash;
@@ -24,6 +75,12 @@ class LotteryStore {
       if (latest && latest.status !== "completed") {
         // A restart must never replay a saved announcement or silently resume a reveal.
         latest.status = "interrupted";
+      }
+      if (this.hash !== null) {
+        const rawOnDisk = help.readOptional(path.join(cacheDir, help.STATE_FILENAME));
+        if (rawOnDisk && lottery.digest(rawOnDisk) === this.hash) {
+          initialRawBytes = Buffer.from(rawOnDisk);
+        }
       }
     } catch (err) {
       this.error = "無法核對抽獎主檔和設定資料。已停抽，請保留原檔並核對備份。";
@@ -47,6 +104,196 @@ class LotteryStore {
         this.auditPending = true;
       }
     }
+
+    if (!this.error && this.mirrorDir && initialRawBytes && this.hash) {
+      this.commitSeq = 1;
+      this._enqueueMirror({
+        seq: this.commitSeq,
+        version: this.state.version,
+        bytes: initialRawBytes,
+        digest: this.hash,
+        committedAt: new Date().toISOString()
+      });
+    }
+  }
+
+  getMirrorStatus() {
+    return { ...this.mirrorStatus };
+  }
+
+  _notifyMirrorStatus() {
+    if (!this._onMirrorStatus) return;
+    const snap = this.getMirrorStatus();
+    const key = JSON.stringify([
+      snap.status, snap.commitSeq, snap.syncedSeq, snap.lagCommits,
+      snap.lastSyncedDigest, snap.lastSyncedAt, snap.lastError
+    ]);
+    if (key === this._lastNotifiedMirrorKey) return;
+    this._lastNotifiedMirrorKey = key;
+    try {
+      this._onMirrorStatus(snap);
+    } catch (_) {
+      // Never let a listener break mirror recovery
+    }
+  }
+
+  _clearMirrorRetryTimer() {
+    if (this._mirrorRetryTimer) {
+      clearTimeout(this._mirrorRetryTimer);
+      this._mirrorRetryTimer = null;
+    }
+  }
+
+  _scheduleMirrorRetry() {
+    if (this._mirrorClosed || !this.mirrorDir || !this._pendingMirror || this._mirrorRetryTimer) return;
+    this._mirrorRetryTimer = setTimeout(() => {
+      this._mirrorRetryTimer = null;
+      if (!this._mirrorClosed && this._pendingMirror && !this._mirrorInFlight) {
+        this._startMirrorPump();
+      }
+    }, this.mirrorRetryMs);
+    if (typeof this._mirrorRetryTimer.unref === "function") {
+      this._mirrorRetryTimer.unref();
+    }
+  }
+
+  _enqueueMirror(snapshot) {
+    if (!this.mirrorDir || this._mirrorClosed) return;
+    // Coalesce by commit sequence: always keep only the newest immutable snapshot.
+    if (!this._pendingMirror || snapshot.seq >= this._pendingMirror.seq) {
+      this._pendingMirror = snapshot;
+    }
+    this.mirrorStatus.commitSeq = Math.max(this.mirrorStatus.commitSeq, snapshot.seq);
+    this.mirrorStatus.lagCommits = Math.max(0, this.mirrorStatus.commitSeq - this.mirrorStatus.syncedSeq);
+    this._clearMirrorRetryTimer();
+    if (!this._mirrorInFlight) {
+      this._startMirrorPump();
+    }
+  }
+
+  async _writeMirrorAtomic(job) {
+    const fsp = this._mirrorFs;
+    await fsp.mkdir(this.mirrorDir, { recursive: true });
+    const destPath = path.join(this.mirrorDir, help.STATE_FILENAME);
+    const suffix = `${process.pid}.${job.seq}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+    const tmpPath = path.join(this.mirrorDir, `.${help.STATE_FILENAME}.${suffix}.tmp`);
+    let handle = null;
+    try {
+      handle = await fsp.open(tmpPath, "wx");
+      await handle.writeFile(job.bytes);
+      if (typeof handle.sync === "function") {
+        await handle.sync();
+      }
+      await handle.close();
+      handle = null;
+      await renameAsyncWithRetry(fsp, tmpPath, destPath);
+    } catch (err) {
+      if (handle) {
+        try { await handle.close(); } catch (_) {}
+      }
+      try { await fsp.unlink(tmpPath); } catch (_) {}
+      throw err;
+    }
+  }
+
+  _startMirrorPump() {
+    if (this._mirrorInFlight || this._mirrorClosed || !this.mirrorDir) return;
+    this._mirrorInFlight = (async () => {
+      try {
+        while (this._pendingMirror && !this._mirrorClosed) {
+          const job = this._pendingMirror;
+          this._pendingMirror = null;
+          if (job.seq <= this.mirrorStatus.syncedSeq) continue;
+
+          this.mirrorStatus.status = "syncing";
+          this.mirrorStatus.lagCommits = Math.max(0, this.commitSeq - this.mirrorStatus.syncedSeq);
+          this._notifyMirrorStatus();
+
+          try {
+            await this._writeMirrorAtomic(job);
+            const nowIso = new Date().toISOString();
+            this.mirrorStatus.syncedSeq = job.seq;
+            this.mirrorStatus.lastSyncedDigest = job.digest;
+            this.mirrorStatus.lastSyncedAt = nowIso;
+            this.mirrorStatus.lastAttemptAt = nowIso;
+            this.mirrorStatus.lastError = null;
+            this.mirrorStatus.consecutiveFailures = 0;
+            this.mirrorStatus.lagCommits = Math.max(0, this.commitSeq - this.mirrorStatus.syncedSeq);
+            this.mirrorStatus.status = this._pendingMirror ? "syncing" : "synced";
+            this._notifyMirrorStatus();
+          } catch (err) {
+            const nowIso = new Date().toISOString();
+            const message = err?.code ? `${err.code}: ${err.message}` : (err?.message || "USB 鏡像寫入失敗");
+            this.mirrorStatus.lastAttemptAt = nowIso;
+            this.mirrorStatus.lastError = message;
+            this.mirrorStatus.consecutiveFailures += 1;
+            this.mirrorStatus.status = "error";
+            // Retain the failed snapshot if no newer commit superseded it so replug recovers automatically.
+            if (!this._pendingMirror) {
+              this._pendingMirror = job;
+            }
+            this.mirrorStatus.lagCommits = Math.max(0, this.commitSeq - this.mirrorStatus.syncedSeq);
+            this._notifyMirrorStatus();
+            this._scheduleMirrorRetry();
+            break;
+          }
+        }
+      } finally {
+        this._mirrorInFlight = null;
+        if (!this._mirrorClosed && this._pendingMirror && !this._mirrorRetryTimer && this.mirrorStatus.status !== "error") {
+          this._startMirrorPump();
+        }
+      }
+    })();
+  }
+
+  async flushMirror(timeoutMs = 2500) {
+    if (!this.mirrorDir) {
+      return { flushed: true, timedOut: false, status: this.getMirrorStatus() };
+    }
+    this._clearMirrorRetryTimer();
+    if (!this._mirrorClosed && this._pendingMirror && !this._mirrorInFlight) {
+      this._startMirrorPump();
+    }
+    if (!this._mirrorInFlight) {
+      return {
+        flushed: this.mirrorStatus.lagCommits === 0,
+        timedOut: false,
+        status: this.getMirrorStatus()
+      };
+    }
+    let timedOut = false;
+    let timer = null;
+    try {
+      await Promise.race([
+        this._mirrorInFlight,
+        new Promise(resolve => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, Math.max(10, Number(timeoutMs) || 2500));
+          if (typeof timer.unref === "function") timer.unref();
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return {
+      flushed: !timedOut && this.mirrorStatus.lagCommits === 0 && !this._mirrorInFlight,
+      timedOut,
+      status: this.getMirrorStatus()
+    };
+  }
+
+  async closeMirror(timeoutMs = 2500) {
+    this._clearMirrorRetryTimer();
+    let result = { flushed: true, timedOut: false, status: this.getMirrorStatus() };
+    if (this.mirrorDir && !this._mirrorClosed && (this._mirrorInFlight || (this._pendingMirror && this.mirrorStatus.status !== "error"))) {
+      result = await this.flushMirror(timeoutMs);
+    }
+    this._mirrorClosed = true;
+    this._clearMirrorRetryTimer();
+    return result;
   }
 
   latest() {
@@ -101,8 +348,9 @@ class LotteryStore {
       previous = help.readOptional(csv.path);
       help.writeFileAtomic(csv.path, csv.content);
     }
+    let saved;
     try {
-      const saved = help.saveStateAtomic(this.cacheDir, next, this.hash);
+      saved = help.saveStateAtomic(this.cacheDir, next, this.hash);
       this.state = next;
       this.hash = saved.hash;
       this.backupAvailable = saved.backupAvailable;
@@ -117,6 +365,18 @@ class LotteryStore {
         }
       }
       throw err;
+    }
+    this.commitSeq += 1;
+    if (this.mirrorDir) {
+      // Snapshot immutable committed bytes + verified digest right after local sync commit.
+      const committedBytes = Buffer.from(lottery.encode(next), "utf8");
+      this._enqueueMirror({
+        seq: this.commitSeq,
+        version: next.version,
+        bytes: committedBytes,
+        digest: saved.hash,
+        committedAt: new Date().toISOString()
+      });
     }
     if (audit) this.repairAudit();
     return next;

@@ -743,8 +743,10 @@ class StageCases:
         assert not self.stage.locator("#winnerGrid .winner-card").count()
         assert not [v for v in self.get_log() if v.get("event")=="started"]
         self.api("/stage/video-telemetry", {"stageId":"preview", "ended":True},409)
-        self.assistant.once("dialog",lambda dialog:dialog.accept())
         self.assistant.locator("#mc-replay").click()
+        self.assistant.locator('#confirm-modal[data-confirm-kind="redisplay"]').wait_for()
+        self.assistant.locator("#confirm-modal-confirm").click()
+        self.assistant.locator("#confirm-modal").wait_for(state="hidden")
         replayed = self.until(lambda s:s["round"]["attempt"]==2 and s["round"]["revealedAt"],
                               18, "redisplay after interruption")
         verify_round(self, replayed, "P3", "已揭曉")

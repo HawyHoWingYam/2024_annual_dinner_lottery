@@ -1482,3 +1482,125 @@ test("AI MC /speak rejects manual hidden slot (400), set-expression skips bridge
   assert.deepEqual(config.keyframes, require("./avatarBridge").MOTION_PRESETS.dance_groove);
   assert.equal(config.expression, "surprised");
 });
+
+test("video delete rejects same-filename replacement during async confirmation, watchFiles playlist cache invalidates cleanly, CSV preview never reuses live health, and mirror status stays admin-only", async t => {
+  const fixture = createTempFixture();
+  const mirrorDir = path.join(fixture.rootDir, "usb-mirror");
+
+  // Disjoint mirror path enforced at createApp startup
+  assert.throws(
+    () => createApp({ dataDir: fixture.dataDir, cacheDir: fixture.cacheDir, staticDir: fixture.staticDir, mirrorDir: fixture.cacheDir }),
+    { code: "INVALID_MIRROR_PATH" }
+  );
+
+  const { parseRunArgs } = require("./server");
+  assert.deepEqual(parseRunArgs(["18888", "n", "--mirror-dir", mirrorDir]), {
+    devPort: "18888",
+    noOpen: "n",
+    hostOverride: undefined,
+    mirrorDir
+  });
+  assert.deepEqual(parseRunArgs([`--mirror-dir=${mirrorDir}`, "19000"]), {
+    devPort: "19000",
+    noOpen: undefined,
+    hostOverride: undefined,
+    mirrorDir
+  });
+
+  const srv = await startTestServer({
+    dataDir: fixture.dataDir,
+    cacheDir: fixture.cacheDir,
+    staticDir: fixture.staticDir,
+    watchFiles: true,
+    mirrorDir
+  });
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+
+  // 1. Live health memoization must NEVER leak into CSV preview validation or vice-versa
+  const liveAdmin1 = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  assert.equal(liveAdmin1.status, 200);
+  assert.equal(liveAdmin1.body.health.ok, true);
+  assert.equal(liveAdmin1.body.mirror.enabled, true);
+
+  const badCsvVal = await fetchJson(`${srv.baseUrl}/api/admin/csv/validate`, {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "prizes",
+      csvText: "prize_id,label,item_name,sub_items,tier,count,draw_count\nP1,首輪,Broken,,InvalidTier,1,1\n"
+    })
+  });
+  assert.equal(badCsvVal.status, 200);
+  assert.equal(badCsvVal.body.ok, false);
+  assert.equal(badCsvVal.body.health.ok, false);
+
+  const liveAdmin2 = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  assert.equal(liveAdmin2.body.health.ok, true, "CSV preview must never pollute live cached health");
+
+  // Stage view must NEVER leak mirror metadata
+  const stageState = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
+  assertNoForbiddenKeys(stageState.body);
+  assert.equal(stageState.body.mirror, undefined);
+
+  // Trigger a commit and verify USB mirror syncs and surfaces digest/timestamp/lag in Admin state
+  const sel = await fetchJson(`${srv.baseUrl}/api/admin/select-prize`, {
+    method: "POST",
+    body: JSON.stringify({ prizeId: "P31", ...await editExpectation(srv) })
+  });
+  assert.equal(sel.status, 200);
+  await srv.app.flushMirror(1500);
+  const mirroredAdmin = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
+  assert.equal(mirroredAdmin.body.mirror.status, "synced");
+  assert.equal(mirroredAdmin.body.mirror.lagCommits, 0);
+  assert.match(mirroredAdmin.body.mirror.lastSyncedDigest, /^[0-9a-f]{64}$/);
+  assert.ok(mirroredAdmin.body.mirror.lastSyncedAt);
+
+  // 2. Upload video under watchFiles=true, overwrite same filename, verify stale delete returns 409 VIDEO_CHANGED
+  const upload1 = await fetch(`${srv.baseUrl}/api/admin/videos/upload`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent("clip.mp4")
+    },
+    body: Buffer.from("first-version-bytes")
+  });
+  assert.equal(upload1.status, 200);
+  const upload1Body = await upload1.json();
+  const item1 = upload1Body.state.videos.items.find(v => v.filename === "clip.mp4");
+  assert.ok(item1, "watchFiles playlist cache must invalidate immediately on upload");
+
+  // Replace same filename with different bytes while delete confirmation modal would be open
+  const upload2 = await fetch(`${srv.baseUrl}/api/admin/videos/upload`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent("clip.mp4")
+    },
+    body: Buffer.from("second-version-replacement-bytes-longer")
+  });
+  assert.equal(upload2.status, 200);
+  const upload2Body = await upload2.json();
+  const item2 = upload2Body.state.videos.items.find(v => v.filename === "clip.mp4");
+  assert.notEqual(item2.sizeBytes, item1.sizeBytes);
+
+  // Stale delete with old size/mtime MUST be rejected with 409 VIDEO_CHANGED and keep file on disk
+  const staleDel = await fetchJson(
+    `${srv.baseUrl}/api/admin/videos/clip.mp4?expectedSizeBytes=${item1.sizeBytes}&expectedMtimeMs=${item1.mtimeMs}`,
+    { method: "DELETE" }
+  );
+  assert.equal(staleDel.status, 409);
+  assert.equal(staleDel.body.code, "VIDEO_CHANGED");
+  assert.equal(fs.existsSync(path.join(fixture.dataDir, "videos", "clip.mp4")), true);
+
+  // Fresh delete with matching size/mtime succeeds and invalidates playlist cache immediately
+  const freshDel = await fetchJson(
+    `${srv.baseUrl}/api/admin/videos/clip.mp4?expectedSizeBytes=${item2.sizeBytes}&expectedMtimeMs=${item2.mtimeMs}`,
+    { method: "DELETE" }
+  );
+  assert.equal(freshDel.status, 200);
+  assert.equal(freshDel.body.ok, true);
+  assert.equal(freshDel.body.state.videos.items.some(v => v.filename === "clip.mp4"), false);
+  assert.equal(fs.existsSync(path.join(fixture.dataDir, "videos", "clip.mp4")), false);
+});

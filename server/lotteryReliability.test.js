@@ -913,3 +913,122 @@ test("disabled show services cannot receive mic, tracking or reconnect commands"
   const section = await f.request("/admin/awards/present",{sectionId:"A1",displayOnly:true});
   assert.ok(section.state.contentSeq > start.contentSeq);
 });
+
+test("USB mirror queues immutable committed bytes coalesced by commitSeq, retains last valid mirror on unplug, recovers on replug, and bounds shutdown wait", async t => {
+  const eventPaths = require("./scripts/eventPaths.cjs");
+  const lotteryState = require("./lotteryState");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-"));
+  const dataDir = path.join(root, "data");
+  const cacheDir = path.join(root, "cache");
+  const mirrorDir = path.join(root, "usb-mirror");
+  fs.mkdirSync(dataDir);
+  fs.mkdirSync(cacheDir);
+  for (const [kind, content] of Object.entries({ participants, prizes, pool_quotas: quotas, awards })) {
+    fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
+  }
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // Disjoint path validation via eventPaths.cjs
+  assert.throws(() => eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: cacheDir }), { code: "INVALID_MIRROR_PATH" });
+  assert.throws(() => eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: path.join(cacheDir, "sub") }), { code: "INVALID_MIRROR_PATH" });
+  assert.throws(() => eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: dataDir }), { code: "INVALID_MIRROR_PATH" });
+  assert.throws(() => eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: root }), { code: "INVALID_MIRROR_PATH" });
+  assert.equal(eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: mirrorDir }).mirror, eventPaths.canonicalPath(mirrorDir));
+
+  const data = csvData.loadDataFiles(dataDir);
+  let unplugged = false;
+  let blockNextWrite = null;
+  let renameCount = 0;
+  const fsp = fs.promises;
+  const mirrorFs = {
+    async mkdir(dir, opts) {
+      if (unplugged) throw Object.assign(new Error("USB device disconnected"), { code: "ENOENT" });
+      return fsp.mkdir(dir, opts);
+    },
+    async open(filePath, flags) {
+      if (unplugged) throw Object.assign(new Error("USB device disconnected"), { code: "ENOENT" });
+      if (blockNextWrite) {
+        const blocker = blockNextWrite;
+        blockNextWrite = null;
+        await blocker;
+      }
+      return fsp.open(filePath, flags);
+    },
+    async rename(src, dest) {
+      if (unplugged) throw Object.assign(new Error("USB device disconnected"), { code: "EIO" });
+      renameCount += 1;
+      return fsp.rename(src, dest);
+    },
+    unlink: p => fsp.unlink(p)
+  };
+
+  const store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 40, mirrorFs });
+  t.after(() => store.closeMirror(200));
+
+  // 1. Initial regular commit writes immutable bytes + SHA-256 digest atomically to mirrorDir
+  store.commit({ selectedPrizeId: "P01" }, data);
+  const firstHash = store.hash;
+  const flush1 = await store.flushMirror(1000);
+  assert.equal(flush1.flushed, true);
+  assert.equal(flush1.status.status, "synced");
+  assert.equal(flush1.status.lagCommits, 0);
+  assert.equal(flush1.status.lastSyncedDigest, firstHash);
+  assert.ok(flush1.status.lastSyncedAt);
+  const mirrored1 = fs.readFileSync(path.join(mirrorDir, help.STATE_FILENAME));
+  assert.equal(lotteryState.digest(mirrored1), firstHash);
+
+  // 2. Coalesce rapid commits including a presentation commit (which does NOT bump version!)
+  let releaseGate;
+  blockNextWrite = new Promise(resolve => { releaseGate = resolve; });
+  const vBefore = store.state.version;
+  store.commit({ selectedPrizeId: "P02" }, data);
+  const vAfterSelect = store.state.version;
+  assert.equal(vAfterSelect, vBefore + 1);
+  // Presentation commit keeps same version, bumps commitSeq
+  store.commit({ selectedPrizeId: "P02" }, data, { presentation: true });
+  assert.equal(store.state.version, vAfterSelect, "presentation commit must not bump version");
+  assert.equal(store.commitSeq, 3);
+  const presentationHash = store.hash;
+  releaseGate();
+  const flush2 = await store.flushMirror(1000);
+  assert.equal(flush2.flushed, true);
+  assert.equal(flush2.status.syncedSeq, 3);
+  assert.equal(flush2.status.lastSyncedDigest, presentationHash);
+  assert.equal(lotteryState.digest(fs.readFileSync(path.join(mirrorDir, help.STATE_FILENAME))), presentationHash);
+  assert.ok(renameCount <= 3, "rapid commits must coalesce without unbounded mirror rewrites");
+
+  // 3. Unplug USB -> local commit still succeeds, previous valid mirror stays intact, status reports error + lag
+  unplugged = true;
+  store.commit({ selectedPrizeId: "P01" }, data);
+  const unpluggedHash = store.hash;
+  await store.flushMirror(500);
+  const errStatus = store.getMirrorStatus();
+  assert.equal(errStatus.status, "error");
+  assert.equal(errStatus.lagCommits, 1);
+  assert.equal(errStatus.lastSyncedDigest, presentationHash, "last valid digest must be preserved on failure");
+  assert.ok(errStatus.lastError);
+  // Previous valid mirror file on disk MUST remain intact and uncorrupted
+  const preservedBytes = fs.readFileSync(path.join(mirrorDir, help.STATE_FILENAME));
+  assert.equal(lotteryState.digest(preservedBytes), presentationHash);
+  assert.doesNotThrow(() => lotteryState.decode(preservedBytes));
+
+  // 4. Replug USB -> automatic retry catches up cleanly to latest immutable bytes
+  unplugged = false;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await store.flushMirror(1000);
+  const recoveredStatus = store.getMirrorStatus();
+  assert.equal(recoveredStatus.status, "synced");
+  assert.equal(recoveredStatus.lagCommits, 0);
+  assert.equal(recoveredStatus.lastError, null);
+  assert.equal(recoveredStatus.lastSyncedDigest, unpluggedHash);
+  assert.equal(lotteryState.digest(fs.readFileSync(path.join(mirrorDir, help.STATE_FILENAME))), unpluggedHash);
+
+  // 5. Bounded shutdown wait: hung USB write must NOT hang closeMirror()
+  blockNextWrite = new Promise(() => {}); // Never resolves
+  store.commit({ selectedPrizeId: "P02" }, data);
+  const startMs = Date.now();
+  const closed = await store.closeMirror(80);
+  const elapsedMs = Date.now() - startMs;
+  assert.equal(closed.timedOut, true);
+  assert.ok(elapsedMs < 600, `closeMirror should honor bounded timeout, took ${elapsedMs}ms`);
+});
