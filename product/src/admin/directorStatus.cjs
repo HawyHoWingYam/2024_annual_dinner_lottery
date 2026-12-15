@@ -161,8 +161,57 @@ function voiceLatencyNotice(engine) {
     ? "限後台無返聽模式（約 230 ms，勿開耳機返聽）" : "";
 }
 
+function liveVoiceGuide(state, draft = {}) {
+  const d = state?.director;
+  const st = d?.stage;
+  const guide = (tone, step, summary, action = null, buttonLabel = step, disabled = !action) =>
+    ({ tone, step, summary, detail: "", action, buttonLabel, disabled });
+
+  if (!st?.connected) return guide("blocked", "等待主投影", "請先開啟主投影分頁");
+  if (!state.avatar?.enabled) return guide("blocked", "急停維持中", "已急停靜音，請先按「恢復至待命」");
+  if (state.videos?.active?.active) return guide("blocked", "影片播放中", "影片播放期間停用即時變聲");
+  if (d.voiceDisabled) return guide("blocked", "已停用", "本場以無變聲模式啟動");
+  if (d.rehearsal && !d.rehearsal.enableDevices) {
+    return guide("blocked", "綵排鎖定", "綵排未啟用裝置，需加 -EnableDevices 重開");
+  }
+  if (d.live === "on") {
+    return guide("live", "直播中", "可以講嘢！講完按右邊「交回停麥」", "return", "交回停麥 (Shift+B)");
+  }
+  if (d.live === "starting" || d.pendingLive || d.pendingMode === "live") {
+    return guide("pending", "準備接手", d.pendingLive ? "讀完目前台詞後自動開麥" : "正在連接變聲器，請稍候",
+      "return", "取消接手");
+  }
+  if (d.live === "stopping" || d.live === "returning") {
+    return guide("pending", "正在停麥", "正在關閉咪高峰，請稍候", null, "停麥中…");
+  }
+  if (!st.audioReady) {
+    return guide("setup", "步驟 1 / 3", "請先切去「主投影」分頁，在空白處點一下解鎖聲音", null, "等待主投影解鎖");
+  }
+  if (d.noRig) return guide("blocked", "未啟用角色", "未載入飯糰角色，無法接手即時變聲");
+
+  const busy = Boolean(d.active);
+  const selectedInput = st.selected?.input || "";
+  const selectedOutput = st.selected?.output || "";
+  const input = draft.input ?? selectedInput;
+  const output = draft.output ?? selectedOutput;
+  if (!selectedInput && !input) {
+    return guide("setup", "步驟 1 / 3", "先授權並選擇你的耳麥（記得去主投影分頁按「允許」）",
+      "refresh-devices", "授權並列出耳麥", busy);
+  }
+  if (input && (input !== selectedInput || output !== selectedOutput)) {
+    return guide("setup", "步驟 2 / 3", "已選好裝置，按右邊一鍵套用並檢查變聲連線",
+      "apply-and-check", "套用並自檢", busy);
+  }
+  if (selectedInput && !st.liveReady) {
+    return guide("setup", "步驟 2 / 3", "已綁定咪高峰，按右邊測試變聲器與咪高峰連線",
+      "sound-check", "執行變聲自檢", busy);
+  }
+  return guide("ready", "步驟 3 / 3 · 就緒", "變聲已就緒！按右邊「接手講嘢」即可開麥",
+    "takeover", "接手講嘢 (Shift+M)");
+}
+
 module.exports = {
-  voiceLatencyNotice,
+  liveVoiceGuide, voiceLatencyNotice,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 };

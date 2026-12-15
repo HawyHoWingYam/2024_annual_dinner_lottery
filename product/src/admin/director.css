@@ -121,6 +121,39 @@ html { scroll-padding-block:80px 150px; }
   font-weight:700;
   cursor:pointer;
 }
+#mc-live-guide {
+  display:grid;
+  grid-template-columns:minmax(0,1fr) auto;
+  align-items:center;
+  gap:8px 16px;
+  margin-top:14px;
+  padding:14px 16px;
+  background:#fffdf7;
+  border:1px solid var(--edge);
+  border-left:4px solid var(--guide-color);
+  border-radius:12px;
+}
+#mc-live-guide[data-tone=blocked] { --guide-color:#815036; background:#fcf4e8; }
+#mc-live-guide[data-tone=setup] { --guide-color:var(--teal); }
+#mc-live-guide[data-tone=ready] { --guide-color:#1e664c; background:var(--teal-soft); }
+#mc-live-guide[data-tone=pending] { --guide-color:#86590f; background:#fff6df; }
+#mc-live-guide[data-tone=live] { --guide-color:#9c372f; background:#fff2ed; }
+.mc-guide-heading, .mc-guide-meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
+.mc-guide-heading { font-size:15px; }
+#mc-live-guide-step, .mc-guide-meta span {
+  padding:3px 9px;
+  border-radius:12px;
+  font-size:12px;
+  line-height:1.5;
+  font-weight:700;
+}
+#mc-live-guide-step { background:var(--guide-color); color:white; }
+.mc-guide-meta span { background:#f2ecdf; color:var(--ink-soft); overflow-wrap:anywhere; }
+#mc-guide-voice-active { background:#d7ede4; color:#174d42; }
+#mc-guide-voice-next { background:#ffebbb; color:#70450b; }
+#mc-live-guide-summary { margin:0; font-weight:700; line-height:1.5; }
+#mc-live-guide-btn { grid-area:1 / 2 / 4 / 3; min-height:42px; padding-inline:16px; font-size:14px; }
+#mc-live-guide-btn:disabled { background:#ebe5d8; color:var(--ink-soft); box-shadow:none; opacity:1; }
 .mc-reading { margin-top:18px; background:#f2ecdf; border-radius:12px; padding:14px 16px; border:1px solid var(--edge); }
 .mc-label { font-size:12px; font-weight:800; color:var(--teal-deep); }
 .mc-spot strong { font-size:16px; overflow-wrap:anywhere; }
@@ -147,6 +180,8 @@ html { scroll-padding-block:80px 150px; }
   .live-dock-inner { gap:6px 12px; }
 }
 @media(max-width:760px) {
+  #mc-live-guide { grid-template-columns:minmax(0,1fr); padding:12px; }
+  #mc-live-guide-btn { grid-area:auto; }
   .mc-mode-grid, .mc-roles, .mc-routes, .mc-telemetry { grid-template-columns:1fr; }
   .mc-mode { padding:7px 11px; }
   .mc-bus, .mc-summary { padding:14px; }

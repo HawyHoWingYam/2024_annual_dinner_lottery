@@ -2,7 +2,7 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const {
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
+  liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 } = require("../admin/directorStatus.cjs");
 const {mcShortcut} = require("./mcKeys.cjs");
 
@@ -189,5 +189,73 @@ test("voiceLatencyNotice warns only for MeanVC2", () => {
   }
   for (const engine of ["LLVC", "LLVC · CPU", "RVC · CUDA", "", undefined, "MeanVC20"]) {
     assert.equal(voiceLatencyNotice(engine), "");
+  }
+});
+
+function guideState(director = {}, stage = {}) {
+  return {
+    avatar: { enabled: true },
+    director: { live: "off", ...director, stage: { connected: true, audioReady: true, ...stage } }
+  };
+}
+
+test("live guide blocks unsafe states before offering any transport action", () => {
+  const live = guideState({ live: "on" });
+  for (const [state, step, summary] of [
+    [undefined, "等待主投影", "請先開啟主投影分頁"],
+    [{ director: {} }, "等待主投影", "請先開啟主投影分頁"],
+    [guideState({ live: "on" }, { connected: false }), "等待主投影", "請先開啟主投影分頁"],
+    [{ ...live, avatar: { enabled: false } }, "急停維持中", "已急停靜音，請先按「恢復至待命」"],
+    [{ ...live, videos: { active: { active: true } } }, "影片播放中", "影片播放期間停用即時變聲"],
+    [guideState({ voiceDisabled: true, live: "on" }), "已停用", "本場以無變聲模式啟動"],
+    [guideState({ rehearsal: { enableDevices: false }, live: "on" }), "綵排鎖定", "綵排未啟用裝置，需加 -EnableDevices 重開"],
+    [guideState({ noRig: true }), "未啟用角色", "未載入飯糰角色，無法接手即時變聲"]
+  ]) {
+    const guide = liveVoiceGuide(state);
+    assert.deepEqual([guide.tone, guide.step, guide.summary, guide.action, guide.disabled],
+      ["blocked", step, summary, null, true]);
+  }
+  const locked = liveVoiceGuide(guideState({ noRig: true }, { audioReady: false }));
+  assert.deepEqual([locked.tone, locked.step, locked.action, locked.buttonLabel, locked.disabled],
+    ["setup", "步驟 1 / 3", null, "等待主投影解鎖", true]);
+});
+
+test("live guide requires confirmation of both routes, a check and a separate takeover", () => {
+  const selected = { input: "mic", output: "pa" };
+  const checked = { selected, liveReady: true };
+  for (const [stage, draft, step, action, label] of [
+    [{}, {}, 1, "refresh-devices", "授權並列出耳麥"],
+    [{}, selected, 2, "apply-and-check", "套用並自檢"],
+    [checked, { input: "headset" }, 2, "apply-and-check", "套用並自檢"],
+    [checked, { output: "" }, 2, "apply-and-check", "套用並自檢"],
+    [{ selected }, undefined, 2, "sound-check", "執行變聲自檢"],
+    [{ selected }, { input: "" }, 2, "sound-check", "執行變聲自檢"]
+  ]) {
+    for (const active of [null, { status: "playing" }]) {
+      const guide = liveVoiceGuide(guideState({ active }, stage), draft);
+      assert.deepEqual([guide.tone, guide.step, guide.action, guide.buttonLabel, guide.disabled],
+        ["setup", "步驟 " + step + " / 3", action, label, !!active]);
+    }
+  }
+  const ready = guideState({ active: {}, rehearsal: { enableDevices: true } }, checked);
+  for (const draft of [undefined, selected, { input: "mic" }, { output: "pa" }]) {
+    const guide = liveVoiceGuide(ready, draft);
+    assert.deepEqual([guide.tone, guide.step, guide.action, guide.buttonLabel, guide.disabled],
+      ["ready", "步驟 3 / 3 · 就緒", "takeover", "接手講嘢 (Shift+M)", false]);
+  }
+});
+
+test("live guide prioritizes cancel and return over device setup and waits for shutdown", () => {
+  for (const [director, tone, step, summary, action, label] of [
+    [{ pendingLive: true, active: {} }, "pending", "準備接手", "讀完目前台詞後自動開麥", "return", "取消接手"],
+    [{ pendingMode: "live" }, "pending", "準備接手", "正在連接變聲器，請稍候", "return", "取消接手"],
+    [{ live: "starting" }, "pending", "準備接手", "正在連接變聲器，請稍候", "return", "取消接手"],
+    [{ live: "on", pendingLive: true }, "live", "直播中", "可以講嘢！講完按右邊「交回停麥」", "return", "交回停麥 (Shift+B)"],
+    [{ live: "stopping" }, "pending", "正在停麥", "正在關閉咪高峰，請稍候", null, "停麥中…"],
+    [{ live: "returning" }, "pending", "正在停麥", "正在關閉咪高峰，請稍候", null, "停麥中…"]
+  ]) {
+    const guide = liveVoiceGuide(guideState(director, { audioReady: false }));
+    assert.deepEqual([guide.tone, guide.step, guide.summary, guide.action, guide.buttonLabel, guide.disabled],
+      [tone, step, summary, action, label, !action]);
   }
 });

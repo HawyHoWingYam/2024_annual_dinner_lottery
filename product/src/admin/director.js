@@ -1,7 +1,7 @@
 import "./director.css";
 const {
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, editingField, roleChoices
+  liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, editingField, roleChoices
 } = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
@@ -128,6 +128,20 @@ function mount(root) {
           <small class="mc-sfx-note">播音時自動壓低 −8 dB</small>
         </div>
       </div>
+      <section id="mc-live-guide" aria-labelledby="mc-live-guide-title" data-tone="blocked">
+        <div class="mc-guide-heading">
+          <strong id="mc-live-guide-title">現場變聲引導</strong>
+          <span id="mc-live-guide-step">等待主投影</span>
+        </div>
+        <div class="mc-guide-meta">
+          <span id="mc-guide-voice-active"></span>
+          <span id="mc-guide-voice-next" hidden></span>
+          <span id="mc-guide-engine"></span>
+          <span id="mc-guide-mic"></span>
+        </div>
+        <p id="mc-live-guide-summary" role="status">請先開啟主投影分頁</p>
+        ${action("live-guide-action", "等待主投影", 'id="mc-live-guide-btn" aria-describedby="mc-live-guide-summary" disabled', "primary")}
+      </section>
       <div class="mc-reading">
         <div class="mc-spot">
           <span class="mc-label" id="mc-step">播報</span><strong id="mc-speech"></strong>
@@ -279,8 +293,10 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       if (state()?.director) syncRoles(state());
     }
   }
+  let guideOpening = false;
   $("mc-setup").addEventListener("toggle", event => {
-    if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: "instant" });
+    if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: guideOpening ? "smooth" : "instant" });
+    guideOpening = false;
   });
   const rounds = createRoundClient({ onError: error, onRefresh: refresh });
   // Keep each operator's choice across telemetry updates, until the list or cursor changes.
@@ -291,13 +307,29 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const index = Number(select.value);
     return index < p.total && index < p.titles.length ? index : null;
   }
+  let guideBusy = false;
+  let deviceEdit = 0;
+  const deviceDraft = () => ({
+    input: $("mc-input").value, output: $("mc-output").value, camera: $("mc-camera").value
+  });
+  function renderGuide(s) {
+    const guide = liveVoiceGuide(s, deviceDraft());
+    const btn = $("mc-live-guide-btn");
+    $("mc-live-guide").dataset.tone = guide.tone;
+    text("mc-live-guide-step", guide.step);
+    text("mc-live-guide-summary", guide.summary);
+    text("mc-live-guide-btn", guideBusy ? "套用並自檢中…" : guide.buttonLabel);
+    btn.dataset.guideAction = guide.action || "";
+    btn.disabled = guideBusy || guide.disabled;
+  }
+
   let deviceSignature = "";
   let previousDevices = "";
   let trimSignature = "";
   let lastTrimKey = null;
   let lastPress = 0;
   function render(s = state()) {
-    if (!s?.director) return;
+    if (!s?.director) return renderGuide(s);
     const { director: d, avatar: a } = s;
     const { stage: st, pack = {}, progress: p, pendingRole: pending } = d;
     const camera = ["face", "upper", "full"].includes(d.mode);
@@ -391,7 +423,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const targetVoice = pending?.voiceId ?? a.voiceId;
     const targetPersonality = pending?.personality ?? d.personality;
     const targetEmotion = pending?.emotion ?? d.emotion;
-    text("mc-role-next", pending ? "待切換　" + voice[pending.voiceId] + " · " + mood(d.personalities, pending.personality) +
+    text("mc-role-next", pending ? "下輪切換　" + voice[pending.voiceId] + " · " + mood(d.personalities, pending.personality) +
       (pending.emotion ? " · " + mood(d.emotions, pending.emotion) : "")
       : "聲線、性格在整輪結束後切換。姓名維持清晰穩定。");
     display("mc-cancel-role", !!pending);
@@ -514,7 +546,14 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       " ms · 緩衝中斷 " + format(st.glitches) + " 次" +
       (st.glitches ? " · 最長空隙 " + format(st.maxGapMs) + " ms · 溢出 " + format(st.queueDrops) + " 段" : "") +
       (latencyNotice ? " · ⚠ " + latencyNotice : ""));
-    text("mc-device-report", `輸入　${st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇")}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
+    const mic = st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇");
+    text("mc-guide-voice-active", "目前生效聲線 · " + (voice[a.voiceId] || a.voiceId || "—"));
+    text("mc-guide-voice-next", pending ? "下輪生效 · " + (voice[targetVoice] || targetVoice) : "");
+    display("mc-guide-voice-next", !!pending);
+    text("mc-guide-engine", "變聲引擎 · " + (st.engine || "待自檢") + (latencyNotice ? " · ⚠ " + latencyNotice : ""));
+    text("mc-guide-mic", "咪高峰 · " + mic);
+    renderGuide(s);
+    text("mc-device-report", `輸入　${mic}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
     text("mc-pack-info", "角色音庫　" + (pack.activeVersion || "原有快取") +
       (d.rehearsal ? "　·　合成示範組合 " : "　·　已核音組合 ") +
       (pack.roles?.length || 0) + "　·　Edge 備援 " + (pack.edgeVersion || "未匯入") +
@@ -562,6 +601,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     };
     root.querySelectorAll("[data-direct]").forEach(btn => {
       const id = btn.dataset.direct;
+      if (id === "live-guide-action") return;
       if (id === "set-mode") btn.setAttribute("aria-pressed", String(d.mode === btn.dataset.mode));
       let presetBlocked = false;
       if (id === "set-preset") {
@@ -577,6 +617,70 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         ((d.voiceDisabled && btn.dataset.mode === "live") ||
          (d.studioDisabled && ["face", "upper", "full"].includes(btn.dataset.mode))));
     });
+  }
+
+  async function applyAndCheck(s, draft) {
+    const edit = deviceEdit;
+    const previous = s.director.stage.selected || {};
+    const { input, output, camera } = draft;
+    guideBusy = true;
+    renderGuide(s);
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("主投影未確認裝置，請核對後再試")), 3500);
+    });
+    try {
+      // The control response alone cannot confirm that Stage applied the route.
+      const result = await Promise.race([control({ action: "set-devices", input, output, camera }), timeout]);
+      if (result === false || result?.ok === false) return error("未能套用裝置，請核對後再試");
+      for (let tick = 1; ; tick++) {
+        const latest = state();
+        const d = latest?.director;
+        const current = deviceDraft();
+        const guide = liveVoiceGuide(latest, draft);
+        if (blocked() || guide.disabled || guide.action === "return" || d.active ||
+            latest.serverEpoch !== s.serverEpoch || d.panicRevision !== s.director.panicRevision ||
+            d.liveRevision !== s.director.liveRevision || latest.avatar.voiceId !== s.avatar.voiceId ||
+            deviceEdit !== edit || current.input !== input || current.output !== output || current.camera !== camera) {
+          return error("狀態或裝置已變更，已取消自檢");
+        }
+        const selected = d.stage.selected || {};
+        if (selected.input === input && (selected.output || "") === output) {
+          clearTimeout(timer);
+          await control({ action: "sound-check" });
+          return;
+        }
+        if ((selected.input || "") !== (previous.input || "") || (selected.output || "") !== (previous.output || "")) {
+          return error("主投影裝置已變更，已取消自檢");
+        }
+        await Promise.race([new Promise(resolve => setTimeout(resolve, 100)), timeout]);
+        if (tick % 5 === 0) await Promise.race([refresh(), timeout]);
+      }
+    } catch (err) {
+      error(err.message || "未能套用裝置或執行自檢");
+    } finally {
+      clearTimeout(timer);
+      guideBusy = false;
+      renderGuide(state());
+    }
+  }
+
+  function runGuide(btn) {
+    const s = state();
+    const draft = deviceDraft();
+    const guide = liveVoiceGuide(s, draft);
+    // Never reinterpret a setup click as a takeover after a state update.
+    if (guideBusy || guide.disabled || guide.action !== btn.dataset.guideAction) return renderGuide(s);
+    if (guide.action === "apply-and-check") return applyAndCheck(s, draft);
+    if (guide.action === "refresh-devices") {
+      const setup = $("mc-setup");
+      if (setup.open) setup.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      else {
+        guideOpening = true;
+        setup.open = true;
+      }
+    }
+    return apply({ action: guide.action });
   }
 
   async function apply(cmd) {
@@ -678,6 +782,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   root.addEventListener("click", event => {
     const btn = event.target.closest("[data-direct]");
     if (!btn || btn.disabled) return;
+    if (btn.dataset.direct === "live-guide-action") return void runGuide(btn);
     const cmd = { action: btn.dataset.direct };
     if (btn.dataset.mode) cmd.mode = btn.dataset.mode;
     if (btn.dataset.personality) cmd.personality = btn.dataset.personality;
@@ -702,6 +807,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       if (Number.isFinite(pct)) void apply({ action: "set-sfx", sfxVolume: Math.max(0, Math.min(1, pct / 100)) });
       return;
     }
+    if (["mc-input", "mc-output", "mc-camera"].includes(id)) deviceEdit++;
     if (["mc-trim","mc-input","mc-output","mc-position"].includes(id)) return render();
     if (!value) return;
     if (id === "aimc-voice-select") void choose(id, value, { action: "set-voice", voiceId: value });
