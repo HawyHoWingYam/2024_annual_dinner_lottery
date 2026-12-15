@@ -5,7 +5,16 @@ const { SPEECH_KEYS, REACTIONS } = require("../lottery/mcKeys.cjs");
 const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
 let director;
 
-const POLL_INTERVAL_MS = 2000;
+const POLL_INTERVAL_DISCONNECTED_MS = 2000;
+const POLL_INTERVAL_SSE_OPEN_MS = 12000;
+
+const DESK_VIEWS = [
+  { id: "all", label: "全覽", sections: ["dashboard", "awards", "aimc", "videos", "prizes", "records", "csv-manager"] },
+  { id: "show", label: "抽頒獎台", sections: ["awards", "prizes", "videos"] },
+  { id: "mc", label: "MC 導演台", sections: ["aimc", "videos"] },
+  { id: "audit", label: "數據與審計", sections: ["dashboard", "records", "csv-manager"] }
+];
+const DESK_VIEW_MAP = new Map(DESK_VIEWS.map(v => [v.id, v]));
 
 const CSV_DATASETS = [
   {
@@ -62,8 +71,13 @@ const ui = {
   prizeFilter: "all",
   recordFilter: "all",
   recordQuery: "",
+  deskView: "all",
   voidModalRecord: null,
   voidSubmitting: false,
+  confirmModal: null,
+  lastAlertKey: null,
+  lastMirrorKey: null,
+  sectionKeys: {},
   csvPreview: null
 };
 
@@ -444,6 +458,15 @@ function mountShell() {
     </header>
 
     <main class="admin-shell">
+      <div id="desk-view-switcher" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+        <div class="seg-group" role="group" aria-label="控台工作視圖切換">
+          ${DESK_VIEWS.map(
+            view => `<button type="button" class="seg-btn ${view.id === ui.deskView ? "is-active" : ""}" data-desk-view="${escapeHtml(view.id)}" aria-pressed="${view.id === ui.deskView ? "true" : "false"}">${escapeHtml(view.label)}</button>`
+          ).join("")}
+        </div>
+        <span id="desk-view-hint" class="subpanel-meta">目前顯示：全覽（所有控台區塊）</span>
+      </div>
+
       <nav id="section-nav" class="section-nav" aria-label="控台區塊導覽">
         <a class="nav-pill" href="#dashboard">
           即時配額儀表板
@@ -482,6 +505,13 @@ function mountShell() {
       <div id="admin-sections" hidden>
         <!-- Top Live Stage Overview Strip -->
         <section id="live-stage-banner" class="live-stage-banner" aria-label="大螢幕即時狀態總覽"></section>
+        <section id="mirror-status-bar" aria-label="USB 鏡像同步狀態" hidden style="margin-bottom:14px;"></section>
+        <div id="stage-audio-unlock-banner" class="alert-banner is-error" role="alert" hidden style="margin-bottom:14px;border-width:2px;">
+          <div class="alert-body">
+            <div class="alert-title" style="font-size:15px;">🔇 主投影音訊尚未解鎖</div>
+            <div>主投影已連線但尚未收到點擊解鎖手勢，AI MC 及影片語音將被靜音。請立即在獨立主投影視窗空白處按一下啟用聲音。</div>
+          </div>
+        </div>
         <section id="mc-round" aria-label="開抽與揭曉"></section>
 
         <!-- Section 1: Live Dashboard -->
@@ -589,7 +619,9 @@ function mountShell() {
               <button type="button" class="btn btn-secondary btn-sm" data-action="avatar-prebake" data-all-voices="false">
                 補齊當前聲線快取
               </button>
-
+              <button type="button" class="btn btn-secondary btn-sm" data-direct="refresh-pack" data-offline-only="true" hidden>
+                重新核對音庫
+              </button>
             </div>
           </div>
 
@@ -598,8 +630,8 @@ function mountShell() {
 
           <form id="aimc-adhoc-form" class="aimc-adhoc-bar">
             <div class="aimc-adhoc-label">
-              <strong>本機短句插播</strong>
-              <span>輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。</span>
+              <strong id="aimc-adhoc-title">本機短句插播</strong>
+              <span id="aimc-adhoc-desc">輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。</span>
             </div>
             <div class="aimc-adhoc-controls">
               <input
@@ -812,8 +844,37 @@ function mountShell() {
           </label>
         </div>
         <div class="modal-footer">
+          <button type="button" class="btn btn-danger btn-sm" data-direct="panic-hide" style="margin-right:auto">急停 <kbd>⇧ X</kbd></button>
           <button type="button" id="void-modal-cancel" class="btn btn-secondary">取消</button>
           <button type="button" id="void-modal-confirm" class="btn btn-danger">確認作廢</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Non-blocking Confirmation Modal (redisplay / 2-step reset / video delete) -->
+    <div
+      id="confirm-modal"
+      class="modal-backdrop"
+      hidden
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-modal-title"
+    >
+      <div class="modal-card">
+        <div class="modal-head">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <h3 id="confirm-modal-title">請確認操作</h3>
+            <span id="confirm-modal-step" class="badge badge-warn" hidden></span>
+          </div>
+          <button type="button" id="confirm-modal-close" class="modal-close" aria-label="關閉視窗">×</button>
+        </div>
+        <div class="modal-body">
+          <div id="confirm-modal-message" class="modal-note" style="white-space:pre-line;font-size:13.5px;color:var(--ink);"></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="confirm-modal-panic" class="btn btn-danger btn-sm" data-direct="panic-hide" style="margin-right:auto">急停 <kbd>⇧ X</kbd></button>
+          <button type="button" id="confirm-modal-cancel" class="btn btn-secondary">取消</button>
+          <button type="button" id="confirm-modal-confirm" class="btn btn-danger">確認</button>
         </div>
       </div>
     </div>
@@ -833,9 +894,24 @@ function bindEvents() {
     root, state: () => ui.state, request: apiRequest,
     refresh: () => fetchAdminState({ forceRender: true }),
     error: message => showToast(message, "error"),
-    control: handleAvatarControl, speak: handleAvatarSpeak, blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.connectionError)
+    control: handleAvatarControl, speak: handleAvatarSpeak,
+    confirm: openConfirmModal,
+    blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.confirmModal || ui.connectionError)
   });
   root.addEventListener("click", event => {
+    const deskBtn = event.target.closest("[data-desk-view]");
+    if (deskBtn) {
+      applyDeskView(deskBtn.dataset.deskView || "all");
+      return;
+    }
+    const navPill = event.target.closest("a.nav-pill[href^='#']");
+    if (navPill) {
+      const targetId = navPill.getAttribute("href").slice(1);
+      const currentDesk = DESK_VIEW_MAP.get(ui.deskView) || DESK_VIEWS[0];
+      if (targetId && !currentDesk.sections.includes(targetId)) {
+        applyDeskView("all");
+      }
+    }
     const stageLink = event.target.closest("a.stage-link");
     if (stageLink) {
       if (event.defaultPrevented || event.button || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -1102,11 +1178,142 @@ function bindEvents() {
     });
   }
 
+  const confirmBackdrop = document.getElementById("confirm-modal");
+  const confirmClose = document.getElementById("confirm-modal-close");
+  const confirmCancel = document.getElementById("confirm-modal-cancel");
+  const confirmOk = document.getElementById("confirm-modal-confirm");
+
+  if (confirmClose) confirmClose.addEventListener("click", () => closeConfirmModal(false));
+  if (confirmCancel) confirmCancel.addEventListener("click", () => closeConfirmModal(false));
+  if (confirmOk) confirmOk.addEventListener("click", handleConfirmModalProceed);
+  if (confirmBackdrop) {
+    confirmBackdrop.addEventListener("click", event => {
+      if (event.target === confirmBackdrop) closeConfirmModal(false);
+    });
+  }
+
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && ui.voidModalRecord && !ui.voidSubmitting) {
-      closeVoidModal();
+    if (event.key === "Escape") {
+      if (ui.confirmModal) {
+        closeConfirmModal(false);
+      } else if (ui.voidModalRecord && !ui.voidSubmitting) {
+        closeVoidModal();
+      }
     }
   });
+}
+
+function applyDeskView(viewId) {
+  const view = DESK_VIEW_MAP.get(viewId) || DESK_VIEWS[0];
+  ui.deskView = view.id;
+  const visibleSet = new Set(view.sections);
+  const allSectionIds = DESK_VIEWS[0].sections;
+  for (const id of allSectionIds) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = !visibleSet.has(id);
+  }
+  document.querySelectorAll("#desk-view-switcher [data-desk-view]").forEach(btn => {
+    const active = btn.dataset.deskView === view.id;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  document.querySelectorAll("#section-nav a.nav-pill[href^='#']").forEach(link => {
+    const id = link.getAttribute("href").slice(1);
+    link.style.opacity = visibleSet.has(id) ? "" : "0.52";
+  });
+  const hint = document.getElementById("desk-view-hint");
+  if (hint) {
+    hint.textContent = view.id === "all"
+      ? "目前顯示：全覽（所有控台區塊）"
+      : `目前工作視圖：${view.label}（點擊頁首導覽可隨時切回全覽）`;
+  }
+}
+
+function renderConfirmModalStep() {
+  const ctx = ui.confirmModal;
+  const modal = document.getElementById("confirm-modal");
+  if (!ctx || !modal) return;
+  const step = ctx.steps[ctx.stepIndex];
+  const titleEl = document.getElementById("confirm-modal-title");
+  const stepEl = document.getElementById("confirm-modal-step");
+  const msgEl = document.getElementById("confirm-modal-message");
+  const cancelBtn = document.getElementById("confirm-modal-cancel");
+  const okBtn = document.getElementById("confirm-modal-confirm");
+
+  modal.dataset.confirmKind = ctx.kind || "confirm";
+  modal.dataset.confirmStep = String(ctx.stepIndex + 1);
+  if (titleEl) titleEl.textContent = step.title || "請確認操作";
+  if (stepEl) {
+    if (ctx.steps.length > 1) {
+      stepEl.hidden = false;
+      stepEl.textContent = `步驟 ${ctx.stepIndex + 1} / ${ctx.steps.length}`;
+    } else {
+      stepEl.hidden = true;
+      stepEl.textContent = "";
+    }
+  }
+  if (msgEl) msgEl.textContent = step.message || "";
+  if (cancelBtn) cancelBtn.textContent = step.cancelLabel || "取消";
+  if (okBtn) {
+    const variant = step.variant || "danger";
+    okBtn.className = `btn btn-${variant}`;
+    okBtn.textContent = step.confirmLabel || "確認";
+    okBtn.disabled = false;
+  }
+  modal.hidden = false;
+  // Focus a modal button (never a text input) so mcKeys.cjs keeps Shift+X panic active.
+  const targetBtn = (step.variant || "danger") === "danger" ? cancelBtn || okBtn : okBtn || cancelBtn;
+  if (targetBtn) targetBtn.focus();
+}
+
+function openConfirmModal(options = {}) {
+  if (ui.confirmModal) return Promise.resolve(false);
+  const steps = Array.isArray(options.steps) && options.steps.length > 0
+    ? options.steps
+    : [{
+        title: options.title || "請確認操作",
+        message: options.message || "",
+        confirmLabel: options.confirmLabel || "確認",
+        cancelLabel: options.cancelLabel || "取消",
+        variant: options.variant || "danger"
+      }];
+  return new Promise(resolve => {
+    ui.confirmModal = {
+      kind: options.kind || "confirm",
+      steps,
+      stepIndex: 0,
+      previousFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+      resolve
+    };
+    renderConfirmModalStep();
+  });
+}
+
+function handleConfirmModalProceed() {
+  const ctx = ui.confirmModal;
+  if (!ctx) return;
+  if (ctx.stepIndex + 1 < ctx.steps.length) {
+    ctx.stepIndex += 1;
+    renderConfirmModalStep();
+    return;
+  }
+  closeConfirmModal(true);
+}
+
+function closeConfirmModal(result) {
+  const ctx = ui.confirmModal;
+  if (!ctx) return;
+  ui.confirmModal = null;
+  const modal = document.getElementById("confirm-modal");
+  if (modal) {
+    modal.hidden = true;
+    delete modal.dataset.confirmKind;
+    delete modal.dataset.confirmStep;
+  }
+  if (ctx.previousFocus && ctx.previousFocus.isConnected && !result) {
+    try { ctx.previousFocus.focus(); } catch (_) {}
+  }
+  ctx.resolve(Boolean(result));
 }
 
 function updateSyncPill() {
@@ -1233,12 +1440,57 @@ function renderNavCounts() {
   }
 }
 
-function renderAlertBanners() {
+function buildAlertDiffKey(state) {
+  const pools = state?.stats?.pools || [];
+  const poolWarnings = Array.isArray(state?.stats?.poolWarnings) ? state.stats.poolWarnings : [];
+  const shortagePools = pools
+    .filter(p => p.shortageWarning)
+    .map(p => [p.pool, p.remainingEligible, p.remainingQuota, p.effectiveRemainingQuota]);
+  const redrawPrizes = state
+    ? getOrderedPrizes(state)
+        .filter(p => p.status === "needs_redraw")
+        .map(p => [p.prizeId, p.label || "", p.itemName, p.remaining, p.prizeId === state.selectedPrizeId])
+    : [];
+  const autoplayMutedActive = Boolean(
+    state?.videos?.telemetry?.autoplayMuted &&
+      state?.videos?.active?.active &&
+      !state?.videos?.active?.muted
+  );
+  const mirror = state?.mirror;
+  const mirrorErr = mirror?.enabled && mirror.status === "error"
+    ? [mirror.lastError || "", mirror.lagCommits ?? 0, mirror.lastSyncedDigest || "", mirror.lastSyncedAt || ""]
+    : null;
+  return JSON.stringify({
+    epoch: state?.serverEpoch ?? null,
+    connErr: ui.connectionError || null,
+    storageErr: state?.storageError || null,
+    poolWarnings,
+    shortagePools,
+    healthOk: state?.health ? Boolean(state.health.ok) : true,
+    healthErrors: Array.isArray(state?.health?.errors) ? state.health.errors : [],
+    autoplayMutedActive,
+    awardsErrors: Array.isArray(state?.awards?.errors) ? state.awards.errors : [],
+    redrawPrizes,
+    voidPrompt: state?.voidPrompt ?? null,
+    mirrorErr
+  });
+}
+
+function renderAlertBanners({ force = false } = {}) {
   const container = document.getElementById("alert-stack");
   if (!container) return;
 
-  const banners = [];
   const state = ui.state;
+  const nextKey = buildAlertDiffKey(state);
+  if (!force && nextKey === ui.lastAlertKey) return;
+
+  // Preserve keyboard focus inside #alert-stack if an operator was focused on a redraw button.
+  let focusedPrizeId = null;
+  if (document.activeElement && container.contains(document.activeElement)) {
+    focusedPrizeId = document.activeElement.getAttribute?.("data-prize-id") || null;
+  }
+
+  const banners = [];
 
   if (ui.connectionError) {
     banners.push(`
@@ -1252,6 +1504,17 @@ function renderAlertBanners() {
   }
 
   if (state) {
+    if (state.storageError && state.health?.ok !== false) {
+      banners.push(`
+        <div class="alert-banner is-error" role="alert">
+          <div class="alert-body">
+            <div class="alert-title">⚠ 抽獎主檔狀態異常</div>
+            <div>${escapeHtml(state.storageError)}</div>
+          </div>
+        </div>
+      `);
+    }
+
     const pools = state.stats?.pools || [];
     const poolWarnings = Array.isArray(state.stats?.poolWarnings) ? state.stats.poolWarnings : [];
     const shortagePools = pools.filter(p => p.shortageWarning);
@@ -1293,6 +1556,21 @@ function renderAlertBanners() {
                 ? `<ul class="alert-list">${errs.map(e => `<li>${escapeHtml(e)}</li>`).join("")}</ul>`
                 : `<div>請展開下方「設定檔自動健康檢查表」檢視詳細錯誤並重新上傳修正後的 CSV。</div>`
             }
+          </div>
+        </div>
+      `);
+    }
+
+    if (state.mirror?.enabled && state.mirror.status === "error") {
+      const syncedShort = state.mirror.lastSyncedDigest ? state.mirror.lastSyncedDigest.slice(0, 12) : "尚無";
+      banners.push(`
+        <div class="alert-banner is-warning" role="alert">
+          <div class="alert-body">
+            <div class="alert-title">⚠ USB 鏡像寫入失敗（本機主檔與 .bak 仍正常保存）</div>
+            <div>
+              ${escapeHtml(state.mirror.lastError || "目標裝置暫時無法存取")} ·
+              目前落後 <strong>${escapeHtml(state.mirror.lagCommits ?? 0)}</strong> 筆提交（上次有效摘要 <span class="mono">${escapeHtml(syncedShort)}</span>）。重新插回 USB 後將自動補齊。
+            </div>
           </div>
         </div>
       `);
@@ -1359,6 +1637,62 @@ function renderAlertBanners() {
   }
 
   container.innerHTML = banners.join("");
+  ui.lastAlertKey = nextKey;
+
+  if (focusedPrizeId) {
+    const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(focusedPrizeId) : focusedPrizeId.replace(/"/g, '\\"');
+    const targetBtn = container.querySelector(`button[data-action="select-prize"][data-prize-id="${escapedId}"]:not(:disabled)`);
+    if (targetBtn) targetBtn.focus();
+  }
+}
+
+function renderMirrorStatus({ force = false } = {}) {
+  const bar = document.getElementById("mirror-status-bar");
+  if (!bar) return;
+  const mirror = ui.state?.mirror;
+  const key = mirror?.enabled
+    ? JSON.stringify([mirror.status, mirror.lastSyncedDigest, mirror.lastSyncedAt, mirror.lagCommits, mirror.commitSeq, mirror.syncedSeq, mirror.lastError])
+    : "disabled";
+  if (!force && key === ui.lastMirrorKey) return;
+  ui.lastMirrorKey = key;
+
+  if (!mirror?.enabled) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+
+  const badgeMap = {
+    synced: ["badge-ok", "USB 鏡像已同步"],
+    syncing: ["badge-teal", "USB 鏡像同步中…"],
+    error: ["badge-error", "USB 鏡像異常"],
+    idle: ["badge-neutral", "USB 鏡像待命"]
+  };
+  const [badgeCls, badgeLabel] = badgeMap[mirror.status] || badgeMap.idle;
+  const digestShort = mirror.lastSyncedDigest ? mirror.lastSyncedDigest.slice(0, 12) : "—";
+  const syncedTime = formatIsoTime(mirror.lastSyncedAt);
+  const lag = Number(mirror.lagCommits || 0);
+  const lagBadge = lag > 0
+    ? `<span class="badge ${mirror.status === "error" ? "badge-error" : "badge-warn"}">落後 ${escapeHtml(lag)} 筆提交</span>`
+    : `<span class="badge badge-ok">零延遲</span>`;
+
+  bar.hidden = false;
+  bar.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 16px;border-radius:12px;border:1px solid var(--edge);background:var(--paper);font-size:12.5px;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="badge ${badgeCls}">${badgeLabel}</span>
+        ${lagBadge}
+        <span>最後同步摘要：<code class="mono" title="${escapeHtml(mirror.lastSyncedDigest || "")}">${escapeHtml(digestShort)}</code></span>
+        <span>·</span>
+        <span title="${escapeHtml(syncedTime.full)}">同步時間：<strong class="mono">${escapeHtml(syncedTime.short)}</strong></span>
+        <span>·</span>
+        <span class="mono" style="color:var(--muted);">序號 ${escapeHtml(mirror.syncedSeq ?? 0)} / ${escapeHtml(mirror.commitSeq ?? 0)}</span>
+      </div>
+      <div style="color:var(--muted);font-size:12px;overflow-wrap:anywhere;">
+        ${mirror.lastError ? `<span style="color:var(--danger);font-weight:700;">${escapeHtml(mirror.lastError)}</span>` : escapeHtml(mirror.dir || "")}
+      </div>
+    </div>
+  `;
 }
 
 function renderDashboardSection() {
@@ -2252,9 +2586,11 @@ function renderAwardsSection() {
             ${cov.invalidAwards ? "⚠ 頒獎名單有誤，待修正再核音" :
               `${cov.allAwardsReady ? "✓" : "⚠"} 頒獎本地語音快取：${cov.readyAwards ?? 0} / ${cov.awardExpected ?? 0} 句就緒`}
           </span>
-          <button type="button" class="btn btn-secondary btn-xs" data-action="avatar-prebake" data-all-voices="false">
-            重新檢查／補齊快取
-          </button>
+          ${
+            state.director?.offline
+              ? `<button type="button" class="btn btn-secondary btn-xs" data-direct="refresh-pack">重新核對音庫</button>`
+              : `<button type="button" class="btn btn-secondary btn-xs" data-action="avatar-prebake" data-all-voices="false">重新檢查／補齊快取</button>`
+          }
         </div>
       </div>
     `;
@@ -2263,6 +2599,8 @@ function renderAwardsSection() {
   if (spotlight) {
     if (activeAward) {
       const activeHl = Number.isInteger(av.activeAwardHighlightIndex) ? av.activeAwardHighlightIndex : -1;
+      const currentIdx = sections.findIndex(sec => sec.sectionId === activeAward.sectionId);
+      const nextSection = currentIdx >= 0 && currentIdx + 1 < sections.length ? sections[currentIdx + 1] : null;
       const winnerChips =
         activeAward.step === "winners" && Array.isArray(activeAward.winners) && activeAward.winners.length > 0
           ? `<div class="award-preview-chips">${activeAward.winners
@@ -2294,6 +2632,11 @@ function renderAwardsSection() {
                   <button type="button" class="btn btn-primary btn-sm" data-action="award-nav" data-nav-action="next" ${activeAward.hasNext ? "" : "disabled"}>下一頁 ▶</button>
                 `
             }
+            ${
+              nextSection
+                ? `<button type="button" id="btn-next-award-section" class="btn btn-primary btn-sm" data-action="award-present" data-section-id="${escapeHtml(nextSection.sectionId)}" data-skip-cover="false" title="切至：${escapeHtml(nextSection.title)}">下一頒獎部分（${escapeHtml(nextSection.title)}）⏭</button>`
+                : ""
+            }
             <button type="button" class="btn btn-accent btn-sm" data-action="award-exit" data-stop-video="false">結束頒獎 → 回抽獎舞台</button>
             ${
               videoActive
@@ -2304,12 +2647,18 @@ function renderAwardsSection() {
         </div>
       `;
     } else {
+      const nextUnpresented = sections.find(sec => !sec.presented) || null;
       spotlight.innerHTML = `
         <div class="spotlight-card is-award-standby">
           <div class="spotlight-main">
             <div class="spotlight-kicker">STAGE STANDBY · 目前大螢幕位於抽獎舞台</div>
             <div class="spotlight-meta">點擊下方任一頒獎部分的「顯示標題封面」或「直接顯示名單」即可無縫切入；頒獎結束一鍵即可接續原本的抽獎輪次。</div>
           </div>
+          ${
+            nextUnpresented
+              ? `<div class="award-live-controls"><button type="button" id="btn-next-award-section" class="btn btn-primary btn-sm" data-action="award-present" data-section-id="${escapeHtml(nextUnpresented.sectionId)}" data-skip-cover="false">下一頒獎部分（${escapeHtml(nextUnpresented.title)}）⏭</button></div>`
+              : ""
+          }
         </div>
       `;
     }
@@ -2841,9 +3190,86 @@ function patchVideoTelemetryUi() {
   renderAlertBanners();
 }
 
-function renderAll() {
+function computeSectionKeys(state) {
+  const av = state.avatar || {};
+  const vid = state.videos || {};
+  const awards = state.awards || {};
+  const prizesList = Array.isArray(state.stats?.prizes) ? state.stats.prizes : [];
+  const nextPrize = prizesList.find(p => p.prizeId === state.selectedPrizeId) || null;
+  const currentRoundPrize = state.currentRoundPrizeId
+    ? prizesList.find(p => p.prizeId === state.currentRoundPrizeId) || null
+    : null;
+  const round = state.round
+    ? [state.round.roundId, state.round.attempt, state.round.status, state.round.revealedAt]
+    : null;
+  const recordsSig = Array.isArray(state.records)
+    ? state.records.map(r => `${r.recordId}:${r.status}`).join(",")
+    : "";
+  return {
+    navCounts: JSON.stringify([
+      state.serverEpoch, state.version, state.stageMode, state.hasHistory,
+      state.stats?.poolWarnings?.length || 0,
+      (state.stats?.pools || []).filter(p => p.shortageWarning).length,
+      state.health?.errors?.length || 0,
+      prizesList.length,
+      prizesList.filter(p => p.status === "needs_redraw").length,
+      prizesList.filter(p => p.remaining > 0).length,
+      state.records?.length || 0,
+      awards.sections?.length || 0,
+      vid.items?.length || 0, vid.active?.active || false, vid.active?.mode || "",
+      av.enabled, av.suppressedByVideo, av.live2dHealth?.online
+    ]),
+    liveBanner: JSON.stringify([
+      state.serverEpoch, state.version, state.stageMode, state.selectedPrizeId, state.currentRoundPrizeId,
+      nextPrize?.itemName || "", nextPrize?.label || "", nextPrize?.orderNumber ?? null, nextPrize?.nextDrawCount ?? null,
+      currentRoundPrize?.itemName || "",
+      round, awards.active?.sectionId, awards.active?.step, awards.active?.page, awards.active?.totalPages,
+      awards.active?.title, vid.active, vid.items?.length || 0
+    ]),
+    dashboard: JSON.stringify([
+      state.serverEpoch, state.version, state.storageError,
+      state.health?.ok, state.health?.checks, state.health?.errors,
+      state.stats?.totals, state.stats?.ft, state.stats?.pools
+    ]),
+    awards: JSON.stringify([
+      state.serverEpoch, state.stageMode, awards.active, awards.presentedSectionIds,
+      awards.errors, awards.sections, Boolean(vid.active?.active),
+      av.awardPresenterMode, av.activeAwardHighlightIndex, av.cacheCoverage,
+      state.director?.offline
+    ]),
+    aimc: JSON.stringify([
+      state.serverEpoch, av.enabled, av.mode, av.slotOverride, av.suppressedByVideo,
+      av.lotteryVoiceMuted, av.speakingText, av.live2dHealth?.online, av.live2dHealth?.studioUrl,
+      av.cacheCoverage, av.soundboard?.length || 0, state.director?.studioDisabled, state.director?.offline
+    ]),
+    videos: JSON.stringify([
+      state.serverEpoch, vid.items, vid.active, Number(vid.telemetry?.duration) || 0
+    ]),
+    prizes: JSON.stringify([
+      state.serverEpoch, state.version, state.selectedPrizeId, state.currentRoundPrizeId,
+      state.voidPrompt, round, ui.prizeFilter, state.stats?.prizes
+    ]),
+    records: JSON.stringify([
+      state.serverEpoch, state.version, state.selectedPrizeId, state.voidPrompt,
+      ui.recordFilter, ui.recordQuery, recordsSig
+    ]),
+    csvMeta: JSON.stringify([
+      state.serverEpoch, state.hasHistory, state.datasetSummary,
+      state.stats?.pools?.length || 0, state.stats?.totals?.totalWinnerQuota || 0,
+      awards.sections?.length || 0, awards.totalWinners || 0, ui.csvPreview?.kind || null
+    ]),
+    liveDock: JSON.stringify([
+      state.serverEpoch, state.stageMode, round, awards.active?.sectionId, awards.active?.step,
+      awards.active?.page, awards.active?.totalPages, awards.active?.hasPrev, awards.active?.hasNext,
+      awards.active?.title, vid.active, (vid.items || []).length > 0
+    ])
+  };
+}
+
+function renderAll({ force = false } = {}) {
   updateSyncPill();
-  renderAlertBanners();
+  renderAlertBanners({ force });
+  renderMirrorStatus({ force });
 
   if (!ui.state) return;
 
@@ -2852,16 +3278,24 @@ function renderAll() {
   if (loadingEl) loadingEl.hidden = true;
   if (sectionsEl) sectionsEl.hidden = false;
 
-  renderNavCounts();
-  renderLiveStageBanner();
-  renderDashboardSection();
-  renderAwardsSection();
-  renderAimcSection();
-  renderVideosSection();
-  renderPrizeSection();
-  renderRecordsSection();
-  renderCsvSectionMeta();
-  renderLiveDock();
+  const nextKeys = computeSectionKeys(ui.state);
+  const runSection = (name, fn) => {
+    if (force || ui.sectionKeys[name] !== nextKeys[name]) {
+      fn();
+      ui.sectionKeys[name] = nextKeys[name];
+    }
+  };
+
+  runSection("navCounts", renderNavCounts);
+  runSection("liveBanner", renderLiveStageBanner);
+  runSection("dashboard", renderDashboardSection);
+  runSection("awards", renderAwardsSection);
+  runSection("aimc", renderAimcSection);
+  runSection("videos", renderVideosSection);
+  runSection("prizes", renderPrizeSection);
+  runSection("records", renderRecordsSection);
+  runSection("csvMeta", renderCsvSectionMeta);
+  runSection("liveDock", renderLiveDock);
   director.render();
   if (ui.csvPreview) {
     renderCsvValidationPanel();
@@ -2898,15 +3332,18 @@ function applyAdminState(data, forceRender = false) {
   const old = prev?.avatar || {};
   if (forceRender || !prev || data.version !== ui.lastRenderedVersion ||
       prev.serverEpoch !== data.serverEpoch || (structural && !editing)) {
-    renderAll();
+    renderAll({ force: forceRender });
     return true;
   }
   // Name highlights, live readiness and frame samples arrive on both consoles.
   // Patch only their own controls so a held key or focused field stays put.
   updateSyncPill();
-  if (reconnect) renderAlertBanners();
+  renderMirrorStatus();
+  renderAlertBanners({ force: reconnect });
   if (prev.voidPrompt !== data.voidPrompt) {
     document.querySelectorAll('[data-action="select-prize"]').forEach(updateSelectionGuard);
+    delete ui.sectionKeys.prizes;
+    delete ui.sectionKeys.records;
   }
   // Acknowledgements can change the reveal phase without editing a prize or
   // playlist. Do not rebuild controls on routine frame or microphone reports.
@@ -2914,6 +3351,9 @@ function applyAdminState(data, forceRender = false) {
     renderLiveStageBanner();
     renderLiveDock();
     renderPrizeSection();
+    delete ui.sectionKeys.liveBanner;
+    delete ui.sectionKeys.liveDock;
+    delete ui.sectionKeys.prizes;
   }
   patchVideoTelemetryUi();
   const coverage = a.cacheCoverage;
@@ -2921,25 +3361,31 @@ function applyAdminState(data, forceRender = false) {
     coverage?.totalExpected !== old.cacheCoverage?.totalExpected ||
     coverage?.verified !== old.cacheCoverage?.verified || coverage?.invalidAwards !== old.cacheCoverage?.invalidAwards ||
     a.voiceId !== old.voiceId;
-  if (packChanged || a.awardPresenterMode !== old.awardPresenterMode) renderAwardsSection();
-  else if (a.activeAwardHighlightIndex !== old.activeAwardHighlightIndex) {
+  if (packChanged || a.awardPresenterMode !== old.awardPresenterMode) {
+    renderAwardsSection();
+    delete ui.sectionKeys.awards;
+  } else if (a.activeAwardHighlightIndex !== old.activeAwardHighlightIndex) {
     document.querySelectorAll("#award-active-spotlight .award-winner-chip").forEach((chip, index) => {
       const active = index === a.activeAwardHighlightIndex;
       chip.classList.toggle("is-speaking-chip", active);
       const icon = chip.querySelector("[data-voice-icon]");
       if (icon) icon.hidden = !active;
     });
+    delete ui.sectionKeys.awards;
   }
   if (packChanged || a.live2dHealth?.online !== old.live2dHealth?.online ||
       ["enabled", "slotOverride", "mode", "lotteryVoiceMuted", "suppressedByVideo"].some(k => a[k] !== old[k])) {
     renderNavCounts();
     renderAimcSection();
+    delete ui.sectionKeys.navCounts;
+    delete ui.sectionKeys.aimc;
   } else if (a.speakingText !== old.speakingText) {
     const cue = document.getElementById("aimc-current-cue");
     if (cue) {
       cue.hidden = !a.speakingText;
       cue.textContent = a.speakingText ? "🔊 正在播報　" + a.speakingText : "";
     }
+    delete ui.sectionKeys.aimc;
   }
   director.render();
   return true;
@@ -2991,7 +3437,13 @@ function connectAdminEvents() {
   }
   const source = new EventSource("/api/events");
   source.addEventListener("update", refreshAdminEvents);
-  source.addEventListener("connected", refreshAdminEvents);
+  source.addEventListener("connected", () => {
+    refreshAdminEvents();
+    scheduleNextPoll();
+  });
+  source.addEventListener("error", () => {
+    scheduleNextPoll();
+  });
   source.addEventListener("telemetry", event => {
     try {
       const tel = JSON.parse(event.data);
@@ -3006,12 +3458,20 @@ function connectAdminEvents() {
   ui.eventSource = source;
 }
 
+function currentPollIntervalMs() {
+  const sseOpen =
+    typeof EventSource !== "undefined" &&
+    ui.eventSource &&
+    ui.eventSource.readyState === EventSource.OPEN;
+  return sseOpen && !ui.connectionError ? POLL_INTERVAL_SSE_OPEN_MS : POLL_INTERVAL_DISCONNECTED_MS;
+}
+
 function scheduleNextPoll() {
   if (ui.pollTimer) window.clearTimeout(ui.pollTimer);
   ui.pollTimer = window.setTimeout(async () => {
     await refreshAdminEvents();
     scheduleNextPoll();
-  }, POLL_INTERVAL_MS);
+  }, currentPollIntervalMs());
 }
 
 function editExpectation(view) {
@@ -3179,21 +3639,30 @@ async function handleConfirmVoid() {
 }
 
 async function handleResetAll() {
-  if (ui.isMutating || !ui.state) return;
+  if (ui.isMutating || ui.confirmModal || !ui.state) return;
   if (ui.state.round && ui.state.round.status !== "completed") {
     return showToast("請先完成本輪揭曉", "error");
   }
   const expected = editExpectation(ui.state);
 
-  const firstConfirm = window.confirm(
-    "確定要重置所有抽獎紀錄嗎？\n\n此操作將清除所有已抽出（VALID）與已作廢（VOIDED）的紀錄，並將各組別配額與獎項進度全部歸零。"
-  );
-  if (!firstConfirm) return;
-
-  const secondConfirm = window.confirm(
-    "【再次確認】重置後無法復原！\n\n建議先點選「匯出稽核 CSV / Excel」留存備份。確定立即清空所有抽獎紀錄嗎？"
-  );
-  if (!secondConfirm) return;
+  const confirmed = await openConfirmModal({
+    kind: "reset",
+    steps: [
+      {
+        title: "重置所有抽獎紀錄（第一步）",
+        message: "確定要重置所有抽獎紀錄嗎？\n\n此操作將清除所有已抽出（VALID）與已作廢（VOIDED）的紀錄，並將各組別配額與獎項進度全部歸零。",
+        confirmLabel: "繼續至最終確認",
+        variant: "danger"
+      },
+      {
+        title: "最終確認：清空所有抽獎紀錄",
+        message: "【再次確認】重置後無法復原！\n\n建議先點選「匯出稽核 CSV / Excel」留存備份。確定立即清空所有抽獎紀錄嗎？",
+        confirmLabel: "確定立即重置",
+        variant: "danger"
+      }
+    ]
+  });
+  if (!confirmed) return;
 
   const resetBtn = document.getElementById("btn-reset");
   ui.isMutating = true;
@@ -3554,15 +4023,35 @@ async function handleUpdatePlaylistField(filename, field, value) {
 }
 
 async function handleDeleteVideo(filename) {
-  if (!window.confirm(`確定要刪除影片「${filename}」嗎？此操作將從伺服器資料夾移除該檔案。`)) {
-    return;
+  if (ui.confirmModal) return;
+  const snapshotItem = (ui.state?.videos?.items || []).find(item => item.filename === filename) || null;
+  const confirmed = await openConfirmModal({
+    kind: "delete-video",
+    title: "確認刪除影片檔案",
+    message: `確定要刪除影片「${filename}」嗎？此操作將從伺服器資料夾移除該檔案。`,
+    confirmLabel: "確認刪除",
+    variant: "danger"
+  });
+  if (!confirmed) return;
+
+  const params = new URLSearchParams();
+  if (snapshotItem && Number.isFinite(snapshotItem.sizeBytes)) {
+    params.set("expectedSizeBytes", String(snapshotItem.sizeBytes));
   }
-  const { httpOk, data, networkError } = await apiRequest(
-    `/api/admin/videos/${encodeURIComponent(filename)}`,
+  if (snapshotItem && Number.isFinite(snapshotItem.mtimeMs)) {
+    params.set("expectedMtimeMs", String(snapshotItem.mtimeMs));
+  }
+  const qs = params.toString();
+  const { httpOk, status, data, networkError } = await apiRequest(
+    `/api/admin/videos/${encodeURIComponent(filename)}${qs ? `?${qs}` : ""}`,
     { method: "DELETE" }
   );
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "刪除影片失敗", "error");
+    if (status === 409) {
+      if (data?.state) applyAdminState(data.state, true);
+      else await fetchAdminState({ forceRender: true });
+    }
     return;
   }
   if (data.state) {

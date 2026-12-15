@@ -66,3 +66,17 @@ test("a moving worker remains a live target with mirrored travel limits", () => 
   assert.equal(stageGaze({ slot:"corner-left", viewport, actor:left, worker:right }).x, .9);
   assert.equal(stageGaze({ slot:"corner-right", viewport, actor:right, worker:left }).x, -.9);
 });
+
+test("cached plain rect objects match live getBoundingClientRect calculations with zero DOM reads", () => {
+  const actorRect = { left: 10, top: 410, width: 270, height: 360 };
+  const cardRect = { left: 550, top: 205, width: 220, height: 180 };
+  const workerRect = { left: 630, top: 570, width: 180, height: 200 };
+
+  const cardGaze = stageGaze({ actor: actorRect, viewport, card: cardRect, showingResults: true, timeMs: 0, worker: noLayout });
+  const cardLive = stageGaze({ actor: left, viewport, card: box(550, 205, 220, 180), showingResults: true, timeMs: 0, worker: noLayout });
+  assert.deepEqual(cardGaze, cardLive);
+
+  const workerGaze = stageGaze({ slot: "corner-left", viewport, actor: actorRect, worker: workerRect });
+  const workerLive = stageGaze({ slot: "corner-left", viewport, actor: left, worker: box(630, 570, 180, 200) });
+  assert.deepEqual(workerGaze, workerLive);
+});

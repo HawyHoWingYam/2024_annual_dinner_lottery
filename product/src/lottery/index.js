@@ -29,6 +29,8 @@ const {
   resolveAvatarStageViewModel
 } = require("./stageStateMachine.cjs");
 
+const STAGE_POLL_SSE_OPEN_MS = 12000;
+
 const app = document.querySelector("#app");
 const state = {
   machine: createStageMachine(),
@@ -60,6 +62,7 @@ const state = {
   autoplayMuted: false,
   lastPreloadUrl: "",
   workers: [],
+  workersNeedResize: false,
   nextWorkerSpawnIndex: 0,
   restockCycles: 0,
   servingWorker: null,
@@ -70,6 +73,8 @@ const state = {
   avatarFrameReady: false,
   avatarLastPauseSent: null,
   avatarGazeTimer: null,
+  rainCanvas: null,
+  rainContext: null,
   rainScene: null
 };
 
@@ -79,7 +84,10 @@ app.innerHTML = `
       <div class="brand">
         <div><h1>百農社</h1><p>HYAKUNOUSHA</p></div>
       </div>
-      <div class="top-actions"><span class="status-pill"><i class="status-dot"></i><span id="lineStatus">正在準備店鋪</span></span></div>
+      <div class="top-actions">
+        <button id="stageTakeoverBtn" class="stage-takeover-btn" type="button" hidden>點擊接管為主投影</button>
+        <span class="status-pill"><i class="status-dot"></i><span id="lineStatus">正在準備店鋪</span></span>
+      </div>
     </header>
     <main class="main-layout">
       <section class="stage" aria-label="百農社補貨與抽獎舞台">
@@ -94,7 +102,6 @@ app.innerHTML = `
           <div id="rackBay" class="rack-bay" aria-label="店鋪展示貨架"></div>
           <div class="roof-hatch" id="roofHatch" aria-hidden="true"><span class="hatch-door hatch-door-left"></span><span class="hatch-door hatch-door-right"></span></div>
           <div id="workerLine" class="worker-line" aria-hidden="true"></div>
-          <div class="rack-readout" aria-hidden="true"><span class="rack-dot"></span><span>今日補貨</span><strong id="rackCount">0 / 30</strong></div>
         </div>
         <div class="stage-floor-shadow"></div>
       </section>
@@ -151,8 +158,8 @@ const dom = {
   stagePrizeBadge: document.querySelector("#stagePrizeBadge"),
   stagePrizeTitle: document.querySelector("#stagePrizeTitle"),
   rackBay: document.querySelector("#rackBay"),
-  rackCount: document.querySelector("#rackCount"),
   workerLine: document.querySelector("#workerLine"),
+  stageTakeoverBtn: document.querySelector("#stageTakeoverBtn"),
   hatch: document.querySelector("#roofHatch"),
   awardMoment: document.querySelector("#awardMoment"),
   awardCover: document.querySelector("#awardCover"),
@@ -183,13 +190,58 @@ const dom = {
   toast: document.querySelector("#toast")
 };
 
+function updateTakeoverButton(info) {
+  const btn = dom.stageTakeoverBtn;
+  if (!btn || !info) return;
+  if (info.preview) {
+    btn.hidden = false;
+    btn.disabled = true;
+    btn.textContent = "點擊接管為主投影";
+    btn.title = "預覽模式不可接管主投影";
+    return;
+  }
+  if (info.primary) {
+    btn.hidden = true;
+    btn.disabled = false;
+    btn.textContent = "點擊接管為主投影";
+    btn.removeAttribute("title");
+    return;
+  }
+  if (info.claiming) {
+    btn.hidden = false;
+    btn.disabled = true;
+    btn.textContent = "等待原主投影釋放…";
+    btn.title = "正在嘗試接管為主投影（最長等候 6 秒）";
+    return;
+  }
+  if (!info.mayClaim) {
+    btn.hidden = false;
+    btn.disabled = false;
+    btn.textContent = "點擊接管為主投影";
+    btn.title = "手動嘗試接管為主投影（需待原主投影已關閉或離線）";
+    if (info.state === "expired") {
+      dom.lineStatus.textContent = "目前仍有主投影在線，未接管";
+    }
+    return;
+  }
+  btn.hidden = true;
+}
+
 const projection = createProjection({
   iframe: dom.avatarIframe,
   phase: () => state.machine.phase,
-  onOwner(owns) {
+  onOwner(owns, meta = {}) {
     document.documentElement.dataset.stagePrimary = String(owns);
     if (owns) {
-      if (performance.now() < pendingUnlockUntil) handleAudioUnlockGesture();
+      if (meta.manualTakeover) {
+        // Delayed manual takeover can exceed browser user-gesture activation and the
+        // 1.8 s gesture memory; always require a separate post-takeover audio unlock gesture.
+        pendingUnlockUntil = 0;
+        state.stageAudioUnlocked = false;
+        dom.lineStatus.textContent = "已接管為主投影 · 請再點擊畫面解鎖音訊";
+      } else if (performance.now() < pendingUnlockUntil) {
+        handleAudioUnlockGesture();
+      }
       void rounds.sync();
     } else {
       pendingUnlockUntil = 0;
@@ -199,6 +251,7 @@ const projection = createProjection({
     }
     syncAvatarLayer();
   },
+  onTakeoverState: updateTakeoverButton,
   onRig(ready) {
     state.avatarFrameReady = ready;
     state.avatarLastPauseSent = null;
@@ -242,8 +295,60 @@ function getWorkerFrames(worker) {
   return WORKER_SPRITE_SETS[gender];
 }
 const WALK_FRAME_RATE = 12;
+const RAIN_BITMAP_WIDTH = 240;
+const RAIN_BITMAP_HEIGHT = 208;
 const rainSprite = new Image();
+let rainBitmapCanvas = null;
+let rainBitmapReady = false;
+function rasterizeRainSprite() {
+  if (rainBitmapReady || !rainSprite.complete || !rainSprite.naturalWidth) return;
+  try {
+    const offscreen = document.createElement("canvas");
+    offscreen.width = RAIN_BITMAP_WIDTH;
+    offscreen.height = RAIN_BITMAP_HEIGHT;
+    const ctx = offscreen.getContext("2d");
+    if (ctx) {
+      ctx.drawImage(rainSprite, 0, 0, RAIN_BITMAP_WIDTH, RAIN_BITMAP_HEIGHT);
+      rainBitmapCanvas = offscreen;
+      rainBitmapReady = true;
+    }
+  } catch (_) {
+    // Fall back to direct image drawing if offscreen rasterization is unavailable
+  }
+}
+rainSprite.addEventListener("load", rasterizeRainSprite);
 rainSprite.src = "img/onigiri-rain.svg";
+if (rainSprite.complete && rainSprite.naturalWidth > 0) rasterizeRainSprite();
+
+function isRainSpriteReady() {
+  if (rainBitmapReady && rainBitmapCanvas) return true;
+  if (rainSprite.complete && rainSprite.naturalWidth > 0) {
+    rasterizeRainSprite();
+    return true;
+  }
+  return false;
+}
+function getRainSpriteSource() {
+  return rainBitmapReady && rainBitmapCanvas ? rainBitmapCanvas : rainSprite;
+}
+
+const preloadedWorkerSprites = [];
+function preloadWorkerSprites() {
+  if (preloadedWorkerSprites.length > 0) return;
+  for (const genderSet of Object.values(WORKER_SPRITE_SETS)) {
+    for (const frames of Object.values(genderSet)) {
+      for (const file of frames) {
+        const img = new Image();
+        img.decoding = "async";
+        img.src = `worker/${file}`;
+        if (typeof img.decode === "function") {
+          img.decode().catch(() => {});
+        }
+        preloadedWorkerSprites.push(img);
+      }
+    }
+  }
+}
 const rackSlots = Array.from({ length: SLOT_COUNT }, (_, index) => {
   const row = Math.floor(index / 10);
   const column = index % 10;
@@ -304,10 +409,12 @@ function render(options = {}) {
 }
 
 function setWorkerFrame(worker, frameFile) {
-  const sprite = worker.querySelector(".worker-sprite");
+  if (worker._lastFrame === frameFile) return;
+  worker._lastFrame = frameFile;
+  const sprite = worker._sprite || (worker._sprite = worker.querySelector(".worker-sprite"));
+  if (!sprite) return;
   worker.classList.toggle("is-putting", frameFile.includes("-put-"));
-  const source = `worker/${frameFile}`;
-  if (sprite.getAttribute("src") !== source) sprite.src = source;
+  sprite.src = `worker/${frameFile}`;
 }
 
 function frameUpdater(frameType, worker) {
@@ -355,11 +462,6 @@ function createRack() {
   return rack;
 }
 
-function updateRackCount() {
-  dom.rackCount.textContent = `${state.rackCount} / ${SLOT_COUNT}`;
-  dom.rackCount.setAttribute("aria-label", `貨架已補 ${state.rackCount} 顆，共 ${SLOT_COUNT} 顆`);
-}
-
 function placeRiceball() {
   if (!state.currentRack || state.rackCount >= SLOT_COUNT) return;
   const slot = rackSlots[state.rackCount];
@@ -369,10 +471,23 @@ function placeRiceball() {
   state.currentRack.querySelector(".rack-goods").append(item);
   gsap.fromTo(item, { y: -22, scale: .45, autoAlpha: 0 }, { y: 0, scale: 1, autoAlpha: 1, duration: .42, ease: "back.out(1.9)" });
   state.rackCount += 1;
-  updateRackCount();
 }
 
 function workerQueueX(index, sceneWidth) { return sceneWidth * (.025 + index * .075); }
+
+function repositionStandbyWorkers() {
+  if (!state.workers.length) return;
+  const sceneWidth = dom.workerLine.closest(".shop-scene")?.clientWidth;
+  if (!sceneWidth) return;
+  if (state.restockTimeline && !state.restockTimeline.paused() && state.restockTimeline.isActive()) {
+    state.workersNeedResize = true;
+    return;
+  }
+  state.workersNeedResize = false;
+  state.workers.forEach((worker, idx) => {
+    gsap.set(worker, { x: workerQueueX(idx, sceneWidth) });
+  });
+}
 
 function createQueuedWorker(index, sceneWidth) {
   const gender = state.nextWorkerSpawnIndex % 2 === 0 ? "female" : "male";
@@ -382,10 +497,13 @@ function createQueuedWorker(index, sceneWidth) {
   worker.dataset.gender = gender;
   worker.style.animationDelay = `${-index * .24}s`;
   const frames = WORKER_SPRITE_SETS[gender].holding;
+  const initialFrame = frames[index % frames.length];
   const sprite = document.createElement("img");
   sprite.className = "worker-sprite";
-  sprite.src = `worker/${frames[index % frames.length]}`;
+  sprite.src = `worker/${initialFrame}`;
   sprite.alt = "";
+  worker._sprite = sprite;
+  worker._lastFrame = initialFrame;
   worker.append(sprite);
   dom.workerLine.append(worker);
   gsap.set(worker, { x: workerQueueX(index, sceneWidth), autoAlpha: 1, scale: .94, y: 2 });
@@ -422,7 +540,6 @@ function exchangeRack(onComplete) {
     freshRack.classList.add("is-current-rack");
     state.currentRack = freshRack;
     state.rackCount = 0;
-    updateRackCount();
     state.restockTimeline = null;
     dom.workerLine.classList.remove("is-paused");
     dom.lineStatus.textContent = "空架到位，店員接續補貨";
@@ -478,6 +595,7 @@ function runRestockCycle() {
     state.workers = [nextWorker, ...waiting];
     state.restockCycles += 1;
     state.restockTimeline = null;
+    if (state.workersNeedResize) repositionStandbyWorkers();
     if (isRestockPausedByOverlay()) return;
     if (state.rackCount >= SLOT_COUNT) {
       exchangeRack(() => {
@@ -579,21 +697,51 @@ function createRainfall(reducedMotion, burstDuration, rainDuration) {
     });
   }
 
-  const canvas = document.createElement("canvas");
-  canvas.className = "rain-canvas";
-  const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
-  canvas.width = Math.round(width * pixelRatio);
-  canvas.height = Math.round(height * pixelRatio);
-  canvas.style.width = `${width}px`;
-  canvas.style.height = `${height}px`;
-  const context = canvas.getContext("2d", { alpha: true, desynchronized: true });
-  if (context) context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-  dom.rainField.replaceChildren(canvas);
+  const { canvas, context, pixelRatio } = ensureRainCanvas(width, height);
 
   return { canvas, context, pixelRatio, width, height, originX, originY, burst, fallers, burstDuration, rainDuration };
 }
 
-function drawRainSprite(context, x, y, size, scale, rotation, alpha, width, height, pixelRatio) {
+function ensureRainCanvas(width, height) {
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 1.5);
+  const targetWidth = Math.max(1, Math.round(width * pixelRatio));
+  const targetHeight = Math.max(1, Math.round(height * pixelRatio));
+  let canvas = state.rainCanvas;
+  let context = state.rainContext;
+  if (!canvas) {
+    canvas = document.createElement("canvas");
+    canvas.className = "rain-canvas";
+    context = canvas.getContext("2d", { alpha: true, desynchronized: true });
+    state.rainCanvas = canvas;
+    state.rainContext = context;
+  }
+  if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
+  }
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  if (canvas.parentElement !== dom.rainField) {
+    dom.rainField.replaceChildren(canvas);
+  }
+  if (context) {
+    context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    context.globalAlpha = 1;
+    context.clearRect(0, 0, width, height);
+  }
+  return { canvas, context, pixelRatio };
+}
+
+function clearRainCanvas() {
+  const canvas = state.rainCanvas;
+  const context = state.rainContext;
+  if (!canvas || !context) return;
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.globalAlpha = 1;
+  context.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+function drawRainSprite(context, source, x, y, size, scale, rotation, alpha, width, height, pixelRatio) {
   if (alpha <= 0) return;
   const spriteHeight = size * 104 / 120;
   const reach = size * scale * .8;
@@ -603,12 +751,13 @@ function drawRainSprite(context, x, y, size, scale, rotation, alpha, width, heig
   const sine = Math.sin(rotation) * scale * pixelRatio;
   context.setTransform(cosine, sine, -sine, cosine, (x + size / 2) * pixelRatio, (y + spriteHeight / 2) * pixelRatio);
   context.globalAlpha = alpha;
-  context.drawImage(rainSprite, -size / 2, -spriteHeight / 2, size, spriteHeight);
+  context.drawImage(source, -size / 2, -spriteHeight / 2, size, spriteHeight);
 }
 
 function renderRainfall(scene, timelineTime, sprayStart, rainStart) {
   const { context, pixelRatio, width, height, burst, fallers } = scene;
-  if (!context || !rainSprite.complete || !rainSprite.naturalWidth || scene.finished) return;
+  if (!context || !isRainSpriteReady() || scene.finished) return;
+  const source = getRainSpriteSource();
   context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
   context.globalAlpha = 1;
   context.clearRect(0, 0, width, height);
@@ -629,7 +778,7 @@ function renderRainfall(scene, timelineTime, sprayStart, rainStart) {
       const scale = .2 + (particle.scale - .2) * Math.min(1, progress * 1.8);
       const rotation = particle.rotation + (particle.turn - particle.rotation) * eased;
       const alpha = .96 * Math.min(1, progress * 8);
-      drawRainSprite(context, x, y, particle.size, scale, rotation, alpha, width, height, pixelRatio);
+      drawRainSprite(context, source, x, y, particle.size, scale, rotation, alpha, width, height, pixelRatio);
     }
   }
 
@@ -643,7 +792,7 @@ function renderRainfall(scene, timelineTime, sprayStart, rainStart) {
       const x = particle.x + particle.drift * eased;
       const y = particle.y + (particle.endY - particle.y) * eased;
       const rotation = particle.rotation + (particle.turn - particle.rotation) * eased;
-      drawRainSprite(context, x, y, particle.size, particle.scale, rotation, .96, width, height, pixelRatio);
+      drawRainSprite(context, source, x, y, particle.size, particle.scale, rotation, .96, width, height, pixelRatio);
     }
   }
 }
@@ -701,6 +850,7 @@ function fitWinnerLabels(grid, ball) {
 
 function renderOnigiriCards(gridEl, winners, { layoutResolver = revealLayoutForCount, boxField = "subItem" } = {}) {
   layoutKey = null;
+  invalidateGazeCache({ actor: false, card: true });
   const count = winners.length;
   const layout = layoutResolver(count);
   if (layout) gridEl.dataset.layout = layout;
@@ -1137,6 +1287,47 @@ function syncAwardSpeakingHighlight() {
   });
 }
 
+const gazeRectCache = {
+  actorRect: null,
+  cardNode: null,
+  cardRect: null,
+  avatarTransitioning: false
+};
+function invalidateGazeCache({ actor = true, card = true } = {}) {
+  if (actor) gazeRectCache.actorRect = null;
+  if (card) {
+    gazeRectCache.cardNode = null;
+    gazeRectCache.cardRect = null;
+  }
+}
+function snapshotRect(el) {
+  const r = el.getBoundingClientRect();
+  return { left: r.left, top: r.top, width: r.width, height: r.height };
+}
+function getCachedActorRect() {
+  if (gazeRectCache.avatarTransitioning) {
+    gazeRectCache.actorRect = null;
+    return snapshotRect(dom.avatarStageSlot);
+  }
+  if (!gazeRectCache.actorRect) {
+    gazeRectCache.actorRect = snapshotRect(dom.avatarStageSlot);
+  }
+  return gazeRectCache.actorRect;
+}
+function getCachedCardRect(cardEl) {
+  if (!cardEl) return null;
+  if (state.awardTimeline) {
+    gazeRectCache.cardNode = null;
+    gazeRectCache.cardRect = null;
+    return snapshotRect(cardEl);
+  }
+  if (gazeRectCache.cardNode !== cardEl || !gazeRectCache.cardRect) {
+    gazeRectCache.cardNode = cardEl;
+    gazeRectCache.cardRect = snapshotRect(cardEl);
+  }
+  return gazeRectCache.cardRect;
+}
+
 let layoutKey;
 function syncProjectionLayout() {
   const activeGrid = state.awardVisible ? dom.awardGrid : dom.winnerGrid;
@@ -1147,6 +1338,7 @@ function syncProjectionLayout() {
   const key = [activeGrid.id, innerWidth, innerHeight, count, notes, slot, video?.active, video?.corner, video?.mode, video?.cornerSize].join("|");
   if (layoutKey === key) return;
   layoutKey = key;
+  invalidateGazeCache();
   const l = projectionLayout({ width: innerWidth, height: innerHeight, count, notes, slot, video });
   Array.from(activeGrid.children).forEach((card, i) => {
     card.style.left = l.offset && i >= count - (count % l.columns) ? l.offset + "px" : "";
@@ -1159,7 +1351,11 @@ function syncProjectionLayout() {
   });
   if (count) fitWinnerLabels(activeGrid, l.ball);
 }
-window.addEventListener("resize", syncProjectionLayout);
+window.addEventListener("resize", () => {
+  invalidateGazeCache();
+  syncProjectionLayout();
+  repositionStandbyWorkers();
+});
 
 function syncAvatarLayer() {
   const effectiveStageState = getEffectiveAvatarStageState(state.machine);
@@ -1180,7 +1376,10 @@ function syncAvatarLayer() {
 
   const effectiveVisible = vm.visible && state.avatarFrameReady;
 
-  dom.avatarStageSlot.dataset.slot = effectiveVisible ? vm.slot : "hidden";
+  const prevSlot = dom.avatarStageSlot.dataset.slot;
+  const nextSlot = effectiveVisible ? vm.slot : "hidden";
+  if (prevSlot !== nextSlot) invalidateGazeCache({ actor: true, card: false });
+  dom.avatarStageSlot.dataset.slot = nextSlot;
   dom.avatarStageSlot.classList.toggle("is-hidden", !effectiveVisible);
   dom.avatarStageSlot.setAttribute("aria-hidden", effectiveVisible ? "false" : "true");
 
@@ -1204,16 +1403,25 @@ function syncAvatarLayer() {
 }
 
 function computeAndSendProceduralGaze() {
-  if (!state.avatarFrameReady || state.avatarLastPauseSent || dom.avatarStageSlot.classList.contains("is-hidden")) return;
+  if (document.hidden || !state.avatarFrameReady || state.avatarLastPauseSent || dom.avatarStageSlot.classList.contains("is-hidden")) return;
   const activeIdx = state.awardVisible && !dom.awardReveal.hidden
     ? getEffectiveAvatarStageState(state.machine)?.avatar?.activeAwardHighlightIndex : -1;
+  const cardEl = Number.isInteger(activeIdx) && activeIdx >= 0 ? dom.awardGrid.children[activeIdx] : null;
+  const showingResults = state.awardVisible || state.revealSubStage === "cards";
+  const roof = state.revealSubStage === "roof";
+  const slot = dom.avatarStageSlot.dataset.slot;
+  const needsActorRect = Boolean(
+    slot !== "roof-hype" && !roof && (cardEl || (!showingResults && !state.rackExchanging && state.servingWorker))
+  );
   const gaze = stageGaze({
-    slot: dom.avatarStageSlot.dataset.slot, timeMs: performance.now(),
-    actor: dom.avatarStageSlot, viewport: window,
-    card: Number.isInteger(activeIdx) && activeIdx >= 0 ? dom.awardGrid.children[activeIdx] : null,
-    showingResults: state.awardVisible || state.revealSubStage === "cards",
-    roof: state.revealSubStage === "roof",
-    exchanging: state.rackExchanging, worker: state.servingWorker
+    slot, timeMs: performance.now(),
+    actor: needsActorRect ? getCachedActorRect() : dom.avatarStageSlot,
+    viewport: window,
+    card: cardEl ? getCachedCardRect(cardEl) : null,
+    showingResults,
+    roof,
+    exchanging: state.rackExchanging,
+    worker: state.servingWorker
   });
   postMessageToAvatar({ type: "AVATAR_GAZE", ...gaze });
 }
@@ -1223,13 +1431,18 @@ function computeAndSendProceduralGaze() {
 let pendingUnlockUntil = 0;
 function handleAudioUnlockGesture(event) {
   if (!projection.owns()) {
-    if (event?.isTrusted) pendingUnlockUntil = performance.now() + 1800;
+    if (event?.isTrusted && !event.target?.closest?.("#stageTakeoverBtn")) {
+      pendingUnlockUntil = performance.now() + 1800;
+    }
     return;
   }
   pendingUnlockUntil = 0;
   projection.unlock();
   if (state.stageAudioUnlocked && !state.autoplayMuted) return;
   state.stageAudioUnlocked = true;
+  if (dom.lineStatus.textContent.includes("解鎖音訊")) {
+    dom.lineStatus.textContent = "主投影音訊已解鎖";
+  }
   const activeVideo = state.latestVideoState;
   if (state.videoVisible && state.autoplayMuted && activeVideo && !activeVideo.muted) {
     dom.stageVideo.muted = false;
@@ -1316,7 +1529,7 @@ function openReveal(prize, winners, ticket) {
     onUpdate: () => renderRainfall(rainScene, timeline.time(), sprayStart, rainStart),
     onComplete: () => {
       state.rainScene = null;
-      dom.rainField.replaceChildren();
+      clearRainCanvas();
       state.revealTimeline = null;
       state.machine = transitionPhase(state.machine, STAGE_PHASES.LOCKOUT);
       clearTimeout(state.lockoutTimer);
@@ -1372,7 +1585,7 @@ function clearReveal() {
   state.revealTimeline = null;
   dom.drawMoment.classList.remove("is-active", "is-holding");
   dom.drawMoment.setAttribute("aria-hidden", "true");
-  dom.rainField.replaceChildren();
+  clearRainCanvas();
   dom.winnerGrid.replaceChildren();
   delete dom.winnerGrid.dataset.layout;
   delete dom.winnerGrid.dataset.hasSubItems;
@@ -1447,9 +1660,8 @@ async function selectPrize(direction) {
       if (update.applied) render({ animateSwitch: true });
     }
   } catch (error) {
-    // A second operator may have queued the redraw during the last poll.
-    // Keep the operational warning on the console, away from the audience.
-    if (error.code !== "VOID_PROMPT_ACTIVE") showToast(error.message || "無法切換獎項");
+    // Keep operational warnings off the public stage screen; console + Admin reflect latest state.
+    console.warn("Stage prize selection rejected:", error.code || error.message);
     void pollStageState();
   } finally {
     state.selectingPrize = false;
@@ -1467,7 +1679,8 @@ async function navigateStageAward(action) {
       applyIncomingStageState(result.state);
     }
   } catch (error) {
-    showToast(error.message || "無法切換頒獎頁面");
+    console.warn("Stage award navigation rejected:", error.code || error.message);
+    void pollStageState();
   } finally {
     state.navigatingAward = false;
   }
@@ -1496,6 +1709,19 @@ async function pollStageState() {
   }
 }
 
+function scheduleStagePoll() {
+  clearTimeout(state.pollTimer);
+  const sseOpen =
+    typeof EventSource !== "undefined" &&
+    state.eventSource &&
+    state.eventSource.readyState === EventSource.OPEN;
+  const delay = sseOpen ? STAGE_POLL_SSE_OPEN_MS : STAGE_POLL_INTERVAL_MS;
+  state.pollTimer = setTimeout(async () => {
+    await pollStageState();
+    scheduleStagePoll();
+  }, delay);
+}
+
 function connectStageEvents() {
   if (typeof window.EventSource !== "function") return;
   if (state.eventSource) {
@@ -1507,6 +1733,10 @@ function connectStageEvents() {
   });
   source.addEventListener("connected", () => {
     pollStageState();
+    scheduleStagePoll();
+  });
+  source.addEventListener("error", () => {
+    scheduleStagePoll();
   });
   projection.connect(source);
   state.eventSource = source;
@@ -1515,6 +1745,30 @@ function connectStageEvents() {
 function bindEvents() {
   window.addEventListener("pointerdown", handleAudioUnlockGesture, { capture: true, passive: true });
   window.addEventListener("keydown", handleAudioUnlockGesture, { capture: true, passive: true });
+
+  if (dom.stageTakeoverBtn) {
+    dom.stageTakeoverBtn.addEventListener("click", event => {
+      event.stopPropagation();
+      if (!projection.preview) projection.claimPrimary();
+    });
+  }
+
+  dom.avatarStageSlot.addEventListener("transitionrun", () => {
+    gazeRectCache.avatarTransitioning = true;
+    invalidateGazeCache({ actor: true, card: false });
+  });
+  dom.avatarStageSlot.addEventListener("transitionstart", () => {
+    gazeRectCache.avatarTransitioning = true;
+    invalidateGazeCache({ actor: true, card: false });
+  });
+  dom.avatarStageSlot.addEventListener("transitionend", () => {
+    gazeRectCache.avatarTransitioning = false;
+    invalidateGazeCache({ actor: true, card: false });
+  });
+  dom.avatarStageSlot.addEventListener("transitioncancel", () => {
+    gazeRectCache.avatarTransitioning = false;
+    invalidateGazeCache({ actor: true, card: false });
+  });
 
   dom.stageVideo.addEventListener("loadedmetadata", () => sendVideoTelemetry());
   dom.stageVideo.addEventListener("play", () => sendVideoTelemetry({ status: "playing" }));
@@ -1609,19 +1863,22 @@ function bindEvents() {
 
 async function initialize() {
   try {
+    preloadWorkerSprites();
+    if (projection.preview) {
+      updateTakeoverButton({ preview: true, primary: false, mayClaim: false, claiming: false, state: "idle" });
+    }
     const initialState = await getJson("/api/state?view=stage");
     createWorkerLine();
     state.currentRack = createRack();
     state.currentRack.classList.add("is-current-rack");
     dom.rackBay.append(state.currentRack);
-    updateRackCount();
     applyIncomingStageState(initialState);
     if (!state.awardVisible) {
       runRestockCycle();
     }
     connectStageEvents();
     state.avatarGazeTimer = setInterval(computeAndSendProceduralGaze, 55);
-    state.pollTimer = setInterval(pollStageState, STAGE_POLL_INTERVAL_MS);
+    scheduleStagePoll();
     state.telemetryTimer = setInterval(() => {
       if (state.videoVisible && !dom.stageVideo.paused) {
         sendVideoTelemetry({ status: "playing" });

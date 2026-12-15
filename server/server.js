@@ -20,6 +20,7 @@ const mediaStore = require("./mediaStore");
 const showController = require("./showController");
 const ttsModule = require("./ttsService");
 const avatarBridgeModule = require("./avatarBridge");
+const eventPaths = require("./scripts/eventPaths.cjs");
 const {
   validateDataset,
   computeQuotaStats,
@@ -205,6 +206,9 @@ function resolveCanonicalDir(targetPath) {
 function createApp({
   dataDir = path.join(__dirname, "data"),
   cacheDir = path.join(__dirname, "cache"),
+  mirrorDir = null,
+  mirrorRetryMs,
+  mirrorFs,
   staticDir,
   watchFiles = false,
   rehearsal = null,
@@ -217,6 +221,14 @@ function createApp({
 } = {}) {
   const resolvedDataDir = resolveCanonicalDir(dataDir);
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
+  const resolvedMirrorDir =
+    mirrorDir !== null && mirrorDir !== undefined && String(mirrorDir).trim() !== ""
+      ? eventPaths.checkMirrorPath({
+          data: resolvedDataDir,
+          cache: resolvedCacheDir,
+          mirror: String(mirrorDir).trim()
+        }).mirror
+      : null;
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
   if (rehearsal?.demoAuto && rehearsal.demoExtra !== true) {
@@ -259,7 +271,15 @@ function createApp({
   let dataset = csvData.loadDataFiles(resolvedDataDir);
   let awardsDataset = csvData.loadAwardsFile(resolvedDataDir);
   let mediaConfig = mediaStore.loadMediaConfig(resolvedCacheDir);
-  const lotteryStore = new LotteryStore(resolvedCacheDir, dataset);
+  let notifyMirrorChange = null;
+  const lotteryStore = new LotteryStore(resolvedCacheDir, dataset, {
+    mirrorDir: resolvedMirrorDir,
+    mirrorRetryMs,
+    mirrorFs,
+    onMirrorStatus: () => {
+      if (notifyMirrorChange) notifyMirrorChange();
+    }
+  });
   const serverEpoch = Date.now();
   let state = lotteryStore.state;
   let showState = showController.createDefaultShowState();
@@ -300,6 +320,7 @@ function createApp({
       showSeq: showState.showSeq
     });
   }
+  notifyMirrorChange = () => broadcastStateChange("mirror-status");
 
   const channel = createStageChannel({
     emit: broadcastSse, changed: broadcastStateChange, onLost: reason => director.lost(reason)
@@ -376,13 +397,65 @@ function createApp({
       });
   }
 
+  const playlistCache = watchFiles
+    ? mediaStore.createVideoPlaylistCache({ videosDir: resolvedVideosDir, maxAgeMs: 15000 })
+    : null;
+
+  function invalidateVideoCache() {
+    playlistCache?.invalidate();
+  }
+
   function getCurrentPlaylist() {
-    const playlist = mediaStore.buildVideoPlaylist(resolvedVideosDir, mediaConfig);
+    const playlist = playlistCache
+      ? playlistCache.get(mediaConfig)
+      : mediaStore.buildVideoPlaylist(resolvedVideosDir, mediaConfig);
     showState = showController.reconcileVideoStateWithPlaylist(showState, playlist);
     return playlist;
   }
 
+  let quotaStatsCache = null;
+  function getQuotaStats(ds = dataset, recs = state.records) {
+    if (
+      quotaStatsCache &&
+      quotaStatsCache.dataset === ds &&
+      quotaStatsCache.records === recs &&
+      Array.isArray(recs) &&
+      recs.length === quotaStatsCache.recordsLen
+    ) {
+      return quotaStatsCache.value;
+    }
+    const value = computeQuotaStats({
+      participants: ds.participants,
+      prizes: ds.prizes,
+      poolQuotas: ds.poolQuotas,
+      records: recs
+    });
+    if (ds === dataset && recs === state.records) {
+      quotaStatsCache = {
+        dataset: ds,
+        records: recs,
+        recordsLen: Array.isArray(recs) ? recs.length : 0,
+        value
+      };
+    }
+    return value;
+  }
+
+  let liveHealthCache = null;
   function computeCurrentHealth(candidate = dataset, loadErrors = dataset.allErrors) {
+    const isLiveQuery = candidate === dataset && loadErrors === dataset.allErrors;
+    if (
+      isLiveQuery &&
+      liveHealthCache &&
+      liveHealthCache.dataset === dataset &&
+      liveHealthCache.records === state.records &&
+      liveHealthCache.version === state.version &&
+      liveHealthCache.recordsLen === state.records.length &&
+      liveHealthCache.storeError === lotteryStore.error
+    ) {
+      return liveHealthCache.value;
+    }
+
     const validation = validateDataset({
       participants: candidate.participants,
       prizes: candidate.prizes,
@@ -390,27 +463,43 @@ function createApp({
       existingRecords: state.records
     });
 
-    if (lotteryStore.error) loadErrors = [lotteryStore.error, ...loadErrors];
-    if (Array.isArray(loadErrors) && loadErrors.length > 0) {
-      return {
+    const effectiveErrors = lotteryStore.error
+      ? [lotteryStore.error, ...(Array.isArray(loadErrors) ? loadErrors : [])]
+      : loadErrors;
+
+    let result;
+    if (Array.isArray(effectiveErrors) && effectiveErrors.length > 0) {
+      result = {
         ...validation,
         ok: false,
         checks: [
           {
             key: "csv_parse",
             label: "CSV 檔案讀取與解析",
-            actual: `${loadErrors.length} 項錯誤`,
+            actual: `${effectiveErrors.length} 項錯誤`,
             expected: "三份 CSV 皆能正確解析",
             status: "ERROR",
-            detail: loadErrors.join("；")
+            detail: effectiveErrors.join("；")
           },
           ...validation.checks
         ],
-        errors: [...loadErrors, ...validation.errors]
+        errors: [...effectiveErrors, ...validation.errors]
       };
+    } else {
+      result = validation;
     }
 
-    return validation;
+    if (isLiveQuery) {
+      liveHealthCache = {
+        dataset,
+        records: state.records,
+        version: state.version,
+        recordsLen: state.records.length,
+        storeError: lotteryStore.error,
+        value: result
+      };
+    }
+    return result;
   }
 
   function roundView(health) {
@@ -429,12 +518,7 @@ function createApp({
 
   function buildStageState() {
     const health = computeCurrentHealth();
-    const stats = computeQuotaStats({
-      participants: dataset.participants,
-      prizes: dataset.prizes,
-      poolQuotas: dataset.poolQuotas,
-      records: state.records
-    });
+    const stats = getQuotaStats();
 
     const effectiveSelectedId = findNextPrizeId(
       dataset.prizes,
@@ -491,12 +575,7 @@ function createApp({
 
   function buildAdminState() {
     const health = computeCurrentHealth();
-    const stats = computeQuotaStats({
-      participants: dataset.participants,
-      prizes: dataset.prizes,
-      poolQuotas: dataset.poolQuotas,
-      records: state.records
-    });
+    const stats = getQuotaStats();
 
     const effectiveSelectedId = findNextPrizeId(
       dataset.prizes,
@@ -561,6 +640,7 @@ function createApp({
       auditPending: lotteryStore.auditPending,
       backupAvailable: lotteryStore.backupAvailable,
       storageError: lotteryStore.error,
+      mirror: lotteryStore.getMirrorStatus(),
       health,
       stats,
       records: sortRecordsNewestFirst(state.records),
@@ -876,12 +956,7 @@ function createApp({
     if (lotteryRounds.blockedByShow(showState)) {
       return res.status(409).json({ ok: false, code: "STAGE_BLOCKED", error: "請先返回抽獎畫面。" });
     }
-    const stats = computeQuotaStats({
-      participants: dataset.participants,
-      prizes: dataset.prizes,
-      poolQuotas: dataset.poolQuotas,
-      records: state.records
-    });
+    const stats = getQuotaStats();
 
     let nextPrizeId = null;
 
@@ -931,12 +1006,7 @@ function createApp({
       return res.status(400).json({ ok: false, error: "請提供 prizeId" });
     }
 
-    const stats = computeQuotaStats({
-      participants: dataset.participants,
-      prizes: dataset.prizes,
-      poolQuotas: dataset.poolQuotas,
-      records: state.records
-    });
+    const stats = getQuotaStats();
     const targetStat = stats.prizes.find(p => p.prizeId === prizeId);
     if (!targetStat) {
       return res.status(400).json({ ok: false, error: `找不到獎項：${prizeId}` });
@@ -1379,6 +1449,7 @@ function createApp({
         return;
       }
 
+      invalidateVideoCache();
       const currentPlaylist = getCurrentPlaylist();
       mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
         items: currentPlaylist.map(item => ({
@@ -1410,6 +1481,7 @@ function createApp({
     if (!incomingItems) {
       return res.status(400).json({ ok: false, error: "請提供有效的 items 清單陣列" });
     }
+    invalidateVideoCache();
     mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, { items: incomingItems });
     getCurrentPlaylist();
     showState.showSeq += 1;
@@ -1423,8 +1495,36 @@ function createApp({
       return res.status(400).json({ ok: false, error: sanitized.error });
     }
     const targetPath = path.join(resolvedVideosDir, sanitized.filename);
-    if (!fs.existsSync(targetPath)) {
-      return res.status(404).json({ ok: false, error: `找不到影片檔案：${sanitized.filename}` });
+    let fileStat;
+    try {
+      fileStat = fs.statSync(targetPath);
+    } catch (err) {
+      if (err.code === "ENOENT") {
+        return res.status(404).json({ ok: false, error: `找不到影片檔案：${sanitized.filename}` });
+      }
+      return res.status(500).json({ ok: false, error: `讀取影片資訊失敗：${err.message}` });
+    }
+
+    const rawExpectedSize = req.query.expectedSizeBytes ?? req.body?.expectedSizeBytes;
+    const rawExpectedMtime = req.query.expectedMtimeMs ?? req.body?.expectedMtimeMs;
+    const hasExpectedSize = rawExpectedSize !== undefined && rawExpectedSize !== null && String(rawExpectedSize) !== "";
+    const hasExpectedMtime = rawExpectedMtime !== undefined && rawExpectedMtime !== null && String(rawExpectedMtime) !== "";
+    if (hasExpectedSize || hasExpectedMtime) {
+      const expectedSize = hasExpectedSize ? Number(rawExpectedSize) : null;
+      const expectedMtime = hasExpectedMtime ? Number(rawExpectedMtime) : null;
+      const actualMtime = Math.round(fileStat.mtimeMs);
+      if (
+        (hasExpectedSize && (!Number.isFinite(expectedSize) || fileStat.size !== expectedSize)) ||
+        (hasExpectedMtime && (!Number.isFinite(expectedMtime) || actualMtime !== expectedMtime))
+      ) {
+        invalidateVideoCache();
+        return res.status(409).json({
+          ok: false,
+          code: "VIDEO_CHANGED",
+          error: `影片「${sanitized.filename}」在確認期間已被覆蓋或更新，已取消刪除。請核對最新清單後再操作。`,
+          state: buildAdminState()
+        });
+      }
     }
 
     if (showState.video.active && showState.video.filename === sanitized.filename) {
@@ -1438,6 +1538,7 @@ function createApp({
       return res.status(500).json({ ok: false, error: `刪除影片失敗：${err.message}` });
     }
 
+    invalidateVideoCache();
     mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
       items: (mediaConfig.items || []).filter(item => item.filename !== sanitized.filename)
     });
@@ -1682,6 +1783,7 @@ function createApp({
         const resolvedPath = path.resolve(filePath);
         if (resolvedPath.startsWith(resolvedVideosDir + path.sep)) {
           if (mediaStore.isAllowedVideoFilename(path.basename(resolvedPath))) {
+            invalidateVideoCache();
             getCurrentPlaylist();
             showState.showSeq += 1;
             broadcastStateChange("video-fs-change");
@@ -1770,6 +1872,7 @@ function createApp({
       if (resolvedPath === path.join(resolvedDataDir, "awards.csv")) return handleExternalChange(filePath);
       if (resolvedPath.startsWith(resolvedVideosDir + path.sep)) {
         if (mediaStore.isAllowedVideoFilename(path.basename(resolvedPath))) {
+          invalidateVideoCache();
           getCurrentPlaylist();
           showState.showSeq += 1;
           broadcastStateChange("video-fs-unlink");
@@ -1778,6 +1881,7 @@ function createApp({
     });
   }
 
+  app.flushMirror = timeoutMs => lotteryStore.flushMirror(timeoutMs);
   app.closeWatcher = async () => {
     director.close();
     channel.close();
@@ -1796,31 +1900,57 @@ function createApp({
       watcher = null;
       await activeWatcher.close();
     }
+    await lotteryStore.closeMirror(2500);
   };
 
   return app;
 }
 
-function run(devPort, noOpen, hostOverride) {
+function parseRunArgs(argv = []) {
+  const positional = [];
+  let mirrorDir = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i] ?? "");
+    if (arg === "--mirror-dir") {
+      if (i + 1 >= argv.length || String(argv[i + 1]).startsWith("--")) {
+        throw new Error("--mirror-dir requires a directory path");
+      }
+      mirrorDir = String(argv[++i]);
+    } else if (arg.startsWith("--mirror-dir=")) {
+      mirrorDir = arg.slice("--mirror-dir=".length);
+      if (!mirrorDir.trim()) throw new Error("--mirror-dir requires a directory path");
+    } else {
+      positional.push(argv[i]);
+    }
+  }
+  return {
+    devPort: positional[0],
+    noOpen: positional[1],
+    hostOverride: positional[2],
+    mirrorDir: mirrorDir || (process.env.MIRROR_DIR ? String(process.env.MIRROR_DIR).trim() : null)
+  };
+}
+
+function run(...args) {
+  const parsed =
+    args.length === 1 && typeof args[0] === "object" && args[0] !== null && !Array.isArray(args[0])
+      ? args[0]
+      : parseRunArgs(args);
   let port = process.env.PORT || 18888;
-  if (devPort !== undefined && devPort !== null && String(devPort).trim() !== "") {
-    port = devPort;
-  } else if (process.argv.length > 2 && require.main === module) {
-    port = process.argv[2];
+  if (parsed.devPort !== undefined && parsed.devPort !== null && String(parsed.devPort).trim() !== "") {
+    port = parsed.devPort;
   }
 
   let openBrowser = true;
-  if (noOpen !== undefined && noOpen !== null) {
-    openBrowser = String(noOpen).toLowerCase() !== "n" && noOpen !== false;
-  } else if (process.argv.length > 3 && String(process.argv[3]).toLowerCase() === "n") {
-    openBrowser = false;
+  if (parsed.noOpen !== undefined && parsed.noOpen !== null) {
+    openBrowser = String(parsed.noOpen).toLowerCase() !== "n" && parsed.noOpen !== false;
   }
   if (process.env.NO_OPEN === "1" || process.env.NO_OPEN === "true") {
     openBrowser = false;
   }
 
-  const host = resolveBindHost(hostOverride);
-  const app = createApp({ watchFiles: true });
+  const host = resolveBindHost(parsed.hostOverride);
+  const app = createApp({ watchFiles: true, mirrorDir: parsed.mirrorDir || null });
   const server = app.listen(port, host, () => {
     const address = server.address();
     const listeningPort = typeof address === "object" && address ? address.port : port;
@@ -1841,12 +1971,13 @@ function run(devPort, noOpen, hostOverride) {
 }
 
 if (require.main === module) {
-  run(...process.argv.slice(2));
+  run(parseRunArgs(process.argv.slice(2)));
 }
 
 module.exports = {
   createApp,
   run,
+  parseRunArgs,
   isAllowedCorsOrigin,
   resolveBindHost
 };

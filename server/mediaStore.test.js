@@ -9,7 +9,8 @@ const {
   scanVideoFiles,
   loadMediaConfig,
   saveMediaConfigAtomic,
-  buildVideoPlaylist
+  buildVideoPlaylist,
+  createVideoPlaylistCache
 } = require("./mediaStore");
 
 test("sanitizeVideoFilename preserves Chinese filenames and rejects traversal or unsupported extensions", () => {
@@ -76,4 +77,47 @@ test("mediaStore merges disk video files with saved order and defaults", () => {
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("createVideoPlaylistCache memoizes disk scans, supports explicit invalidation and bounded rescan fallback", () => {
+  let clock = 1000;
+  let diskSnapshot = [
+    { filename: "01_open.mp4", sizeBytes: 100, mtimeMs: 1000 }
+  ];
+  const cache = createVideoPlaylistCache({
+    videosDir: "/virtual/videos",
+    maxAgeMs: 15000,
+    now: () => clock,
+    scan: () => diskSnapshot
+  });
+
+  const cfgA = { items: [{ filename: "01_open.mp4", title: "開場", defaultMode: "fullscreen" }] };
+  const p1 = cache.get(cfgA);
+  const p2 = cache.get(cfgA);
+  assert.strictEqual(p1, p2);
+  assert.equal(cache.getStats().scanCount, 1);
+
+  // Config change rebuilds playlist from cached disk files without rescanning
+  const cfgB = { items: [{ filename: "01_open.mp4", title: "開場改名", defaultMode: "corner" }] };
+  const p3 = cache.get(cfgB);
+  assert.equal(p3[0].title, "開場改名");
+  assert.equal(p3[0].defaultMode, "corner");
+  assert.equal(cache.getStats().scanCount, 1);
+
+  // Explicit invalidation forces immediate rescan
+  diskSnapshot = [
+    { filename: "01_open.mp4", sizeBytes: 100, mtimeMs: 1000 },
+    { filename: "02_next.webm", sizeBytes: 250, mtimeMs: 2000 }
+  ];
+  cache.invalidate();
+  const p4 = cache.get(cfgB);
+  assert.equal(p4.length, 2);
+  assert.equal(cache.getStats().scanCount, 2);
+
+  // Bounded TTL fallback rescans automatically after maxAgeMs
+  diskSnapshot = [{ filename: "02_next.webm", sizeBytes: 250, mtimeMs: 2000 }];
+  clock += 15000;
+  const p5 = cache.get(cfgB);
+  assert.deepEqual(p5.map(i => i.filename), ["02_next.webm"]);
+  assert.equal(cache.getStats().scanCount, 3);
 });

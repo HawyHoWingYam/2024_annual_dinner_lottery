@@ -188,9 +188,9 @@ function buildVideoUrl(filename) {
   return `/server/data/videos/${encodeURIComponent(filename)}`;
 }
 
-function buildVideoPlaylist(videosDir, mediaConfig = createDefaultMediaConfig()) {
-  const diskFiles = scanVideoFiles(videosDir);
-  const diskMap = new Map(diskFiles.map(file => [file.filename, file]));
+function buildVideoPlaylistFromFiles(diskFiles, mediaConfig = createDefaultMediaConfig()) {
+  const files = Array.isArray(diskFiles) ? diskFiles : [];
+  const diskMap = new Map(files.map(file => [file.filename, file]));
   const result = [];
   const used = new Set();
 
@@ -210,7 +210,7 @@ function buildVideoPlaylist(videosDir, mediaConfig = createDefaultMediaConfig())
     });
   }
 
-  for (const disk of diskFiles) {
+  for (const disk of files) {
     if (used.has(disk.filename)) continue;
     used.add(disk.filename);
     result.push({
@@ -226,6 +226,57 @@ function buildVideoPlaylist(videosDir, mediaConfig = createDefaultMediaConfig())
   }
 
   return result;
+}
+
+function buildVideoPlaylist(videosDir, mediaConfig = createDefaultMediaConfig()) {
+  return buildVideoPlaylistFromFiles(scanVideoFiles(videosDir), mediaConfig);
+}
+
+/**
+ * Bounded playlist cache for watched directories (watchFiles === true).
+ * Callers must call invalidate() BEFORE rebuilding/saving config on mutations
+ * or filesystem watcher events. A bounded maxAgeMs fallback still rescans
+ * periodically in case an OS watcher event was dropped or delayed.
+ */
+function createVideoPlaylistCache({
+  videosDir,
+  maxAgeMs = 15000,
+  now = Date.now,
+  scan = scanVideoFiles
+} = {}) {
+  const ttlMs = Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? maxAgeMs : 15000;
+  let diskFiles = null;
+  let scannedAt = 0;
+  let lastConfig = null;
+  let cachedPlaylist = null;
+  let scanCount = 0;
+
+  return {
+    get(mediaConfig = createDefaultMediaConfig()) {
+      const t = now();
+      if (diskFiles === null || t - scannedAt >= ttlMs) {
+        diskFiles = scan(videosDir);
+        scannedAt = t;
+        scanCount += 1;
+        lastConfig = null;
+        cachedPlaylist = null;
+      }
+      if (cachedPlaylist === null || lastConfig !== mediaConfig) {
+        lastConfig = mediaConfig;
+        cachedPlaylist = buildVideoPlaylistFromFiles(diskFiles, mediaConfig);
+      }
+      return cachedPlaylist;
+    },
+    invalidate() {
+      diskFiles = null;
+      scannedAt = 0;
+      lastConfig = null;
+      cachedPlaylist = null;
+    },
+    getStats() {
+      return { scanCount, cached: diskFiles !== null, scannedAt };
+    }
+  };
 }
 
 module.exports = {
@@ -244,5 +295,7 @@ module.exports = {
   loadMediaConfig,
   saveMediaConfigAtomic,
   buildVideoUrl,
-  buildVideoPlaylist
+  buildVideoPlaylistFromFiles,
+  buildVideoPlaylist,
+  createVideoPlaylistCache
 };

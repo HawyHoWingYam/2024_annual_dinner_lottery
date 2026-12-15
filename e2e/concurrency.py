@@ -111,26 +111,21 @@ def run_concurrency(show):
     sync_prize()
 
     def reset(conflict):
-        confirms = []
-
-        def accept(dialog):
-            confirms.append(dialog.type)
-            # Change state on the server while window.confirm blocks this tab.
-            if conflict and len(confirms) == 2:
-                old = show.api()
-                show.api("/admin/select-prize", {
-                    "prizeId": "P1" if old["selectedPrizeId"] != "P1" else "P2",
-                    "expectedVersion": old["version"], "expectedServerEpoch": old["serverEpoch"],
-                    "expectedNextRoundId": old["nextRoundId"]
-                })
-            dialog.accept()
-
-        a.on("dialog", accept)
-        try:
-            result = click(a, "admin/reset", "#btn-reset", 409 if conflict else 200)
-        finally:
-            a.remove_listener("dialog", accept)
-        assert confirms == ["confirm", "confirm"]
+        a.bring_to_front()
+        a.locator("#btn-reset").click()
+        a.locator('#confirm-modal[data-confirm-kind="reset"][data-confirm-step="1"]').wait_for()
+        a.locator("#confirm-modal-confirm").click()
+        a.locator('#confirm-modal[data-confirm-kind="reset"][data-confirm-step="2"]').wait_for()
+        # Change state on the server while the non-blocking second confirmation is open.
+        if conflict:
+            old = show.api()
+            show.api("/admin/select-prize", {
+                "prizeId": "P1" if old["selectedPrizeId"] != "P1" else "P2",
+                "expectedVersion": old["version"], "expectedServerEpoch": old["serverEpoch"],
+                "expectedNextRoundId": old["nextRoundId"]
+            })
+        result = click(a, "admin/reset", "#confirm-modal-confirm", 409 if conflict else 200)
+        a.locator("#confirm-modal").wait_for(state="hidden")
         return result
 
     show.note("Stale reset rejected, fresh two-step reset succeeds")

@@ -49,13 +49,11 @@ module.exports = {
         { from: "src/lottery/voiceWorklet.js", to: "mc-voice-worklet.js" },
         { from: "src/lottery/voiceWorker.js", to: "mc-voice-worker.js" },
         { from: "src/img", to: "img", globOptions: { ignore: ["**/.DS_Store"] } },
-        // Keep the WebP animation and the storyboard's cut frames in the
-        // stage build. Source sheets and contact prints stay in the editor.
+        // Keep only the runtime WebP worker frames in the stage build.
+        // Source PNGs, contact sheets, and prototype/storyboard assets stay out of dist/.
         { from: "src/worker", to: "worker", globOptions: { ignore: [
-          "**/.DS_Store", "**/inspect-set-0[12].png", "**/key_frames_set_0[12].png", "**/worker_put.png"
-        ] } },
-        { from: "src/lottery/stage-design-prototype.html", to: "lottery/stage-design-prototype.html" },
-        { from: "src/lottery/storyboard", to: "lottery/storyboard", globOptions: { ignore: ["**/.DS_Store"] } }
+          "**/.DS_Store", "**/*.png"
+        ] } }
       ]
     })
   ]

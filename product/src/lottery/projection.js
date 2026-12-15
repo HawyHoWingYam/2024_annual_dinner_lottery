@@ -6,9 +6,10 @@ const hidden = new Set(["audio", "video", "human"]);
 
 const { frameMeter } = require("./frameMeter.cjs");
 
-export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, phase }) {
+export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, phase }) {
   const stageId = crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
   const preview = new URLSearchParams(location.search).has("preview");
+  const MANUAL_CLAIM_WINDOW_MS = 6000;
   let primary = false;
   let epoch = "";
   let online = false;
@@ -19,6 +20,11 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let posting = false;
   let queued = false;
   let mayClaim = !preview;
+  let manualClaimUntilWall = 0;
+  let manualClaimUntilPerf = 0;
+  let manualClaimStartedAtWall = 0;
+  let lastManualClaimBeatAt = 0;
+  let manualClaimState = "idle";
   // pagehide's beacon can arrive *after* the next document's first heartbeat.
   // Only a reload of the outgoing owner may wait out its previous lease.
   // A duplicate tab or a monitor never silently promotes itself.
@@ -374,6 +380,47 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!online || !primary) return;
     recheckTimer = setTimeout(beat, 36);
   }
+  function emitTakeoverState() {
+    if (typeof onTakeoverState !== "function") return;
+    onTakeoverState({
+      preview,
+      primary: owns(),
+      mayClaim,
+      claiming: Boolean(manualClaimUntilWall && Date.now() < manualClaimUntilWall && performance.now() < manualClaimUntilPerf),
+      state: manualClaimState
+    });
+  }
+  function expireManualClaim() {
+    if (!manualClaimUntilWall) return false;
+    if (Date.now() >= manualClaimUntilWall || performance.now() >= manualClaimUntilPerf) {
+      manualClaimUntilWall = 0;
+      manualClaimUntilPerf = 0;
+      manualClaimStartedAtWall = 0;
+      if (!primary) mayClaim = false;
+      manualClaimState = "expired";
+      emitTakeoverState();
+      return true;
+    }
+    return false;
+  }
+  function isManualClaimActive() {
+    if (!manualClaimUntilWall) return false;
+    return !expireManualClaim();
+  }
+  function claimPrimary() {
+    if (preview || owns()) return false;
+    const nowWall = Date.now();
+    const nowPerf = performance.now();
+    manualClaimStartedAtWall = nowWall;
+    manualClaimUntilWall = nowWall + MANUAL_CLAIM_WINDOW_MS;
+    manualClaimUntilPerf = nowPerf + MANUAL_CLAIM_WINDOW_MS;
+    lastManualClaimBeatAt = 0;
+    manualClaimState = "claiming";
+    mayClaim = true;
+    emitTakeoverState();
+    if (online) void beat();
+    return true;
+  }
   function lose() {
     primary = false;
     audio.hide();
@@ -381,27 +428,44 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     stopVisual(true);
     embed("");
     onOwner(false);
+    emitTakeoverState();
   }
   async function beat() {
+    expireManualClaim();
     if (preview || !online || !mayClaim) return;
     if (posting) {
       queued = true;
       return;
     }
+    const claimingManually = !primary && isManualClaimActive();
+    const claimDeadlineWall = claimingManually ? manualClaimUntilWall : 0;
+    const claimStartWall = claimingManually ? manualClaimStartedAtWall : 0;
+    if (claimingManually) lastManualClaimBeatAt = performance.now();
     posting = true;
     try {
       const route = audio.active();
+      const timeoutMs = claimingManually
+        ? Math.min(1800, Math.max(250, claimDeadlineWall - Date.now()))
+        : 1800;
       const r = await send("/api/stage/presence", { claim: true, instanceId: epoch, receivedSeq: lastSeq,
         activeLive: route?.live && !route.checking ? route.cue.cueId : null, stats: {
         ...stats, rigReady, selected, phase: phase(),
         warning: [document.hidden && "主投影分頁已隱藏，請切回舞台畫面", deviceWarning, stats.warning, rigWarning].filter(Boolean).join(" · ")
-      } });
+      } }, timeoutMs);
       if (!online) return;
+      if (claimingManually && (!manualClaimUntilWall || Date.now() >= claimDeadlineWall)) {
+        if (r.primary) {
+          void send("/api/stage/presence", { release: true }, 900).catch(() => {});
+        }
+        expireManualClaim();
+        return;
+      }
       if (!r.primary) {
-        if (!primary && performance.now() < reclaimUntil) return;
+        if (!primary && (performance.now() < reclaimUntil || isManualClaimActive())) return;
         // A second stage remains a silent monitor, even when the first one goes away.
         mayClaim = false;
         if (primary) lose();
+        else emitTakeoverState();
         return;
       }
       const newServer = epoch !== r.instanceId;
@@ -410,26 +474,35 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       leaseDeadline = lastLease + r.leaseMs - 350;
       if (!primary) {
         reclaimUntil = 0;
+        const wasManual = claimingManually || manualClaimStartedAtWall > 0;
+        const delayedTakeover = wasManual && Date.now() - (claimStartWall || manualClaimStartedAtWall) > 400;
+        manualClaimUntilWall = 0;
+        manualClaimUntilPerf = 0;
+        manualClaimStartedAtWall = 0;
+        manualClaimState = "idle";
         try { sessionStorage.setItem(primaryTab, "1"); } catch { /* Optional reload aid. */ }
         primary = true;
         epoch = r.instanceId;
         lastSeq = r.seq;
-        onOwner(true);
+        onOwner(true, { manualTakeover: wasManual, delayedTakeover });
+        emitTakeoverState();
         void devices();
         onRefresh();
       }
     } catch {
       if (primary && !owns()) lose();
+      expireManualClaim();
     } finally {
       posting = false;
       if (queued) {
         queued = false;
-        announce();
+        if (primary || isManualClaimActive()) announce();
       }
     }
   }
   document.addEventListener("visibilitychange", () => { lastRender = performance.now(); });
   setInterval(() => {
+    expireManualClaim();
     if (primary && !owns()) lose();
     // Studio sends a render interval every second. Missing four while
     // visibly running is a lost renderer, even if its HTTP service is up.
@@ -439,7 +512,11 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       activeVisual = rejoinCue = cameraConfig = null;
       markRig(false, "未收到角色畫面更新，請手動重試飯糰");
     }
-    if (performance.now() - lastLease > 1050) void beat();
+    if (!primary && isManualClaimActive()) {
+      if (performance.now() - lastManualClaimBeatAt >= 650) void beat();
+    } else if (performance.now() - lastLease > 1050) {
+      void beat();
+    }
   }, 250);
 
   function release() {
@@ -543,10 +620,15 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     }
   }
   function connect(source) {
-    source.addEventListener("connected", () => { online = true; void beat(); });
+    source.addEventListener("connected", () => {
+      online = true;
+      expireManualClaim();
+      void beat();
+    });
     source.addEventListener("mc", handle);
     source.addEventListener("error", () => {
       online = false;
+      expireManualClaim();
       release();
     });
   }
@@ -563,7 +645,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
 
   return {
-    stageId, owns, post, connect, sync, embed, unlock: audio.unlock,
+    stageId, preview, owns, post, connect, sync, embed, claimPrimary, unlock: audio.unlock,
     panic() {
       audio.cut();
       stopVisual(true);
