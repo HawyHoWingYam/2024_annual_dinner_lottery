@@ -32,3 +32,28 @@ class ProfileRevisionTests(unittest.TestCase):
         self.assertRegex(health["profileRevision"], r"^[0-9a-f]{64}$")
         reordered = voice.health_status(dict(reversed(list(profiles.items()))), True)
         self.assertEqual(health["profileRevision"], reordered["profileRevision"])
+
+    def test_meanvc_steps_models_and_embedding_isolate_trim(self):
+        base = voice.meanvc_revision(2, "a"*64, "b"*64)
+        self.assertEqual(base, voice.meanvc_revision(2, "a"*64, "b"*64))
+        for args in ((1, "a"*64, "b"*64), (2, "c"*64, "b"*64), (2, "a"*64, "c"*64)):
+            self.assertNotEqual(base, voice.meanvc_revision(*args))
+
+    def test_rvc_pitch_formant_and_graph_isolate_trim(self):
+        spec = dict(format="rvc-onnx-v1", sha256="a"*64, pitchShift=7., formantShift=.4, f0Method="rmvpe",
+                    blockSize=640, crossfadeMs=20, extraContextMs=160, indexRate=0., speakerId=0, modelSampleRate=16000)
+        revision = voice.rvc_engine.profile_revision(spec)
+        for key, value in dict(sha256="b"*64, pitchShift=6., formantShift=.5, hubert={"sha256": "a"*64}).items():
+            self.assertNotEqual(revision, voice.rvc_engine.profile_revision({**spec, key: value}))
+
+    def test_health_provider_for_gpu_and_legacy_tuples(self):
+        session = Mock()
+        session.get_outputs.return_value = [Mock(shape=[1, 1, 416])]
+        for size in (2, 3, 4):
+            row = (session, 1., None, "a"*64)[:size]
+            self.assertEqual(voice.health_status({"male_host": row}, False)["provider"], "CPUExecutionProvider")
+        for engine in ("RVC", "MeanVC2"):
+            row = voice.VoiceProfile(engine, "CUDAExecutionProvider", 640, "CUDA", "b"*64, Mock())
+            status = voice.health_status({"male_host": row}, False)
+            self.assertEqual(status["provider"], "CUDAExecutionProvider")
+            self.assertIsNone(status["referenceGraphSha256"])

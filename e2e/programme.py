@@ -726,13 +726,20 @@ def backend_gpu_issues(backend, inference, gpu, case="tracked_soak", mode=None):
     requested_cuda = any(source.get(key) == "CUDAExecutionProvider"
                          for source in (backend, voice) for key in ("expectedVoiceProvider", "voiceProvider"))
     provider = voice.get("provider")
-    if requested_cuda and provider != "CUDAExecutionProvider":
+    engine = str(voice.get("engine", "")).upper()
+    if engine in ("MEANVC2", "RVC"):
+        if provider == "CUDAExecutionProvider":
+            voice["qualification"] = "gpu-cuda-vc"
+        else:
+            voice["qualification"] = "gpu-provider-mismatch"
+            issues.append("Expected CUDAExecutionProvider for GPU voice engine, received " + str(provider))
+    elif requested_cuda and provider != "CUDAExecutionProvider":
         voice["qualification"] = "gpu-provider-mismatch"
         backend["voice"] = voice
         issues.append("Expected CUDAExecutionProvider for voice, received " + str(provider))
     elif case in LLVC_CASES:
         # The legacy LLVC health endpoint identifies its engine but omits provider.
-        if str(voice.get("engine", "")).upper() != "LLVC":
+        if engine != "LLVC":
             if inference == "auto" or requested_cuda:
                 issues.append("Missing or unexpected voice engine")
         elif provider in (None, "CPUExecutionProvider"):

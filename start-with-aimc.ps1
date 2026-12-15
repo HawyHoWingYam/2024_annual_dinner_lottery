@@ -9,6 +9,10 @@ param(
     [switch]$NoVoice,
     [ValidateSet('auto', 'cpu')][string]$Inference,
     [string]$VoiceEngine,
+    [string]$Profiles,
+    [string]$MeanvcModels,
+    [string]$MeanvcAnchors,
+    [string]$MeanvcSteps,
     [string]$MirrorDir
 )
 
@@ -72,6 +76,9 @@ function Test-VoiceRuntime([string]$Python) {
         if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { return $false }
         $probe.StartInfo.FileName = $Python
         $probe.StartInfo.Arguments = '-B -c "import numpy, onnxruntime, soundfile, websockets"'
+        if ($VoiceEngine -eq 'rvc-cuda') {
+            $probe.StartInfo.Arguments = '-B -c "import numpy, soundfile, websockets"'
+        }
         $probe.StartInfo.UseShellExecute = $false
         $probe.StartInfo.CreateNoWindow = $true
         $probe.StartInfo.RedirectStandardOutput = $true
@@ -119,8 +126,10 @@ if ($NoVoice -or -not (Test-VoiceRuntime $voicePython)) {
         Write-Host "[start-with-aimc] 本機變聲環境不存在、套件載入失敗或逾時 ($voicePython)，將以 -NoVoice 模式委派啟動。" -ForegroundColor Yellow
     }
     $forward['NoVoice'] = $true
-} elseif ($PSBoundParameters.ContainsKey('VoiceEngine')) {
-    $forward['VoiceEngine'] = $VoiceEngine
+} else {
+    foreach ($key in @('VoiceEngine', 'Profiles', 'MeanvcModels', 'MeanvcAnchors', 'MeanvcSteps')) {
+        if ($PSBoundParameters.ContainsKey($key)) { $forward[$key] = $PSBoundParameters[$key] }
+    }
 }
 
 & $Launcher @forward

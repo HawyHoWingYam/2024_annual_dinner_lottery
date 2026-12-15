@@ -46,6 +46,58 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def local_file(value, base=Path()):
+    """Reject network paths and links, including linked parent directories."""
+    if not isinstance(value, (str, Path)) or not str(value) or re.match(
+            r"^[\\/]{2}|^(?![a-z]:[\\/])[a-z][\w+.-]*:", str(value), re.I):
+        raise ValueError("Expected a local file")
+    path = (base / value).absolute()
+    if (str(path).startswith(("//", "\\\\")) or
+            any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+                for p in (*reversed(path.parents), path)) or not path.is_file()):
+        raise ValueError("Missing or linked local file")
+    return path
+
+
+def read_manifest(path, allowed_voices):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("Duplicate profile key")
+        return dict(pairs)
+
+    data = json.loads(local_file(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique)
+    if (not isinstance(data, dict) or not data or set(data) - set(allowed_voices)
+            or any(not isinstance(row, dict) for row in data.values())):
+        raise ValueError("Invalid voice profile IDs or records")
+    return data
+
+
+def load_custom_profiles(path, allowed_voices):
+    result, seen = {}, set()
+    for voice, spec in read_manifest(path, allowed_voices).items():
+        file = local_file(spec.get("file", spec.get("embedding")), Path(path).parent)
+        if file.suffix.lower() != ".f32" or file.stat().st_size != 1024:
+            raise ValueError("Expected a 1024-byte .f32 embedding")
+        raw = file.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        if sha != spec.get("sha256") or sha in seen:
+            raise ValueError("Duplicate or invalid embedding SHA-256")
+        seen.add(sha)
+        if "steps" in spec and (type(spec["steps"]) is not int or spec["steps"] not in (1, 2)):
+            raise ValueError("Expected 1 or 2 steps")
+        result[voice] = dict(embedding=timbre(np.frombuffer(raw, "<f4").reshape(1, 256)),
+                             sha256=sha, steps=spec.get("steps"))
+    return result
+
+
+def verify_runtime_models(folder):
+    pins = []
+    for name in (ENCODER, FLOW, SYNTH):
+        check_file(local_file(Path(folder) / name))
+        pins.append(PINS[name][1])
+    return hashlib.sha256("".join(pins).encode()).hexdigest()
+
+
 def check_file(path):
     path = Path(path)
     size, sha = PINS[path.name]
@@ -130,7 +182,7 @@ def session(root, name, threads, provider="cpu"):
     import onnxruntime as ort
     if provider not in PROVIDERS:
         raise ValueError("Choose cpu or cuda provider")
-    path = root / name
+    path = local_file(Path(root) / name)
     check_file(path)
     if not 1 <= threads <= 8:
         raise ValueError("Choose 1 to 8 CPU threads")
@@ -154,6 +206,9 @@ def session(root, name, threads, provider="cpu"):
     active = list(sess.get_providers())
     if not active or active[0] != expected:
         raise RuntimeError(f"Requested {expected}, got active providers {active}")
+    if provider == "cuda":
+        # Allow ORT shape nodes, never retry failed inference on CPU.
+        sess.disable_fallback()
     return sess
 
 
@@ -165,8 +220,9 @@ def timbre(value):
 
 
 def load_anchors(folder):
-    record = folder / "anchors.json"
-    if record.is_symlink() or not record.is_file() or record.stat().st_size > 8192:
+    folder = Path(folder)
+    record = local_file(folder / "anchors.json")
+    if record.stat().st_size > 8192:
         raise ValueError("Missing synthetic timbres")
     data = json.loads(record.read_bytes())
     if (data.get("format") != VOICE_FORMAT or data.get("revision") != REVISION
@@ -175,11 +231,10 @@ def load_anchors(folder):
     result, sources = {}, set()
     for role in ROLES:
         row = data["voices"][role]
-        file = folder / (role + ".f32")
+        file = local_file(folder / (role + ".f32"))
         if (row["origin"] != "expressive-pilot-v1" or row["scene"] not in ("countdown", "congrats", "bonus_hype")
                 or not re.fullmatch("[0-9a-f]{64}", row["sourceSha256"])
-                or row["sourceSha256"] in sources or file.is_symlink() or not file.is_file()
-                or file.stat().st_size != 1024):
+                or row["sourceSha256"] in sources or file.stat().st_size != 1024):
             raise ValueError("Invalid synthetic voice record")
         sources.add(row["sourceSha256"])
         raw = file.read_bytes()
@@ -249,6 +304,20 @@ def _expand(previous, pair):
     start = np.concatenate((previous, pair[:, :1]), axis=1)
     alpha = np.arange(1, 5, dtype=np.float32).reshape(1, 1, 4, 1) * .25
     return (start[:, :, None] + (pair-start)[:, :, None] * alpha).reshape(1, 8, 256)
+
+
+def matches_dry_window(block, window):
+    """Find a dry block at any lag. Filter candidate lags by the peak first."""
+    if not np.any(block) or not np.any(window):
+        return False
+    n = len(block)
+    peak = int(np.abs(block).argmax())
+    starts = np.flatnonzero(np.isclose(window[peak:len(window)-n+peak+1], block[peak],
+                                       rtol=1e-5, atol=1e-9))
+    for i in starts:
+        if np.allclose(window[i:i+n], block, rtol=1e-5, atol=1e-9) and np.any(window[i:i+n]):
+            return True
+    return False
 
 
 class Voice:
@@ -340,7 +409,9 @@ class Voice:
             audio = self._wave(self._mel(self._features()))
         except Exception as exc:
             raise RuntimeError("MeanVC2 conversion unavailable") from exc
-        if not np.isfinite(audio).all() or (np.any(pcm) and np.allclose(audio, pcm, rtol=1e-5, atol=1e-9)):
+        if (audio.shape != pcm.shape or not np.isfinite(audio).all()
+                or (np.any(pcm) and np.allclose(audio, pcm, rtol=1e-5, atol=1e-9))
+                or matches_dry_window(audio, self.window)):
             raise RuntimeError("Invalid converted samples")
         return np.clip(audio, -.97, .97).astype("<f4", copy=False)
 

@@ -26,6 +26,9 @@ param(
     [string]$RehearsalDir,
     [string]$DistDir,
     [ValidateSet('auto', 'cpu')][string]$Inference,
+    [string]$MeanvcModels,
+    [string]$MeanvcAnchors,
+    [string]$MeanvcSteps,
     [string]$VoiceEngine
 )
 
@@ -54,7 +57,13 @@ if ($PSBoundParameters.ContainsKey('VoiceEngine')) {
     if ([string]::IsNullOrWhiteSpace($VoiceEngine)) { throw "Empty VoiceEngine" }
     $cli += @('--voice-engine', $VoiceEngine)
 }
+if ($PSBoundParameters.ContainsKey('MeanvcSteps')) {
+    if ([string]::IsNullOrWhiteSpace($MeanvcSteps)) { throw "Empty MeanvcSteps" }
+    $cli += @('--meanvc-steps', $MeanvcSteps)
+}
 $paths = @{
+    MeanvcModels = '--meanvc-models'
+    MeanvcAnchors = '--meanvc-anchors'
     StudioDir = '--studio-dir'
     VoicePython = '--voice-python'
     Profiles = '--profiles'

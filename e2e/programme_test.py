@@ -433,6 +433,21 @@ class ProgrammeTests(unittest.TestCase):
             self.assertFalse(matrix.backend_gpu_issues(legacy, "auto", "default", case))
             self.assertEqual(legacy["voice"]["qualification"], "historical-cpu-llvc")
 
+    def test_gpu_voice_requires_cuda_even_in_cpu_mode(self):
+        for case in matrix.LLVC_CASES:
+            for engine in ("MeanVC2", "rvc"):
+                for inference in ("auto", "cpu"):
+                    for provider in ("CUDAExecutionProvider", "CPUExecutionProvider", None):
+                        voice = dict(engine=engine, provider=provider)
+                        issues = matrix.backend_gpu_issues(self.gpu_backend(voice=voice), inference, "default", case)
+                        if provider == "CUDAExecutionProvider":
+                            self.assertFalse(issues)
+                            self.assertEqual(voice["qualification"], "gpu-cuda-vc")
+                        else:
+                            self.assertIn("Expected CUDAExecutionProvider for GPU voice engine, received "
+                                          + str(provider), issues)
+                            self.assertEqual(voice["qualification"], "gpu-provider-mismatch")
+
     def test_historical_llvc_and_cuda_voice_mismatch(self):
         for case in matrix.LLVC_CASES:
             backend = self.gpu_backend()

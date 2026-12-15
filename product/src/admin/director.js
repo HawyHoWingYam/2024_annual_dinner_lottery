@@ -1,7 +1,7 @@
 import "./director.css";
 const {
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  cameraNotice, roleNotice, roundNotice, editingField, roleChoices
+  voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, editingField, roleChoices
 } = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
@@ -508,10 +508,12 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     text("mc-tracking", camera ? "鏡頭 " + format(st.cameraFps) + " fps　·　已略過 " + format(st.dropped) +
       " 幀　·　分析 fps　臉 " + format(st.faceFps) + "　身體 " + format(st.poseFps) + "　手 " + format(st.handFps) +
       "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge + delegateSummary : "鏡頭停用");
+    const latencyNotice = voiceLatencyNotice(st.engine);
     text("mc-voice-ms", (st.engine || "LLVC") + " · 回傳 " + format(st.vcMs) + " ms · 近期最慢 " + format(st.vcPeakMs) +
       " ms · 緩衝 " + format(st.reserveMs) + " ms · 預計輸出 " + format(st.audioLatencyMs) +
       " ms · 緩衝中斷 " + format(st.glitches) + " 次" +
-      (st.glitches ? " · 最長空隙 " + format(st.maxGapMs) + " ms · 溢出 " + format(st.queueDrops) + " 段" : ""));
+      (st.glitches ? " · 最長空隙 " + format(st.maxGapMs) + " ms · 溢出 " + format(st.queueDrops) + " 段" : "") +
+      (latencyNotice ? " · ⚠ " + latencyNotice : ""));
     text("mc-device-report", `輸入　${st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇")}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
     text("mc-pack-info", "角色音庫　" + (pack.activeVersion || "原有快取") +
       (d.rehearsal ? "　·　合成示範組合 " : "　·　已核音組合 ") +

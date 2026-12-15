@@ -156,7 +156,13 @@ function roleChoices() {
   };
 }
 
+function voiceLatencyNotice(engine) {
+  return typeof engine === "string" && /^MeanVC2\b/i.test(engine.trim())
+    ? "限後台無返聽模式（約 230 ms，勿開耳機返聽）" : "";
+}
+
 module.exports = {
+  voiceLatencyNotice,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 };

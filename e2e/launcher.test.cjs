@@ -803,3 +803,163 @@ test("check-only distinguishes manifest coverage from missing and corrupt WAV fi
   fs.writeFileSync(path.join(packs, "roles.json"), JSON.stringify({active:{version:"test",hash:digest(wrongLength)}}));
   assert.equal(check().corruptFiles, 1);
 });
+
+const voicePython = path.join(ROOT, "artifacts/mc-onnx/Scripts/python.exe");
+const meanArgs = ["--no-studio", "--voice-engine", "meanvc2-cuda"];
+function meanAvailable() {
+  if (![voicePython, "artifacts/meanvc2-pilot/content_80ms.onnx", "artifacts/meanvc2-pilot/dit_40ms.onnx",
+    "artifacts/meanvc2-pilot/vocoder.onnx", "artifacts/mc-two-01/anchors.json"]
+    .every(file => fs.existsSync(path.resolve(ROOT, file)))) return false;
+  return cudaAvailable();
+}
+
+function cudaAvailable() {
+  return spawnSync(voicePython, ["-B", "-c",
+    "import onnxruntime as ort, sys; sys.exit(int('CUDAExecutionProvider' not in ort.get_available_providers()))"],
+  { ...cwd, timeout: 10000 }).status === 0;
+}
+
+test("GPU CLI rejects conflicting engines, CPU overrides and invalid steps", () => {
+  for (const [args, pattern] of [
+    [["--voice-engine", "unsupported"], /Unsupported --voice-engine/],
+    [[...meanArgs, "--inference", "cpu"], /requires CUDA inference/],
+    [["--voice-engine", "rvc-cuda"], /pinned -Profiles/],
+    [["--voice-engine", "llvc", "--meanvc-steps", "1"], /requires --voice-engine/],
+    [["--no-voice", "--meanvc-steps", "1"], /requires --voice-engine/],
+    [[...meanArgs, "--meanvc-steps", "3"], /steps 1 or 2/],
+    [[...meanArgs, "--meanvc-anchors", ".", "--profiles", "voices.json"], /--meanvc-anchors.*--profiles/]
+  ]) assert.match(invoke([...args, "--check-only"]).reason, pattern);
+});
+
+test("GPU manifest probe accepts leading diagnostics and reports effective MeanVC2 steps", () => {
+  const { gpuProfiles } = require(ENTRY);
+  const config = { voiceEngine: "meanvc2-cuda", meanvcSteps: 2 };
+  const blockSizes = { female_lively: 640, male_host: 640 };
+  for (const stepsByVoice of [{ female_lively: 1, male_host: 1 }, { female_lively: 1, male_host: 2 }]) {
+    const stdout = "provider diagnostics\r\n" + JSON.stringify({ blockSizes, stepsByVoice }) + "\r\n";
+    const info = gpuProfiles(config, () => ({ status: 0, stdout }));
+    assert.deepEqual(info.steps, stepsByVoice.male_host === 1 ? 1 : stepsByVoice);
+  }
+  assert.throws(() => gpuProfiles(config, () => ({ status: 0, stdout: "invalid JSON\n" })),
+    { reason: "Verify GPU voice interpreter, numpy, soundfile and websockets" });
+});
+
+test("torch-only preflight reports CUDA and cuDNN only after a successful probe", () => {
+  const { gpuProfiles } = require(ENTRY);
+  const config = { voiceEngine: "rvc-cuda" };
+  const stdout = JSON.stringify({ blockSizes: { male_host: 640 }, tuning: { male_host: { format: "rvc-pth-v2" } } });
+  const probe = status => (_, args) => args[4].includes("torch.cuda.is_available") ? { status } : { status: 0, stdout };
+  assert.throws(() => gpuProfiles(config, probe(1)), /torch CUDA with cuDNN/);
+  const info = gpuProfiles(config, probe(0));
+  assert.equal(info.runtime, "torch");
+  assert.equal(info.cudaAvailable, true);
+  assert.equal(info.cudnnAvailable, true);
+  assert.equal(info.inferenceProbeOk, true);
+});
+
+test("PowerShell rejects empty and whitespace MeanvcSteps", { skip: process.platform !== "win32" }, () => {
+  for (const value of ["", "   "]) {
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      "& './start-show.ps1' -Offline -CheckOnly -VoiceEngine meanvc2-cuda -MeanvcSteps '" + value + "'"],
+      { ...cwd, timeout: 10000, encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Empty MeanvcSteps/);
+  }
+});
+
+test("RVC preflight rejects tampered weights", { skip: !fs.existsSync(voicePython) }, async t => {
+  const dir = fixture(t);
+  const profiles = path.join(dir, "voices.json");
+  fs.writeFileSync(path.join(dir, "model.onnx"), "tampered");
+  fs.writeFileSync(profiles, JSON.stringify({ male_host: { file: "model.onnx", sha256: "0".repeat(64) } }));
+  const args = options(await available(), fixture(t), ["--no-studio", "--voice-engine", "rvc-cuda",
+    "--profiles", profiles, "--check-only"]);
+  assert.match(invoke(args).reason, /SHA-256 mismatch/);
+});
+
+test("MeanVC2 check-only leaves local models and rehearsal untouched", async t => {
+  if (!meanAvailable()) return t.skip("Local CUDA and MeanVC2 required");
+  const dir = fixture(t);
+  const snapshot = () => ["meanvc2-pilot", "mc-two-01", "show-dist"].map(name => {
+    const folder = path.join(ROOT, "artifacts", name);
+    return fs.existsSync(folder) ? fs.readdirSync(folder).map(f => [f, fs.lstatSync(path.join(folder, f)).mtimeMs]) : [];
+  });
+  const before = snapshot();
+  const ports = await available();
+  const info = invoke(options(ports, dir, [...meanArgs, "--check-only", "--meanvc-steps", "1"]), 0);
+  assert.equal(info.voice.provider, "CUDAExecutionProvider");
+  assert.equal(info.voice.steps, 1);
+  assert.equal(info.voice.inferenceProbeOk, true);
+  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(snapshot(), before);
+  await available(ports);
+});
+
+test("real MeanVC2 CUDA launcher health", { skip: !integration }, async t => {
+  if (!meanAvailable()) return t.skip("Local CUDA and MeanVC2 required");
+  const ports = await available();
+  await launch(ports, fixture(t), meanArgs, async info => {
+    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
+    assert.equal(health.engine, "MeanVC2");
+    assert.equal(health.provider, "CUDAExecutionProvider");
+    assert.equal(health.blockSize, 640);
+    assert.equal(health.backstageLatencyWarning, true);
+    assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
+  });
+});
+
+test("custom MeanVC2 launcher health matches per-voice step overrides", { skip: !integration }, async t => {
+  if (!meanAvailable()) return t.skip("Local CUDA and MeanVC2 required");
+  const dir = fixture(t);
+  const ports = await available();
+  const profiles = path.join(dir, "profiles.json");
+  const voices = {};
+  for (const role of ["female_lively", "male_host"]) {
+    const file = path.join(ROOT, "artifacts/mc-two-01", role + ".f32");
+    const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    voices[role] = { file, sha256 };
+  }
+  voices.female_lively.steps = 1;
+  fs.writeFileSync(profiles, JSON.stringify(voices));
+  await launch(ports, fixture(t), [...meanArgs, "--profiles", profiles], async info => {
+    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
+    assert.deepEqual(info.voice.steps, { female_lively: 1, male_host: 2 });
+    assert.deepEqual(health.steps, info.voice.steps);
+    assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
+  });
+});
+
+test("default LLVC launcher health without Studio", { skip: !integration }, async t => {
+  const ports = await available();
+  await launch(ports, fixture(t), ["--no-studio"], async info => {
+    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
+    assert.equal(info.voice.engine, "llvc");
+    assert.equal(health.engine, "LLVC");
+    assert.equal(health.provider, "CPUExecutionProvider");
+    assert.equal(health.blockSize, 416);
+    assert.equal(health.referenceGraphSha256, info.voice.referenceGraphSha256);
+  });
+});
+
+test("synthetic RVC CUDA launcher health", { skip: !integration }, async t => {
+  if (!cudaAvailable()) return t.skip("Local CUDA required");
+  const dir = fixture(t);
+  const ports = await available();
+  const model = spawnSync(voicePython, ["-B", "-c",
+    "from server.scripts.test_gpu_live_voice import onnx_fixture; import sys; " +
+    "sys.stdout.buffer.write(onnx_fixture([('pcm', [1, 4160])], 'audio', [1, 4160], 'Sigmoid'))"],
+    { ...cwd, timeout: 10000 });
+  assert.equal(model.status, 0, model.stderr.toString());
+  fs.writeFileSync(path.join(dir, "stream.onnx"), model.stdout);
+  const sha256 = require("node:crypto").createHash("sha256").update(model.stdout).digest("hex");
+  const manifest = path.join(dir, "profiles.json");
+  fs.writeFileSync(manifest, JSON.stringify({ male_host: { file: "stream.onnx", sha256, blockSize: 1600 } }));
+  await launch(ports, fixture(t), ["--no-studio", "--voice-engine", "rvc-cuda", "--profiles", manifest], async info => {
+    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
+    assert.equal(health.engine, "RVC");
+    assert.equal(health.provider, "CUDAExecutionProvider");
+    assert.equal(health.blockSize, 1600);
+    assert.equal(health.tuning.male_host.pitchShift, 7);
+    assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
+  });
+});

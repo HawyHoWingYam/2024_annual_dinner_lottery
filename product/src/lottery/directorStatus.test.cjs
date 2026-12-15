@@ -2,7 +2,7 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const {
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
+  voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 } = require("../admin/directorStatus.cjs");
 const {mcShortcut} = require("./mcKeys.cjs");
 
@@ -181,4 +181,13 @@ test("ordinary dropdown changes select only complete installed tuples", () => {
   assert.equal(installedRoles({ pack, mode: "audio" }), null);
   assert.equal(installedRoles({ pack, rehearsal: { demoVoices: true } }), null);
   assert.equal(installedRoles({}), null);
+});
+
+test("voiceLatencyNotice warns only for MeanVC2", () => {
+  for (const engine of ["MeanVC2", "MeanVC2 · CUDA · 限後台無返聽 (~230 ms)", " meanvc2 "]) {
+    assert.equal(voiceLatencyNotice(engine), "限後台無返聽模式（約 230 ms，勿開耳機返聽）");
+  }
+  for (const engine of ["LLVC", "LLVC · CPU", "RVC · CUDA", "", undefined, "MeanVC20"]) {
+    assert.equal(voiceLatencyNotice(engine), "");
+  }
 });

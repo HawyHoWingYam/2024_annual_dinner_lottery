@@ -38,7 +38,8 @@ function config(argv) {
   const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-extra", "demo-auto", "demo-backup", "demo-video",
     "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
-    "profiles", "data-dir", "cache-dir", "mirror-dir", "dist-dir", "rehearsal-dir", "inference", "voice-engine"];
+    "profiles", "data-dir", "cache-dir", "mirror-dir", "dist-dir", "rehearsal-dir", "inference", "voice-engine",
+    "meanvc-models", "meanvc-anchors", "meanvc-steps"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
     ...flags.map(key => [key, { type: "boolean" }]),
     ...strings.map(key => [key, { type: "string" }])
@@ -68,8 +69,17 @@ function config(argv) {
   const inference = opts.inference ? opts.inference.trim().toLowerCase() : "auto";
   check(inference === "auto" || inference === "cpu", "Invalid --inference (expected auto or cpu)");
   const voiceEngine = opts["voice-engine"] ? opts["voice-engine"].trim().toLowerCase() : "llvc";
-  check(voiceEngine === "llvc",
-    "Unsupported --voice-engine (live show routing supports llvc only; other engines are qualification-gated)");
+  check(["llvc", "meanvc2-cuda", "rvc-cuda"].includes(voiceEngine),
+    "Unsupported --voice-engine (expected llvc, meanvc2-cuda or rvc-cuda)");
+  check(voiceEngine === "llvc" || inference !== "cpu",
+    "GPU voice engine requires CUDA inference (omit --inference cpu)");
+  check(voiceEngine !== "rvc-cuda" || opts.profiles, "RVC CUDA requires a local SHA-256 pinned -Profiles JSON");
+  for (const key of ["meanvc-models", "meanvc-anchors", "meanvc-steps"]) {
+    check(!opts[key] || (voiceEngine === "meanvc2-cuda" && !opts["no-voice"]),
+      "--" + key + " requires --voice-engine meanvc2-cuda");
+  }
+  check(!(opts["meanvc-anchors"] && opts.profiles), "--meanvc-anchors cannot be combined with --profiles");
+  check(!opts["meanvc-steps"] || ["1", "2"].includes(opts["meanvc-steps"]), "Expected --meanvc-steps 1 or 2");
   const port = (key, fallback) => {
     const value = opts[key] || String(fallback);
     check(/^\d+$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535, "Invalid --" + key);
@@ -96,6 +106,9 @@ function config(argv) {
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
     noBuild: !!opts["no-build"], rebuild: !!opts.rebuild,
     inference, voiceEngine,
+    meanvcModels: path.resolve(opts["meanvc-models"] || path.join(ROOT, "artifacts/meanvc2-pilot")),
+    meanvcAnchors: path.resolve(opts["meanvc-anchors"] || path.join(ROOT, "artifacts/mc-two-01")),
+    meanvcSteps: Number(opts["meanvc-steps"] || 2),
     rehearsalDir: opts["rehearsal-dir"] && path.resolve(opts["rehearsal-dir"]),
     dist: opts["dist-dir"] && path.resolve(opts["dist-dir"]),
     studioDir: path.resolve(opts["studio-dir"] || path.join(ROOT, "..", "langcore-live2d-studio")),
@@ -429,6 +442,61 @@ function probeInference(python, provider) {
   return { provider, ok: false, providers: [] };
 }
 
+// Import the service's read-only validators with bytecode and CUDA caches disabled.
+// This keeps anchor rules, graph pins and per-profile revisions identical at bind.
+const GPU_MANIFEST = `
+import json, sys
+from pathlib import Path
+import live_voice as live
+engine, models, anchors, steps, manifest, ids = sys.argv[1:]
+try:
+    if engine == "meanvc2-cuda":
+        specs = live.meanvc_specs(Path(models), Path(anchors), Path(manifest) if manifest else None, int(steps))
+        extra = dict(stepsByVoice={k:v["steps"] for k,v in specs.items()})
+    else:
+        specs = live.rvc_engine.validate_profiles_manifest(Path(manifest), json.loads(ids))
+        extra = dict(tuning={k:live.rvc_tuning(v) for k,v in specs.items()})
+    print(json.dumps(dict(blockSizes={k:v.get("blockSize", 640) for k,v in specs.items()},
+                          profileRevisions={k:v["profile_revision"] for k,v in specs.items()}, **extra)))
+except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
+    print(json.dumps(dict(error=str(exc) if isinstance(exc, ValueError) else "Invalid local GPU profiles")))
+`;
+
+function gpuProfiles(c, runProbe = spawnSync) {
+  const ids = Object.keys(require("../speechPlan").VOICE_PROFILES);
+  const opts = { cwd: __dirname, windowsHide: true, encoding: "utf8", timeout: 30000,
+    env: { ...process.env, CUDA_CACHE_DISABLE: "1" } };
+  const result = runProbe(c.python, ["-B", "-X", "utf8", "-c", GPU_MANIFEST, c.voiceEngine,
+    c.meanvcModels, c.meanvcAnchors, String(c.meanvcSteps), c.profiles || "", JSON.stringify(ids)], opts);
+  const probeError = "Verify GPU voice interpreter, numpy, soundfile and websockets";
+  check(result.status === 0, probeError);
+  let data;
+  try { data = JSON.parse(result.stdout.trim().split(/\r?\n/).pop()); }
+  catch { check(false, probeError); }
+  check(!data?.error, data?.error);
+  check(data?.blockSizes && typeof data.blockSizes === "object", probeError);
+  const profiles = Object.keys(data.blockSizes).sort();
+  check(profiles.length && profiles.every(id => ids.includes(id)), "Unknown local profile IDs");
+  const mean = c.voiceEngine === "meanvc2-cuda";
+  const info = { ...data, profiles, engine: c.voiceEngine, engineLabel: mean ? "MeanVC2" : "RVC",
+    provider: "CUDAExecutionProvider", reference: false, referenceGraphSha256: null, protocol: "onigiri.llvc.1" };
+  if (mean) {
+    const counts = Object.values(data.stepsByVoice);
+    const steps = new Set(counts).size === 1 ? counts[0] : data.stepsByVoice;
+    return { ...info, blockSize: 640, blockMs: 40, backstageLatencyWarning: true, steps };
+  }
+  const formats = profiles.map(id => data.tuning[id].format);
+  if (formats.includes("rvc-pth-v2")) {
+    const torch = runProbe(c.python, ["-B", "-X", "utf8", "-c",
+      "import numpy, soundfile, websockets, torch, sys; sys.exit(0 if torch.cuda.is_available() is True and torch.backends.cudnn.is_available() else 1)"], opts);
+    check(torch.status === 0, "RVC PyTorch requires numpy, soundfile, websockets and torch CUDA with cuDNN");
+    if (!formats.includes("rvc-onnx-v1")) {
+      return { ...info, runtime: "torch", cudaAvailable: true, cudnnAvailable: true, inferenceProbeOk: true };
+    }
+  }
+  return info;
+}
+
 function voiceInfo(c) {
   let files;
   if (c.profiles) {
@@ -438,6 +506,8 @@ function voiceInfo(c) {
     check(files && typeof files === "object" && !Array.isArray(files), "Invalid -Profiles JSON");
   }
   check(regular(c.python) && regular(VOICE), "Voice interpreter missing. Verify -VoicePython or choose -NoVoice");
+  const gpu = c.voiceEngine === "llvc" ? null : gpuProfiles(c);
+  if (gpu?.runtime === "torch") return gpu;
   const cpuReqPath = path.join(__dirname, "requirements-voice.txt");
   const gpuReqPath = path.join(__dirname, "requirements-voice-gpu.txt");
   const cpuVersions = parseRequirements(cpuReqPath);
@@ -461,6 +531,14 @@ function voiceInfo(c) {
   const cudaAvailable = providers.includes("CUDAExecutionProvider");
   const cudnnAvailable = Boolean(probe.cudnnAvailable);
   const ids = Object.keys(require("../speechPlan").VOICE_PROFILES);
+  if (gpu) {
+    check(matchesGpu, "GPU voice requires requirements-voice-gpu.txt");
+    check(cudaAvailable && cudnnAvailable, "GPU voice requires CUDAExecutionProvider and cuDNN");
+    const gpuProbe = probeInference(c.python, "CUDAExecutionProvider");
+    check(gpuProbe.ok === true, "GPU voice CUDA inference probe failed");
+    return { ...gpu, python, runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
+      inferenceProbeOk: true, inferenceProbe: gpuProbe, gpuProbe };
+  }
   // Reference files are pinned by the same table as the offline Python builder.
   // CheckOnly must not write a derived graph or start a service.
   let buildReference = false;
@@ -500,7 +578,7 @@ function voiceInfo(c) {
   return {
     inferenceProbeOk: probeResult.ok, inferenceProbe: probeResult,
     ...(useCuda ? { gpuProbe: probeResult } : {}),
-    python, engine: c.voiceEngine, runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
+    python, engine: c.voiceEngine, provider: "CPUExecutionProvider", runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
     profiles: names, reference: !c.profiles, buildReference, referenceGraphSha256, protocol: "onigiri.llvc.1"
   };
 }
@@ -860,19 +938,41 @@ async function startDependencies(c, details, children, signal) {
   }
   if (c.voice && !signal.aborted) {
     const args = ["-B", "-X", "utf8", "-u", "-c", PYTHON, VOICE, "--port", String(c.voicePort),
-      "--stage-port", String(c.lotteryPort)];
+      "--stage-port", String(c.lotteryPort), "--engine", c.voiceEngine];
+    const voice = details.voice;
+    const label = voice.engineLabel || "LLVC";
+    if (label === "MeanVC2") {
+      args.push("--meanvc-models", c.meanvcModels, "--meanvc-steps", String(c.meanvcSteps));
+      if (!c.profiles) args.push("--meanvc-anchors", c.meanvcAnchors);
+    }
     if (c.profiles) args.push("--profiles", c.profiles);
-    const ready = await service("LLVC", c.python, args, ROOT, children);
-    check(ready.port === c.voicePort && ready.engine === "LLVC", "Incorrect voice service");
+    const ready = await service(label, c.python, args, ROOT, children);
+    check(ready.port === c.voicePort && ready.engine === label && ready.provider === voice.provider, "Incorrect voice service");
     const health = await get(c.voicePort, "/health");
-    check(health.id === "onigiri-llvc" && health.ready === true && health.engine === "LLVC" &&
-      health.reference === details.voice.reference && health.referenceGraphSha256 === details.voice.referenceGraphSha256 &&
+    check(health.id === "onigiri-" + label.toLowerCase() && health.ready === true && health.engine === label &&
+      health.provider === voice.provider &&
+      health.reference === voice.reference && health.referenceGraphSha256 === voice.referenceGraphSha256 &&
       (!health.reference ||
         (health.blockSize === 416 && health.blockMs === 26 && health.profiles?.every(id => health.blockSizes?.[id] === 416))) &&
-      health.protocol === details.voice.protocol && health.sampleRate === 16000 && Array.isArray(health.profiles) &&
-      health.profiles.slice().sort().join() === details.voice.profiles.join() &&
+      health.protocol === voice.protocol && health.sampleRate === 16000 && Array.isArray(health.profiles) &&
+      health.profiles.slice().sort().join() === voice.profiles.join() &&
       health.profiles.every(id => Number.isInteger(health.blockSizes?.[id]) &&
-        health.blockSizes[id] >= 160 && health.blockSizes[id] <= 1600), "LLVC health or profile mismatch");
+        health.blockSizes[id] >= 160 && health.blockSizes[id] <= 1600), label + " health or profile mismatch");
+    if (label !== "LLVC") {
+      const sizes = new Set(Object.values(voice.blockSizes));
+      const common = sizes.size === 1 ? sizes.values().next().value : null;
+      check(health.blockSize === common && health.blockMs === (common && common / 16) &&
+        voice.profiles.every(id => health.blockSizes[id] === voice.blockSizes[id] &&
+          health.profileRevisions?.[id] === voice.profileRevisions[id]), "GPU voice profile mismatch");
+      if (label === "MeanVC2") {
+        check(health.backstageLatencyWarning === true && health.estimatedPaLatencyMs === 230 &&
+          voice.profiles.every(id => (health.steps?.[id] ?? health.steps) === voice.stepsByVoice[id]),
+          "MeanVC2 latency or steps mismatch");
+      } else {
+        check(voice.profiles.every(id => Object.entries(voice.tuning[id]).every(
+          ([k, v]) => health.tuning?.[id]?.[k] === v)), "RVC tuning mismatch");
+      }
+    }
   }
 }
 
@@ -1054,7 +1154,7 @@ async function main(argv) {
   }
 }
 
-module.exports = { leaseBuild };
+module.exports = { leaseBuild, gpuProfiles };
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch(err => {
