@@ -223,3 +223,23 @@ test("applyAvatarControl supports panic-hide, voice selection, award presenter m
   assert.equal(stageAvatar.suppressedByVideo, false);
   assert.match(stageAvatar.embedUrl, /character=onigiri_mc&stage=1/);
 });
+
+test("panic-hide pauses audible video, fences stale ends and requires explicit play after restore", () => {
+  const { applyAvatarControl } = require("./showController");
+  const list = [{ filename: "tone.webm", title: "Tone", url: "/tone.webm" }];
+  const playing = applyVideoControl(createDefaultShowState(), list, {
+    action: "load-play", muted: false, volume: 0.5
+  }).showState;
+  assert.equal(playing.video.muted, false);
+  assert.equal(playing.video.status, "playing");
+  const panic = applyAvatarControl(playing, { action: "panic-hide" }).showState;
+  assert.equal(panic.video.status, "paused");
+  assert.equal(panic.video.commandSeq, playing.video.commandSeq + 1);
+  for (const action of ["play", "toggle", "load-play", "next", "prev"]) {
+    assert.equal(applyVideoControl(panic, list, { action }).ok, false);
+  }
+  const stale = applyVideoTelemetry(panic, { ended: true, commandSeq: playing.video.commandSeq });
+  const restored = applyAvatarControl(stale.showState, { action: "restore" }).showState;
+  assert.equal(restored.video.status, "paused");
+  assert.equal(applyVideoControl(restored, list, { action: "play" }).showState.video.status, "playing");
+});

@@ -90,6 +90,7 @@ function createTtsService({
   const watchers = new Map();
   let lastDataset, refreshTimer;
   let canRefresh = () => true;
+  let onPackChange;
   const coverage = new Map();
 
   function invalidateIndex() {
@@ -136,7 +137,9 @@ function createTtsService({
     refreshTimer = null;
     invalidateIndex();
     watchChanges();
-    return packs.refreshPacks();
+    const result = packs.refreshPacks();
+    onPackChange?.();
+    return result;
   }
 
   function getCachedClipPath(voiceId, text) {
@@ -374,10 +377,12 @@ function createTtsService({
     const result = await operation(...args);
     invalidateIndex();
     watchChanges();
+    onPackChange?.();
     return result;
   };
   return {
     close, refreshPacks, invalidateIndex,
+    setPackChangeHandler(handler) { onPackChange = handler; },
     setPackRefreshGuard(check) { canRefresh = check; },
     getPackStatus: () => ({...packs.getPackStatus(), pendingRefresh: Boolean(refreshTimer)}),
     verifyPack: packs.verifyPack,

@@ -2,7 +2,14 @@ const crypto = require("node:crypto");
 const { publicText, colloquialChoreography } = require("./edgeScripts");
 
 // ADR-0001: forbid tier/rank words in stage speech (preserving proper nouns like "Grand Hyatt" or "Small World").
-const RANKING_WORD_PATTERN = /(?:特\s*別\s*大|特\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等|大|小)\s*[獎奖]|(?:特等|(?<!等)[一二三]等)|\b(?:grand|first|second|third|fourth|fifth|small|medium|large)\s*(?:prize|pool|tier)\b|\b(?:grand|small|medium|large)\b(?![ \t]+[A-Za-z])/i;
+const PUBLIC_NAMES = /\b(?:Grand[ \t]+(?:Hyatt|Seiko|Cinema|Plaza|Lisboa)|Small[ \t]+World|Large[ \t]+Bag|Medium[ \t]+Roast)\b/i;
+const CHINESE_RANK = /(?:特\s*別\s*大|特\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等|大|小)\s*[獎奖]|特等|(?<!等)[一二三]等/;
+const ENGLISH_RANK = /(?<![a-z0-9])(?:grand|first|second|third|fourth|fifth|small|medium|large)(?![a-z0-9])(?:[ \t_]+prize(?![a-z0-9]))?/;
+// Exempt only the known phrase at the current position, never arbitrary English suffixes.
+const RANKING_WORD_PATTERN = new RegExp(CHINESE_RANK.source + "|(?!" + PUBLIC_NAMES.source + ")" + ENGLISH_RANK.source, "i");
+const ALL_RANKS = new RegExp(CHINESE_RANK.source + "|" + ENGLISH_RANK.source, "gi");
+// Escape the marker itself too, so arbitrary input cannot forge a protected span.
+const PROTECTED_TEXT = new RegExp(PUBLIC_NAMES.source + "|\uE000", "gi");
 
 const VOICE_PROFILES = Object.freeze({
   female_lively: Object.freeze({
@@ -124,18 +131,22 @@ function listVoiceProfiles() {
 // Only call this on stage copy. A person's original name is a separate display field.
 function sanitizeNonTieredText(rawText) {
   const tier = "精選禮品";
-  return String(rawText ?? "").trim()
+  const names = [];
+  const cleaned = String(rawText ?? "").trim()
+    .replace(PROTECTED_TEXT, name => "\uE000" + (names.push(name) - 1) + "\uE000")
     .replace(/(?:\bticket\b|票券|券號|票號|抽獎券)\s*[#＃]\s*[\w./-]+/gi, "")
     .replace(/(?:\b(?:ticket[\s_-]*(?:no|id|number)|participant[\s_-]*id|winner[\s_-]*quota|allowed[\s_-]*tiers?|pool[\s_-]*id)\b|票(?:號|号)|抽獎券編號|抽獎券號碼|抽獎券號)\s*[:：=#-]?\s*[\w./-]+/gi, "")
     .replace(/\b(?:group|role|tier|pool)\s*[:：=#]\s*[a-z0-9_|./-]+/gi, "")
     .replace(/(?:\b(?:FT|PT|Guest|grand|small|medium|large)[_-])+(?:FT|PT|Guest|grand|small|medium|large|pool|tier)\b/gi, "")
-    .replace(/(?:特\s*別\s*大|特\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等|大|小)\s*[獎奖]/gi, tier)
-    .replace(/\b(?:grand|first|second|third|fourth|fifth|small|medium|large)\s*(?:prize|pool|tier)\b/gi, tier)
-    .replace(/\b(?:grand|small|medium|large)(?:\s*[/|、]\s*(?:grand|small|medium|large))+\b/gi, tier)
-    .replace(/\b(?:grand|small|medium|large)\b(?![ \t]+[A-Za-z])/gi, tier)
-    .replace(/\b(?:FT|PT|Guest|tier|pool|ticket[_ -]?no|participant[_ -]?id)\b/gi, "")
+    .replace(/\b(?:quota|ticket|pool)\s*[:：=#-]?\s*\d[\w./-]*/gi, "")
+    .replace(/\b(?:FT|PT|Guest|tier|pool|quota|ticket[_ -]?no|participant[_ -]?id)\b/gi, "")
+    .replace(ALL_RANKS, tier)
+    .replace(/精選禮品_+/g, tier + " ")
+    .replace(/\uE000(\d+)\uE000/g, (_, index) => names[index])
+    .replace(/[ \t]{2,}/g, " ")
     .replace(/\s+([，。！？、,.!?])/g, "$1")
     .replace(/^[\s|/、,，]+|[\s|/、,，]+$/g, "").trim();
+  return RANKING_WORD_PATTERN.test(cleaned) ? tier : cleaned;
 }
 
 function publicCaption(text) {

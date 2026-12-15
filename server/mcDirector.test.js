@@ -53,7 +53,7 @@ function setup(t, options = {}) {
     synthesizeToCache: options.synthesize || (() => { throw new Error("unexpected synthesis"); })
   };
   const director = createDirector({
-    service, channel, initial: options.initial, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
+    service, channel, initial: options.initial, demoVoices: options.demoVoices, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
     interruptedRoundId: options.interruptedRoundId, blankNameSpeechText: options.blankNameSpeechText,
     getShow: () => state, setShow: next => { state = next; }, getAwards: () => sections, changed() {}
   });
@@ -1990,4 +1990,38 @@ scenario("AEC/NS toggle plumbs cleanly through director and stageChannel while e
   h.control("takeover");
   h.ack("live-started", h.last("live-start"));
   assert.equal(h.cmd("set-aec-ns", { aecNs: true }).ok, false);
+});
+
+scenario("installed roles guard partial mutations and recheck queued tuples on commit", async t => {
+  const base = { voiceId: "female_lively", personality: "lively", emotion: "neutral" };
+  const male = { ...base, voiceId: "male_host" };
+  const pack = { activeVersion: "v1", roles: [base, male, { ...base, emotion: "excited" }] };
+  const h = setup(t, { packStatus: pack });
+  for (const [action, fields] of [
+    ["set-role", { personality: "formal" }], ["set-voice", { voiceId: "female_warm" }],
+    ["set-emotion", { emotion: "tense" }], ["set-preset", { ...male, emotion: "excited" }]
+  ]) {
+    assert.equal(h.cmd(action, fields).ok, false);
+    assert.deepEqual(h.director.role(), base);
+  }
+  h.director.round("saved", draw);
+  h.control("set-voice", { voiceId: male.voiceId });
+  assert.equal(h.cmd("set-emotion", { emotion: "excited" }).ok, false);
+  pack.roles = [base];
+  h.director.round("completed", draw);
+  assert.equal(h.view().pendingRole, null);
+  assert.deepEqual(h.director.role(), base);
+  h.control("set-mode", { mode: "audio" });
+  h.control("set-role", { personality: "formal" });
+  h.control("set-emotion", { emotion: "excited" });
+  h.control("set-mode", { mode: "human" });
+  assert.deepEqual(h.director.role(), base);
+});
+
+scenario("demo voice performances retain independent mood controls", async t => {
+  const roles = [{ voiceId: "female_lively", personality: "lively", emotion: "neutral" }];
+  const h = setup(t, { demoVoices: true, packStatus: { activeVersion: "demo", roles } });
+  h.control("set-role", { personality: "formal" });
+  h.control("set-emotion", { emotion: "touched" });
+  assert.equal(h.director.role().emotion, "touched");
 });

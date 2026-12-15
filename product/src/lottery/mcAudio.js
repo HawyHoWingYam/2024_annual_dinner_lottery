@@ -21,7 +21,7 @@ function createAudioContext() {
 //   (b) sfxSource -> sfxGain (independent volume/mute, -8 dB speech ducking) -> emergencyOutputGain
 //   (c) emergencyOutputGain -> outputMonitor -> ctx.destination
 // SFX NEVER feeds speechAnalyser, and panicCut() unconditionally silences all branches.
-export function createMcAudio({ report, frame, status, selected, isOutput }) {
+export function createMcAudio({ report, frame, status, selected, isOutput, audioUnlocked = () => true }) {
   let ctx;
   let speechGain;
   let speechAnalyser;
@@ -46,12 +46,13 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
   };
   let raf = 0;
   let timer = 0;
-  const outputActive = () => ctx && ctx.state === "running";
+  const outputActive = () => audioUnlocked() && ctx && ctx.state === "running";
   const isCurrent = item => current === item && item.gen === generation && isOutput();
   const speechAudible = () => Boolean(current && !current.cue.silent);
   const samples = new Float32Array(512);
   const S = { audioReady: false, silent: true, engine: "LLVC · CPU" };
   const update = info => {
+    if (info.liveReady === false && !info.profileRevision) S.profileRevision = "";
     Object.assign(S, info);
     status(S);
   };
@@ -73,11 +74,15 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     }
   }
 
-  function invalidateCheck(voiceId) {
+  function invalidateCheck(voiceId, { trimOnly = false } = {}) {
     if (voiceId && testedRoute === routeId(voiceId)) return;
     if (current?.checking && current.route !== routeId(voiceId)) cut();
     testedRoute = "";
-    if (S.liveReady) update({ liveReady: false, glitches: undefined, vcMs: undefined, vcPeakMs: undefined });
+    // A trim edit requires a new sound check, but still belongs to the verified model.
+    if (S.liveReady || (S.profileRevision && S.profileVoiceId !== voiceId)) {
+      update({ liveReady: false, profileRevision: trimOnly && S.profileVoiceId === voiceId ? S.profileRevision : "",
+        glitches: undefined, vcMs: undefined, vcPeakMs: undefined });
+    }
   }
 
   function cutSpeech(keepLive = false) {
@@ -167,19 +172,21 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
   }
 
   function unlock() {
-    if (!isOutput()) return;
+    if (!isOutput() || !audioUnlocked()) return;
     if (!ctx) {
       ctx = createAudioContext();
       speechGain = ctx.createGain();
       speechGain.gain.value = 0;
       speechAnalyser = ctx.createAnalyser();
       speechAnalyser.fftSize = samples.length;
+      speechAnalyser.stageMonitor = "speech";
       sfxGain = ctx.createGain();
       sfxGain.gain.value = 0;
       emergencyOutputGain = ctx.createGain();
       emergencyOutputGain.gain.value = panicked ? 0 : 1;
       outputMonitor = ctx.createAnalyser();
       outputMonitor.fftSize = samples.length;
+      outputMonitor.stageMonitor = "mixed";
       const limiter = ctx.createDynamicsCompressor();
       limiter.threshold.value = -6;
       limiter.knee.value = 3;
@@ -372,7 +379,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
     const item = begin({ ...cue, live: true }, true);
     item.checking = checkOnly;
     item.route = routeId(cue.voiceId);
-    update({ glitches: 0, vcMs: undefined, vcPeakMs: undefined, maxGapMs: 0, queueDrops: 0, reserveMs: undefined });
+    update({ profileRevision: "", glitches: 0, vcMs: undefined, vcPeakMs: undefined, maxGapMs: 0, queueDrops: 0, reserveMs: undefined });
     try {
       await route();
       if (!isCurrent(item)) return;
@@ -390,10 +397,11 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
       });
       if (!isCurrent(item)) return liveInput.close();
       item.release = liveInput.close;
+      const profile = { engine: liveInput.engine, profileRevision: liveInput.profileRevision || "", profileVoiceId: cue.voiceId };
       if (checkOnly) {
         cut();
         testedRoute = item.route;
-        update({ liveReady: true, warning: "", engine: liveInput.engine });
+        update({ liveReady: true, warning: "", ...profile });
         return;
       }
       item.durationMs = 0;
@@ -403,7 +411,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
       speechGain.gain.value = 1;
       applySfxGain();
       testedRoute = item.route;
-      update({ silent: false, liveReady: true, warning: "", engine: liveInput.engine });
+      update({ silent: false, liveReady: true, warning: "", ...profile });
       frame(item.cue, "started", 0, 0, 0);
       tick(item);
       if (!await report(cue, "live-started") && isCurrent(item)) {
@@ -440,6 +448,10 @@ export function createMcAudio({ report, frame, status, selected, isOutput }) {
       (!speechGain || speechGain.gain.value === 0) &&
       (!sfxGain || sfxGain.gain.value === 0) &&
       (!panicked || !emergencyOutputGain || emergencyOutputGain.gain.value === 0),
-    hide: () => { panicCut(); if (ctx?.state === "running") void ctx.suspend().catch(() => {}); }
+    hide: () => {
+      panicCut();
+      update({ audioReady: false });
+      if (ctx?.state === "running") void ctx.suspend().catch(() => {});
+    }
   };
 }

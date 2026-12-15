@@ -139,7 +139,10 @@ test("converted output is bounded if the service returns a burst after a stall",
   assert.equal(s.worklet.underruns,5);
   assert.equal(s.worklet.queueDrops,5);
   assert.equal(s.worklet.maxGap,0);
+  const queued = s.worklet.queue.slice();
+  assert.ok(queued.every(block => block.some(sample => sample !== 0)));
   s.stop();
+  assert.ok(queued.every(block => block.every(sample => sample === 0)));
   assert.equal(s.worklet.queue.length,0);
 });
 

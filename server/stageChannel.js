@@ -83,6 +83,12 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
       }
       if (Object.keys(delegates).length > 0) next.delegates = delegates;
     }
+    if (typeof data.profileRevision === "string" && /^[a-f0-9]{16,64}$/i.test(data.profileRevision)) {
+      next.profileRevision = data.profileRevision.toLowerCase();
+      if (typeof data.profileVoiceId === "string" && Object.hasOwn(VOICE_PROFILES, data.profileVoiceId)) {
+        next.profileVoiceId = data.profileVoiceId;
+      }
+    }
     next.trimRevision = typeof data.trimRevision === "string" ? data.trimRevision.slice(0, 80) : "";
     next.voiceTrim = {};
     for (const id of Object.keys(VOICE_PROFILES)) {
@@ -90,6 +96,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
       if (next.selected.input && next.trimRevision && validTrim(db)) next.voiceTrim[id] = db;
     }
     const flagged = LEASE_FIELDS.concat(TEXT_FIELDS).some(key => next[key] !== stats[key]) ||
+      next.profileRevision !== stats.profileRevision || next.profileVoiceId !== stats.profileVoiceId ||
       next.trimRevision !== stats.trimRevision ||
       JSON.stringify(next.voiceTrim) !== JSON.stringify(stats.voiceTrim) ||
       JSON.stringify(next.devices) !== JSON.stringify(stats.devices) ||

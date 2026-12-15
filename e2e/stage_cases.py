@@ -195,15 +195,22 @@ class StageCases:
         self.stage.wait_for_function("Math.abs(document.querySelector('#stageVideo').currentTime-.6)<.12")
         self.video("play")
         self.wait_video()
+        self.award_video_panic_race()
         self.video("config", mode="fullscreen", loop=True)
         self.stage.wait_for_function("document.querySelector('#videoStage.is-fullscreen')")
         self.stage.wait_for_timeout(650)
+        self.stage.wait_for_function("!document.querySelector('#stageVideo').muted")
+        self.local_video_panic_race()
         self.spin("Shift+X", self.assistant)
         self.wait_mc(lambda d: d["mute"] == "confirmed")
-        self.wait_video()
+        self.wait_video(False)
+        assert self.stage.locator("#stageVideo").evaluate("v => v.muted")
         self.shot("fullscreen-emergency")
         self.control("restore")
         self.control("set-mode", mode="video")
+        assert self.api()["videos"]["active"]["status"] == "paused"
+        self.wait_video(False)
+        self.video("play")
         self.wait_video()
         self.note("A23 four corners, small/medium/large, 1/2/5/10 names")
         cases = [("A1",10),("B1",1),("B2",2),("B5",5)]
@@ -237,6 +244,106 @@ class StageCases:
         self.control("set-mode", mode="human")
         assert not self.get_log("media")
         self.note("A23 playback and 18 layouts verified")
+        self.video_unlock_case()
+
+    def award_video_panic_race(self):
+        self.video("config", mode="corner")
+        self.stage.wait_for_function("videoStage.classList.contains('is-corner') && !stageVideo.muted")
+        # Deliver the pre-panic award reply before any fresh stage poll can correct it.
+        replies = []
+        self.stage.evaluate("""() => {
+          const fetch = window.fetch;
+          const gate = new Promise(resolve => {
+            window.resumePolls = () => { window.fetch = fetch; resolve(); };
+          });
+          window.fetch = async (url, opts) => {
+            if (url === '/api/state?view=stage') await gate;
+            return fetch(url, opts);
+          };
+        }""")
+        self.stage.route("**/api/stage/awards/navigate",
+                         lambda route: replies.append((route, route.fetch())), times=1)
+        self.spin("ArrowRight")
+        self.until(lambda _: replies, what="delayed award navigation")
+        route, response = replies[0]
+        stale = response.json()["state"]
+        assert stale["avatar"]["enabled"] and stale["video"]["status"] == "playing"
+        self.spin("Shift+X", self.assistant)
+        self.wait_mc(lambda d: d["mute"] == "confirmed")
+        route.fulfill(response=response)
+        self.stage.wait_for_timeout(250)
+        assert self.stage.evaluate("stageVideo.paused && stageVideo.muted")
+        self.stage.evaluate("resumePolls()")
+        self.control("restore")
+        self.video("play")
+        self.wait_video()
+        self.note("Stale award response after Admin panic kept video silent")
+
+    def local_video_panic_race(self):
+        # Hold the local POST while a fresh poll returns the still-playing deck.
+        held = []
+        self.stage.route("**/api/admin/avatar/control", lambda route: held.append(route), times=1)
+        self.spin("Shift+X")
+        self.until(lambda _: held, what="local panic POST")
+        self.wait_video(False)
+        for failed in (False, True):
+            if failed:
+                held[0].fulfill(status=503, json={"ok": False})
+            with self.stage.expect_response("**/api/state?view=stage") as poll:
+                self.video("config", volume=.19 if failed else .20)
+            stale = poll.value.json()
+            assert stale["avatar"]["enabled"] and stale["video"]["status"] == "playing"
+            self.stage.wait_for_timeout(200)
+            assert self.stage.locator("#stageVideo").evaluate("v => v.paused && v.muted")
+        self.note("Enabled polls during and after a failed local panic stayed silent")
+
+    def video_unlock_case(self):
+        self.stage.goto("about:blank")
+        self.wait_mc(lambda d: not d["stage"]["connected"])
+        self.stage = self.open_stage()
+        self.stage.wait_for_function("document.documentElement.dataset.stagePrimary==='true'")
+        # Force the browser denial deterministically. An initial muted attempt is a failure.
+        self.stage.evaluate("""() => {
+          window.playAttempts = [];
+          const video = document.querySelector('#stageVideo');
+          const play = video.play.bind(video);
+          video.play = () => {
+            playAttempts.push(video.muted);
+            if (playAttempts.length === 1 && !video.muted)
+              return Promise.reject(new DOMException('Test autoplay denial', 'NotAllowedError'));
+            return play();
+          };
+        }""")
+        self.video("load-play", filename="demo.webm", mode="fullscreen", muted=False, loop=True)
+        self.wait_video()
+        assert self.stage.evaluate("playAttempts[0] === false && playAttempts[1] === true")
+
+        def check_unlock():
+            self.stage.locator("#stageUnlockBtn").wait_for(state="visible")
+            self.until(lambda s: s["videos"]["telemetry"]["status"] == "autoplay-muted"
+                       and s["videos"]["telemetry"]["autoplayMuted"], what="Admin unlock banner")
+            banner = self.admin.get_by_text("大螢幕尚未解鎖聲音")
+            banner.wait_for(state="visible")
+            self.stage.evaluate("window.dispatchEvent(new KeyboardEvent('keydown',{key:'a'}))")
+            self.stage.wait_for_timeout(1200)
+            assert self.stage.evaluate("stageVideo.muted && !stageUnlockBtn.hidden && !window.masterMonitor")
+            assert self.api()["videos"]["telemetry"]["status"] == "autoplay-muted"
+            self.stage.locator("#stageUnlockBtn").click()
+            self.stage.wait_for_function("!stageVideo.muted && stageUnlockBtn.hidden")
+            self.until(lambda s: s["director"]["stage"]["audioReady"]
+                       and not s["videos"]["telemetry"]["autoplayMuted"], what="trusted unlock")
+            banner.wait_for(state="hidden")
+
+        check_unlock()
+        previous = self.stage
+        self.stage = self.page("standby", "/")
+        self.stage.wait_for_function("!stageVideo.paused && stageVideo.muted && !stageTakeoverBtn.hidden")
+        previous.close()
+        self.stage.locator("#stageTakeoverBtn").click()
+        self.stage.wait_for_function("document.documentElement.dataset.stagePrimary==='true'")
+        check_unlock()
+        self.video("stop")
+        self.note("Initial autoplay fallback and takeover unlock telemetry verified")
 
     def preload_tracking(self):
         """Exercise the visible, manual warm-up button without requesting media."""

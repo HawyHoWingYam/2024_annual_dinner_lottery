@@ -1,6 +1,6 @@
 import "./director.css";
 const {
-  QUICK_PRESETS, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
+  QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   cameraNotice, roleNotice, roundNotice, editingField, roleChoices
 } = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
@@ -242,13 +242,32 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const el = $(id), busy = String(choices.waiting(id));
     if (el.getAttribute("aria-busy") !== busy) el.setAttribute("aria-busy", busy);
   }
+  function selectedRole(d, a) {
+    return { voiceId: a.voiceId, personality: d.personality, emotion: d.emotion, ...d.pendingRole };
+  }
   function syncRoles({director: d, avatar: a}) {
-    syncChoice("aimc-voice-select", a.voices.filter(v => !d.rehearsal?.demoVoices || v.id !== "female_warm")
-      .map(v => [v.id, voice[v.id] || v.label]), d.pendingRole?.voiceId ?? a.voiceId);
-    syncChoice("mc-personality", d.personalities.map(v => [v.id, v.label]), d.pendingRole?.personality ?? d.personality);
-    syncChoice("mc-emotion", d.emotions.map(v => [v.id, v.label]), d.pendingRole?.emotion ?? d.emotion);
+    const { voiceId, personality, emotion } = selectedRole(d, a);
+    const roles = installedRoles(d);
+    const byVoice = roles?.filter(r => r.voiceId === voiceId);
+    syncChoice("aimc-voice-select", a.voices
+      .filter(v => (!d.rehearsal?.demoVoices || v.id !== "female_warm") && (!roles || roles.some(r => r.voiceId === v.id)))
+      .map(v => [v.id, voice[v.id] || v.label]), voiceId);
+    syncChoice("mc-personality", d.personalities
+      .filter(v => !byVoice || byVoice.some(r => r.personality === v.id))
+      .map(v => [v.id, v.label]), personality);
+    syncChoice("mc-emotion", d.emotions
+      .filter(v => !byVoice || byVoice.some(r => r.personality === personality && r.emotion === v.id))
+      .map(v => [v.id, v.label]), emotion);
   }
   async function choose(id, value, cmd) {
+    const { director, avatar } = state();
+    const roles = installedRoles(director);
+    if (roles) {
+      const field = { "aimc-voice-select": "voiceId", "mc-personality": "personality", "mc-emotion": "emotion" }[id];
+      const role = selectInstalledRole(roles, selectedRole(director, avatar), field, value);
+      if (!role) return syncRoles(state());
+      cmd = { action: "set-preset", ...role };
+    }
     const finish = choices.begin(id, value);
     $(id).setAttribute("aria-busy", "true");
     try {
@@ -275,6 +294,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   let deviceSignature = "";
   let previousDevices = "";
   let trimSignature = "";
+  let lastTrimKey = null;
   let lastPress = 0;
   function render(s = state()) {
     if (!s?.director) return;
@@ -437,14 +457,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     text("mc-aec-status", aecNs ? "已開啟（防回音與環境降噪）" : "已關閉（直通原始收音，請先試聲）");
     const applied = st.voiceTrim?.[a.voiceId] ?? 0;
     const signature = JSON.stringify([a.voiceId, st.trimRevision, applied]);
+    const trimKey = trimSuggestionKey({ voiceId: a.voiceId, stage: st });
     if (signature !== trimSignature) {
+      // Save a confirmed edit only on the same verified route. A new model can
+      // initially report the old session trim, which is not a calibration for it.
+      if (trimKey && trimKey === lastTrimKey && Object.hasOwn(st.voiceTrim || {}, a.voiceId)) {
+        writeTrimSuggestion(trimKey, st.voiceTrim[a.voiceId]);
+      }
       trimSignature = signature;
       setOptions("mc-trim", trimSteps, String(applied), signature);
     }
-    const trimKey = trimSuggestionKey({ voiceId: a.voiceId, stage: st });
-    if (trimKey && Object.hasOwn(st.voiceTrim || {}, a.voiceId) && isValidTrimDb(st.voiceTrim[a.voiceId])) {
-      writeTrimSuggestion(trimKey, st.voiceTrim[a.voiceId]);
-    }
+    lastTrimKey = trimKey;
     const savedTrimDb = trimKey ? readTrimSuggestions()[trimKey] : undefined;
     const routeMatches = () => ["input","output"].every(k => $("mc-" + k).value === (selected[k] || ""));
     const trimEnabled = active && !devicesBlocked && !busy && !pendingMic && !d.voiceDisabled &&
@@ -621,7 +644,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     if (action === "set-preset") {
       return control({
         action: "set-preset",
-        voiceId: s.director.pendingRole?.voiceId ?? s.avatar.voiceId,
+        voiceId: cmd.voiceId ?? s.director.pendingRole?.voiceId ?? s.avatar.voiceId,
         personality: cmd.personality,
         emotion: cmd.emotion
       });
@@ -633,6 +656,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       const stage = s.director.stage, voiceId = s.avatar.voiceId;
       const applied = stage.voiceTrim?.[voiceId] ?? 0;
       const trimDb = Number(cmd.trimDb);
+      const key = trimSuggestionKey({ voiceId, stage });
+      if (!key || readTrimSuggestions()[key] !== trimDb) return render(s);
       if (!isValidTrimDb(trimDb) || trimSignature !== JSON.stringify([voiceId, stage.trimRevision, applied])) return render(s);
       return control({ action: "set-live-trim", voiceId, trimRevision: stage.trimRevision, trimDb });
     }

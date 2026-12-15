@@ -75,6 +75,11 @@ function loadRoleMatrix(source) {
     seen.add(id);
     roles.push(role);
   }
+  for (const { voiceId } of roles) {
+    if (!seen.has(voiceId + "/lively/neutral")) {
+      throw new Error("--role-matrix 每個聲線必須包含預設組合：" + voiceId + "/lively/neutral");
+    }
+  }
   return roles;
 }
 

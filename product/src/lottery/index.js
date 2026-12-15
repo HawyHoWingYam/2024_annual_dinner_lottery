@@ -59,6 +59,8 @@ const state = {
   currentVideoFilename: "",
   videoVisible: false,
   stageAudioUnlocked: false,
+  requiresFreshUnlock: false,
+  videoGeneration: 0,
   autoplayMuted: false,
   lastPreloadUrl: "",
   workers: [],
@@ -86,7 +88,7 @@ app.innerHTML = `
         <div><h1>百農社</h1><p>HYAKUNOUSHA</p></div>
       </div>
       <div class="top-actions">
-        <button id="stageTakeoverBtn" class="stage-takeover-btn" type="button" hidden>點擊接管為主投影</button>
+        <button id="stageTakeoverBtn" style="position:relative;z-index:50" class="stage-takeover-btn" type="button" hidden>點擊接管為主投影</button>
         <span class="status-pill"><i class="status-dot"></i><span id="lineStatus">正在準備店鋪</span></span>
       </div>
     </header>
@@ -141,6 +143,8 @@ app.innerHTML = `
       <p id="revealBottom" class="reveal-bottom" aria-hidden="true">按 Space / Enter / Esc 或點擊返回</p>
     </div>
   </section>
+  <button id="stageUnlockBtn" type="button" class="stage-takeover-btn" hidden
+    style="position:fixed;top:16px;right:24px;z-index:51">點擊解鎖音訊</button>
   <section id="videoStage" class="video-stage is-hidden" aria-hidden="true">
     <div id="videoBackdrop" class="video-backdrop"></div>
     <div id="videoFrame" class="video-frame" data-corner="bottom-right" data-size="md">
@@ -160,6 +164,7 @@ const dom = {
   stagePrizeTitle: document.querySelector("#stagePrizeTitle"),
   rackBay: document.querySelector("#rackBay"),
   workerLine: document.querySelector("#workerLine"),
+  stageUnlockBtn: document.querySelector("#stageUnlockBtn"),
   stageTakeoverBtn: document.querySelector("#stageTakeoverBtn"),
   hatch: document.querySelector("#roofHatch"),
   awardMoment: document.querySelector("#awardMoment"),
@@ -231,24 +236,37 @@ function updateTakeoverButton(info) {
 const projection = createProjection({
   iframe: dom.avatarIframe,
   phase: () => state.machine.phase,
+  audioUnlocked: () => state.stageAudioUnlocked,
   onOwner(owns, meta = {}) {
     document.documentElement.dataset.stagePrimary = String(owns);
     if (owns) {
-      if (meta.manualTakeover) {
+      if (meta.manualTakeover || state.requiresFreshUnlock) {
         // Delayed manual takeover can exceed browser user-gesture activation and the
         // 1.8 s gesture memory; always require a separate post-takeover audio unlock gesture.
         pendingUnlockUntil = 0;
-        state.stageAudioUnlocked = false;
+        lockStageAudio();
+        dom.stageUnlockBtn.hidden = false;
         dom.lineStatus.textContent = "已接管為主投影 · 請再點擊畫面解鎖音訊";
       } else if (performance.now() < pendingUnlockUntil) {
-        handleAudioUnlockGesture();
+        unlockStageAudio();
+      }
+      // A monitor may have started muted before the first lease was granted.
+      // Re-attempt play as primary so the browser can allow or reject audible autoplay.
+      if (state.videoVisible && !state.latestVideoState?.muted && !projection.panicked()) {
+        if (state.requiresFreshUnlock) {
+          setAutoplayMuted(true);
+          sendVideoTelemetry();
+        } else if (dom.stageVideo.muted) {
+          state.videoGeneration++;
+          dom.stageVideo.pause();
+        }
       }
       void rounds.sync();
     } else {
       pendingUnlockUntil = 0;
       rounds.cancel();
-      dom.stageVideo.muted = true;
-      state.stageAudioUnlocked = false;
+      lockStageAudio();
+      dom.stageUnlockBtn.hidden = true;
     }
     syncAvatarLayer();
   },
@@ -261,6 +279,15 @@ const projection = createProjection({
   onRefresh: pollStageState,
   onPanic() {
     state.panicSeq += 1;
+    state.mutationSeq += 1; // Discard any pre-panic video poll still in flight.
+    setAutoplayMuted(false);
+    state.videoGeneration++;
+    dom.stageVideo.muted = true;
+    dom.stageVideo.pause();
+  },
+  isVideoQuiet() {
+    const video = dom.stageVideo;
+    return video.paused || video.muted || video.volume === 0 || !video.src;
   },
   onDismiss(roundId, attempt) {
     const ticket = rounds.activeTicket;
@@ -269,6 +296,22 @@ const projection = createProjection({
 });
 const rounds = createRoundClient({
   stageId: projection.stageId, isPrimary: projection.owns,
+  // Preserve round acknowledgements, but discard attached snapshots that crossed a panic.
+  async fetchImpl(url, options) {
+    const panicSeq = state.panicSeq;
+    const response = await fetch(url, options);
+    return {
+      ok: response.ok, status: response.status,
+      async json() {
+        const result = await response.json();
+        if (result?.state && panicSeq !== state.panicSeq) {
+          delete result.state;
+          void pollStageState();
+        }
+        return result;
+      }
+    };
+  },
   canOpen: () => state.machine.phase === STAGE_PHASES.STANDBY,
   onOpen(prize, winners, ticket) {
     state.machine = transitionPhase(state.machine, STAGE_PHASES.DRAWING);
@@ -1064,6 +1107,11 @@ function sendVideoTelemetry(extra = {}) {
     commandSeq: activeVideo?.commandSeq,
     ...extra
   };
+  // Play events and the periodic heartbeat must not overwrite the fallback banner.
+  if (payload.status === "playing" && payload.autoplayMuted) {
+    payload.status = "autoplay-muted";
+    payload.stageAudioUnlocked = false;
+  }
   fetch("/api/stage/video-telemetry", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1131,23 +1179,39 @@ function applyVideoLayout(videoState, animateMorph) {
   }
 }
 
+function videoAudioAllowed() {
+  return projection.owns() && !state.requiresFreshUnlock && !projection.panicked();
+}
+
+function setAutoplayMuted(muted) {
+  state.autoplayMuted = muted;
+  dom.stageUnlockBtn.hidden = !projection.owns() || !(state.requiresFreshUnlock || muted);
+}
+
+function syncVideoMute(desiredMuted) {
+  const allowed = videoAudioAllowed();
+  setAutoplayMuted(projection.owns() && !desiredMuted && (!allowed || state.autoplayMuted));
+  dom.stageVideo.muted = Boolean(desiredMuted) || !allowed || state.autoplayMuted;
+}
+
 async function attemptVideoPlay(videoEl, desiredMuted, desiredVolume) {
+  if (projection.panicked()) return;
+  const generation = ++state.videoGeneration;
   videoEl.volume = Number.isFinite(desiredVolume) ? Math.max(0, Math.min(1, desiredVolume)) : 1;
-  videoEl.muted = Boolean(desiredMuted);
+  syncVideoMute(desiredMuted);
   try {
     await videoEl.play();
-    state.autoplayMuted = false;
-    if (!desiredMuted) {
-      state.stageAudioUnlocked = true;
-    }
+    if (generation !== state.videoGeneration) return;
     sendVideoTelemetry({ status: "playing" });
   } catch (err) {
+    if (generation !== state.videoGeneration) return;
     if (err && err.name === "NotAllowedError" && !videoEl.muted) {
       videoEl.muted = true;
-      state.autoplayMuted = true;
+      setAutoplayMuted(true);
       try {
         await videoEl.play();
-        sendVideoTelemetry({ status: "playing", autoplayMuted: true, stageAudioUnlocked: false });
+        if (generation !== state.videoGeneration) return;
+        sendVideoTelemetry({ status: "playing" });
       } catch (mutedErr) {
         console.warn("Video playback failed even after mute fallback", mutedErr);
       }
@@ -1159,8 +1223,9 @@ async function attemptVideoPlay(videoEl, desiredMuted, desiredVolume) {
 
 function hideVideoOverlay({ clearSource = false } = {}) {
   const videoEl = dom.stageVideo;
+  state.videoGeneration++;
   videoEl.pause();
-  state.autoplayMuted = false;
+  setAutoplayMuted(false);
   if (!state.videoVisible) {
     if (clearSource) {
       videoEl.removeAttribute("src");
@@ -1193,6 +1258,11 @@ function hideVideoOverlay({ clearSource = false } = {}) {
 function syncVideoLayer(videoState) {
   if (!videoState || typeof videoState !== "object") return;
   state.latestVideoState = videoState;
+  if (projection.panicked()) {
+    dom.stageVideo.muted = true;
+    if (!dom.stageVideo.paused) dom.stageVideo.pause();
+    return;
+  }
 
   if (videoState.preloadUrl && videoState.preloadUrl !== state.lastPreloadUrl) {
     state.lastPreloadUrl = videoState.preloadUrl;
@@ -1231,12 +1301,7 @@ function syncVideoLayer(videoState) {
   videoEl.loop = Boolean(videoState.loop);
   const effectiveVolume = Number.isFinite(videoState.volume) ? Math.max(0, Math.min(1, videoState.volume)) : 1;
   videoEl.volume = effectiveVolume;
-  if (videoState.muted) {
-    videoEl.muted = true;
-    state.autoplayMuted = false;
-  } else if (!state.autoplayMuted) {
-    videoEl.muted = false;
-  }
+  syncVideoMute(videoState.muted);
 
   const sourceChanged =
     state.currentVideoFilename !== videoState.filename ||
@@ -1272,6 +1337,7 @@ function syncVideoLayer(videoState) {
 
   if (videoState.status === "paused") {
     if (!videoEl.paused) {
+      state.videoGeneration++;
       videoEl.pause();
       sendVideoTelemetry({ status: "paused" });
     }
@@ -1442,25 +1508,42 @@ function computeAndSendProceduralGaze() {
 // A user can tap the projector while its first ownership response is in
 // flight. Remember that gesture very briefly, never the command to play.
 let pendingUnlockUntil = 0;
+
+function lockStageAudio() {
+  state.requiresFreshUnlock = true;
+  state.stageAudioUnlocked = false;
+  state.videoGeneration++;
+  dom.stageVideo.muted = true;
+}
+
 function handleAudioUnlockGesture(event) {
+  if (!event.isTrusted || event.target?.closest?.("#stageTakeoverBtn")) return;
+  if (event.target === dom.stageUnlockBtn && event.type !== "click") return;
   if (!projection.owns()) {
-    if (event?.isTrusted && !event.target?.closest?.("#stageTakeoverBtn")) {
+    if (!state.requiresFreshUnlock) {
       pendingUnlockUntil = performance.now() + 1800;
     }
     return;
   }
+  unlockStageAudio();
+}
+
+function unlockStageAudio() {
   pendingUnlockUntil = 0;
-  projection.unlock();
-  if (state.stageAudioUnlocked && !state.autoplayMuted) return;
+  const alreadyUnlocked = state.stageAudioUnlocked;
   state.stageAudioUnlocked = true;
+  state.requiresFreshUnlock = false;
+  const wasAutoplayMuted = state.autoplayMuted;
+  setAutoplayMuted(false);
+  projection.unlock();
+  if (alreadyUnlocked && !wasAutoplayMuted) return;
   if (dom.lineStatus.textContent.includes("解鎖音訊")) {
     dom.lineStatus.textContent = "主投影音訊已解鎖";
   }
   const activeVideo = state.latestVideoState;
-  if (state.videoVisible && state.autoplayMuted && activeVideo && !activeVideo.muted) {
+  if (state.videoVisible && videoAudioAllowed() && activeVideo && !activeVideo.muted) {
     dom.stageVideo.muted = false;
     dom.stageVideo.volume = Number.isFinite(activeVideo.volume) ? activeVideo.volume : 1;
-    state.autoplayMuted = false;
   }
   sendVideoTelemetry({ stageAudioUnlocked: true, autoplayMuted: state.autoplayMuted });
 }
@@ -1469,8 +1552,8 @@ function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
   if (!latest || typeof latest !== "object") return;
 
   if (isOlderStageState(state.machine.pendingStageState ?? state.machine.stageState, latest)) return;
-  projection.sync(latest);
-  syncVideoLayer(projection.owns() ? latest.video : { ...latest.video, muted: true });
+  if (projection.sync(latest) === false) return;
+  syncVideoLayer(latest.video);
   void rounds.sync(latest);
 
   const update = receiveStageState(state.machine, latest);
@@ -1689,9 +1772,11 @@ async function selectPrize(direction) {
 async function navigateStageAward(action) {
   if (!projection.owns() || state.navigatingAward || state.machine.stageState?.stageMode !== "award") return;
   state.navigatingAward = true;
+  const panicSeq = state.panicSeq;
   state.mutationSeq += 1;
   try {
     const result = await postJson("/api/stage/awards/navigate", { action, stageId: projection.stageId, expectedAwardRevision: state.machine.stageState.awardRevision, expectedShowSeq: state.machine.stageState.showSeq });
+    if (panicSeq !== state.panicSeq) return void pollStageState();
     state.mutationSeq += 1;
     if (result?.state) {
       applyIncomingStageState(result.state);
@@ -1764,6 +1849,7 @@ function bindEvents() {
   window.addEventListener("pointerdown", handleAudioUnlockGesture, { capture: true, passive: true });
   window.addEventListener("keydown", handleAudioUnlockGesture, { capture: true, passive: true });
 
+  dom.stageUnlockBtn.addEventListener("click", handleAudioUnlockGesture);
   if (dom.stageTakeoverBtn) {
     dom.stageTakeoverBtn.addEventListener("click", event => {
       event.stopPropagation();
@@ -1827,7 +1913,10 @@ function bindEvents() {
       }
       if (shortcut.action === "draw") return void runDraw();
       if (shortcut.action === "dismiss") return dismissReveal();
-      if (shortcut.action === "panic-hide") projection.panic();
+      if (shortcut.action === "panic-hide") {
+        void projection.panic(() => postJson("/api/admin/avatar/control", shortcut));
+        return;
+      }
       const view = state.machine.stageState;
       if (shortcut.action === "resume") {
         shortcut.revision = view?.awardRevision ?? null;

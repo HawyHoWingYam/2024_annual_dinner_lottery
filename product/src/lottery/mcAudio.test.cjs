@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function loadMcAudio({ fail48k = false, liveOpen } = {}) {
+function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked } = {}) {
   const src = fs.readFileSync(path.join(__dirname, "mcAudio.js"), "utf8")
     .replace(/^import \{ openConvertedInput \} from "\.\/voiceInput";\r?\n/, "")
     .replace("export function createMcAudio", "function createMcAudio");
@@ -110,7 +110,7 @@ function loadMcAudio({ fail48k = false, liveOpen } = {}) {
     frame: (cue, status, t, dur, level) => frames.push({ cue, status, t, dur, level }),
     status: s => statuses.push({ ...s }),
     selected: () => sel,
-    isOutput: () => primary
+    audioUnlocked, isOutput: () => primary
   });
   return {
     mc, contexts, frames, reports, statuses, fetches, decodeQueue,
@@ -235,7 +235,7 @@ test("mcAudio falls back to 44.1 kHz when 48 kHz AudioContext fails and invalida
     fail48k: true,
     liveOpen: async opts => {
       seenOpts.push(opts);
-      return { engine: "LLVC · CPU", close() {} };
+      return { engine: "LLVC · CPU", profileRevision: "a".repeat(64), close() {} };
     }
   });
   h.mc.unlock();
@@ -243,14 +243,39 @@ test("mcAudio falls back to 44.1 kHz when 48 kHz AudioContext fails and invalida
 
   await h.mc.live({ cueId: "chk-1", voiceId: "female_lively" }, true);
   assert.equal(seenOpts[0].aecNs, true);
+  assert.equal(h.statuses.at(-1).profileRevision, "a".repeat(64));
   assert.equal(h.statuses.at(-1).liveReady, true);
 
   // Toggling aecNs changes routeId and invalidates liveReady!
   h.setSelected({ aecNs: false });
   h.mc.invalidateCheck("female_lively");
   assert.equal(h.statuses.at(-1).liveReady, false);
+  assert.equal(h.statuses.at(-1).profileRevision, "");
 
   await h.mc.live({ cueId: "chk-2", voiceId: "female_lively" }, true);
   assert.equal(seenOpts[1].aecNs, false);
   assert.equal(h.statuses.at(-1).liveReady, true);
+  h.setSelected({ voiceTrim: { female_lively: 3 } });
+  h.mc.invalidateCheck("female_lively", { trimOnly: true });
+  assert.equal(h.statuses.at(-1).liveReady, false);
+  assert.equal(h.statuses.at(-1).profileRevision, "a".repeat(64));
+  h.mc.invalidateCheck("male_host");
+  assert.equal(h.statuses.at(-1).profileRevision, "");
+});
+
+test("a running context cannot play after takeover until this owner unlocks", async () => {
+  let unlocked = true;
+  const h = loadMcAudio({ audioUnlocked: () => unlocked });
+  h.mc.unlock();
+  h.mc.hide();
+  unlocked = false;
+  h.contexts[0].state = "running";
+  h.mc.clearPanic();
+  await assert.rejects(h.mc.route());
+  assert.equal((await h.mc.playSfx("winner_reveal")).ok, false);
+  assert.equal(h.contexts[0].sources.length, 0);
+  unlocked = true;
+  h.mc.unlock();
+  assert.equal((await h.mc.playSfx("winner_reveal")).ok, true);
+  h.mc.hide();
 });

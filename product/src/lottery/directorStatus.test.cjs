@@ -1,7 +1,7 @@
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const {
-  QUICK_PRESETS, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
+  QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 } = require("../admin/directorStatus.cjs");
 const {mcShortcut} = require("./mcKeys.cjs");
@@ -134,7 +134,7 @@ test("quick mood presets scope cleanly to installed pack.roles and roleNotice tr
   );
 });
 
-test("voiceTrim suggestion key requires unambiguous unique device labels and includes engine + AEC/NS", () => {
+test("voiceTrim suggestion key requires unambiguous unique device labels and includes the verified profile revision + AEC/NS", () => {
   const devices = [
     { id: "default", kind: "audioinput", label: "Default - USB Headset" },
     { id: "mic-1", kind: "audioinput", label: "Shure MV7 Headset" },
@@ -144,16 +144,21 @@ test("voiceTrim suggestion key requires unambiguous unique device labels and inc
     { id: "out-default", kind: "audiooutput", label: "Default - Speakers" }
   ];
   const baseStage = {
-    engine: "LLVC · CUDA",
+    engine: "LLVC · CUDA", profileRevision: "a".repeat(64),
     devices,
     selected: { input: "mic-1", output: "out-1", camera: "", aecNs: true }
   };
   const k1 = trimSuggestionKey({ voiceId: "female_lively", stage: baseStage });
   const k2 = trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, aecNs: false } } });
-  const k3 = trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, engine: "RVC · CUDA" } });
+  const k3 = trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, profileRevision: "b".repeat(64) } });
   assert.ok(k1 && k2 && k3);
   assert.notEqual(k1, k2);
   assert.notEqual(k1, k3);
+  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, engine: "renamed" } }), k1);
+  for (const profileRevision of [undefined, "", "unknown", "123", "g".repeat(64)]) {
+    assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, profileRevision } }), null);
+  }
+  assert.equal(trimSuggestionKey({ voiceId: "male_host", stage: { ...baseStage, profileVoiceId: "female_lively" } }), null);
   // Suppress ambiguous default, blank, or duplicate labels
   assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, input: "default" } } }), null);
   assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, output: "" } } }), null);
@@ -161,4 +166,19 @@ test("voiceTrim suggestion key requires unambiguous unique device labels and inc
   assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, output: "out-default" } } }), null);
   assert.equal(formatTrimSuggestionLabel(2.5), "套用上次校準 (+2.5 dB)");
   assert.equal(formatTrimSuggestionLabel(-1), "套用上次校準 (-1.0 dB)");
+});
+
+test("ordinary dropdown changes select only complete installed tuples", () => {
+  const base = { voiceId: "female_lively", personality: "lively", emotion: "neutral" };
+  const playful = { ...base, personality: "playful", emotion: "playful" };
+  const male = { ...base, voiceId: "male_host" };
+  const pack = { activeVersion: "v1", roles: [base, playful, male] };
+  const roles = installedRoles({ pack, mode: "auto" });
+  assert.equal(selectInstalledRole(roles, base, "personality", "playful"), playful);
+  assert.equal(selectInstalledRole(roles, playful, "voiceId", "male_host"), male);
+  assert.ok(!selectInstalledRole(roles, male, "emotion", "playful"));
+  assert.ok(!selectInstalledRole(roles, male, "voiceId", "female_warm"));
+  assert.equal(installedRoles({ pack, mode: "audio" }), null);
+  assert.equal(installedRoles({ pack, rehearsal: { demoVoices: true } }), null);
+  assert.equal(installedRoles({}), null);
 });

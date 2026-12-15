@@ -20,7 +20,7 @@ const emotionFaces = {
 // All clocks below are failure deadlines or deliberate pauses. Only an output
 // acknowledgement can mark a name read, release the mic, or advance a queue.
 function createDirector({
-  channel, service, getShow, setShow, getAwards, changed, initial, interruptedRoundId,
+  channel, service, getShow, setShow, getAwards, changed, initial, interruptedRoundId, demoVoices = false,
   pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000, blankNameSpeechText = false
 }) {
   let mode = initial?.mode ?? "auto";
@@ -107,6 +107,7 @@ function createDirector({
     return config;
   }
   function activePackRoles() {
+    if (demoVoices) return null;
     const status = service?.getPackStatus?.();
     if (!status || !status.activeVersion || !Array.isArray(status.roles) || status.roles.length === 0) return null;
     return status.roles;
@@ -119,8 +120,9 @@ function createDirector({
   function sameRoleTuple(a, b) {
     return a.voiceId === b.voiceId && a.personality === b.personality && a.emotion === b.emotion;
   }
-  function isRoleCovered(candidate) {
+  function isRoleCovered(candidate, preset = false) {
     if (mode === "audio") {
+      if (!preset) return true;
       const edgeVoices = activeEdgeVoices();
       return !edgeVoices || edgeVoices.has(candidate.voiceId);
     }
@@ -128,6 +130,7 @@ function createDirector({
     if (!roles) return true;
     return roles.some(r => sameRoleTuple(r, candidate));
   }
+  const unsupportedRole = () => fail("目前音庫未包含此聲線及角色組合，請選擇已安裝預設組合");
   function pickSupportedRole(roles, preferredVoiceId) {
     return roles.find(r => r.voiceId === preferredVoiceId && r.personality === "lively" && r.emotion === "neutral")
       || roles.find(r => r.voiceId === preferredVoiceId)
@@ -170,7 +173,12 @@ function createDirector({
     return updated;
   }
   function applyRole(sendConfig = true) {
-    if (!pendingRole || segment || active || live !== "off" || pendingLive) return;
+    if (segment || active || live !== "off" || pendingLive) return;
+    // A pointer may have changed since this role was queued.
+    if (!pendingRole || !isRoleCovered({ emotion, ...pendingRole })) {
+      reconcilePackRoles({ notifyChange: false, sendConfig });
+      return;
+    }
     const next = pendingRole;
     pendingRole = null;
     pendingRoleId = null;
@@ -192,6 +200,7 @@ function createDirector({
     const nextPending = pendingRole && Object.hasOwn(pendingRole, "emotion")
       ? { ...next, emotion: pendingRole.emotion }
       : next;
+    if (!isRoleCovered({ emotion, ...nextPending })) return unsupportedRole();
     const sameAsCurrent = nextPending.voiceId === av().voiceId &&
       nextPending.personality === personality &&
       (!Object.hasOwn(nextPending, "emotion") || nextPending.emotion === emotion);
@@ -216,9 +225,7 @@ function createDirector({
         !tts.EMOTIONS?.some(e => e.id === next.emotion)) {
       return fail("無效聲線、性格或情緒預設");
     }
-    if (!isRoleCovered(next)) {
-      return fail("目前音庫未包含此聲線及角色組合，請選擇已安裝預設組合");
-    }
+    if (!isRoleCovered(next, true)) return unsupportedRole();
     pendingRole = next.voiceId === av().voiceId && next.personality === personality && next.emotion === emotion
       ? null
       : next;
@@ -262,7 +269,7 @@ function createDirector({
     if (sequence && hold) sequence.hold = true;
     message = reason;
     highlight();
-    const seq = channel.send("stop", { panic, keepLive });
+    const seq = channel.send("stop", { panic, keepLive, ...(panic && { showSeq: getShow().showSeq }) });
     if (panic) {
       mute = { status: "pending", seq };
       clearTimeout(muteDeadline);
@@ -654,7 +661,7 @@ function createDirector({
     if (next === "auto") pendingLive = false;
     mode = next;
     pendingMode = null;
-    if (!NO_RIG.has(next)) reconcilePackRoles({ notifyChange: false, sendConfig: false });
+    reconcilePackRoles({ notifyChange: false, sendConfig: false });
     if (next === "manual") {
       pendingInsert = null;
       paused = true;
@@ -839,6 +846,9 @@ function createDirector({
         if (pendingRole && Object.hasOwn(pendingRole, "emotion") && activePackRoles() && mode !== "audio") {
           return fail("待切角色組合仍在排隊，請使用完整預設切換");
         }
+        if (!isRoleCovered({ ...role(), emotion: cmd.emotion }) ||
+            (pendingRole && !Object.hasOwn(pendingRole, "emotion") &&
+              !isRoleCovered({ ...pendingRole, emotion: cmd.emotion }))) return unsupportedRole();
         emotion = cmd.emotion;
         if (!getShow().video.active && active?.item.kind !== "name") configure();
         break;

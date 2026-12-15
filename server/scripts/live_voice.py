@@ -238,7 +238,8 @@ def live_audio_task():
 class Stream:
     """One fresh recurrent state per handover. Only the model output leaves the worker."""
 
-    def __init__(self, session, ratio, reference_role=None):
+    def __init__(self, session, ratio, reference_role=None, profile_revision=""):
+        self.profile_revision = profile_revision
         self.session = session
         self.n = session.get_outputs()[0].shape[-1]
         self.pitch = Pitch(ratio, self.n, longer=reference_role == "male_host")
@@ -272,6 +273,13 @@ class Stream:
         return np.clip(converted, -0.97, 0.97).astype("<f4", copy=False)
 
 
+def profile_revision(model_sha, ratio, reference_role):
+    # load_session verifies the source bytes and the derived reference graph.
+    params = ["LLVC", PROTOCOL, RATE, model_sha, float(ratio), reference_role,
+              llvc_state.STATE_SHA if reference_role else None]
+    return hashlib.sha256(json.dumps(params, separators=(",", ":")).encode()).hexdigest()
+
+
 def load_profiles(path):
     sessions = {}
     if path:
@@ -293,7 +301,10 @@ def load_profiles(path):
             if not path and sessions[key].get_outputs()[0].shape != [1,1,REFERENCE_BLOCK]:
                 raise ValueError("Unexpected reference frame size")
         # Custom licensed graphs keep their existing per-model ratio and EQ.
-        profiles[voice_id] = (sessions[key], float(spec.get("ratio", 1)), None if path else voice_id)
+        ratio = float(spec.get("ratio", 1))
+        role = None if path else voice_id
+        revision = profile_revision(spec["sha256"], ratio, role)
+        profiles[voice_id] = (sessions[key], ratio, role, revision)
         # Fail before any microphone can be requested.
         probe = Stream(*profiles[voice_id])
         tone = (0.12 * np.sin(2 * np.pi * np.arange(probe.n) * 181 / RATE)).astype(np.float32)
@@ -307,10 +318,14 @@ def health_status(profiles, reference):
     if not profiles:
         raise ValueError("Load at least one verified voice before binding.")
     lengths = {key: profile[0].get_outputs()[0].shape[-1] for key, profile in profiles.items()}
+    revisions = {key: profile[3] if len(profile) > 3 else "" for key, profile in profiles.items()}
     common = next(iter(lengths.values())) if len(set(lengths.values())) == 1 else None
     return {
         "id": "onigiri-llvc", "ready": True, "profiles": list(profiles),
         "engine": "LLVC", "sampleRate": RATE, "protocol": PROTOCOL,
+        "profileRevisions": revisions,
+        "profileRevision": hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()
+        if all(revisions.values()) else "",
         "blockSize": common, "blockSizes": lengths, "reference": reference,
         "referenceGraphSha256": llvc_state.STATE_SHA if reference and common == REFERENCE_BLOCK else None,
         "blockMs": 1000*common/RATE if common else None,
@@ -356,6 +371,7 @@ async def run_service(profiles, port, stage_port, reference):
                 active = socket
             await socket.send(json.dumps({
                 "ready": True, "engine": "LLVC", "voiceId": voice_id, "sampleRate": RATE,
+                "profileRevision": stream.profile_revision,
                 "blockSize": stream.n, "profile": ("CPU 試聲" if reference else "CPU 獨立模型")
             }))
             # A check may hold the socket while the OS grants access. No mic

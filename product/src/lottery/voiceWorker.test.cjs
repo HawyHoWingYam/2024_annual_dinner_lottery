@@ -166,12 +166,13 @@ test("worker accepts LLVC, MeanVC2, and RVC engines, forwards engine in ready me
     vm.runInNewContext(source("voiceWorker"), context);
     context.onmessage({ data: { type: "open", port: 19982, voiceId, sessionId: 7, checkOnly: false } });
     socket.onopen();
-    socket.onmessage({ data: JSON.stringify({ engine, ready: true, voiceId, sampleRate: 16000, blockSize: 416, profile: "CUDA" }) });
+    socket.onmessage({ data: JSON.stringify({ engine, ready: true, voiceId, sampleRate: 16000, blockSize: 416, profile: "CUDA", profileRevision: "1234567890abcdef" }) });
     if (["LLVC", "MeanVC2", "RVC"].includes(engine)) {
       assert.equal(closed, false);
       assert.equal(messages[0].type, "ready");
       assert.equal(messages[0].engine, engine);
       assert.equal(messages[0].profile, "CUDA");
+      assert.equal(messages[0].profileRevision, "1234567890abcdef");
     } else {
       assert.equal(closed, true);
       assert.equal(messages[0].type, "error");
@@ -184,7 +185,7 @@ test("voiceInput accepts 48 kHz and 44.1 kHz contexts, forwards engine label, an
   class Worker {
     postMessage(m) {
       if (m.type === "open") {
-        this.onmessage({ data: { type: "ready", sessionId: m.sessionId, blockSize: 416, engine: "RVC", profile: "CUDA" } });
+        this.onmessage({ data: { type: "ready", sessionId: m.sessionId, blockSize: 416, engine: "RVC", profile: "CUDA", profileRevision: "1234567890abcdef" } });
       }
     }
     terminate() {}
@@ -211,6 +212,7 @@ test("voiceInput accepts 48 kHz and 44.1 kHz contexts, forwards engine label, an
     onMetrics() {}, onError: assert.fail
   });
   assert.equal(res44.engine, "RVC · CUDA");
+  assert.equal(res44.profileRevision, "1234567890abcdef");
   assert.equal(constraints[0].echoCancellation, false);
   assert.equal(constraints[0].noiseSuppression, false);
   assert.equal(constraints[0].autoGainControl, false);

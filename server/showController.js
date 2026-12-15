@@ -531,6 +531,10 @@ function applyVideoControl(showState, playlist = [], command = {}) {
     };
   }
 
+  if (!showState.avatar.enabled) {
+    return { ok: false, error: "緊急停止中，請先恢復再播放影片" };
+  }
+
   if (action === "toggle") {
     if (prev.active && prev.status === "playing") {
       return applyVideoControl(showState, items, { action: "pause" });
@@ -851,11 +855,14 @@ function applyAvatarControl(showState, command = {}) {
   const prev = showState.avatar;
 
   if (action === "panic-hide") {
+    const paused = showState.video.active && showState.video.status === "playing"
+      ? applyVideoControl(showState, [], { action: "pause" }).showState
+      : showState;
     return {
       ok: true,
       interruptRequired: true,
       showState: {
-        ...showState,
+        ...paused,
         showSeq: showState.showSeq + 1,
         avatar: {
           ...prev,

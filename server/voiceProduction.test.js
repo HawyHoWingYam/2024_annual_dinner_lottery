@@ -656,3 +656,13 @@ test("C1 exact --role-matrix and --style colloquial avoid Cartesian blowup and e
   assert.equal(badCov.totals.unavailable, 1);
   assert.equal(badCov.issues[0].reason, "invalid-audio");
 });
+
+test("--role-matrix requires lively/neutral for each voice", t => {
+  const { loadRoleMatrix } = require("./voiceProduction");
+  const file = temporary(t)("missing-default.json");
+  write(file, { roles: [
+    { voiceId: "female_lively", personality: "lively", emotion: "neutral" },
+    { voiceId: "male_host", personality: "playful", emotion: "playful" }
+  ] });
+  assert.throws(() => loadRoleMatrix(file), /male_host\/lively\/neutral/);
+});

@@ -22,7 +22,7 @@ const opening = {
 const wave = { expression:"amused", props:{prop_trophy:true}, replaceGesture:true,
   motionPreset:"greet_wave", keyframes:[{t:0},{t:1}], durationMs:1000 };
 
-async function projection(runs = [[120,660],[920,2060]]) {
+async function projection(runs = [[120,660],[920,2060]], isVideoQuiet) {
   const posts = [], reports = [], callbacks = {}, sources = [], liveCalls = [], presences = [];
   let now = 0, seq = 0, uuid = 0, raf, release, opens = 0, panicEvents = 0;
   const gate = new Promise(done => { release = done; });
@@ -77,6 +77,7 @@ async function projection(runs = [[120,660],[920,2060]]) {
   vm.runInNewContext(source("mcAudio.js")+"\n"+source("projection.js"), context);
   const stage = context.createProjection({
     iframe, phase:()=>"idle", onOwner(){}, onRig(){}, onRefresh(){}, onDismiss(){},
+    isVideoQuiet,
     onPanic() { panicEvents++; }
   });
   stage.connect({addEventListener:listen});
@@ -275,4 +276,68 @@ test("operator set-aec-ns, set-sfx, and Studio delegate telemetry propagate thro
   h.stage.sync({ avatar: { enabled: true }, director: { ...role, sfxMuted: false, sfxVolume: 0.6 } });
   assert.equal(h.stage.sfxState().muted, false);
   assert.equal(h.stage.sfxState().volume, 0.6);
+});
+
+test("panic reports mute-failed if the video is audible even after Web Audio goes quiet", async () => {
+  let audible = true;
+  const h = await projection(undefined, () => !audible);
+  h.send("stop", { panic: true });
+  assert.equal(h.panicEvents(), 1);
+  assert.equal(h.reports.at(-1).event, "mute-failed");
+  audible = false;
+  h.send("stop", { panic: true });
+  assert.equal(h.reports.at(-1).event, "muted");
+});
+
+test("local panic rejects playing snapshots during the POST and after a failed POST", async () => {
+  const h = await projection();
+  const playing = { showSeq: 12, avatar: { enabled: true }, video: { active: true, status: "playing" } };
+  let reject;
+  const pending = h.stage.panic(() => new Promise((_, fail) => { reject = fail; }));
+  assert.equal(h.stage.sync(playing), false);
+  reject(new Error("offline"));
+  await pending;
+  assert.equal(h.stage.sync({ ...playing, showSeq: 14 }), false);
+  h.play();
+  h.live();
+  await h.release();
+  assert.equal(h.opens(), 0);
+  assert.equal(h.sources.length, 0);
+  assert.equal((await h.stage.playSfx("roof_open")).ok, false);
+  h.stage.sync({ showSeq: 15, avatar: { enabled: false } });
+  h.stage.sync({ showSeq: 16, avatar: { enabled: true } });
+  assert.equal(h.stage.panicked(), false);
+});
+
+test("SSE panic rejects late award or draw state until a strictly newer restore", async () => {
+  const h = await projection();
+  const playing = { avatar: { enabled: true }, director: { panicked: false },
+    video: { active: true, status: "playing" } };
+  h.stage.sync({ ...playing, showSeq: 20 });
+  h.send("stop", { panic: true, showSeq: 22 });
+  assert.equal(h.reports.at(-1).event, "muted"); // Video callback is optional.
+  h.stage.sync({ showSeq: 19, avatar: { enabled: false } }); // Older stop cannot lower the watermark.
+  for (const showSeq of [21, 22]) {
+    assert.equal(h.stage.sync({ ...playing, showSeq }), false);
+    assert.equal(h.stage.panicked(), true);
+  }
+  h.stage.sync({ ...playing, showSeq: 23, director: { panicked: true } });
+  assert.equal(h.stage.panicked(), true);
+  h.stage.sync({ ...playing, showSeq: 24, video: { active: true, status: "paused" } });
+  assert.equal(h.stage.panicked(), false);
+  assert.equal((await h.stage.playSfx("roof_open")).ok, true);
+});
+
+test("a rapid restore waits for the local panic POST even after the stop event", async () => {
+  const h = await projection();
+  let finish;
+  const pending = h.stage.panic(() => new Promise(resolve => { finish = resolve; }));
+  h.send("stop", { panic: true, showSeq: 50 });
+  const restored = { showSeq: 51, avatar: { enabled: true }, director: { panicked: false } };
+  assert.equal(h.stage.sync(restored), false);
+  assert.equal(h.stage.panicked(), true);
+  finish({ ok: true, state: { showSeq: 50, avatar: { enabled: false } } });
+  await pending;
+  h.stage.sync(restored);
+  assert.equal(h.stage.panicked(), false);
 });

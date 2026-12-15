@@ -4,9 +4,9 @@ async () => {
   const now = () => Math.round((performance.timeOrigin+performance.now())*1000)/1000;
   const round = x => Math.round(x*100000)/100000;
   if (window.parent === window) {
-    const node = window.masterMonitor;
-    if (node?.context.state !== "running" || node.fftSize !== 512)
-      throw Error("Missing 512-sample post-gain monitor");
+    const node = window.speechAnalyser;
+    if (!window.outputMonitor || node === window.outputMonitor || node?.context.state !== "running" || node.fftSize !== 512)
+      throw Error("Missing independent 512-sample speech monitor");
     const levels = [], markers = [], values = new Float32Array(node.fftSize);
     const context = node.context;
     const fetch = window.fetch;

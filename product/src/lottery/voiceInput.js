@@ -88,10 +88,11 @@ export async function openConvertedInput({
     }
     const engineName = String(meta.engine || "LLVC").slice(0, 24);
     const engine = engineName + " · " + String(meta.profile || "CPU").slice(0, 48);
+    const profileRevision = meta.profileRevision || "";
     if (checkOnly) {
       settled = true;
       close();
-      return { engine, close };
+      return { engine, profileRevision, close };
     }
     track.onended = track.onmute = () => fault(new Error("咪高峰失聯，已切斷變聲"));
     const { blockSize } = meta;
@@ -111,7 +112,7 @@ export async function openConvertedInput({
     node.port.postMessage({ port: channel.port2 }, [channel.port2]);
     mic.connect(node);
     settled = true;
-    return { engine, converted: node, primed, close };
+    return { engine, profileRevision, converted: node, primed, close };
   } catch (error) {
     close();
     throw error;

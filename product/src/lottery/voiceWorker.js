@@ -109,6 +109,8 @@ onmessage = ({ data }) => {
       postMessage({
         type: "ready", sessionId, blockSize: size,
         engine: m.engine,
+        profileRevision: typeof m.profileRevision === "string" && /^[a-f0-9]{16,64}$/i.test(m.profileRevision)
+          ? m.profileRevision.toLowerCase() : "",
         profile: String(m.profile || "CPU").slice(0, 48)
       });
     };

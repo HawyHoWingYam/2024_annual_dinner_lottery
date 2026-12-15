@@ -37,11 +37,26 @@ const QUICK_PRESETS = Object.freeze([
 const AMBIGUOUS_DEVICE_IDS = new Set(["", "default", "communications"]);
 const AMBIGUOUS_LABEL_RE = /^(?:default|communications|預設|系統預設)\b/i;
 
+function installedRoles(d) {
+  const roles = d.pack?.roles;
+  return d.mode !== "audio" && !d.rehearsal?.demoVoices && Array.isArray(roles) && roles.length ? roles : null;
+}
+
+// Keep compatible choices when changing voice or personality. Send one complete
+// preset so sparse matrices never require an unsupported intermediate selection.
+function selectInstalledRole(roles, { voiceId, personality, emotion }, field, value) {
+  const candidates = roles.filter(r => r.voiceId === (field === "voiceId" ? value : voiceId));
+  if (field === "emotion") return candidates.find(r => r.personality === personality && r.emotion === value);
+  const wanted = field === "personality" ? value : personality;
+  return candidates.find(r => r.personality === wanted && r.emotion === emotion)
+    || candidates.find(r => r.personality === wanted && r.emotion === "neutral")
+    || candidates.find(r => r.personality === wanted)
+    || (field === "voiceId" && (candidates.find(r => r.personality === "lively" && r.emotion === "neutral") || candidates[0]));
+}
+
 function presetAvailable(d, voiceId, preset) {
   if (!d || !voiceId || !preset) return false;
-  if (d.mode === "audio") return true;
-  const roles = d.pack?.activeVersion && Array.isArray(d.pack.roles) && d.pack.roles.length
-    ? d.pack.roles : null;
+  const roles = installedRoles(d);
   if (!roles) return true;
   return roles.some(r => r.voiceId === voiceId && r.personality === preset.personality && r.emotion === preset.emotion);
 }
@@ -60,10 +75,11 @@ function trimSuggestionKey({ voiceId, stage }) {
   if (typeof voiceId !== "string" || !voiceId || !stage?.selected) return null;
   const inputLabel = resolveUniqueDeviceLabel(stage.devices, "audioinput", stage.selected.input);
   const outputLabel = resolveUniqueDeviceLabel(stage.devices, "audiooutput", stage.selected.output);
-  const engineRev = String(stage.engine || "").trim();
-  if (!inputLabel || !outputLabel || !engineRev) return null;
+  const revision = stage.profileRevision;
+  if (!inputLabel || !outputLabel || typeof revision !== "string" || !/^[a-f0-9]{16,64}$/i.test(revision)) return null;
+  if (stage.profileVoiceId && stage.profileVoiceId !== voiceId) return null;
   const aecNs = stage.selected.aecNs !== false;
-  return JSON.stringify([voiceId, inputLabel, outputLabel, engineRev, aecNs]);
+  return JSON.stringify([voiceId, inputLabel, outputLabel, revision.toLowerCase(), aecNs]);
 }
 
 function formatTrimSuggestionLabel(db) {
@@ -72,8 +88,7 @@ function formatTrimSuggestionLabel(db) {
   return `套用上次校準 (${sign}${db.toFixed(1)} dB)`;
 }
 
-// Selecting a mood must never choose a different voice. The operator can use
-// every expression even when only a subset of performances has been recorded.
+// Selecting a mood must never choose a different voice.
 function roleNotice(d, a) {
   const {pack = {}, pendingRole, mode} = d;
   if (mode === "video" || mode === "human") return "";
@@ -142,6 +157,6 @@ function roleChoices() {
 }
 
 module.exports = {
-  QUICK_PRESETS, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
+  QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 };

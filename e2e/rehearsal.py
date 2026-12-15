@@ -86,14 +86,16 @@ if (location.protocol === "about:") {
       masters.add(this.gain);
       gainByAnalyser.set(dest, this.gain);
     }
-    if (this instanceof AnalyserNode && dest instanceof AudioDestinationNode) {
+    if (this instanceof AnalyserNode && this.stageMonitor === "speech") {
+      window.speechAnalyser = window.masterMonitor = this;
+    }
+    if (this instanceof AnalyserNode && this.stageMonitor === "mixed" && dest instanceof AudioDestinationNode) {
       const emergencyGain = gainByAnalyser.get(this);
       if (emergencyGain) emergencyMasters.add(emergencyGain);
       const bins = new Float32Array(this.fftSize || 512);
       let positive = false;
       const node = this;
-      window.masterMonitor = node;
-      window.mixedMonitor = node;
+      window.outputMonitor = window.mixedMonitor = node;
       const timer=setInterval(() => {
         if(node.context.state==='closed') return clearInterval(timer);
         node.getFloatTimeDomainData(bins);

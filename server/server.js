@@ -335,13 +335,17 @@ function createApp({
     },
     getAwards: () => awardsDataset.sections,
     interruptedRoundId: lotteryStore.active() ? lotteryStore.latest().roundId : null,
-    initial: settings.initial, pauseMs: awardInterWinnerPauseMs,
+    initial: settings.initial, pauseMs: awardInterWinnerPauseMs, demoVoices: rehearsal?.demoVoices,
     changed(reason) {
       settings.remember(showState.avatar, director.view());
       broadcastStateChange(reason);
     }
   });
   settings.remember(showState.avatar, director.view());
+  function packChanged() {
+    if (!director.reconcilePackRoles()) broadcastStateChange("mc-pack");
+  }
+  activeTtsService.setPackChangeHandler?.(packChanged);
   activeTtsService.setPackRefreshGuard?.(() => {
     const d = director.view();
     return !d.active && d.live === "off" && !d.segment;
@@ -552,7 +556,7 @@ function createApp({
     const { mode, noRig, personality, emotion, revision, progress, active, failed, live, liveRevision, sfxMuted, sfxVolume } = director.view();
 
     return {
-      director: { mode, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
+      director: { mode, panicked: !showState.avatar.enabled, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
         live, liveRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
         sfxMuted, sfxVolume,
         vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
@@ -1600,8 +1604,7 @@ function createApp({
       const d = director.view();
       if (d.segment || d.active || d.live !== "off") return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
       activeTtsService.refreshPacks?.();
-      director.reconcilePackRoles?.({ notifyChange: false, sendConfig: true });
-      broadcastStateChange("mc-pack");
+      if (!activeTtsService.setPackChangeHandler) packChanged();
     } else {
       const result = director.control(body);
       if (!result.ok) return res.status(400).json(result);

@@ -215,6 +215,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
   stop() {
     if (!this.running) return;
     this.running = false;
+    for (const block of this.queue) block.fill(0);
     this.queue.length = this.inFlight.length = 0;
     this.block.fill(0);
     this.inHist.fill(0);

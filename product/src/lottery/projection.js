@@ -6,7 +6,7 @@ const hidden = new Set(["audio", "video", "human"]);
 
 const { frameMeter } = require("./frameMeter.cjs");
 
-export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, onPanic, phase }) {
+export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, onPanic, isVideoQuiet = () => true, audioUnlocked, phase }) {
   const stageId = crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
   const preview = new URLSearchParams(location.search).has("preview");
   const MANUAL_CLAIM_WINDOW_MS = 6000;
@@ -38,6 +38,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let latest;
   let selected = { input: "", output: "", camera: "", aecNs: true };
   let isPanicked = false;
+  let panicWatermark = null;
+  let localPanicPending = false;
   let mounted = "";
   let frameLoaded = false;
   let rigReady = false;
@@ -63,7 +65,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let rejoinCue;
   const newRevision = () => crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
   const stats = { audioReady: false, liveReady: false, silent: true, cameraActive: false,
-    voiceTrim: {}, trimRevision: newRevision() };
+    voiceTrim: {}, trimRevision: newRevision(), profileRevision: "" };
   function resetTrim() {
     stats.voiceTrim = {};
     stats.trimRevision = newRevision();
@@ -71,7 +73,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
   const owns = () => primary && performance.now() < leaseDeadline && online;
   const audio = createMcAudio({
-    report, frame, isOutput: owns,
+    report, frame, isOutput: owns, audioUnlocked,
     selected: () => ({ ...selected, port: latest?.director?.vcPort, voiceTrim: stats.voiceTrim }),
     status: info => { Object.assign(stats, info); announce(); }
   });
@@ -604,7 +606,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         } else {
           stats.voiceTrim = { ...stats.voiceTrim, [cue.voiceId]: cue.trimDb };
           stats.trimRevision = newRevision();
-          audio.invalidateCheck();
+          audio.invalidateCheck(cue.voiceId, { trimOnly: true });
           deviceWarning = "";
         }
         announce();
@@ -636,9 +638,41 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         if (Number.isFinite(cue.sfxVolume)) audio.setSfxVolume(cue.sfxVolume);
         break;
       case "sound-check":
+        if (isPanicked) break;
         deviceWarning = "";
         await audio.live(cue, true);
         break;
+    }
+  }
+
+  function confirmPanic(showSeq) {
+    if (Number.isSafeInteger(showSeq)) panicWatermark = Math.max(panicWatermark ?? 0, showSeq);
+  }
+
+  function enterPanic(showSeq) {
+    isPanicked = true;
+    confirmPanic(showSeq);
+    audio.panicCut();
+    onPanic?.();
+    stopVisual(true);
+  }
+
+  async function panic(submit) {
+    // Until the server confirms this stop, no enabled snapshot can prove a restore.
+    if (localPanicPending) return;
+    panicWatermark = null;
+    enterPanic();
+    if (!submit) return;
+    localPanicPending = true;
+    try {
+      const result = await submit();
+      const stopped = result?.state;
+      if (result?.ok && stopped?.avatar?.enabled === false) confirmPanic(stopped.showSeq);
+    } catch {
+      // Stay silenced. Only an authoritative panic followed by restore can release it.
+    } finally {
+      localPanicPending = false;
+      onRefresh();
     }
   }
 
@@ -650,11 +684,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     switch (m.type) {
       case "stop":
         if (m.panic) {
-          isPanicked = true;
-          audio.panicCut();
-          stopVisual(true);
-          onPanic?.();
-          void report(m, audio.quiet() ? "muted" : "mute-failed");
+          enterPanic(m.showSeq);
+          void report(m, audio.quiet() && isVideoQuiet() ? "muted" : "mute-failed");
         } else {
           audio.cut(m.keepLive);
           if (!(m.keepLive && audio.active()?.live)) stopVisual(false);
@@ -664,9 +695,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         if (m.config.noRig) stopVisual(true);
         else config(m.config, m.seq);
         break;
-      case "live-start": isPanicked = false; void audio.live(m); break;
+      case "live-start": if (!isPanicked) void audio.live(m); break;
       case "live-end": audio.endLive(m); break;
-      case "play": isPanicked = false; void audio.play(m); break;
+      case "play": if (!isPanicked) void audio.play(m); break;
       case "operator": void operator(m); break;
       case "revoke": lose(); break;
     }
@@ -686,6 +717,18 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
 
   function sync(view) {
+    const stopped = view.avatar?.enabled === false || view.director?.panicked === true;
+    if (stopped) {
+      if (latest?.serverEpoch && view.serverEpoch && latest.serverEpoch !== view.serverEpoch) panicWatermark = null;
+      if (!isPanicked || !audio.quiet() || !isVideoQuiet()) enterPanic(view.showSeq);
+      else confirmPanic(view.showSeq);
+    } else if (isPanicked) {
+      if (localPanicPending || panicWatermark === null || view.avatar?.enabled !== true ||
+          !Number.isSafeInteger(view.showSeq) || view.showSeq <= panicWatermark) return false;
+      isPanicked = false;
+      panicWatermark = null;
+      audio.clearPanic();
+    }
     latest = view;
     if (!owns()) return;
     audio.invalidateCheck(view.avatar?.voiceId);
@@ -694,17 +737,6 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     }
     if (Number.isFinite(view.director?.sfxVolume) && Math.abs(audio.sfxState().volume - view.director.sfxVolume) > 0.001) {
       audio.setSfxVolume(view.director.sfxVolume);
-    }
-    const enabledNow = view.avatar?.enabled !== false;
-    if (!enabledNow) {
-      if (!isPanicked || !audio.quiet()) {
-        isPanicked = true;
-        audio.panicCut();
-        onPanic?.();
-      }
-    } else if (isPanicked) {
-      isPanicked = false;
-      audio.clearPanic();
     }
     if (view.video?.active || ["human", "video"].includes(view.director?.mode)) {
       if (audio.active()) audio.cut();
@@ -718,11 +750,6 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   return {
     stageId, preview, owns, post, connect, sync, embed, claimPrimary, unlock: audio.unlock,
     playSfx: audio.playSfx, stopSfx: audio.stopSfx, sfxState: audio.sfxState,
-    panic() {
-      isPanicked = true;
-      audio.panicCut();
-      stopVisual(true);
-      onPanic?.();
-    }
+    panic, panicked: () => isPanicked
   };
 }

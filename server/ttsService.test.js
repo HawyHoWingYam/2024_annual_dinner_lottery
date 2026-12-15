@@ -221,3 +221,25 @@ test("offline playback accepts a present cue but never synthesizes a missing or 
   await assert.rejects(tts.synthesizeToCache({...cue, force:true}), /離線播放/);
   assert.equal(calls,1);
 });
+
+test("ADR-0001 strips English ranks before arbitrary labels while preserving allowlisted names", () => {
+  const { RANKING_WORD_PATTERN } = require("./speechPlan");
+  for (const raw of ["Grand Award", "Medium Draw", "Small Winners", "Grand FT", "Large Event",
+    "First Prize", "Second PT", "Third Guest", "Fourth Draw", "Fifth Award", "一等獎", "二等", "特等獎"]) {
+    const clean = sanitizeNonTieredText(raw);
+    assert.match(clean, /精選禮品/);
+    assert.doesNotMatch(clean, /Grand|Medium|Small|Large|First|Second|Third|Fourth|Fifth|FT|PT|Guest/i);
+    assert.doesNotMatch(clean, RANKING_WORD_PATTERN);
+  }
+  for (const raw of ["Grand_Award", "Grand_Prize", "Small_Winners", "Medium_Draw", "First_Prize",
+    "Grand FT Hyatt", "Grand Pool Hyatt", "Small Guest World", "Grand tier Hyatt"]) {
+    assert.match(raw, RANKING_WORD_PATTERN);
+    const cleaned = sanitizeNonTieredText(raw);
+    assert.match(cleaned, /精選禮品/);
+    assert.doesNotMatch(cleaned, /Grand|Small|Medium|First|FT|Guest|pool|tier/i);
+  }
+  assert.equal(sanitizeNonTieredText("Grand Hyatt Grand FT Hyatt"), "Grand Hyatt 精選禮品 Hyatt");
+  const names = "Grand Hyatt、Small World、Grand Seiko、Grand Cinema、Grand Plaza、Grand Lisboa，中獎";
+  assert.equal(sanitizeNonTieredText(names), names);
+  assert.equal(sanitizeNonTieredText("Grand FT Grand Hyatt quota:42"), "精選禮品 Grand Hyatt");
+});
