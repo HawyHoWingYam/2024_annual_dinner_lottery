@@ -121,6 +121,45 @@ html { scroll-padding-block:80px 150px; }
   font-weight:700;
   cursor:pointer;
 }
+#mc-camera-monitor {
+  margin-top:12px;
+  padding:10px 16px;
+  border:1px solid var(--edge);
+  border-radius:12px;
+  background:#fffdf7;
+}
+.mc-camera-heading, #mc-camera-regions {
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:6px;
+}
+.mc-camera-heading { justify-content:space-between; }
+#mc-camera-monitor-body:not([hidden]) {
+  display:grid;
+  grid-template-columns:minmax(0,320px) minmax(0,1fr);
+  align-items:center;
+  gap:16px;
+  margin-top:10px;
+}
+#mc-camera-canvas { width:100%; height:auto; border-radius:8px; background:#142b29; }
+#mc-camera-regions span {
+  padding:4px 9px;
+  border-radius:16px;
+  font-size:12px;
+  font-weight:700;
+  color:#515958;
+  background:#e8ebea;
+}
+#mc-camera-regions [data-state=ok] { color:#17583a; background:#daf4e4; }
+#mc-camera-regions [data-state=stale] { color:#7a4903; background:#ffedc2; }
+#mc-camera-regions [data-state=latched] { color:#952b26; background:#ffe1dc; }
+#mc-camera-hint { margin:10px 0 4px; font-weight:700; line-height:1.5; }
+#mc-camera-meta { color:var(--ink-soft); }
+@media (max-width:760px) {
+  #mc-camera-monitor-body:not([hidden]) { grid-template-columns:minmax(0,1fr); gap:10px; }
+  #mc-camera-canvas { max-width:320px; justify-self:center; }
+}
 #mc-live-guide {
   display:grid;
   grid-template-columns:minmax(0,1fr) auto;

@@ -1,0 +1,132 @@
+const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
+const labels = {
+  face: "面部", pose: "雙肩", leftHand: "左手", rightHand: "右手", leftFoot: "左腳", rightFoot: "右腳"
+};
+
+export function classifyTrackingRegions(mode, tracking, cameraActive) {
+  const body = mode === "upper" || mode === "full";
+  const rearm = Array.isArray(tracking?.rearm) ? tracking.rearm : [];
+  const regions = [];
+  for (const [id, label] of Object.entries(labels)) {
+    if (id.endsWith("Foot") && mode !== "full") continue;
+    let state = "unused";
+    if (id === "face" || body) {
+      if (cameraActive && (rearm.includes("frame") || rearm.includes(id))) state = "latched";
+      else state = cameraActive && tracking?.[id] === true ? "ok" : "stale";
+    }
+    regions.push({ id, label, state });
+  }
+  const latched = regions.some(r => r.state === "latched");
+  const missing = regions.filter(r => r.state === "stale");
+  const hands = missing.filter(r => r.id.endsWith("Hand")).map(r => r.label);
+  let hint;
+  if (!cameraActive) hint = "鏡頭未啟動，請先切到「面捕 / 上半身 / 全身」模式";
+  else if (latched) hint = "追蹤已鎖定（離開鏡頭超過 1.5 秒），請按「重連鏡頭」恢復";
+  else if (missing.some(r => r.id === "face")) hint = "未偵測到面部，請面向鏡頭並確保光線充足";
+  else if (missing.some(r => r.id === "pose")) hint = "未偵測到雙肩，請稍微坐遠一點讓肩膀入鏡";
+  else if (hands.length) hint = "未偵測到" + hands.join("／") + "，揮手時請將手掌舉入鏡頭畫面內";
+  else if (missing.length) hint = "未偵測到" + missing.map(r => r.label).join("／") + "，請稍微站遠一點讓雙腳入鏡";
+  else hint = "追蹤正常 · 可按「校正姿勢」設為正面基準";
+  return { regions, hint, latched };
+}
+
+export function createCameraPreviewController({
+  canvas, onStatus = () => {},
+  createChannel = name => new BroadcastChannel(name),
+  decodeBitmap = blob => createImageBitmap(blob),
+  createToken = () => crypto.randomUUID(),
+  setInterval = globalThis.setInterval, clearInterval = globalThis.clearInterval, now = Date.now
+}) {
+  let channel, heartbeatTimer, staleTimer, lastFrame;
+  let token = "";
+  let epoch = 0;
+  let cameraActive = true;
+  let available = true;
+  let decoding = false;
+
+  function clear() {
+    epoch++;
+    decoding = false;
+    lastFrame = undefined;
+    canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  }
+  function waiting(reason) {
+    clear();
+    onStatus({ enabled: true, receiving: false, reason });
+  }
+  function heartbeat(enabled = true) {
+    channel.postMessage({ type: "preview-heartbeat", enabled, token });
+  }
+  function unsubscribe() {
+    if (!token) return;
+    clearInterval(heartbeatTimer);
+    clearInterval(staleTimer);
+    heartbeat(false);
+    token = "";
+  }
+  function subscribe() {
+    token = createToken();
+    heartbeat();
+    heartbeatTimer = setInterval(heartbeat, 900);
+    staleTimer = setInterval(() => {
+      if (lastFrame !== undefined && now() - lastFrame >= 2500) waiting("waiting");
+    }, 250);
+  }
+  function stop(reason = "closed") {
+    if (!channel) return;
+    unsubscribe();
+    channel.close();
+    channel = null;
+    clear();
+    onStatus({ enabled: false, receiving: false, reason });
+  }
+  async function receive({ data: msg }) {
+    if (!token || msg?.token !== token) return;
+    if (msg.type === "preview-stopped") {
+      if (["stopped", "replaced", "pagehide"].includes(msg.reason)) return stop(msg.reason);
+      return waiting(msg.reason);
+    }
+    if (msg.type !== "preview-frame" || decoding || !(msg.bytes instanceof ArrayBuffer) ||
+        !msg.bytes.byteLength || msg.bytes.byteLength > 262144) return;
+
+    const session = epoch;
+    const receivedAt = now();
+    decoding = true;
+    let bitmap;
+    try {
+      bitmap = await decodeBitmap(new Blob([msg.bytes], { type: "image/jpeg" }));
+      if (session !== epoch || now() - receivedAt >= 2500) return;
+      canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      lastFrame = receivedAt;
+      onStatus({ enabled: true, receiving: true, tracking: msg.tracking });
+    } catch {
+      if (session === epoch) waiting("decode-error");
+    } finally {
+      bitmap?.close();
+      if (session === epoch) decoding = false;
+    }
+  }
+  function start() {
+    if (channel || !available) return;
+    try {
+      channel = createChannel(PREVIEW_CHANNEL);
+      channel.onmessage = receive;
+      if (cameraActive) subscribe();
+      waiting(cameraActive ? "waiting" : "inactive");
+    } catch {
+      if (channel) stop("unsupported");
+      else onStatus({ enabled: false, receiving: false, reason: "unsupported" });
+    }
+  }
+  function syncContext({ cameraActive: active, panic, connected }) {
+    available = connected && !panic;
+    const changed = cameraActive !== active;
+    cameraActive = active;
+    if (!available) return stop("stopped");
+    if (!channel || !changed) return;
+    if (active) subscribe();
+    else unsubscribe();
+    waiting(active ? "waiting" : "inactive");
+  }
+  return { start, stop, syncContext };
+}

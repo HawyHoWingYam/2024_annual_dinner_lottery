@@ -1,4 +1,5 @@
 import "./director.css";
+import { classifyTrackingRegions, createCameraPreviewController } from "./cameraPreview";
 const {
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, editingField, roleChoices
@@ -142,6 +143,20 @@ function mount(root) {
         <p id="mc-live-guide-summary" role="status">請先開啟主投影分頁</p>
         ${action("live-guide-action", "等待主投影", 'id="mc-live-guide-btn" aria-describedby="mc-live-guide-summary" disabled', "primary")}
       </section>
+      <section id="mc-camera-monitor" aria-labelledby="mc-camera-title" hidden>
+        <div class="mc-camera-heading">
+          <strong id="mc-camera-title">鏡頭監察 · 只限後台</strong>
+          ${action("toggle-camera-preview", "開啟鏡頭預覽", 'id="mc-camera-preview-toggle" aria-controls="mc-camera-monitor-body" aria-expanded="false" disabled')}
+        </div>
+        <div id="mc-camera-monitor-body" hidden>
+          <canvas id="mc-camera-canvas" width="320" height="180" aria-label="鏡頭預覽"></canvas>
+          <div>
+            <div id="mc-camera-regions"></div>
+            <p id="mc-camera-hint" role="status"></p>
+            <small id="mc-camera-meta"></small>
+          </div>
+        </div>
+      </section>
       <div class="mc-reading">
         <div class="mc-spot">
           <span class="mc-label" id="mc-step">播報</span><strong id="mc-speech"></strong>
@@ -172,6 +187,8 @@ function mount(root) {
           ${action("set-devices", "套用裝置", "", "primary")}
           ${action("sound-check", "變聲自檢")}
           ${action("preload-tracking", "預載追蹤模型")}
+          <button type="button" class="btn btn-secondary btn-sm" id="mc-camera-open" data-preview-action="open"
+            aria-controls="mc-camera-monitor" disabled>開啟鏡頭預覽</button>
           ${action("calibrate", "校正姿勢")}
           ${action("reconnect-camera", "重連鏡頭")}
           ${action("stop-camera", "關閉鏡頭")}
@@ -293,6 +310,56 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       if (state()?.director) syncRoles(state());
     }
   }
+  let previewStatus = { enabled: false };
+  const previewToggle = $("mc-camera-preview-toggle");
+  const previewOpen = $("mc-camera-open");
+  const preview = createCameraPreviewController({
+    canvas: $("mc-camera-canvas"),
+    onStatus(status) {
+      previewStatus = status;
+      renderMonitor(state()?.director);
+      if (status.reason === "unsupported") error("此瀏覽器未能開啟鏡頭預覽");
+    }
+  });
+  function renderMonitor(d) {
+    const { enabled, receiving, tracking } = previewStatus;
+    display("mc-camera-monitor", enabled || ["face", "upper", "full"].includes(d?.mode));
+    display("mc-camera-monitor-body", enabled);
+    previewToggle.setAttribute("aria-expanded", String(enabled));
+    text("mc-camera-preview-toggle", enabled ? "關閉鏡頭預覽" : "開啟鏡頭預覽");
+    text("mc-camera-open", enabled ? "查看鏡頭監察" : "開啟鏡頭預覽");
+    if (!enabled) return;
+    const active = !!d?.stage.cameraActive;
+    const { regions, hint } = classifyTrackingRegions(tracking?.mode || d?.mode, tracking, active);
+    const row = $("mc-camera-regions");
+    const states = { ok: "正常", stale: "未偵測", latched: "已鎖定", unused: "未使用" };
+    const signature = regions.map(r => r.state).join(" ");
+    if (row.dataset.states !== signature) {
+      row.dataset.states = signature;
+      row.replaceChildren(...regions.map(({ label, state }) => {
+        const pill = document.createElement("span");
+        pill.dataset.state = state;
+        pill.textContent = label + " · " + states[state];
+        return pill;
+      }));
+    }
+    text("mc-camera-hint", active && !receiving ? "等候主投影傳送鏡頭畫面…" : hint);
+    const meta = [format(tracking?.fps) + " fps"];
+    for (const [key, label] of [["face", "面部"], ["pose", "身體"], ["hand", "手部"]]) {
+      const device = tracking?.delegates?.[key];
+      if (device === "GPU" || device === "CPU") meta.push(label + " " + device);
+    }
+    text("mc-camera-meta", receiving ? meta.join(" · ") : "");
+  }
+  previewOpen.addEventListener("click", () => {
+    preview.start();
+    if (previewStatus.enabled) {
+      previewToggle.focus({ preventScroll: true });
+      $("mc-camera-monitor").scrollIntoView({ block: "nearest" });
+    }
+  });
+  window.addEventListener("pagehide", () => preview.stop("pagehide"));
+
   let guideOpening = false;
   $("mc-setup").addEventListener("toggle", event => {
     if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: guideOpening ? "smooth" : "instant" });
@@ -329,12 +396,19 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   let lastTrimKey = null;
   let lastPress = 0;
   function render(s = state()) {
-    if (!s?.director) return renderGuide(s);
+    if (!s?.director) {
+      preview.stop("stopped");
+      return renderGuide(s);
+    }
     const { director: d, avatar: a } = s;
     const { stage: st, pack = {}, progress: p, pendingRole: pending } = d;
     const camera = ["face", "upper", "full"].includes(d.mode);
     const noSound = ["video", "human"].includes(d.mode);
     const disabled = !a.enabled;
+    const panic = disabled || d.panicked;
+    preview.syncContext({ cameraActive: !!st.cameraActive, panic, connected: st.connected });
+    renderMonitor(d);
+    previewOpen.disabled = panic || !st.connected;
     const devicesBlocked = d.rehearsal && !d.rehearsal.enableDevices;
     display("rehearsalNotice", !!d.rehearsal);
     display("mc-offline", !!d.offline);
@@ -584,6 +658,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       redisplay: !!opened && !rounds.busy && !!st.connected && !pendingMic && !d.pendingMode,
       repair: !!s.auditPending,
       "set-mode": !disabled, "set-preset": !disabled, "toggle-sfx-mute": !disabled,
+      "toggle-camera-preview": !previewOpen.disabled,
       "stop-camera": !!st.connected && camera,
       "preload-tracking": active && !busy && !camera && !d.noRig && st.rigReady && !st.cameraActive &&
         !s.videos?.active?.active && !d.studioDisabled && st.trackerPreload !== "loading",
@@ -690,6 +765,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const p = s.director.progress;
     const { action } = cmd;
     if (!cueAllowed(s, cmd)) return;
+    if (action === "panic-hide") preview.stop("stopped");
     if (action === "speak-preset") return speak({ presetId: cmd.presetId });
     if (action === "draw") {
       if (!s.director.stage.connected || blocked() || rounds.busy || Date.now() - lastPress < 600) return;
@@ -782,6 +858,9 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   root.addEventListener("click", event => {
     const btn = event.target.closest("[data-direct]");
     if (!btn || btn.disabled) return;
+    if (btn.dataset.direct === "toggle-camera-preview") {
+      return previewStatus.enabled ? preview.stop() : preview.start();
+    }
     if (btn.dataset.direct === "live-guide-action") return void runGuide(btn);
     const cmd = { action: btn.dataset.direct };
     if (btn.dataset.mode) cmd.mode = btn.dataset.mode;

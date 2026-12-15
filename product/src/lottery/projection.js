@@ -2,6 +2,7 @@ import { createMcAudio } from "./mcAudio";
 const { presentationKeyframes } = require("./introduce.cjs");
 
 const CAMERA_MODES = new Set(["face", "upper", "full"]);
+const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
 const hidden = new Set(["audio", "video", "human"]);
 
 const { frameMeter } = require("./frameMeter.cjs");
@@ -115,6 +116,40 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     iframe.contentWindow.postMessage(stageInstance && !probe ? { ...payload, stageInstance } : payload,
       new URL(mounted).origin);
   }
+  // Keep the local preview separate from presence, renderer stats and public output.
+  let previewChannel;
+  let previewToken = "";
+  let previewExpiry;
+  const canPreview = () => owns() && rigReady && stats.cameraActive && !isPanicked && latest?.avatar?.enabled !== false;
+  function stopPreview(reason) {
+    clearTimeout(previewExpiry);
+    if (!previewToken) return;
+    const token = previewToken;
+    previewToken = "";
+    post({ type: "AVATAR_STAGE_PREVIEW", enabled: false, token: "" });
+    previewChannel.postMessage({ type: "preview-stopped", token, reason });
+  }
+  function previewHeartbeat({ data }) {
+    if (data?.type !== "preview-heartbeat") return;
+    const { enabled, token } = data;
+    if (enabled === false) {
+      if (token === undefined || token === previewToken) stopPreview("closed");
+      return;
+    }
+    if (enabled !== true || typeof token !== "string" || token.length < 8 || token.length > 128 || !canPreview()) return;
+    if (previewToken && token !== previewToken) stopPreview("replaced");
+    previewToken = token;
+    clearTimeout(previewExpiry);
+    previewExpiry = setTimeout(() => stopPreview("expired"), 2200);
+    post({ type: "AVATAR_STAGE_PREVIEW", enabled: true, token });
+  }
+  if (typeof BroadcastChannel !== "undefined") {
+    try {
+      previewChannel = new BroadcastChannel(PREVIEW_CHANNEL);
+      previewChannel.onmessage = previewHeartbeat;
+    } catch { /* Local messaging may be unavailable in a restricted browser. */ }
+  }
+
   function directedFrames(visual) {
     return presentationKeyframes(visual, iframe, CAMERA_MODES.has(visual.mode || latest?.director?.mode));
   }
@@ -185,6 +220,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (status !== "started" && status !== "playing") activeVisual = null;
   }
   function stopVisual(stopCamera) {
+    stopPreview("stopped");
     activeVisual = null;
     rejoinCue = null;
     cameraConfig = null;
@@ -222,7 +258,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     stats.trackerPreload = state;
   }
   function markRig(value, message = "") {
-    if (!value) finishPreload();
+    if (!value) {
+      stopPreview("renderer-lost");
+      finishPreload();
+    }
     const change = value !== rigReady;
     rigWarning = message;
     rigReady = value;
@@ -236,6 +275,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     stageInstance = undefined;
   }
   function loseRenderer(warning) {
+    stopPreview("renderer-lost");
     activeVisual = null;
     rejoinCue = null;
     cameraConfig = null;
@@ -278,6 +318,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
   function embed(url) {
     if (url === mounted) return;
+    stopPreview("unmounted");
     const prev = mounted;
     mounted = url;
     frameLoaded = false;
@@ -307,13 +348,24 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   window.addEventListener("message", event => {
     if (!mounted || event.source !== iframe.contentWindow || event.origin !== new URL(mounted).origin) return;
     const m = event.data;
+    if (m?.type === "AVATAR_STAGE_CAMERA_PREVIEW") {
+      if (m.protocol === 2 && m.characterId === "onigiri_mc" && m.stageInstance === stageInstance &&
+          previewToken && m.token === previewToken && m.bytes instanceof ArrayBuffer &&
+          m.bytes.byteLength > 0 && m.bytes.byteLength <= 262144 && canPreview()) {
+        previewChannel.postMessage({
+          type: "preview-frame", token: m.token, width: m.width, height: m.height,
+          mime: m.mime, bytes: m.bytes, at: m.at, tracking: m.tracking
+        });
+      }
+      return;
+    }
     if (!m || m.protocol !== 2 || m.role !== "stage_primary" || m.characterId !== "onigiri_mc" || !m.externalAudio) return;
     if (m.stageInstance !== stageInstance) {
       if (typeof m.stageInstance !== "string" || !m.stageInstance || retired.has(m.stageInstance) ||
           !["AVATAR_STAGE_MOUNT", "AVATAR_STAGE_READY"].includes(m.type)) return;
       if (stageInstance || rigReady) {
-        forgetInstance();
         loseRenderer("角色重新載入，等候首幀");
+        forgetInstance();
       }
       stageInstance = m.stageInstance;
       renderStalled = renderPaused = false;
@@ -348,6 +400,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       if (m.status !== "tracking") {
         finishPreload();
         stats.cameraActive = m.status === "camera-started";
+        if (!stats.cameraActive) stopPreview(m.status);
       }
       const tr = m.tracking || {};
       const problem = m.detail || tr.warning || "";
@@ -557,6 +610,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       { type: "application/json" }));
   }
   window.addEventListener("pagehide", () => {
+    stopPreview("pagehide");
     online = false;
     release();
   });
