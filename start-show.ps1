@@ -22,6 +22,7 @@ param(
     [Alias('Profile', 'VoiceProfiles')][string]$Profiles,
     [string]$DataDir,
     [string]$CacheDir,
+    [string]$MirrorDir,
     [string]$RehearsalDir,
     [string]$DistDir,
     [ValidateSet('auto', 'cpu')][string]$Inference,
@@ -59,6 +60,7 @@ $paths = @{
     Profiles = '--profiles'
     DataDir = '--data-dir'
     CacheDir = '--cache-dir'
+    MirrorDir = '--mirror-dir'
     RehearsalDir = '--rehearsal-dir'
     DistDir = '--dist-dir'
 }

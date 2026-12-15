@@ -582,3 +582,97 @@ test("real local Studio and LLVC combinations, no browser or device", { skip: !i
     });
   }
 });
+
+test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enforces disjoint paths", async t => {
+  const root = fixture(t);
+  const data = path.join(root, "data");
+  const cache = path.join(root, "cache");
+  const mirror = path.join(root, "usb-mirror");
+  fs.mkdirSync(data);
+  fs.mkdirSync(cache);
+  const rows = {
+    participants: ["ticket_no,participant_id,name,department,group,role,eligible",
+      "T1,TEST1,TEST-ALPHA,TEST,TEST,FT,Y", "T2,TEST2,TEST-BETA,TEST,TEST,FT,Y"],
+    pool_quotas: ["pool,group,role,winner_quota,allowed_tiers", "Demo,TEST,FT,2,Small|Grand"],
+    prizes: ["prize_id,label,item_name,sub_items,tier,count,draw_count",
+      "P1,SECOND,BOX,,Grand,1,1", "P2,FIRST,VOUCHER,,Small,1,1"]
+  };
+  for (const [name, lines] of Object.entries(rows)) {
+    fs.writeFileSync(path.join(data, name + ".csv"), lines.join("\r\n") + "\r\n", { flag: "wx" });
+  }
+  const ports = await available();
+
+  // Rehearsal forbids --mirror-dir
+  assert.match(invoke([...options(ports, fixture(t), offline), "--mirror-dir", mirror, "--check-only"]).reason, /forbids/);
+
+  // Event check-only rejects overlapping/nested mirror paths
+  const eventBase = [...offline, "--offline", "--lottery-port", String(ports[0]), "--data-dir", data, "--cache-dir", cache];
+  assert.match(invoke([...eventBase, "--mirror-dir", cache, "--check-only"]).reason, /disjoint/i);
+  assert.match(invoke([...eventBase, "--mirror-dir", path.join(data, "nested"), "--check-only"]).reason, /disjoint/i);
+
+  // Event check-only accepts disjoint --mirror-dir without mutating disk
+  const chk = invoke([...eventBase, "--mirror-dir", mirror, "--check-only"], 0);
+  assert.equal(chk.event, "check");
+  assert.equal(chk.mirror.path, mirror);
+  assert.equal(chk.mirror.exists, false);
+  assert.equal(fs.existsSync(mirror), false, "--check-only must stay strictly read-only");
+
+  // MIRROR_DIR env fallback also works on non-rehearsal check-only
+  const envRun = spawnSync(process.execPath, [ENTRY, ...eventBase, "--check-only"], {
+    ...cwd, timeout: 25000, encoding: "utf8", env: { ...process.env, MIRROR_DIR: mirror }
+  });
+  assert.equal(envRun.status, 0, envRun.stderr || envRun.stdout);
+  const envChk = JSON.parse(envRun.stdout.trim().split(/\r?\n/).pop());
+  assert.equal(envChk.mirror.path, mirror);
+
+  // PowerShell -MirrorDir forwards cleanly on Windows
+  if (process.platform === "win32") {
+    const psChk = invoke(["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice",
+      "-LotteryPort", String(ports[0]), "-DataDir", data, "-CacheDir", cache, "-MirrorDir", mirror], 0, true);
+    assert.equal(psChk.mirror.path, mirror);
+    assert.equal(fs.existsSync(mirror), false);
+  }
+
+  // Real event launch forwards mirrorDir to createApp and mirrors committed state to disk
+  const child = spawn(process.execPath, [ENTRY, ...eventBase, "--mirror-dir", mirror], {
+    ...cwd, stdio: ["pipe", "pipe", "pipe"]
+  });
+  const done = once(child, "close");
+  const timer = setTimeout(() => child.kill(), 120000);
+  child.stdin.on("error", () => {});
+  child.stderr.resume();
+  const lines = createInterface({ input: child.stdout });
+  try {
+    for await (const line of lines) {
+      if (!line.startsWith("{")) continue;
+      const info = JSON.parse(line);
+      if (info.event === "error") assert.fail(info.reason);
+      if (info.event !== "ready") continue;
+      assert.equal(info.mirror.path, mirror);
+      const admin = await (await fetch(info.stage + "api/state?view=admin", { signal: AbortSignal.timeout(3000) })).json();
+      assert.equal(admin.mirror.enabled, true);
+      assert.equal(admin.mirror.dir, mirror);
+      const sel = await fetch(info.stage + "api/admin/select-prize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prizeId: "P1", expectedVersion: admin.version, expectedServerEpoch: admin.serverEpoch }),
+        signal: AbortSignal.timeout(3000)
+      });
+      assert.equal(sel.status, 200);
+      const deadline = Date.now() + 4000;
+      let mirrored = false;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(path.join(mirror, "state.json"))) { mirrored = true; break; }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      assert.equal(mirrored, true, "committed state.json should mirror into --mirror-dir");
+      break;
+    }
+  } finally {
+    child.stdin.end("stop\n");
+    const [exit] = await done;
+    clearTimeout(timer);
+    assert.equal(exit, 0);
+    await available(ports);
+  }
+});

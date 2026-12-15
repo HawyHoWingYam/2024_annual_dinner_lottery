@@ -8,7 +8,8 @@ param(
     [switch]$CheckOnly,
     [switch]$NoVoice,
     [ValidateSet('auto', 'cpu')][string]$Inference,
-    [string]$VoiceEngine
+    [string]$VoiceEngine,
+    [string]$MirrorDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +30,7 @@ if ($RebuildFrontend) { $forward['Rebuild'] = $true }
 if ($Offline) { $forward['Offline'] = $true }
 if ($CheckOnly) { $forward['CheckOnly'] = $true }
 if ($PSBoundParameters.ContainsKey('Inference')) { $forward['Inference'] = $Inference }
+if ($PSBoundParameters.ContainsKey('MirrorDir')) { $forward['MirrorDir'] = $MirrorDir }
 
 $studioReady = (Test-Path -LiteralPath $Live2dRoot -PathType Container) -and
     (Test-Path -LiteralPath (Join-Path $Live2dRoot "package.json") -PathType Leaf) -and

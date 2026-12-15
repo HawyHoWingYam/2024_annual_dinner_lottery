@@ -10,7 +10,7 @@ const { createHash } = require("node:crypto");
 const { parseArgs } = require("node:util");
 const { spawn, spawnSync } = require("node:child_process");
 const { createInterface } = require("node:readline");
-const { SYNTHETIC, checkEventPaths } = require("./eventPaths.cjs");
+const { SYNTHETIC, checkEventPaths, checkMirrorPath } = require("./eventPaths.cjs");
 
 const ROOT = path.resolve(__dirname, "../..");
 const PRODUCT = path.join(ROOT, "product");
@@ -37,7 +37,7 @@ function config(argv) {
   const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-extra", "demo-auto", "demo-backup", "demo-video",
     "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
-    "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir", "inference", "voice-engine"];
+    "profiles", "data-dir", "cache-dir", "mirror-dir", "dist-dir", "rehearsal-dir", "inference", "voice-engine"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
     ...flags.map(key => [key, { type: "boolean" }]),
     ...strings.map(key => [key, { type: "string" }])
@@ -47,7 +47,8 @@ function config(argv) {
     check(opts[key].trim(), "Empty --" + key);
     check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(opts[key]), "Use local paths only");
   }
-  check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"]), "Rehearsal forbids event data or cache paths");
+  check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"] || opts["mirror-dir"]),
+    "Rehearsal forbids event data, cache or mirror paths");
   check(opts.rehearsal || !opts["demo-video"], "Use --rehearsal with --demo-video");
   if (opts["demo-auto"]) {
     check(opts.rehearsal, "Use --rehearsal with --demo-auto");
@@ -80,6 +81,11 @@ function config(argv) {
   const voice = !opts["no-voice"];
   const ports = [lotteryPort, ...(studio ? [studioPort] : []), ...(voice ? [voicePort] : [])];
   check(new Set(ports).size === ports.length, "Active ports must be different");
+  const envMirror = !opts.rehearsal && typeof process.env.MIRROR_DIR === "string" ? process.env.MIRROR_DIR.trim() : "";
+  const rawMirror = opts["mirror-dir"] ? opts["mirror-dir"].trim() : envMirror;
+  if (rawMirror) {
+    check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(rawMirror), "Use local paths only");
+  }
   return {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
     demoVoices: !!opts["demo-voices"], demoWhole: !!opts["demo-whole"], demoExtra: !!opts["demo-extra"],
@@ -95,7 +101,8 @@ function config(argv) {
     python: path.resolve(opts["voice-python"] || path.join(ROOT, "artifacts", "mc-onnx", "Scripts", "python.exe")),
     profiles: opts.profiles && path.resolve(opts.profiles),
     dataDir: opts.rehearsal ? null : path.resolve(opts["data-dir"] || path.join(ROOT, "server", "data")),
-    cacheDir: opts.rehearsal ? null : path.resolve(opts["cache-dir"] || path.join(ROOT, "server", "cache"))
+    cacheDir: opts.rehearsal ? null : path.resolve(opts["cache-dir"] || path.join(ROOT, "server", "cache")),
+    mirrorDir: opts.rehearsal || !rawMirror ? null : path.resolve(rawMirror)
   };
 }
 
@@ -505,13 +512,13 @@ function inspectPacksReadOnly(dataDir, awards, data) {
   };
 }
 
-function verifyData({ dataDir, cacheDir }, isolated = false) {
+function verifyData({ dataDir, cacheDir, mirrorDir = null }, isolated = false) {
   check(directory(dataDir), "Missing event data directory");
   check(!fs.existsSync(cacheDir) || directory(cacheDir), "Invalid event cache directory");
   const dataPath = fs.realpathSync.native(dataDir);
   const cachePath = cacheLocation(cacheDir);
   if (!isolated) {
-    checkEventPaths({ data: dataPath, cache: cachePath });
+    checkEventPaths({ data: dataPath, cache: cachePath, mirror: mirrorDir });
     checkPracticeVideo(dataPath, false);
   }
   const separate = (base, dir) => {
@@ -874,6 +881,10 @@ async function main(argv) {
       node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
       eventData: c.rehearsal ? "synthetic" : verifyData(c),
+      mirror: c.rehearsal || !c.mirrorDir ? null : {
+        path: checkMirrorPath({ data: c.dataDir, cache: c.cacheDir, mirror: c.mirrorDir }).mirror,
+        exists: Boolean(directory(c.mirrorDir))
+      },
       disk: diskInfo(c.rehearsal ? os.tmpdir() : c.cacheDir),
       build: frontend(c)
     };
@@ -911,7 +922,14 @@ async function main(argv) {
     }
     await Promise.race([startDependencies(c, info, children, stop.signal), stopped]);
     if (stop.signal.aborted) return;
-    app = createApp({ ...dirs, offline: c.offline, staticDir: info.build.dir, watchFiles: true, live2dStudioUrl: url(c.studioPort) });
+    app = createApp({
+      ...dirs,
+      ...(c.mirrorDir ? { mirrorDir: c.mirrorDir } : {}),
+      offline: c.offline,
+      staticDir: info.build.dir,
+      watchFiles: true,
+      live2dStudioUrl: url(c.studioPort)
+    });
     server = http.createServer((req, res) => {
       if (c.rehearsal && !c.enableDevices) res.setHeader("Permissions-Policy", POLICY);
       else if (!c.voice) res.setHeader("Permissions-Policy", "microphone=()");

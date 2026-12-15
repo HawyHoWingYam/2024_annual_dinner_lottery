@@ -29,6 +29,7 @@ jobs:
           sparse-checkout: |
             /product/
             /server/*.js
+            /server/assets/sfx/
             /server/package*.json
             /server/scripts/*.js
             /server/scripts/*.cjs
@@ -61,8 +62,10 @@ jobs:
           sparse-checkout: |
             /product/
             /server/*.js
+            /server/assets/sfx/
             /server/package*.json
             /server/testing/
+            /server/scripts/eventPaths.cjs
             /server/scripts/listening*.cjs
             /scripts/pa_latency.py
             /scripts/test_pa_latency.py
@@ -103,6 +106,10 @@ jobs:
             /server/scripts/requirements-audition.txt
             /server/scripts/render_voice.py
             /server/scripts/test_render_voice.py
+            /server/scripts/render_voice_gpu.py
+            /server/scripts/test_render_voice_gpu.py
+            /server/scripts/align_visemes.py
+            /server/scripts/test_align_visemes.py
             /server/scripts/voice_pack.js
             /e2e/*.py
             /e2e/machine_report.html
@@ -132,6 +139,7 @@ jobs:
           python -B server/scripts/test_llvc_state.py
           python -B server/scripts/test_whole_handoff.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
+          ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 -m unittest server/scripts/test_render_voice_gpu.py server/scripts/test_align_visemes.py
           python -B scripts/test_pa_latency.py
           python -B scripts/test_pose_panel.py
           python -B e2e/listening_test.py
