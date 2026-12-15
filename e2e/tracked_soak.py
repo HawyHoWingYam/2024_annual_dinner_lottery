@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import traceback
 from types import SimpleNamespace
+from urllib.request import urlopen
 
 from playwright.sync_api import sync_playwright
 
@@ -28,6 +29,53 @@ def visibility(rows, mode):
                 togetherPct=round(100*sum(ok)/len(rows),2),
                 maxSpacingMs=max(b-a for a,b in zip(times,times[1:])),
                 rearm=sum(bool(s.get("rearm")) for s in rows))
+
+
+def inspect_backend(show, rows):
+    embed_url = show.stage.evaluate("() => document.querySelector('#avatarIframe')?.src || ''")
+    gl_info = show.rig().evaluate("""() => {
+      const c = document.createElement('canvas');
+      const gl = c.getContext('webgl2') || c.getContext('webgl');
+      if (!gl) return { renderer: null, vendor: null };
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      return {
+        renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+        vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)
+      };
+    }""")
+    delegates = {}
+    for row in rows or []:
+        if isinstance(row.get("delegates"), dict):
+            delegates.update(row["delegates"])
+    stage_state = show.api()["director"]["stage"]
+    if isinstance(stage_state.get("delegates"), dict):
+        delegates.update(stage_state["delegates"])
+    voice_health = None
+    try:
+        with urlopen(f"http://127.0.0.1:{show.vc_port}/health", timeout=4) as resp:
+            data = json.load(resp)
+        voice_health = {
+            "engine": data.get("engine"),
+            "provider": data.get("provider", "CPUExecutionProvider"),
+            "protocol": data.get("protocol"),
+            "blockSize": data.get("blockSize"),
+            "blockMs": data.get("blockMs"),
+            "sampleRate": data.get("sampleRate"),
+            "reference": data.get("reference"),
+            "referenceGraphSha256": data.get("referenceGraphSha256"),
+        }
+    except Exception:
+        voice_health = None
+    return {
+        "requestedGpu": show.args.gpu,
+        "requestedInference": show.args.inference,
+        "embedUrl": embed_url,
+        "cpuOverrideInUrl": "inference=cpu" in embed_url,
+        "webglRenderer": gl_info.get("renderer"),
+        "webglVendor": gl_info.get("vendor"),
+        "delegates": delegates or None,
+        "voice": voice_health,
+    }
 
 
 def measure(show, mode):
@@ -55,6 +103,22 @@ def measure(show, mode):
     # Preserve the measured tracking window even when audio failed first.
     # Never treat valid tracking after an audio cutoff as a successful run.
     result["concurrent"] = {"liveTicks": live_ticks, "totalTicks": len(rows)}
+    backend = inspect_backend(show, rows)
+    result["backend"] = backend
+    show.measurements["backend"] = backend
+    if show.args.inference == "auto":
+        if backend["cpuOverrideInUrl"]:
+            result["errors"].append("expected auto inference without inference=cpu in embed URL")
+        renderer = str(backend.get("webglRenderer") or "").strip()
+        if show.args.gpu != "software":
+            if not renderer:
+                result["errors"].append("missing WebGL renderer info under GPU auto inference")
+            elif "swiftshader" in renderer.lower():
+                result["errors"].append(f"unexpected software WebGL fallback: {renderer}")
+        if isinstance(backend.get("delegates"), dict):
+            cpu_detectors = [k for k, v in backend["delegates"].items() if str(v).upper() == "CPU"]
+            if cpu_detectors:
+                result["errors"].append("MediaPipe detector fell back to CPU: " + ",".join(sorted(cpu_detectors)))
     assert not result["errors"] or len(rows) >= 8, result["errors"]
     stats = result["visibility"] = visibility(rows,mode)
     assert not result["errors"], result["errors"]
@@ -80,6 +144,8 @@ def main():
     parser.add_argument("--seconds",type=int,default=300)
     parser.add_argument("--trace-converter", action="store_true", help="Trace neural conversion durations, no samples")
     parser.add_argument("--standing-sha",default=STANDING_HASH)
+    parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
+    parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
     args=parser.parse_args()
     mic=mic_sample(ROOT,None)
     if not __debug__ or not mic or args.seconds < 10 or (
@@ -95,7 +161,7 @@ def main():
                 video=Path(camera)/"detector.y4m"
                 prepare_camera(video,picture,mode,blackout=False)
                 options=SimpleNamespace(**{**vars(args),"out":args.out/mode},suite="landmarks",
-                    camera_fixture=video,normal=True,standing=True,mic_wav=mic,inference="cpu",gpu="default")
+                    camera_fixture=video,normal=True,standing=True,mic_wav=mic)
                 show,ok=Show(options,temp),False
                 try:
                     show.launch(pw,with_rig=True,voice=True)
@@ -116,7 +182,8 @@ def main():
                     finally:
                         show.close()
     with (args.out/"tracked.json").open("x",encoding="utf-8") as f:
-        json.dump(dict(role=args.role,fixture=args.standing_sha,synthetic=True,runs=results,failures=failures),f,indent=2)
+        json.dump(dict(role=args.role,fixture=args.standing_sha,synthetic=True,
+                       gpu=args.gpu,inference=args.inference,runs=results,failures=failures),f,indent=2)
     if failures:
         return 1
     return 3 if any(r["review"] for r in results.values()) else 0

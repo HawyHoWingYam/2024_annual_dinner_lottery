@@ -1,14 +1,17 @@
-"""CPU-only MeanVC2 pilot. Precomputed synthetic timbres, one stream per handover.
+"""Local MeanVC2 pilot (CPU or CUDA). Precomputed synthetic timbres, one stream per handover.
 
 No downloads or microphone I/O here. ONNX export interface and model sources:
 https://huggingface.co/moonbox-dev/MeanVC2-ONNX
 https://github.com/ASLP-lab/MeanVC2
 """
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import time
 
 import numpy as np
 
@@ -34,6 +37,8 @@ SYNTH = "vocoder.onnx"
 SPEAKER = "speaker.onnx"
 ROLES = ("female_lively", "male_host")
 VOICE_FORMAT = "onigiri-synthetic-timbres-v1"
+PROVIDERS = {"cpu": "CPUExecutionProvider", "cuda": "CUDAExecutionProvider"}
+_PRELOADED = False
 
 
 def digest(path):
@@ -48,12 +53,92 @@ def check_file(path):
         raise ValueError(f"Missing or incorrect MeanVC2 model: {path.name}")
 
 
-def session(root, name, threads):
+_DLL_DIR_HANDLES = []
+
+
+def _ensure_cuda_dlls(ort):
+    global _PRELOADED
+    if _PRELOADED:
+        return
+    # Windows cuDNN 9 lazily loads engine sub-libraries (e.g. cudnn_engines_*64_9.dll)
+    # via LoadLibrary; add nvidia/*/bin directories to both PATH and DLL search dirs.
+    site_root = Path(ort.__file__).resolve().parent.parent
+    nvidia_root = site_root / "nvidia"
+    if nvidia_root.is_dir():
+        bin_dirs = [str(p) for p in sorted(nvidia_root.glob("*/bin")) if p.is_dir()]
+        if bin_dirs:
+            if hasattr(os, "add_dll_directory"):
+                for folder in bin_dirs:
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(folder))
+            existing = os.environ.get("PATH", "")
+            prefix = os.pathsep.join(d for d in bin_dirs if d not in existing)
+            if prefix:
+                os.environ["PATH"] = prefix + (os.pathsep + existing if existing else "")
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls(cuda=True, cudnn=True)
+    _PRELOADED = True
+
+
+def query_gpu_used_mb():
+    """Return total GPU VRAM currently in use (MiB) via nvidia-smi, or None."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=False
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                val = line.strip()
+                if val:
+                    return round(float(val), 2)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def query_vram_mb(pid=None, baseline_used_mb=None):
+    """Return process GPU VRAM in MiB via nvidia-smi, falling back to GPU memory delta on WDDM."""
+    pid = os.getpid() if pid is None else int(pid)
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=False
+        )
+        if proc.returncode == 0:
+            total = 0.0
+            found = False
+            for line in proc.stdout.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
+                    try:
+                        total += float(parts[1])
+                        found = True
+                    except ValueError:
+                        pass
+            if found:
+                return round(total, 2)
+    except OSError:
+        return None
+    if baseline_used_mb is not None:
+        after = query_gpu_used_mb()
+        if after is not None:
+            return round(max(0.0, after - baseline_used_mb), 2)
+    return None
+
+
+def session(root, name, threads, provider="cpu"):
     import onnxruntime as ort
+    if provider not in PROVIDERS:
+        raise ValueError("Choose cpu or cuda provider")
     path = root / name
     check_file(path)
     if not 1 <= threads <= 8:
         raise ValueError("Choose 1 to 8 CPU threads")
+    expected = PROVIDERS[provider]
+    if provider == "cuda":
+        _ensure_cuda_dlls(ort)
+        if expected not in ort.get_available_providers():
+            raise RuntimeError(f"{expected} is not available in onnxruntime")
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = threads
     opts.inter_op_num_threads = 1
@@ -65,7 +150,11 @@ def session(root, name, threads):
     if name == SPEAKER:
         opts.enable_cpu_mem_arena = False
         opts.enable_mem_pattern = False
-    return ort.InferenceSession(os.fspath(path), sess_options=opts, providers=["CPUExecutionProvider"])
+    sess = ort.InferenceSession(os.fspath(path), sess_options=opts, providers=[expected])
+    active = list(sess.get_providers())
+    if not active or active[0] != expected:
+        raise RuntimeError(f"Requested {expected}, got active providers {active}")
+    return sess
 
 
 def timbre(value):
@@ -111,10 +200,29 @@ def encode_reference(encoder, audio):
 
 
 class Models:
-    def __init__(self, folder=DEFAULT, threads=1):
-        self.encoder = session(folder, ENCODER, threads)
-        self.flow = session(folder, FLOW, threads)
-        self.synth = session(folder, SYNTH, threads)
+    def __init__(self, folder=DEFAULT, threads=1, provider="cpu"):
+        self.provider = provider
+        self.encoder = session(folder, ENCODER, threads, provider=provider)
+        self.flow = session(folder, FLOW, threads, provider=provider)
+        self.synth = session(folder, SYNTH, threads, provider=provider)
+        self.active_providers = {
+            "encoder": list(self.encoder.get_providers()),
+            "flow": list(self.flow.get_providers()),
+            "synth": list(self.synth.get_providers()),
+        }
+
+
+def warmup(models, speaker=None, *, steps=2, dual=True, blocks=4, history=128):
+    """Run throwaway blocks so ORT/CUDA kernels and arenas settle before timing."""
+    if blocks <= 0:
+        return
+    if speaker is None:
+        speaker = np.ones((1, 256), dtype=np.float32) / 16.0
+    stream = Voice(models, speaker, steps=steps, seed=0, dual=dual, history=history)
+    t = np.arange(BLOCK, dtype=np.float32) / RATE
+    tone = (0.05 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    for _ in range(blocks):
+        stream.convert(tone)
 
 
 class _Content:
@@ -235,3 +343,61 @@ class Voice:
         if not np.isfinite(audio).all() or (np.any(pcm) and np.allclose(audio, pcm, rtol=1e-5, atol=1e-9)):
             raise RuntimeError("Invalid converted samples")
         return np.clip(audio, -.97, .97).astype("<f4", copy=False)
+
+
+def _main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--models", type=Path, default=DEFAULT)
+    parser.add_argument("--provider", choices=tuple(PROVIDERS), default="cpu")
+    parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--steps", type=int, choices=(1, 2, 3), default=2)
+    parser.add_argument("--single-lane", action="store_true")
+    parser.add_argument("--warmup", type=int, default=6)
+    parser.add_argument("--blocks", type=int, default=80)
+    args = parser.parse_args()
+    vram_baseline = query_gpu_used_mb() if args.provider == "cuda" else None
+    models = Models(args.models, threads=args.threads, provider=args.provider)
+    speaker = np.ones((1, 256), dtype=np.float32) / 16.0
+    warmup(models, speaker, steps=args.steps, dual=not args.single_lane, blocks=args.warmup)
+    stream = Voice(models, speaker, steps=args.steps, dual=not args.single_lane)
+    t = np.arange(BLOCK, dtype=np.float32) / RATE
+    tone = (0.1 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    times = []
+    for _ in range(args.blocks):
+        start = time.perf_counter()
+        stream.convert(tone)
+        times.append((time.perf_counter() - start) * 1000.0)
+    cost = np.asarray(times, dtype=np.float64)
+    hw = BLOCK * 1000.0 / RATE
+    lag = max_lag = 0.0
+    for ms in times:
+        lag = max(0.0, lag + ms - hw)
+        max_lag = max(max_lag, lag)
+    vram_after = query_gpu_used_mb() if args.provider == "cuda" else None
+    report = {
+        "provider": args.provider,
+        "expectedEp": PROVIDERS[args.provider],
+        "activeProviders": models.active_providers,
+        "threads": args.threads,
+        "steps": args.steps,
+        "dual": not args.single_lane,
+        "warmupBlocks": args.warmup,
+        "blocks": args.blocks,
+        "frameMs": hw,
+        "meanMs": round(float(cost.mean()), 3),
+        "p50Ms": round(float(np.percentile(cost, 50)), 3),
+        "p95Ms": round(float(np.percentile(cost, 95)), 3),
+        "maxMs": round(float(cost.max()), 3),
+        "slowerThanFrame": int((cost > hw).sum()),
+        "rtf": round(float(cost.mean() / hw), 5),
+        "maxLagMs": round(max_lag, 3),
+        "finalLagMs": round(lag, 3),
+        "vramMb": query_vram_mb(baseline_used_mb=vram_baseline) if args.provider == "cuda" else None,
+        "gpuUsedBeforeMb": vram_baseline,
+        "gpuUsedAfterMb": vram_after,
+    }
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    _main()

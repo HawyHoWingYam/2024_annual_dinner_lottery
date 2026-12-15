@@ -37,7 +37,7 @@ function config(argv) {
   const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-extra", "demo-auto", "demo-backup", "demo-video",
     "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
   const strings = ["lottery-port", "studio-port", "voice-port", "studio-dir", "voice-python",
-    "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir"];
+    "profiles", "data-dir", "cache-dir", "dist-dir", "rehearsal-dir", "inference", "voice-engine"];
   const { values: opts } = parseArgs({ args: argv, options: Object.fromEntries([
     ...flags.map(key => [key, { type: "boolean" }]),
     ...strings.map(key => [key, { type: "string" }])
@@ -62,6 +62,12 @@ function config(argv) {
   check(Boolean(opts["data-dir"]) === Boolean(opts["cache-dir"]), "Provide both --data-dir and --cache-dir");
   check(!opts.rebuild || !(opts["no-build"] || opts["dist-dir"]), "Rebuild needs a new managed output directory");
   check(!(opts["no-voice"] && opts.profiles), "Voice profiles require an enabled voice service");
+  check(!(opts["no-voice"] && opts["voice-engine"]), "Voice engine requires an enabled voice service");
+  const inference = opts.inference ? opts.inference.trim().toLowerCase() : "auto";
+  check(inference === "auto" || inference === "cpu", "Invalid --inference (expected auto or cpu)");
+  const voiceEngine = opts["voice-engine"] ? opts["voice-engine"].trim().toLowerCase() : "llvc";
+  check(voiceEngine === "llvc",
+    "Unsupported --voice-engine (live show routing supports llvc only; other engines are qualification-gated)");
   const port = (key, fallback) => {
     const value = opts[key] || String(fallback);
     check(/^\d+$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535, "Invalid --" + key);
@@ -82,6 +88,7 @@ function config(argv) {
     offline: !!(opts.rehearsal || opts.offline),
     rehearsal: !!opts.rehearsal, checkOnly: !!opts["check-only"],
     noBuild: !!opts["no-build"], rebuild: !!opts.rebuild,
+    inference, voiceEngine,
     rehearsalDir: opts["rehearsal-dir"] && path.resolve(opts["rehearsal-dir"]),
     dist: opts["dist-dir"] && path.resolve(opts["dist-dir"]),
     studioDir: path.resolve(opts["studio-dir"] || path.join(ROOT, "..", "langcore-live2d-studio")),
@@ -105,12 +112,17 @@ async function portAvailable(port) {
 function hashTree(dir, roots, source = false) {
   const hash = createHash("sha256");
   function visit(rel) {
+    if (source && (rel === "src/lottery/storyboard" || rel.startsWith("src/lottery/storyboard/"))) return;
     const full = path.join(dir, rel);
     if (directory(full)) {
       for (const name of fs.readdirSync(full).sort()) visit(rel + "/" + name);
       return;
     }
-    if (source && (/\.test\.cjs$|\.md$|\/\.DS_Store$/.test(rel))) return;
+    if (source && (
+      /\.test\.cjs$|\.md$|\/\.DS_Store$/.test(rel) ||
+      rel === "src/lottery/stage-design-prototype.html" ||
+      /^src\/worker\/.+\.png$/i.test(rel)
+    )) return;
     const stat = fs.lstatSync(full);
     check(stat.isFile(), "Unsupported file link in build inputs");
     hash.update(JSON.stringify([rel, stat.size]));
@@ -200,6 +212,49 @@ const BUILD = [
   "require('webpack')(config,(error,stats)=>{if(error||stats.hasErrors())process.exitCode=1;});"
 ].join("\n");
 
+function pruneShowDist(keepNames) {
+  if (!directory(BUILDS)) return [];
+  const now = Date.now();
+  const recentMs = 5 * 60 * 1000;
+  const removed = [];
+  for (const entry of fs.readdirSync(BUILDS, { withFileTypes: true })) {
+    if (!entry.isDirectory() || keepNames.has(entry.name)) continue;
+    const managedVite = /^vite-\d+\.\d+\.\d+(?:-.+)?$/.test(entry.name);
+    const managedBuild = /^[0-9a-f]{16}-.+$/.test(entry.name);
+    if (!managedVite && !managedBuild) continue;
+    const full = path.join(BUILDS, entry.name);
+    try {
+      const stat = fs.lstatSync(full);
+      if (now - stat.mtimeMs < recentMs) continue;
+      fs.rmSync(full, { recursive: true, force: true });
+      removed.push(entry.name);
+    } catch { /* Skip active or locked directories. */ }
+  }
+  return removed;
+}
+
+function diskInfo(targetDir) {
+  let probe = targetDir || ROOT;
+  while (probe && !fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  try {
+    const st = fs.statfsSync(probe || ROOT);
+    const freeBytes = Number(st.bavail) * Number(st.bsize);
+    const totalBytes = Number(st.blocks) * Number(st.bsize);
+    return {
+      freeBytes,
+      freeGb: Math.round((freeBytes / (1024 ** 3)) * 100) / 100,
+      totalGb: Math.round((totalBytes / (1024 ** 3)) * 100) / 100,
+      lowSpace: freeBytes < 2 * 1024 ** 3
+    };
+  } catch {
+    return null;
+  }
+}
+
 function studioInfo(c) {
   const file = name => path.join(c.studioDir, name);
   check(regular(file("package.json")) && regular(file("config/vite.config.ts")) &&
@@ -215,7 +270,88 @@ function studioInfo(c) {
     Array.isArray(rig.parts) && rig.parts.length && rig.parts.every(part =>
       /^\.\/characters\/onigiri_mc\/parts\/[\w.-]+\.png$/.test(part.src) && regular(file("public/" + part.src))),
     "Incompatible or incomplete Studio rig");
-  return { version: pkg.version, vite: vite.version, rig: rig.version, sha256: sha(bytes) };
+  const lockFile = regular(file("package-lock.json")) ? file("package-lock.json") : file("package.json");
+  const lockSha = sha(fs.readFileSync(lockFile)).slice(0, 16);
+  const viteCacheName = "vite-" + vite.version + "-" + lockSha;
+  return { version: pkg.version, vite: vite.version, lockSha, viteCacheName, rig: rig.version, sha256: sha(bytes) };
+}
+
+function parseRequirements(filePath) {
+  return fs.readFileSync(filePath, "utf8")
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(s => s && !s.startsWith("#") && s.includes("=="))
+    .map(s => s.split("==").map(p => p.trim()));
+}
+
+const VOICE_PROBE = [
+  "import contextlib, ctypes, importlib.metadata as m, io, json, os, pathlib, sys",
+  "out = {'python': sys.version.split()[0], 'versions': {}, 'providers': [], 'importsOk': False, 'cudnnAvailable': False}",
+  "for name in sys.argv[1:]:",
+  "    try: out['versions'][name] = m.version(name)",
+  "    except m.PackageNotFoundError: out['versions'][name] = None",
+  "try:",
+  "    import numpy, soundfile, websockets, onnxruntime as ort",
+  "    out['importsOk'] = True",
+  "    out['providers'] = list(ort.get_available_providers())",
+  "    if 'CUDAExecutionProvider' in out['providers']:",
+  "        nvidia = pathlib.Path(ort.__file__).resolve().parent.parent / 'nvidia'",
+  "        if nvidia.is_dir():",
+  "            bins = [str(p) for p in sorted(nvidia.glob('*/bin')) if p.is_dir()]",
+  "            for b in bins:",
+  "                if hasattr(os, 'add_dll_directory'): os.add_dll_directory(b)",
+  "            if bins: os.environ['PATH'] = os.pathsep.join(bins) + os.pathsep + os.environ.get('PATH', '')",
+  "        if hasattr(ort, 'preload_dlls'):",
+  "            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):",
+  "                try: ort.preload_dlls(cuda=True, cudnn=True)",
+  "                except Exception: pass",
+  "        try:",
+  "            ctypes.CDLL('cudnn64_9.dll')",
+  "            out['cudnnAvailable'] = True",
+  "        except OSError:",
+  "            out['cudnnAvailable'] = False",
+  "except Exception as exc:",
+  "    out['importError'] = type(exc).__name__",
+  "print(json.dumps(out))"
+].join("\n");
+
+const GPU_EXEC_PROBE = [
+  "import contextlib, io, json, os, pathlib, sys, onnxruntime as ort",
+  "model = sys.argv[1]",
+  "nvidia = pathlib.Path(ort.__file__).resolve().parent.parent / 'nvidia'",
+  "if nvidia.is_dir():",
+  "    bins = [str(p) for p in sorted(nvidia.glob('*/bin')) if p.is_dir()]",
+  "    for b in bins:",
+  "        if hasattr(os, 'add_dll_directory'): os.add_dll_directory(b)",
+  "    if bins: os.environ['PATH'] = os.pathsep.join(bins) + os.pathsep + os.environ.get('PATH', '')",
+  "if hasattr(ort, 'preload_dlls'):",
+  "    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):",
+  "        try: ort.preload_dlls(cuda=True, cudnn=True)",
+  "        except Exception: pass",
+  "opts = ort.SessionOptions()",
+  "opts.log_severity_level = 3",
+  "sess = ort.InferenceSession(model, sess_options=opts, providers=['CUDAExecutionProvider'])",
+  "active = list(sess.get_providers())",
+  "print(json.dumps({'ok': bool(active and active[0] == 'CUDAExecutionProvider'), 'providers': active}))"
+].join("\n");
+
+function probeGpuExecution(python) {
+  const candidates = [
+    path.join(ROOT, "artifacts/meanvc2-pilot/vocoder.onnx"),
+    path.join(ROOT, "artifacts/llvc/KoeAI-LLVC-416.llvc.onnx")
+  ];
+  const model = candidates.find(file => regular(file));
+  if (!model) return { ok: false, skipped: true, reason: "no-probe-model" };
+  const res = spawnSync(python, ["-B", "-X", "utf8", "-c", GPU_EXEC_PROBE, model], {
+    windowsHide: true, encoding: "utf8", timeout: 15000
+  });
+  if (res.status !== 0) return { ok: false, providers: [], model: path.basename(model) };
+  try {
+    const parsed = JSON.parse(res.stdout.trim().split(/\r?\n/).pop());
+    return { ...parsed, model: path.basename(model) };
+  } catch {
+    return { ok: false, providers: [], model: path.basename(model) };
+  }
 }
 
 function voiceInfo(c) {
@@ -227,14 +363,28 @@ function voiceInfo(c) {
     check(files && typeof files === "object" && !Array.isArray(files), "Invalid -Profiles JSON");
   }
   check(regular(c.python) && regular(VOICE), "Voice interpreter missing. Verify -VoicePython or choose -NoVoice");
-  const versions = fs.readFileSync(path.join(__dirname, "requirements-voice.txt"), "utf8")
-    .split(/\r?\n/).filter(s => s.includes("==")).map(s => s.split("=="));
-  const result = spawnSync(c.python, ["-B", "-X", "utf8", "-c",
-    "import sys,json,importlib.metadata as m;print(json.dumps([sys.version.split()[0]]+[m.version(n) for n in sys.argv[1:]]))",
-    ...versions.map(([name]) => name)], { windowsHide: true, encoding: "utf8", timeout: 12000 });
+  const cpuReqPath = path.join(__dirname, "requirements-voice.txt");
+  const gpuReqPath = path.join(__dirname, "requirements-voice-gpu.txt");
+  const cpuVersions = parseRequirements(cpuReqPath);
+  const gpuVersions = regular(gpuReqPath) ? parseRequirements(gpuReqPath) : null;
+  const allNames = [...new Set([...cpuVersions.map(([n]) => n), ...(gpuVersions ? gpuVersions.map(([n]) => n) : [])])];
+  const result = spawnSync(c.python, ["-B", "-X", "utf8", "-c", VOICE_PROBE, ...allNames], {
+    windowsHide: true, encoding: "utf8", timeout: 15000
+  });
   check(result.status === 0, "Verify Python and local voice dependencies");
-  const [python, ...installed] = JSON.parse(result.stdout);
-  check(versions.every(([, v], i) => v === installed[i]), "Voice dependencies differ from requirements-voice.txt");
+  let probe;
+  try { probe = JSON.parse(result.stdout.trim().split(/\r?\n/).pop()); }
+  catch { check(false, "Verify Python and local voice dependencies"); }
+  check(probe?.importsOk === true, "Verify Python and local voice dependencies");
+  const matchesCpu = cpuVersions.every(([n, v]) => probe.versions?.[n] === v);
+  const matchesGpu = Boolean(gpuVersions && gpuVersions.every(([n, v]) => probe.versions?.[n] === v));
+  check(matchesCpu || matchesGpu, "Voice dependencies differ from requirements-voice.txt and requirements-voice-gpu.txt");
+  const python = probe.python;
+  const runtime = matchesGpu ? "onnxruntime-gpu" : "onnxruntime";
+  const lockfile = matchesGpu ? "requirements-voice-gpu.txt" : "requirements-voice.txt";
+  const providers = Array.isArray(probe.providers) ? probe.providers : [];
+  const cudaAvailable = providers.includes("CUDAExecutionProvider");
+  const cudnnAvailable = Boolean(probe.cudnnAvailable);
   const ids = Object.keys(require("../speechPlan").VOICE_PROFILES);
   // Reference files are pinned by the same table as the offline Python builder.
   // CheckOnly must not write a derived graph or start a service.
@@ -270,7 +420,10 @@ function voiceInfo(c) {
     if (!hashes.has(file)) hashes.set(file, sha(fs.readFileSync(file)));
     check(spec.sha256 === hashes.get(file), "LLVC model checksum mismatch");
   }
-  return { python, profiles: names, reference: !c.profiles, buildReference, referenceGraphSha256, protocol: "onigiri.llvc.1" };
+  return {
+    python, engine: c.voiceEngine, runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
+    profiles: names, reference: !c.profiles, buildReference, referenceGraphSha256, protocol: "onigiri.llvc.1"
+  };
 }
 
 function readPracticeVideo(file) {
@@ -305,6 +458,53 @@ function checkPracticeVideo(dataDir, enabled) {
   return present;
 }
 
+function inspectPacksReadOnly(dataDir, awards, data) {
+  const audioCacheDir = path.join(dataDir, "audio_cache");
+  const packsDir = path.join(audioCacheDir, "packs");
+  const rolesPointer = Boolean(regular(path.join(packsDir, "roles.json")));
+  const edgePointer = Boolean(regular(path.join(packsDir, "edge.json")));
+  const plan = require("../speechPlan").buildExpectedClipPlan({
+    awardsSections: awards.sections,
+    prizes: data.prizes
+  });
+  if (!directory(audioCacheDir)) {
+    return {
+      rolesPointer, edgePointer, activeVersion: null, edgeVersion: null,
+      rolesCount: 0, edgeRolesCount: 0, rolesError: null, edgeError: null,
+      expectedClips: plan.length, rolesCoverage: null, edgeCoverage: null
+    };
+  }
+  const store = require("../audioPacks").createPackStore(audioCacheDir);
+  const status = store.getPackStatus();
+  const measureCoverage = (rolesList, edgeOnly) => {
+    if (!rolesList.length || (edgeOnly ? !status.edgeVersion : !status.activeVersion)) return null;
+    let total = 0;
+    let ready = 0;
+    for (const role of rolesList) {
+      for (const item of plan) {
+        total += 1;
+        if (store.lookup({
+          clipKey: item.key, text: item.text, pronunciation: item.pronunciation,
+          voiceId: role.voiceId, personality: role.personality, emotion: role.emotion, edgeOnly
+        }, false)) ready += 1;
+      }
+    }
+    return { ready, total, allReady: total > 0 && ready === total };
+  };
+  return {
+    rolesPointer, edgePointer,
+    activeVersion: status.activeVersion,
+    edgeVersion: status.edgeVersion,
+    rolesCount: status.roles.length,
+    edgeRolesCount: status.edgeRoles.length,
+    rolesError: status.rolesError,
+    edgeError: status.edgeError,
+    expectedClips: plan.length,
+    rolesCoverage: measureCoverage(status.roles, false),
+    edgeCoverage: measureCoverage(status.edgeRoles, true)
+  };
+}
+
 function verifyData({ dataDir, cacheDir }, isolated = false) {
   check(directory(dataDir), "Missing event data directory");
   check(!fs.existsSync(cacheDir) || directory(cacheDir), "Invalid event cache directory");
@@ -327,9 +527,40 @@ function verifyData({ dataDir, cacheDir }, isolated = false) {
   check(data.ok && !awards.errors.length &&
     require("../../product/src/lottery/lotteryEngine.cjs").validateDataset(data).ok, "Invalid event CSVs");
   try {
-    const state = require("../help").loadState(cacheDir);
+    const help = require("../help");
+    const rawPath = path.join(cacheDir, help.STATE_FILENAME);
+    const bakPath = path.join(cacheDir, help.BACKUP_FILENAME);
+    const auditPath = path.join(cacheDir, help.AUDIT_CSV_FILENAME);
+    const rawBytes = help.readOptional(rawPath);
+    let rawSchema = null;
+    if (rawBytes !== null) {
+      const parsedRaw = JSON.parse(rawBytes.toString("utf8").replace(/^\uFEFF/, ""));
+      rawSchema = parsedRaw.schemaVersion === undefined ? 1 : parsedRaw.schemaVersion;
+    }
+    const state = help.loadState(cacheDir);
     require("../lotteryState").assertMatchesDataset(state, data);
-    return { participants: data.participants.length, records: state.records.length, version: state.version };
+    const backupPresent = Boolean(regular(bakPath));
+    const backupMatches = rawBytes !== null && backupPresent ? sha(rawBytes) === sha(fs.readFileSync(bakPath)) : null;
+    const auditPresent = Boolean(regular(auditPath));
+    const availableVideos = new Set(require("../mediaStore").scanVideoFiles(path.join(dataDir, "videos")).map(v => v.filename));
+    const missingAwardVideos = awards.sections
+      .filter(sec => sec.videoFile && !availableVideos.has(sec.videoFile))
+      .map(sec => ({ sectionId: sec.sectionId, videoFile: sec.videoFile }));
+    const packs = inspectPacksReadOnly(dataDir, awards, data);
+    return {
+      participants: data.participants.length,
+      records: state.records.length,
+      version: state.version,
+      rawSchema,
+      decodedSchema: state.schemaVersion,
+      migrationNeeded: rawSchema === 1,
+      backupPresent,
+      backupMatches,
+      auditPresent,
+      packs,
+      missingAwardVideos,
+      missingAwardVideoCount: missingAwardVideos.length
+    };
   } catch {
     check(false, "Event results do not match the dataset. Stop and verify the lottery backup");
   }
@@ -528,7 +759,8 @@ async function get(port, route, type = "json") {
 async function startDependencies(c, details, children, signal) {
   if (c.studio) {
     fs.mkdirSync(BUILDS, { recursive: true });
-    const cache = fs.mkdtempSync(path.join(BUILDS, "vite-" + details.studio.vite + "-"));
+    const cache = path.join(BUILDS, details.studio.viteCacheName);
+    fs.mkdirSync(cache, { recursive: true });
     const ready = await service("Studio", process.execPath, ["--input-type=module", "-e", VITE,
       String(c.studioPort), c.rehearsal && !c.enableDevices ? POLICY : "microphone=()", cache], c.studioDir, children);
     check(ready.port === c.studioPort && ready.engine === "Vite" && ready.version === details.studio.vite,
@@ -539,6 +771,9 @@ async function startDependencies(c, details, children, signal) {
     check(sha(await get(c.studioPort, "/" + RIG, "bytes")) === details.studio.sha256, "Wrong live Studio model");
   }
   if (c.voice && !signal.aborted) {
+    if (c.inference === "auto" && details.voice?.cudaAvailable) {
+      details.voice.gpuProbe = probeGpuExecution(c.python);
+    }
     const args = ["-B", "-X", "utf8", "-u", "-c", PYTHON, VOICE, "--port", String(c.voicePort),
       "--stage-port", String(c.lotteryPort)];
     if (c.profiles) args.push("--profiles", c.profiles);
@@ -621,7 +856,7 @@ async function main(argv) {
     for (const port of c.ports) await portAvailable(port);
     Object.assign(process.env, {
       NO_OPEN: "1", MC_NO_STUDIO: c.studio ? "0" : "1", MC_NO_VOICE: c.voice ? "0" : "1",
-      MC_VOICE_PORT: String(c.voicePort), MC_INFERENCE: "cpu", LIVE2D_STUDIO_URL: url(c.studioPort)
+      MC_VOICE_PORT: String(c.voicePort), MC_INFERENCE: c.inference, LIVE2D_STUDIO_URL: url(c.studioPort)
     });
     const { createApp } = require("../server");
     let practiceVideo;
@@ -635,11 +870,23 @@ async function main(argv) {
       ...(c.demoWhole ? {demoWhole:true} : {}), ...(c.demoExtra ? {demoExtra:true} : {}),
       ...(c.demoAuto ? {demoAuto:true} : {}),
       ...(c.demoVideo ? {demoVideo:true} : {}),
-      enableDevices: c.enableDevices, node: process.version, server: require("../package.json").version,
+      enableDevices: c.enableDevices, inference: c.inference, voiceEngine: c.voice ? c.voiceEngine : null,
+      node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
-      eventData: c.rehearsal ? "synthetic" : verifyData(c), build: frontend(c)
+      eventData: c.rehearsal ? "synthetic" : verifyData(c),
+      disk: diskInfo(c.rehearsal ? os.tmpdir() : c.cacheDir),
+      build: frontend(c)
     };
     if (c.checkOnly) { log("check", info); return; }
+    const keepShowDist = new Set();
+    if (info.studio?.viteCacheName) keepShowDist.add(info.studio.viteCacheName);
+    if (info.build?.dir) {
+      const parentDir = path.dirname(info.build.dir);
+      if (path.resolve(path.dirname(parentDir)) === path.resolve(BUILDS)) {
+        keepShowDist.add(path.basename(parentDir));
+      }
+    }
+    pruneShowDist(keepShowDist);
     if (stop.signal.aborted) return;
     const dirs = await prepareData(c);
     const cache = cacheLocation(dirs.cacheDir);

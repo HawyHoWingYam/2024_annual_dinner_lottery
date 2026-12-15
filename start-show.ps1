@@ -23,7 +23,9 @@ param(
     [string]$DataDir,
     [string]$CacheDir,
     [string]$RehearsalDir,
-    [string]$DistDir
+    [string]$DistDir,
+    [ValidateSet('auto', 'cpu')][string]$Inference,
+    [string]$VoiceEngine
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +46,13 @@ if ($NoStudio) { $cli += '--no-studio' }
 if ($NoVoice) { $cli += '--no-voice' }
 if ($Rebuild) { $cli += '--rebuild' }
 if ($NoBuild) { $cli += '--no-build' }
+if ($PSBoundParameters.ContainsKey('Inference')) {
+    $cli += @('--inference', $Inference)
+}
+if ($PSBoundParameters.ContainsKey('VoiceEngine')) {
+    if ([string]::IsNullOrWhiteSpace($VoiceEngine)) { throw "Empty VoiceEngine" }
+    $cli += @('--voice-engine', $VoiceEngine)
+}
 $paths = @{
     StudioDir = '--studio-dir'
     VoicePython = '--voice-python'

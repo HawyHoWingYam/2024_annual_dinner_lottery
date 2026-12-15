@@ -1,9 +1,11 @@
 """Two real consoles and an isolated projection, using a public WAV and CPU LLVC only."""
 import argparse
 from hashlib import sha256
+import json
 from pathlib import Path
 import tempfile
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 from playwright.sync_api import sync_playwright
 
@@ -57,6 +59,47 @@ def values(stage):
     return {voice: stage["voiceTrim"].get(voice, 0) for voice in (FEMALE, MALE)}
 
 
+def inspect_backend(show):
+    embed_url = show.stage.evaluate("() => document.querySelector('#avatarIframe')?.src || ''")
+    gl_info = show.rig().evaluate("""() => {
+      const c = document.createElement('canvas');
+      const gl = c.getContext('webgl2') || c.getContext('webgl');
+      if (!gl) return { renderer: null, vendor: null };
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      return {
+        renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+        vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)
+      };
+    }""")
+    voice_health = None
+    try:
+        with urlopen(f"http://127.0.0.1:{show.vc_port}/health", timeout=4) as resp:
+            data = json.load(resp)
+        voice_health = {
+            "engine": data.get("engine"),
+            "provider": data.get("provider", "CPUExecutionProvider"),
+            "protocol": data.get("protocol"),
+            "blockSize": data.get("blockSize"),
+            "blockMs": data.get("blockMs"),
+            "sampleRate": data.get("sampleRate"),
+            "reference": data.get("reference"),
+            "referenceGraphSha256": data.get("referenceGraphSha256"),
+        }
+    except Exception:
+        voice_health = None
+    stage_state = show.api()["director"]["stage"]
+    return {
+        "requestedGpu": show.args.gpu,
+        "requestedInference": show.args.inference,
+        "embedUrl": embed_url,
+        "cpuOverrideInUrl": "inference=cpu" in embed_url,
+        "webglRenderer": gl_info.get("renderer"),
+        "webglVendor": gl_info.get("vendor"),
+        "delegates": stage_state.get("delegates") if isinstance(stage_state.get("delegates"), dict) else None,
+        "voice": voice_health,
+    }
+
+
 def exercise(show):
     root = show.temp.resolve(strict=True)
     if (not __debug__ or show.args.suite != "voice" or urlsplit(show.url).hostname != "127.0.0.1"
@@ -73,7 +116,14 @@ def exercise(show):
     stage.evaluate(PROBE)
     stage.evaluate(OBSERVE)
     results = show.measurements["voiceTrim"] = dict(
-        synthetic=True, sourceSha256=digest, applied=[], rejected=[], streams=[], resets=[], review=[])
+        synthetic=True, sourceSha256=digest, applied=[], rejected=[], streams=[], resets=[], review=[],
+        backend=inspect_backend(show))
+    show.measurements["backend"] = results["backend"]
+    if show.args.inference == "auto":
+        assert not results["backend"]["cpuOverrideInUrl"], results["backend"]
+        renderer = str(results["backend"].get("webglRenderer") or "").strip()
+        if show.args.gpu != "software":
+            assert renderer and "swiftshader" not in renderer.lower(), results["backend"]
     zero = {FEMALE: 0, MALE: 0}
 
     def current():
@@ -295,15 +345,17 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--studio", type=Path, default=ROOT.parent / "langcore-live2d-studio")
     parser.add_argument("--voice-python", type=Path, default=ROOT / "artifacts/mc-onnx/Scripts/python.exe")
+    parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
+    parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
     args = parser.parse_args()
-    if (not __debug__ or any(p.drive.startswith("\\\\") for p in vars(args).values())
+    if (not __debug__ or any(isinstance(p, Path) and p.drive.startswith("\\\\") for p in vars(args).values())
             or ROOT / "artifacts" not in args.out.absolute().parents or args.out.resolve() != args.out.absolute()
             or args.out.exists()):
         parser.error("Use local paths, Python checks and a new output directory under artifacts")
     args.mic_wav = mic_sample(ROOT, None)
     if not args.mic_wav:
         parser.error("Missing verified public Cantonese WAV under artifacts/voice-pilot-v1/matched")
-    args.suite, args.normal, args.gpu, args.inference = "voice", True, "default", "cpu"
+    args.suite, args.normal = "voice", True
     args.out.mkdir(exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)

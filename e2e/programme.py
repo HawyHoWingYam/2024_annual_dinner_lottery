@@ -27,6 +27,7 @@ EXTRA = ("landmarks", "crew", "offline_preview", "pose_browser", "demo_listening
 EXTENDED = FULL[:-2] + EXTRA + FULL[-2:]
 LOCAL_PAGES = ("whole_preview", "whole_handoff_browser", "room_browser")
 LOCAL = ("standing", "motion_path", "whole") + LOCAL_PAGES + ("voice_trim", "tracked_soak")
+GPU_LOCAL_CASES = ("motion_path", "voice_trim", "tracked_soak")
 LOCAL_SHOW = EXTENDED[:-2] + LOCAL + EXTENDED[-2:]
 STANDING_SHA = "3a092b4b485f8da23504931633ad31fa988fa993d8013cfd21f946d4964a9012"
 CHANNELS = ("face", "pose", "leftHand", "rightHand", "leftFoot", "rightFoot")
@@ -120,6 +121,8 @@ def command(root, args, case, mic):
         cmd.extend(["--dist", str(args.dist.absolute()), "--studio", str(args.studio.absolute())])
         if case in VOICE:
             cmd.extend(["--voice-python", str(args.voice_python.absolute())])
+        if case in GPU_LOCAL_CASES:
+            cmd.extend(["--gpu", args.gpu, "--inference", args.inference])
         if case == "standing":
             cmd.append("--standing")
         if case == "motion_path":
@@ -656,15 +659,59 @@ def assess_page(case, folder):
     return ("passed", []) if ok else ("failed", [case + " 離線播放或操作驗證未完成"])
 
 
-def assess(case, folder, standing_sha=STANDING_SHA):
+def backend_gpu_issues(backend, inference, gpu):
+    """Fail GPU qualification if --inference auto lacks backend telemetry or fell back to CPU."""
+    if inference != "auto":
+        return []
+    if not isinstance(backend, dict):
+        return ["GPU 驗證欠缺後端與渲染器回報"]
+    issues = []
+    if backend.get("cpuOverrideInUrl") is not False:
+        issues.append("GPU 驗證出現或未確認 inference=cpu 網址覆寫")
+    renderer = str(backend.get("webglRenderer") or "").strip()
+    if gpu != "software":
+        if not renderer:
+            issues.append("GPU 驗證欠缺 WebGL 渲染器資訊")
+        elif "swiftshader" in renderer.lower():
+            issues.append(f"GPU 驗證退回軟件渲染 ({renderer})")
+    delegates = backend.get("delegates")
+    if isinstance(delegates, dict):
+        cpu_detectors = [k for k, v in delegates.items() if str(v).upper() == "CPU"]
+        if cpu_detectors:
+            issues.append("MediaPipe 偵測器退回 CPU: " + ", ".join(sorted(cpu_detectors)))
+    return issues
+
+
+def assess(case, folder, standing_sha=STANDING_SHA, inference="cpu", gpu="default"):
     if case == "standing":
         return assess_standing(folder / "results")
     if case == "motion_path":
-        return assess_motion(folder / "results")
+        status, notes = assess_motion(folder / "results")
+        if status != "failed":
+            motion = local_measurement(folder / "results", "motion")
+            gpu_issues = backend_gpu_issues(motion.get("backend"), inference, gpu)
+            if gpu_issues:
+                return "failed", gpu_issues
+        return status, notes
     if case == "voice_trim":
-        return assess_trim(folder / "results")
+        status, notes = assess_trim(folder / "results")
+        if status != "failed":
+            trim = local_measurement(folder / "results", "voiceTrim")
+            gpu_issues = backend_gpu_issues(trim.get("backend"), inference, gpu)
+            if gpu_issues:
+                return "failed", gpu_issues
+        return status, notes
     if case == "tracked_soak":
-        return assess_tracked(folder / "results", standing_sha)
+        status, notes = assess_tracked(folder / "results", standing_sha)
+        if status != "failed":
+            data = json.loads((folder / "results" / "tracked.json").read_bytes())
+            gpu_issues = []
+            for mode, row in data.get("runs", {}).items():
+                for issue in backend_gpu_issues(row.get("backend"), inference, gpu):
+                    gpu_issues.append(f"{mode} · {issue}")
+            if gpu_issues:
+                return "failed", gpu_issues
+        return status, notes
     if case == "whole":
         return assess_whole(folder / "results")
     if case in LOCAL_PAGES:
@@ -716,7 +763,7 @@ def write_new(path, data):
         stream.write("\n")
 
 
-def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA):
+def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA, inference="cpu", gpu="default"):
     folder.mkdir()
     start = time.monotonic()
     code = None
@@ -734,7 +781,7 @@ def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA)
                 elif code and not (code == 3 and case in LOCAL):
                     status, notes = "failed", [f"子程序結束碼 {code}，請查閱 run.log"]
                 else:
-                    status, notes = assess(case, folder, standing_sha)
+                    status, notes = assess(case, folder, standing_sha, inference=inference, gpu=gpu)
                     if code == 3 and status == "passed":
                         status, notes = "review", ["子程序要求覆核，請查閱 run.log"]
             except KeyboardInterrupt:
@@ -778,7 +825,8 @@ def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_i
     selected = args.mic_wav.absolute() if args.mic_wav else mic
     plan = {case: command(root, args, case, selected) for case in args.cases}
     if args.dry_run:
-        print(json.dumps(dict(dryRun=True, out=str(args.out), commands=plan), ensure_ascii=False, indent=2))
+        print(json.dumps(dict(dryRun=True, out=str(args.out), gpu=args.gpu, inference=args.inference, commands=plan),
+                         ensure_ascii=False, indent=2))
         return 0
     if args.out.resolve() != args.out or root / "artifacts" not in args.out.parents:
         print("--out 請選用專案 artifacts/ 之下的全新目錄", file=sys.stderr)
@@ -797,7 +845,8 @@ def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_i
     for case, cmd in plan.items():
         print(f"[{len(results)+1}/{len(plan)}] {case}", flush=True)
         issues = common + prerequisites(root, args, case, mic)
-        row = run_case(case, args.out / case, cmd, issues, root, runner, args.standing_sha or STANDING_SHA)
+        row = run_case(case, args.out / case, cmd, issues, root, runner, args.standing_sha or STANDING_SHA,
+                       inference=args.inference, gpu=args.gpu)
         results.append(row)
         print(f"{row['status']} {row['seconds']}s", *row["notes"], sep="\n", flush=True)
         if row["status"] == "interrupted":
@@ -805,7 +854,8 @@ def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_i
     states = {r["status"] for r in results}
     code = (130 if "interrupted" in states else 1 if states & {"failed", "blocked"}
             else 3 if "review" in states else 0)
-    report = dict(exitCode=code, cases=results, notRun=args.cases[len(results):])
+    report = dict(exitCode=code, gpu=args.gpu, inference=args.inference, cases=results,
+                  notRun=args.cases[len(results):])
     write_new(args.out / "programme.json", report)
     print(args.out / "programme.json", flush=True)
     return code

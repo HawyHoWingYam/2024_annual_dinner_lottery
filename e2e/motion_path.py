@@ -271,6 +271,36 @@ def dropout(show, rig):
     assert not show.get_log("media") and not show.get_log("levels")
 
 
+def inspect_backend(show, rig, tracking):
+    embed_url = show.stage.evaluate("() => document.querySelector('#avatarIframe')?.src || ''")
+    gl_info = rig.evaluate("""() => {
+      const c = document.createElement('canvas');
+      const gl = c.getContext('webgl2') || c.getContext('webgl');
+      if (!gl) return { renderer: null, vendor: null };
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      return {
+        renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+        vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR)
+      };
+    }""")
+    delegates = {}
+    for row in tracking or []:
+        if isinstance(row.get("delegates"), dict):
+            delegates.update(row["delegates"])
+    stage_state = show.api()["director"]["stage"]
+    if isinstance(stage_state.get("delegates"), dict):
+        delegates.update(stage_state["delegates"])
+    return {
+        "requestedGpu": show.args.gpu,
+        "requestedInference": show.args.inference,
+        "embedUrl": embed_url,
+        "cpuOverrideInUrl": "inference=cpu" in embed_url,
+        "webglRenderer": gl_info.get("renderer"),
+        "webglVendor": gl_info.get("vendor"),
+        "delegates": delegates or None,
+    }
+
+
 def exercise(show):
     assert show.args.suite == "modes" and not show.args.default_camera
     assert (show.temp / "synthetic.only").read_text() == "isolated"
@@ -316,9 +346,25 @@ def exercise(show):
         results["scope"] = ("Synthetic landmarks and blendshapes in fake-camera workers. Signal, frame, "
                             "model output and worker reply to first matching completed WebGL render call. "
                             "Excludes recognition, camera hardware, display latency and physical motion.")
+        backend = inspect_backend(show, rig, trace["tracking"])
+        results["backend"] = backend
+        show.measurements["backend"] = backend
+        if show.args.inference == "auto":
+            if backend["cpuOverrideInUrl"]:
+                results["errors"].append([0, "expected auto inference without inference=cpu in embed URL"])
+            renderer = str(backend.get("webglRenderer") or "").strip()
+            if show.args.gpu != "software":
+                if not renderer:
+                    results["errors"].append([0, "missing WebGL renderer info under GPU auto inference"])
+                elif "swiftshader" in renderer.lower():
+                    results["errors"].append([0, f"unexpected software WebGL fallback: {renderer}"])
+            if isinstance(backend.get("delegates"), dict):
+                cpu_detectors = [k for k, v in backend["delegates"].items() if str(v).upper() == "CPU"]
+                if cpu_detectors:
+                    results["errors"].append([0, "MediaPipe detector fell back to CPU: " + ",".join(sorted(cpu_detectors))])
         show.measurements["motion"] = results
         show.note("Software response", targetMs=TARGET, stats=results["times"], missed=results["missed"],
-                  byMode=results["byMode"], failures=results["errors"])
+                  byMode=results["byMode"], backend=backend, failures=results["errors"])
     assert not results["errors"], results["errors"]
     assert results["meetsTarget"], results["times"]
 
@@ -329,13 +375,15 @@ def main():
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--studio", type=Path, default=ROOT.parent / "langcore-live2d-studio")
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=2)
+    parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
+    parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
     args = parser.parse_args()
     output = args.out.absolute()
     if (not __debug__ or output != output.resolve() or output.exists() or
             not (output.parent == ROOT / "artifacts" or programme_output(output, ROOT / "artifacts", "motion_path"))):
         parser.error("Use a new folder under artifacts with checks enabled")
     args.out.mkdir(exist_ok=False)
-    args.suite, args.gpu, args.inference, args.normal = "modes", "default", "cpu", True
+    args.suite, args.normal = "modes", True
     args.default_camera, args.mic_wav = False, None
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)

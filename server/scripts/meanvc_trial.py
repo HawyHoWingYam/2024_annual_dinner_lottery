@@ -7,7 +7,6 @@ from pathlib import Path
 import time
 
 import numpy as np
-import soundfile as sf
 
 if __package__:
     from . import expressive_pilot as pilot, meanvc_engine as vc
@@ -62,6 +61,7 @@ def resample(pcm, rate):
 
 
 def read(path, sha):
+    import soundfile as sf
     if path.is_symlink() or not path.is_file() or path.stat().st_size > 16*1024*1024 or vc.digest(path) != sha:
         raise ValueError("Synthetic file changed")
     with sf.SoundFile(path) as f:
@@ -95,7 +95,7 @@ def save(path, data):
         json.dump(data, f, indent=2, ensure_ascii=False, allow_nan=False)
 
 
-def prepare(anchors, dst, models, threads):
+def prepare(anchors, dst, models, threads, provider="cpu"):
     lines = pilot.public_lines()
     verified = {}
     for role in vc.ROLES:
@@ -105,7 +105,7 @@ def prepare(anchors, dst, models, threads):
     if len({rec["sha256"] for rec, _ in verified.values()}) != len(vc.ROLES):
         raise ValueError("Each role requires its own reference")
     profiles = {}
-    speaker = vc.session(models, vc.SPEAKER, threads)
+    speaker = vc.session(models, vc.SPEAKER, threads, provider=provider)
     for role, (rec, x) in verified.items():
         vector = vc.encode_reference(speaker, x)
         raw = vector.astype("<f4").tobytes()
@@ -139,9 +139,16 @@ def trial(x, stream):
     first = envelope_ms(padded)
     converted = envelope_ms(audio)
     cost = np.asarray(times[4:-6])
+    lag = max_lag = 0.0
+    for ms in cost:
+        lag = max(0.0, lag + float(ms) - hw)
+        max_lag = max(max_lag, lag)
     metrics = dict(frames=len(cost), frameMs=hw, meanMs=float(cost.mean()),
+                   p50Ms=float(np.percentile(cost,50)),
                    p95Ms=float(np.percentile(cost,95)), maxMs=float(cost.max()),
                    slowerThanFrame=int((cost>hw).sum()), rtf=float(cost.mean()/hw),
+                   maxLagMs=float(max_lag), finalLagMs=float(lag),
+                   firstWetMs=converted,
                    onsetDeltaMs=None if first is None or converted is None else converted-first,
                    outputPeak=float(np.max(np.abs(audio))),
                    tailRms=float(np.sqrt(np.mean(audio[-n*2:]**2))))
@@ -158,6 +165,8 @@ def main():
     parser.add_argument("--male", type=Path, help="Male AI-designed raw.wav folder")
     parser.add_argument("--prepared", type=Path, help="Existing synthetic anchors.json folder")
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--provider", choices=tuple(vc.PROVIDERS), default="cpu")
+    parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--threads", type=int, choices=range(1,5), default=1)
     parser.add_argument("--steps", type=int, choices=(1,2,3), default=2)
     parser.add_argument("--single-lane",action="store_true")
@@ -171,13 +180,16 @@ def main():
     out.mkdir(parents=True,exist_ok=False)
     folder=local(args.models)
     if not args.prepared:
-        prepare(dict(zip(vc.ROLES,(args.female,args.male))),out,folder,args.threads)
+        prepare(dict(zip(vc.ROLES,(args.female,args.male))),out,folder,args.threads,provider=args.provider)
         if args.prepare_only:
             return
     anchors=vc.load_anchors(local(args.prepared) if args.prepared else out)
     sources=public_sources(args.source, args.scene or tuple(pilot.SCENES))
-    models=vc.Models(folder,args.threads)
+    vram_baseline = vc.query_gpu_used_mb() if args.provider == "cuda" else None
+    models=vc.Models(folder,args.threads,provider=args.provider)
+    vc.warmup(models, next(iter(anchors.values())), steps=args.steps, dual=not args.single_lane, blocks=args.warmup)
     rows=[]
+    import soundfile as sf
     for (source,scene), clip in sources.items():
         for target, speaker in anchors.items():
             engine=vc.Voice(models,speaker,args.steps,dual=not args.single_lane)
@@ -187,6 +199,8 @@ def main():
             rows.append(dict(input=source,scene=scene,target=target,sha256=vc.digest(path),**result))
             print(path.name, result,flush=True)
     save(out/"trial.json",dict(synthetic=True, revision=vc.REVISION,
+         provider=args.provider, activeProviders=models.active_providers, warmupBlocks=args.warmup,
+         vramMb=vc.query_vram_mb(baseline_used_mb=vram_baseline) if args.provider == "cuda" else None,
          steps=args.steps, threads=args.threads, dual=not args.single_lane, rows=rows))
 
 
