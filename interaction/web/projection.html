@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>飯糰知識王 · B3</title>
+  <title>飯糰大暴走 · 飯糰知識王 · B3</title>
   <link rel="stylesheet" href="/projection.css">
+  <script src="/vendor/gsap.min.js" defer></script>
   <script type="module" src="/projection.js"></script>
 </head>
 <body>
@@ -35,7 +36,24 @@
       <div id="cards"></div>
       <footer>請帶同遊戲卡及手機向工作人員領獎</footer>
     </section>
-    <section id="raceStage" hidden></section>
+    <section id="raceStage" hidden>
+      <header><h2 id="raceMode"></h2><span id="celebration"></span><span id="clock"></span></header>
+      <div id="lanes"></div>
+      <div id="cooperation">
+        <div>全場合作進度 <strong id="coopCount"></strong></div>
+        <div class="track"><div id="coopFill"></div></div>
+      </div>
+      <div id="raceOverlay" hidden><strong></strong><span></span></div>
+    </section>
+    <template id="mascot">
+      <svg viewBox="0 0 100 92" aria-hidden="true">
+        <path fill="#fffaf0" stroke="#08262a" stroke-width="4" d="M8 58 34 14Q50 -6 66 14L92 58Q106 84 78 86H22Q-6 84 8 58"/>
+        <path fill="currentColor" d="M25 33 35 15Q50 -3 65 15L75 33Q50 20 25 33"/>
+        <path fill="#104039" d="M34 86V68Q34 64 38 64H62Q66 64 66 68V86Z"/>
+        <path fill="none" stroke="#102e31" stroke-linecap="round" stroke-width="4" d="M30 44q5-8 10 0m20 0q5-8 10 0M44 49q6 12 12 0"/>
+        <g fill="#fd8e80"><ellipse cx="27" cy="53" rx="7" ry="4"/><ellipse cx="73" cy="53" rx="7" ry="4"/></g>
+      </svg>
+    </template>
   </main>
 </body>
 </html>

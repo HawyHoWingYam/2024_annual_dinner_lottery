@@ -1,6 +1,7 @@
 import express from 'express';
 import { createDownloadsWatcher } from './downloadsWatcher.mjs';
 import { createQuizService } from './quizService.mjs';
+import { createRaceService } from './raceService.mjs';
 import { fileURLToPath } from 'node:url';
 import { createStore, defaults, problem } from './store.mjs';
 import { createRosterService, findParticipant, hasCloudConfig } from './rosterService.mjs';
@@ -9,7 +10,7 @@ import { renderBlankSparesHtml, renderPrintSheetHtml, renderSingleCardHtml, vali
 const configFields = Object.keys(defaults);
 const selectConfig = obj => Object.fromEntries(configFields.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
 
-export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions } = {}) {
+export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions } = {}) {
   const app = express();
   const api = express.Router();
   const service = createRosterService({ store, cloudAdminClient });
@@ -34,9 +35,17 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   const quiz = createQuizService({
     store, watcherStatus: () => watcher.status(),
     onProjection(snapshot) {
-      broadcast(event(snapshot));
+      broadcast(event({ ...snapshot, race: race.getPublicRaceView() }));
     },
   });
+  const race = createRaceService({
+    ...raceOptions, store,
+    async onProjection(snapshot) {
+      if (clients.size) broadcast(event({ ...await quiz.getPublicProjectionState(), race: snapshot }));
+    },
+  });
+  const projection = async () => ({ ...await quiz.getPublicProjectionState(), race: race.getPublicRaceView() });
+  app.locals.raceService = race;
   const watcher = createDownloadsWatcher({
     ...watcherOptions,
     hasImported: async sha256 => (await store.read('quiz')).importedHashes.includes(sha256),
@@ -54,7 +63,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     clearInterval(heartbeat);
     for (const client of clients) client.end();
     clients.clear();
-    closing = watcher.stop();
+    closing = Promise.all([watcher.stop(), race.close()]);
     return closing;
   };
   // A live event stream would otherwise keep server.close() waiting indefinitely.
@@ -70,14 +79,15 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   };
   app.disable('x-powered-by');
   app.use(async (req, res, next) => {
+    const printStyles = req.path.startsWith('/api/interaction/cards/') ? "style-src 'self' 'unsafe-inline'; " : '';
     res.set({
       'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+      'Content-Security-Policy': "default-src 'self'; " + printStyles + "frame-ancestors 'none'; base-uri 'none'",
     });
     const host = req.get('host');
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
         (req.get('origin') && req.get('origin') !== 'http://' + host)) throw problem('LOCAL_ONLY', 403);
-    await store.ready;
+    await race.ready;
     next();
   });
   app.use('/api/interaction', api);
@@ -163,11 +173,35 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   });
   api.post('/quiz/watcher/stop', async (req, res) => res.json(await watcher.stop()));
   api.post('/quiz/watcher/scan', async (req, res) => res.json(await watcher.scanNow()));
-  api.get('/public/projection', async (req, res) => res.json(await quiz.getPublicProjectionState()));
+  app.get('/vendor/gsap.min.js', (req, res) => {
+    res.set('Content-Type', 'application/javascript; charset=utf-8');
+    res.sendFile(fileURLToPath(new URL('../node_modules/gsap/dist/gsap.min.js', import.meta.url)));
+  });
+  api.get('/race/state', (req, res) => res.json(race.getAdminState()));
+  api.put('/race/cloud-config', async (req, res) => res.json(await race.updateCloudConfig(req.body)));
+  api.post('/race/source-mode', async (req, res) =>
+    res.json(await race.setSourceMode(req.body.sourceMode, req.body.actor)));
+  for (const [path, method] of Object.entries({
+    round: 'createRound', 'sim-populate': 'populate', publish: 'publish', abort: 'abort', reset: 'reset',
+  })) {
+    api.post('/race/' + path, async (req, res) => res.json(await race[method](req.body)));
+  }
+  api.post('/race/countdown', async (req, res) => {
+    const result = await race.startCountdown(req.body);
+    if (!result.replayed && req.body.switchStage !== false) await quiz.setStageView('race', req.body.actor);
+    res.json(result);
+  });
+  api.post('/race/fallback', async (req, res) => {
+    const { fallbackMode, actor, abortActive } = req.body;
+    const result = await race.setFallbackMode(fallbackMode, actor, abortActive);
+    if (fallbackMode !== 'none') await quiz.setStageView('race', actor);
+    res.json(result);
+  });
+  api.get('/public/projection', async (req, res) => res.json(await projection()));
   api.get('/events', async (req, res) => {
     // Serialize registration with writes so an older initial snapshot cannot replace a live update.
     await store.withLock(async () => {
-      const snapshot = await quiz.getPublicProjectionState();
+      const snapshot = await projection();
       if (res.closed || res.destroyed || res.writableEnded) return;
       if (closing) return res.end();
       res.set({ 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
@@ -178,7 +212,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     });
   });
 
-  registerRoutes?.(api, { store, service, quiz });
+  registerRoutes?.(api, { store, service, quiz, race });
   app.use(express.static(fileURLToPath(new URL('../web/', import.meta.url)), { cacheControl: false }));
   app.use((req, res) => res.status(404).json({ error: 'NOT_FOUND' }));
   app.use((err, req, res, next) => {

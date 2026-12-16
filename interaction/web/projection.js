@@ -1,3 +1,5 @@
+import { createRaceRenderer } from './raceRenderer.js';
+
 const $ = id => document.getElementById(id);
 function label(tag, text) {
   const node = document.createElement(tag);
@@ -35,15 +37,22 @@ function draw(winners) {
   if (pages > 1) rotation = setInterval(showPage, 8000);
 }
 
+const race = createRaceRenderer($('raceStage'));
+let drawKey;
 const stream = new EventSource('/api/interaction/events');
 stream.onerror = () => { $('connection').textContent = '重新連線中'; };
 stream.addEventListener('projection', event => {
   const state = JSON.parse(event.data);
   $('connection').textContent = '';
-  clearInterval(rotation);
   let section = state.stageView === 'race' ? 'raceStage' : state.stageView;
   if (section === 'draw' && !state.winners.length) section = 'standby';
-  if (section === 'leaderboard') leaderboard(state);
-  if (section === 'draw') draw(state.winners);
   for (const panel of document.querySelectorAll('section')) panel.hidden = panel.id !== section;
+  race(state.race, section === 'raceStage');
+  if (section === 'leaderboard') leaderboard(state);
+  const key = section === 'draw' ? JSON.stringify(state.winners) : null;
+  if (drawKey !== key) {
+    clearInterval(rotation);
+    if (key) draw(state.winners);
+    drawKey = key;
+  }
 });

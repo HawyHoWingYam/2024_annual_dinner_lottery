@@ -94,10 +94,10 @@ export async function purgeData(dataDir, owner, outReceipt) {
   const names = await inventory(dir);
   if (!names.includes('roster.json') && !names.includes('audit.ndjson')) throw problem('INVALID_DATA_DIRECTORY');
   const deletedFiles = names.filter(name =>
-    /^(?:roster\.json|quiz\.json|audit\.ndjson|secrets\.json|config\.json)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
+    /^(?:roster\.json|quiz\.json|race\.json|audit\.ndjson|secrets\.json|config\.json)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
     /^imports\/[^/]+\.xlsx\.\d+\.[a-f0-9]+\.tmp$/i.test(name) ||
     /\.(?:xlsx|pdf)(?:\.bak)?$/i.test(name));
-  if (/\.(?:xlsx|pdf)$/i.test(receipt) || /^(roster|quiz|secrets|config)\.json$|^audit\.ndjson$/i.test(path.basename(receipt))) {
+  if (/\.(?:xlsx|pdf)$/i.test(receipt) || /^(roster|quiz|race|secrets|config)\.json$|^audit\.ndjson$/i.test(path.basename(receipt))) {
     throw problem('INVALID_RECEIPT_PATH');
   }
   await mkdir(path.dirname(receipt), { recursive: true, mode: 0o700 });

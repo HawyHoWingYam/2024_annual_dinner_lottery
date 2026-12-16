@@ -126,8 +126,62 @@
       <div class="tableWrap"><table><thead><tr><th>次序</th><th>代號</th><th>姓名</th><th>部門</th><th>枱號</th><th>簽領</th></tr></thead><tbody id="staffWinners"></tbody></table></div>
     </article>
   </section>
-  <section id="race" hidden><article>第 7 單元 · 稍後開放賽事控制。</article></section>
+  <section id="race" hidden>
+    <article class="row spread raceBar">
+      <div class="row">
+        <select id="sourceMode" aria-label="賽事來源" disabled>
+          <option value="local-sim">本機離線模擬</option><option value="cloud">雲端正式</option>
+        </select>
+        <button class="light" id="cloudSetup">雲端設定</button><span id="raceConnection" role="status"></span>
+      </div>
+      <div class="row"><button id="showRace">切至 B3 賽道</button>
+        <a class="light" href="/projection.html" target="_blank" rel="noopener">開啟 B3 ↗</a></div>
+    </article>
+    <article>
+      <form id="roundForm">
+        <fieldset id="roundFields" disabled>
+          <label>玩法<select name="mode"><option value="race">飯糰競速</option>
+            <option value="charge">飯糰集氣</option><option value="coop">全場合作</option></select></label>
+          <label>人均集氣目標<input name="chargeTarget" type="number" min="1" required value="120"></label>
+          <label>全場合作目標<input name="coopTarget" type="number" min="1" required value="100000"></label>
+          <label>每隊最低分母<input name="minTeamDenom" type="number" min="1" required value="1"></label>
+          <label class="inline"><input name="allowEmptyTeams" type="checkbox">允許零人隊</label>
+          <button>建立回合</button>
+        </fieldset>
+      </form>
+      <div class="row spread divider"><h3 id="raceState">正在讀取回合</h3><strong id="raceTotal"></strong></div>
+      <div id="readiness"></div>
+      <p id="guard" role="alert" class="warn"></p>
+      <div class="row">
+        <button id="populate" class="light" disabled>模擬入隊</button>
+        <button id="countdown" disabled>5 秒倒數開賽</button>
+        <button id="publish" disabled>發布最終結果</button>
+        <button id="abort" class="danger" disabled>中止回合</button>
+        <button id="reset" class="light" disabled>重設回合</button>
+      </div>
+    </article>
+    <article>
+      <div class="row"><h3>後備畫面</h3><span class="pill" id="fallbackLabel"></span>
+        <button data-fallback="menti-100-points">轉用 Menti 100 Points 打氣</button>
+        <button data-fallback="offline-easter-egg">離線飯糰彩蛋</button>
+        <button class="light" data-fallback="none">清除後備畫面</button>
+      </div>
+      <small>啟用後備會中止未發布的回合。打氣票數獨立計算。</small>
+    </article>
+    <div class="columns">
+      <article><h3>即時連線數據</h3><dl id="telemetry"></dl></article>
+      <article><h3>最近回合</h3><ol id="raceHistory"></ol></article>
+    </div>
+  </section>
 </main>
+<dialog id="cloudDialog"><form id="cloudForm" autocomplete="off">
+  <div class="row spread"><h3>雲端設定</h3><button type="button" class="light close">關閉</button></div>
+  <label>Worker 網址<input name="cloudBaseUrl" type="url" required placeholder="https://example.workers.dev"></label>
+  <label>管理密鑰<input name="adminBearerSecret" type="password" autocomplete="new-password"></label>
+  <label>玩家 HMAC 密鑰<input name="playerHmacSecret" type="password" autocomplete="new-password"></label>
+  <p>密鑰留空會保留原值。更換玩家密鑰會影響已印製的遊戲卡。</p>
+  <button>儲存雲端設定</button>
+</form></dialog>
 <dialog id="configDialog"><form id="config">
   <div class="row spread"><h3>活動設定</h3><button type="button" class="light close">關閉</button></div>
   <label>活動名稱<input name="eventTitle" required></label>

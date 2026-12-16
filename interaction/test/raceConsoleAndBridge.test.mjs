@@ -1,0 +1,522 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import { runInNewContext } from 'node:vm';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
+import worker, { RaceRoom } from '../cloud/src/worker.js';
+import { TEAM_IDS } from '../cloud/src/hmac.js';
+import { RaceCore } from '../cloud/src/raceCore.js';
+import { createStore } from '../server/store.mjs';
+import { createRaceService } from '../server/raceService.mjs';
+import { createInteractionApp } from '../server/app.mjs';
+import { createBackup, verifyBackup, purgeData } from '../scripts/interactionBackup.mjs';
+
+async function fixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'race-a3-'));
+  const store = createStore(join(root, 'data'));
+  let time = 100000;
+  const options = { store, now: () => time };
+  const tick = ms => { time += ms; };
+  const services = [];
+  async function service(extra) {
+    const race = createRaceService({ ...options, ...extra });
+    services.push(race);
+    await race.ready;
+    return race;
+  }
+  t.after(async () => {
+    for (const s of services) await s.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  await store.ready;
+  return { store, root, tick, options, service, services };
+}
+
+function checkSafe(value) {
+  assert.doesNotMatch(JSON.stringify(value),
+    /seatNonce|participantId|name|adminBearerSecret|playerHmacSecret|private-value|staff-only|actor|lastConflict/i);
+}
+function checkPublic(view) {
+  checkSafe(view);
+  assert.deepEqual(Object.keys(view).sort(), [
+    'sourceMode', 'fallbackMode', 'connected', 'roundId', 'mode', 'state', 'countdownMs', 'durationMs',
+    'graceMs', 'startAt', 'endAt', 'sealAt', 'serverNow', 'teams', 'coopTotal', 'coopTarget',
+    'coopUnlocked', 'chargeTarget', 'sealedResult', 'lastCue',
+  ].sort());
+  assert.deepEqual(view.teams.map(t => t.teamId), TEAM_IDS);
+  if (view.state !== 'PUBLISHED') assert.equal(view.sealedResult, null);
+}
+
+for (const mode of ['race', 'charge', 'coop']) {
+  test('offline ' + mode + ' covers all six batches, cue ordering, seal gate and immutable history', async t => {
+    const { service, store, tick } = await fixture(t);
+    const cues = [];
+    const race = await service({ onProjection(view) {
+      checkPublic(view);
+      if (view.lastCue && cues.at(-1)?.seq !== view.lastCue.seq) cues.push(view.lastCue);
+    } });
+    const options = { mode, chargeTarget: 1, coopTarget: 1, minTeamDenom: 4, opId: 'test-' + mode };
+    const lobby = await race.createRound(options);
+    assert.equal(lobby.state, 'LOBBY');
+    assert.equal((await race.createRound(options)).roundId, lobby.roundId);
+    await assert.rejects(race.abort({ opId: options.opId }), { code: 'OP_ID_REUSED' });
+    await assert.rejects(race.startCountdown(), { code: 'ZERO_TEAM_BLOCKED' });
+    await assert.rejects(race.publish(), { code: 'INVALID_STATE' });
+    await assert.rejects(race.setSourceMode('cloud'), { code: 'ROUND_ACTIVE' });
+    await race.populate({ perTeam: 3 });
+    tick(20000);
+    const started = await race.startCountdown();
+    assert.ok(started.teams.every(team => team.activeCount === 3 && team.denom === 4));
+    for (const ms of [5000, 8000, 5000, 5000, 5000, 2000, 3000, 2000, 2500]) {
+      tick(ms);
+      await race.refresh();
+    }
+    const pending = race.getPublicRaceView();
+    assert.equal(pending.state, 'SETTLING');
+    assert.ok(pending.teams.every(row => row.reachedSeq === 1 && row.checkpointTotals[6] > row.checkpointTotals[5]));
+    assert.equal(race.getAdminState().telemetry.wsMessagesIn, 108);
+    tick(500);
+    await race.refresh();
+    assert.equal(race.getPublicRaceView().state, 'SEALED');
+    assert.equal(race.getPublicRaceView().sealedResult, null);
+    const result = await race.publish({ opId: 'pub' });
+    assert.equal(result.sealedResult.ranking.length, mode === 'coop' ? 0 : 6);
+    if (mode === 'charge') assert.ok(result.sealedResult.ranking.every(r => r.rank === 1));
+    assert.equal(result.history.length, 1);
+    result.history[0].winners.push('tampered');
+    await race.publish({ opId: 'pub' });
+    assert.deepEqual(cues.filter(c => c.id !== 'leader_change').map(c => c.id),
+      ['countdown', 'start', 'final_sprint', 'settling', ...(mode === 'coop' ? [] : ['winner']), 'coop_unlock']);
+    assert.ok(cues.every((cue, i) => !i || cues[i - 1].seq < cue.seq));
+    await race.reset();
+    assert.equal(race.getAdminState().state, 'IDLE');
+    const saved = await store.read('race');
+    assert.equal(saved.history.length, 1);
+    assert.ok(!saved.history[0].winners.includes('tampered'));
+    assert.equal((await readFile(join(store.dir, 'audit.ndjson'), 'utf8')).match(/RACE_PUBLISHED/g).length, 1);
+  });
+}
+
+test('guarded fallback abort, no simulated taps when disabled, restart, backup verification and purge', async t => {
+  const { service, store, tick, root } = await fixture(t);
+  assert.deepEqual(await store.read('race'), {
+    schemaVersion: 1, sourceMode: 'local-sim', fallbackMode: 'none', lastSnapshot: null, history: [],
+  });
+  const first = await service();
+  await first.createRound();
+  await first.populate({ autoTap: false });
+  await first.startCountdown();
+  tick(30000);
+  await first.refresh();
+  assert.equal(first.getPublicRaceView().coopTotal, 0);
+  await assert.rejects(first.setFallbackMode('other'), { code: 'INVALID_FALLBACK' });
+  await assert.rejects(first.setFallbackMode('menti-100-points'), { code: 'ROUND_ACTIVE' });
+  await first.setFallbackMode('menti-100-points', 'staff-only', true);
+  await first.close();
+  const next = await service();
+  assert.equal(next.getPublicRaceView().fallbackMode, 'menti-100-points');
+  assert.equal(next.getPublicRaceView().state, 'ABORTED');
+  assert.equal(next.getAdminState().history.length, 1);
+  await next.setFallbackMode('offline-easter-egg');
+  await next.setFallbackMode('none');
+  await next.close();
+  const actions = await readFile(join(store.dir, 'audit.ndjson'), 'utf8');
+  assert.match(actions, /RACE_ABORTED/);
+  assert.match(actions, /RACE_FALLBACK/);
+  const out = join(root, 'backup');
+  const { files } = await createBackup(store.dir, out);
+  for (const file of ['race.json', 'race.json.bak']) assert.ok(files.some(entry => entry.name === file));
+  assert.ok((await verifyBackup(out)).ok);
+  await writeFile(join(out, 'race.json'), '{}');
+  await assert.rejects(verifyBackup(out), { code: 'CHECKSUM_MISMATCH' });
+  await assert.rejects(purgeData(store.dir, 'owner', join(store.dir, 'race.json')), { code: 'INVALID_RECEIPT_PATH' });
+  await purgeData(store.dir, 'owner');
+  assert.deepEqual(await readdir(store.dir), ['purge-receipt.json']);
+});
+
+async function http(t) {
+  const f = await fixture(t);
+  const app = createInteractionApp({ store: f.store, raceOptions: f.options });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  f.services.push({ async close() {
+    await app.locals.close();
+    await new Promise(resolve => server.close(resolve));
+  } });
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const base = url + '/api/interaction/';
+  async function request(route, body, status = 200) {
+    const response = await fetch(base + route, body && {
+      method: route === 'race/cloud-config' ? 'PUT' : 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, actor: 'staff-only' }),
+    });
+    const json = await response.json();
+    checkSafe(json);
+    assert.equal(response.status, status, JSON.stringify(json));
+    return json;
+  }
+  return { ...f, url, base, app, request };
+}
+
+test('HTTP controls validate options and credentials, GSAP serves locally, projection and SSE share a safe view', async t => {
+  const { request, url, base, store, app } = await http(t);
+  const gsap = await fetch(url + '/vendor/gsap.min.js');
+  assert.match(gsap.headers.get('content-type'), /application\/javascript; charset=utf-8/i);
+  assert.match(await gsap.text(), /GSAP 3\.15/);
+  const page = await fetch(url + '/projection.html');
+  assert.match(page.headers.get('content-security-policy'), /default-src 'self'/);
+  assert.doesNotMatch(page.headers.get('content-security-policy'), /unsafe-inline/);
+  assert.match(await page.text(), /\/vendor\/gsap.min.js/);
+  const initial = await store.read('secrets');
+  for (const cloudBaseUrl of ['http://example.test', 'ftp://localhost', 'https://private-value@host',
+    'https://host/?password=private-value', 'http://localhost.example.org']) {
+    await request('race/cloud-config', { cloudBaseUrl, adminBearerSecret: 'private-value' }, 400);
+  }
+  assert.deepEqual(await store.read('secrets'), initial);
+  for (const cloudBaseUrl of ['https://example.test', 'http://localhost:8787', 'http://127.0.0.1:8787']) {
+    const result = await request('race/cloud-config', { cloudBaseUrl, adminBearerSecret: 'private-value',
+      playerHmacSecret: 'private-value-2' });
+    assert.ok(result.hasCloudConfig);
+    assert.equal(result.cloudBaseUrl, cloudBaseUrl);
+  }
+  checkSafe(await request('race/state'));
+  await request('race/source-mode', { sourceMode: 'invalid' }, 400);
+  for (const body of [{ mode: 'unknown' }, { allowEmptyTeams: 'yes' }, { opId: ' ' },
+    { durationMs: 0 }, { minTeamDenom: null }, { roundId: 'participantId' }]) await request('race/round', body, 400);
+  const events = await fetch(base + 'events', { signal: AbortSignal.timeout(8000) });
+  const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function until(state, stage) {
+    for (;;) {
+      while (!buffer.includes('\n\n')) {
+        const { done, value } = await reader.read();
+        assert.equal(done, false);
+        buffer += value;
+      }
+      const [frame] = buffer.split('\n\n');
+      buffer = buffer.slice(frame.length + 2);
+      assert.match(frame, /^event: projection\ndata: /);
+      const snapshot = JSON.parse(frame.split('data: ')[1]);
+      checkSafe(snapshot);
+      checkPublic(snapshot.race);
+      if (snapshot.race.state === state && snapshot.stageView === stage) return snapshot;
+    }
+  }
+  assert.deepEqual(await until('IDLE', 'standby'), await request('public/projection'));
+  await request('race/round', { mode: 'charge' });
+  await request('race/countdown', {}, 409);
+  await request('race/sim-populate', {});
+  await request('race/countdown', {});
+  assert.equal((await until('COUNTDOWN', 'race')).race.teams[0].activeCount, 20);
+  await request('race/publish', {}, 409);
+  await request('race/abort', {});
+  await until('ABORTED', 'race');
+  await request('race/reset', {});
+  await request('quiz/stage', { view: 'standby' });
+  await request('race/round', { allowEmptyTeams: true });
+  await request('race/countdown', { switchStage: false });
+  assert.equal((await request('public/projection')).stageView, 'standby');
+  await request('race/fallback', { fallbackMode: 'offline-easter-egg', abortActive: true });
+  assert.equal((await until('ABORTED', 'race')).race.fallbackMode, 'offline-easter-egg');
+  await app.locals.close();
+  while (!(await reader.read()).done) { /* drain */ }
+});
+
+// Exercise the production Worker, routing, auth, request keys and SQLite
+// transactions. Only the Durable Object host and network are replaced.
+test('Worker bridge retries a lost ACK, polls only active rounds and stops on close', async t => {
+  const { service } = await fixture(t);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const room = new RaceRoom({
+    storage: {
+      sql: { exec(sql, ...args) {
+        const stmt = db.prepare(sql);
+        return sql.startsWith('SELECT') ? { toArray: () => stmt.all(...args) } : { rowsWritten: stmt.run(...args).changes };
+      } },
+      transactionSync(fn) { db.exec('BEGIN'); fn(); db.exec('COMMIT'); },
+      async setAlarm() {}, async deleteAlarm() {},
+    },
+    getWebSockets: () => [],
+  }, {});
+  const env = { ADMIN_BEARER_SECRET: 'private-value', RACE_ROOM: { idFromName: s => s, get: () => room } };
+  const calls = [];
+  let loseAck = true;
+  const race = await service({ async fetchImpl(url, init) {
+    const request = new Request(url, init);
+    const route = new URL(url).pathname;
+    calls.push({ route, method: init.method, auth: request.headers.get('Authorization'), body: init.body });
+    const response = await worker.fetch(request, env);
+    if (loseAck && route.endsWith('/round')) {
+      loseAck = false;
+      throw new Error('lost ACK');
+    }
+    return response;
+  } });
+  await assert.rejects(race.setSourceMode('cloud'), { code: 'CLOUD_NOT_CONFIGURED' });
+  await race.updateCloudConfig({ cloudBaseUrl: 'http://localhost:8787', adminBearerSecret: 'private-value' });
+  await race.setSourceMode('cloud');
+  await race.createRound({ mode: 'coop', allowEmptyTeams: true, countdownMs: 5, durationMs: 50, graceMs: 10 });
+  assert.equal(calls[1].body, calls[2].body);
+  assert.equal(race.getAdminState().countdownMs, 5);
+  await assert.rejects(race.populate(), { code: 'INVALID_STATE' });
+  await race.startCountdown();
+  await sleep(650);
+  assert.equal(race.getAdminState().state, 'SEALED');
+  const result = await race.publish();
+  checkSafe(result);
+  assert.ok(result.telemetry.sqliteWrites > 0);
+  assert.equal(result.history.length, 1);
+  const total = calls.length;
+  await sleep(550);
+  assert.equal(calls.length, total);
+  await race.reset();
+  await race.createRound();
+  await race.abort();
+  const routes = new Set(calls.map(call => call.route));
+  for (const name of ['round', 'countdown', 'publish', 'abort', 'reset', 'snapshot']) {
+    assert.ok(routes.has('/api/admin/' + name));
+  }
+  for (const call of calls) {
+    assert.equal(call.auth, 'Bearer private-value');
+    assert.equal(call.method, call.route.endsWith('/snapshot') ? 'GET' : 'POST');
+    if (call.body) {
+      assert.ok(JSON.parse(call.body).opId);
+      checkSafe(call.body);
+    }
+  }
+  await race.createRound();
+  await race.close();
+  const stopped = calls.length;
+  await sleep(550);
+  assert.equal(calls.length, stopped);
+});
+
+test('malformed cloud snapshots fail with INVALID_SNAPSHOT 502 and preserve the last valid view', async t => {
+  const { service, options } = await fixture(t);
+  const idle = new RaceCore().getAdminSnapshot(options.now());
+  const published = { ...idle, roundId: 'round-1', state: 'PUBLISHED' };
+  let snapshot = idle;
+  const race = await service({ fetchImpl: () => Response.json(snapshot) });
+  await race.updateCloudConfig({ cloudBaseUrl: 'https://worker.test', adminBearerSecret: 'private-value' });
+  await race.setSourceMode('cloud');
+  for (snapshot of [
+    null, [], { ...idle, teams: null }, { ...idle, teams: {} },
+    { ...idle, teams: { ...idle.teams, red: null } },
+    { ...idle, teams: { ...idle.teams, blue: [] } },
+    published, { ...published, sealedResult: {} },
+    { ...published, sealedResult: { ranking: {} } },
+    { ...published, sealedResult: { ranking: [null] } },
+  ]) {
+    await assert.rejects(race.refresh(), { status: 502, code: 'INVALID_SNAPSHOT' });
+    assert.equal(race.getPublicRaceView().state, 'IDLE');
+    assert.equal(race.getPublicRaceView().connected, false);
+    assert.deepEqual(race.getAdminState().history, []);
+  }
+  snapshot = idle;
+  await race.refresh();
+  assert.equal(race.getPublicRaceView().connected, true);
+});
+
+test('untrusted snapshot fields stay private and confirmed leader changes throttle at four seconds', async t => {
+  const { service, tick, options } = await fixture(t);
+  const core = new RaceCore();
+  core.createRound({ roundId: 'round-1', allowEmptyTeams: true });
+  core.startCountdown(options.now());
+  const changes = [];
+  const race = await service({
+    onProjection(view) {
+      checkPublic(view);
+      if (view.lastCue?.id === 'leader_change') changes.push(view.lastCue);
+    },
+    fetchImpl: () => {
+      core.advanceClock(options.now());
+      const raw = structuredClone(core.getAdminSnapshot(options.now()));
+      raw.seatNonce = raw.teams.red.participantId = raw.telemetry.lastConflict = 'private-value';
+      raw.teams.red.avgDisplay = { name: 'private-value' };
+      raw.teams.red.checkpointTotals[2] = { name: 'private-value' };
+      if (raw.sealedResult) raw.sealedResult.ranking[0].name = 'private-value';
+      return Response.json(raw);
+    },
+  });
+  await race.updateCloudConfig({ cloudBaseUrl: 'https://worker.test', adminBearerSecret: 'private-value' });
+  await race.setSourceMode('cloud');
+  for (const [ms, id, taps] of [[5000, 'red', 10], [10, 'blue', 20], [10, 'red', 30], [4000, 'green', 40]]) {
+    tick(ms);
+    core.teamTotal[id] = taps;
+    await race.refresh();
+  }
+  assert.deepEqual([...new Map(changes.map(cue => [cue.seq, cue.teamId])).values()], ['blue', 'green']);
+  tick(33000);
+  core.advanceClock(options.now());
+  core.publish();
+  await race.refresh();
+  checkSafe(race.getAdminState());
+  assert.equal(race.getPublicRaceView().sealedResult.ranking[0].teamId, 'green');
+});
+
+test('A3 disables countdown for empty teams and only permits publication after sealing', async t => {
+  const { service, tick } = await fixture(t);
+  const race = await service();
+  const elements = new Map();
+  const make = () => ({
+    children: [], dataset: {}, style: { setProperty() {} },
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+  });
+  function get(id) {
+    if (!elements.has(id)) elements.set(id, make());
+    return elements.get(id);
+  }
+  get('quizRules').elements = { rankMode: {} };
+  get('roundForm').elements = { namedItem: get, allowEmptyTeams: {} };
+  const context = {
+    document: { getElementById: get, createElement: make, querySelectorAll: () => [] },
+    EventSource: class { addEventListener() {} }, setInterval() {},
+    fetch: () => new Promise(() => {}),
+  };
+  runInNewContext(await readFile(new URL('../web/console.js', import.meta.url), 'utf8'), context);
+  const display = () => context.displayRace(race.getAdminState());
+  await race.createRound();
+  display();
+  assert.equal(get('readiness').children.length, 6);
+  assert.ok(get('readiness').children.every(card => card.className.includes('empty')));
+  assert.ok(get('countdown').disabled);
+  await race.populate();
+  display();
+  assert.equal(get('countdown').disabled, false);
+  await race.startCountdown();
+  display();
+  assert.ok(get('countdown').disabled && get('publish').disabled);
+  tick(35000);
+  await race.refresh();
+  display();
+  assert.ok(get('publish').disabled);
+  tick(3000);
+  await race.refresh();
+  display();
+  assert.equal(get('publish').disabled, false);
+  await race.publish();
+  display();
+  assert.ok(get('publish').disabled);
+});
+
+test('B3 keeps six lanes, gates medals and unlocks, and delivers each cue once', async t => {
+  const { service, tick } = await fixture(t);
+  const race = await service();
+  const nodes = new Map(), events = [], tweens = [];
+  const node = () => ({
+    dataset: {}, children: [], classList: { toggle() {} }, style: {}, textContent: '',
+    append(child) { this.children.push(child); }, querySelector: id => get(id),
+  });
+  function get(id) {
+    if (!nodes.has(id)) nodes.set(id, node());
+    return nodes.get(id);
+  }
+  get('mascot').content = { firstElementChild: { cloneNode: node } };
+  const source = await readFile(new URL('../web/raceRenderer.js', import.meta.url), 'utf8');
+  const render = runInNewContext(source.replace('export function', 'function') +
+    '\ncreateRaceRenderer(document.getElementById("raceStage"))', {
+    document: { getElementById: get, createElement: node },
+    window: { matchMedia: () => ({ matches: false }), dispatchEvent: e => events.push(e),
+      gsap: { to: (el, props) => tweens.push([el, props]), fromTo() {} } },
+    CustomEvent, performance: { now: () => 0 }, setInterval() {},
+  });
+  const update = () => render(race.getPublicRaceView(), true);
+  await race.createRound({ mode: 'charge', chargeTarget: 1, coopTarget: 1 });
+  await race.populate({ perTeam: 1 });
+  update();
+  assert.equal(get('lanes').children.length, 6);
+  const badge = get('lanes').children[0].children[3];
+  assert.equal(badge.textContent, '1 人就緒');
+  await race.startCountdown();
+  update();
+  update();
+  assert.equal(get('strong').textContent, '5');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'interaction:race-cue');
+  tick(5000);
+  await race.refresh();
+  update();
+  assert.equal(get('strong').textContent, '出發！');
+  tick(8000);
+  await race.refresh();
+  update();
+  assert.equal(badge.textContent, '5s');
+  assert.ok(tweens.some(([el, props]) => el === get('coopFill') && props.scaleX === 1));
+  assert.ok(tweens.some(([, props]) => props.left === '100%' && props.duration > 0));
+  tick(23000);
+  await race.refresh();
+  update();
+  assert.match(get('strong').textContent, /結算中/);
+  tick(2000);
+  await race.refresh();
+  update();
+  assert.match(get('strong').textContent, /結算中/);
+  assert.equal(get('celebration').textContent, '');
+  assert.equal(badge.textContent, '5s');
+  await race.publish();
+  update();
+  assert.match(badge.textContent, /🥇/);
+  assert.equal(get('celebration').textContent, '全場彩蛋解鎖！');
+  await race.setFallbackMode('menti-100-points');
+  update();
+  assert.match(get('strong').textContent, /100 Points/);
+  await race.setFallbackMode('offline-easter-egg');
+  update();
+  assert.match(get('strong').textContent, /飯糰彩蛋/);
+  await race.createRound();
+  await race.abort();
+  update();
+  assert.equal(get('strong').textContent, '本回合已中止');
+});
+
+test('restart aborts interrupted simulated rounds without inventing results or exposing stored extra fields', async t => {
+  const { service, store } = await fixture(t);
+  const race = await service();
+  await race.createRound({ allowEmptyTeams: true });
+  await race.startCountdown();
+  await race.close();
+  const restored = await service();
+  assert.equal(restored.getPublicRaceView().state, 'ABORTED');
+  await restored.close();
+  const saved = await store.read('race');
+  saved.history[0].name = 'private-value';
+  saved.lastSnapshot.teams.red.participantId = 'private-value';
+  await store.write('race', saved);
+  const restarted = await service();
+  checkPublic(restarted.getPublicRaceView());
+  checkSafe(restarted.getAdminState());
+  assert.equal(restarted.getAdminState().history.length, 1);
+});
+
+test('a lost post-command snapshot reconnects without resending the successful write', async t => {
+  const { service, options } = await fixture(t);
+  const core = new RaceCore();
+  let writes = 0, fail = false;
+  const race = await service({ fetchImpl(url, init) {
+    if (init.method === 'POST') {
+      const body = JSON.parse(init.body);
+      writes++;
+      fail = true;
+      return Response.json({ ...core.createRound(body), opId: body.opId });
+    }
+    if (fail) {
+      fail = false;
+      throw new Error('connection interrupted');
+    }
+    return Response.json(core.getAdminSnapshot(options.now()));
+  } });
+  await race.updateCloudConfig({ cloudBaseUrl: 'https://example.test', adminBearerSecret: 'private-value' });
+  await race.setSourceMode('cloud');
+  await assert.rejects(race.createRound({ mode: 'charge' }), { code: 'CLOUD_UNAVAILABLE' });
+  assert.equal(race.getPublicRaceView().connected, false);
+  await sleep(650);
+  assert.equal(writes, 1);
+  assert.equal(race.getPublicRaceView().state, 'LOBBY');
+  assert.equal(race.getPublicRaceView().connected, true);
+});

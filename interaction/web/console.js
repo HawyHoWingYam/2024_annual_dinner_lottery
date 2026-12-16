@@ -5,6 +5,10 @@ const teams = {
   green: ['綠隊', '#309c72'], blue: ['藍隊', '#418ad4'], purple: ['紫隊', '#905eca'],
 };
 const messages = {
+  ZERO_TEAM_BLOCKED: '有隊伍未就緒，請先核對人數。',
+  INVALID_CLOUD_URL: '請填寫 HTTPS 網站根網址。本機測試可使用 http://localhost 或 http://127.0.0.1。',
+  CLOUD_NOT_CONFIGURED: '請先設定 Worker 網址及管理密鑰。', UNAUTHORIZED: '請核對管理密鑰。',
+  ROUND_ACTIVE: '請先完成或中止現時回合。', INVALID_STATE: '回合狀態已變更，請重新核對。',
   INVALID_CSV: 'CSV 格式有誤，請檢查欄數和引號。', INVALID_HEADERS: 'CSV 欄名不符，請核對檔案。',
   MISSING_ID_OR_NAME: '參加者編號或姓名漏填。', MISSING_CSV: '請選擇所需 CSV。',
   INVALID_URL: '請使用 HTTPS 入口及有效的 Mentimeter 參加網址。',
@@ -69,7 +73,7 @@ for (const tab of $('tabs').children) {
     }
     $('title').textContent = tab.textContent;
     if (tab.dataset.tab === 'desk') $('q').focus();
-    action(tab.dataset.tab === 'quiz' ? refreshQuiz : refresh)();
+    action(tab.dataset.tab === 'race' ? refreshRace : tab.dataset.tab === 'quiz' ? refreshQuiz : refresh)();
   };
 }
 for (const button of document.querySelectorAll('.close')) {
@@ -359,3 +363,116 @@ setInterval(async () => {
   try { showWatcher(await api('/quiz/watcher/status')); }
   catch { $('watchStatus').textContent = '連線中斷'; }
 }, 2000);
+
+const modes = { race: '飯糰競速', charge: '飯糰集氣', coop: '全場合作' };
+const phases = { IDLE: '待機', LOBBY: '等候入隊', COUNTDOWN: '倒數', RUNNING: '比賽中',
+  SETTLING: '結算中', SEALED: '已封盤，等待發布', PUBLISHED: '已發布', ABORTED: '已中止' };
+let raceState, raceBusy = false, raceRequest = 0;
+function displayRace(state) {
+  raceState = state;
+  const { sourceMode, connected, telemetry, history, fallbackMode, allowEmptyTeams } = state;
+  const local = sourceMode === 'local-sim';
+  const lobby = state.state === 'LOBBY';
+  const active = !['IDLE', 'PUBLISHED', 'ABORTED'].includes(state.state);
+  const empty = state.teams.some(team => !team.activeCount);
+  $('sourceMode').value = sourceMode;
+  disable('sourceMode', active);
+  $('raceConnection').textContent = local ? '綵排 · 不接收手機點擊' : connected ? '● 已連線' : '○ 雲端連線中斷';
+  $('roundFields').disabled = active || !connected;
+  if (active) {
+    const form = $('roundForm').elements;
+    for (const key of ['mode', 'chargeTarget', 'coopTarget', 'minTeamDenom']) form.namedItem(key).value = state[key];
+    form.allowEmptyTeams.checked = allowEmptyTeams;
+  }
+  const deadline = state.state === 'RUNNING' ? state.endAt : state.state === 'COUNTDOWN' ? state.startAt : null;
+  $('raceState').textContent = modes[state.mode] + ' · ' + phases[state.state] +
+    (deadline ? '　' + Math.ceil((deadline - state.serverNow) / 1000) + ' 秒' : '');
+  $('raceTotal').textContent = '全場合計　' + state.coopTotal.toLocaleString() + ' / ' + state.coopTarget.toLocaleString();
+  $('readiness').replaceChildren(...state.teams.map(({ teamId, activeCount, avgDisplay }) => {
+    const card = element('div', undefined, activeCount ? 'team' : 'team empty');
+    card.style.setProperty('--color', teams[teamId][1]);
+    card.append(element('b', teams[teamId][0]), element('strong', activeCount + ' 人就緒'),
+      element('small', '人均 ' + avgDisplay));
+    return card;
+  }));
+  $('guard').textContent = lobby && empty ? allowEmptyTeams ? '已允許零人隊，請確認每隊人數。' :
+    '有隊伍尚未就緒，暫時無法開賽。' : '';
+  $('populate').hidden = !local;
+  disable('populate', !lobby || !local);
+  disable('countdown', !connected || !lobby || (empty && !allowEmptyTeams));
+  disable('publish', !connected || state.state !== 'SEALED');
+  disable('abort', !active);
+  disable('reset', active || state.state === 'IDLE');
+  $('fallbackLabel').textContent = { none: '未啟用', 'menti-100-points': 'Menti 打氣中',
+    'offline-easter-egg': '離線彩蛋播放中' }[fallbackMode];
+  $('telemetry').replaceChildren(...Object.entries({ connectedSockets: '連線人數', wsMessagesIn: 'WS 收到訊息',
+    sqliteWrites: 'SQLite 寫入', clampedBatches: '截頂批次', conflictBatches: '衝突批次' })
+    .flatMap(([key, label]) => [element('dt', label), element('dd', telemetry[key].toLocaleString())]));
+  $('raceHistory').replaceChildren(...history.slice(-5).reverse().map(row => element('li',
+    new Date(row.at).toLocaleTimeString('zh-HK') + ' · ' + (row.sourceMode === 'cloud' ? '正式' : '綵排') +
+    ' · ' + modes[row.mode] + ' · ' + phases[row.state] + '　' + row.coopTotal.toLocaleString() + ' 次 ' +
+    row.winners.map(id => teams[id][0]).join('、'))));
+}
+async function refreshRace() {
+  if (raceBusy) return;
+  const request = ++raceRequest;
+  const state = await api('/race/state');
+  if (request === raceRequest) displayRace(state);
+}
+async function raceAction(route, body = {}, method) {
+  if (raceBusy) return;
+  raceBusy = true;
+  raceRequest++;
+  try {
+    if (['round', 'countdown', 'publish', 'reset', 'abort'].includes(route)) {
+      body.opId = crypto.randomUUID();
+      if (route !== 'round') body.roundId = raceState.roundId;
+    }
+    const send = () => api('/race/' + route, body, method);
+    const result = await send().catch(error => {
+      if (body.opId && error instanceof TypeError) return send();
+      throw error;
+    });
+    displayRace(result);
+  } catch (error) {
+    if (raceState) displayRace(raceState);
+    throw error;
+  } finally { raceBusy = false; }
+}
+$('cloudSetup').onclick = () => {
+  $('cloudForm').elements.cloudBaseUrl.value = raceState?.cloudBaseUrl || '';
+  $('cloudDialog').showModal();
+};
+$('cloudDialog').onclose = () => $('cloudForm').reset();
+$('cloudForm').onsubmit = action(async () => {
+  const values = Object.fromEntries(Object.entries(fields($('cloudForm'))).filter(([, value]) => value));
+  await raceAction('cloud-config', values, 'PUT');
+  $('cloudDialog').close();
+  showConfig(await api('/config'));
+});
+$('sourceMode').onchange = action(() => raceAction('source-mode', { sourceMode: $('sourceMode').value }));
+$('roundForm').onsubmit = action(() => {
+  const params = fields($('roundForm'));
+  params.allowEmptyTeams = Boolean(params.allowEmptyTeams);
+  for (const key of ['minTeamDenom', 'chargeTarget', 'coopTarget']) params[key] = Number(params[key]);
+  return raceAction('round', params);
+});
+$('showRace').onclick = action(async () => {
+  await api('/quiz/stage', { view: 'race' });
+  notify('B3 已切至賽道。');
+});
+$('populate').onclick = action(() => raceAction('sim-populate'));
+for (const id of ['countdown', 'publish', 'reset', 'abort']) {
+  $(id).onclick = action(() => {
+    if (id === 'abort' && !confirm('確定中止本回合？中止後不能發布結果。')) return;
+    return raceAction(id);
+  });
+}
+for (const button of document.querySelectorAll('[data-fallback]')) {
+  button.onclick = action(() => raceAction('fallback', { fallbackMode: button.dataset.fallback, abortActive: true }));
+}
+setInterval(async () => {
+  if ($('race').hidden) return;
+  try { await refreshRace(); }
+  catch { $('raceConnection').textContent = '工作站連線中斷'; }
+}, 500);

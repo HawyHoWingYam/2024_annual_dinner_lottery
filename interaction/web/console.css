@@ -78,3 +78,17 @@ dialog::backdrop{background:#0a262577;backdrop-filter:blur(3px)}
 #response button{margin:8px}
 @media(max-width:850px){#teams{grid-template-columns:repeat(3,1fr)}.columns{display:block}article{padding:18px}}
 @media(max-width:540px){#teams{grid-template-columns:repeat(2,1fr)}.row{gap:9px}h1,h2{font-size:20px}#actor{width:85px}.result div{flex-basis:100%}.team{padding:10px}#cloud{order:3;width:100%}}
+#race .raceBar{background:#123f39;color:white}
+#sourceMode{width:auto;margin:0}
+#roundFields,#readiness{display:grid;gap:12px;grid-template-columns:repeat(6,1fr);border:0;padding:0;min-width:0;margin:0}
+#roundFields{align-items:end;grid-template-columns:1.25fr repeat(3,1fr) auto auto}
+#roundFields .inline{align-self:center}
+#race .divider{margin:20px 0 14px}
+#readiness .empty,#race .danger{background:#ffebe7;color:#a72c27}
+#readiness .team strong{font-size:20px}
+#guard:empty{margin:12px 0}
+#raceTotal,#telemetry dd{color:var(--green);font-weight:700;font-variant-numeric:tabular-nums}
+#telemetry{display:grid;grid-template-columns:1fr auto;gap:6px;margin-bottom:0}
+#raceHistory{padding-left:1.5em;line-height:1.9}
+@media(max-width:960px){#roundFields,#readiness{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:540px){#roundFields,#readiness{grid-template-columns:repeat(2,1fr)}}

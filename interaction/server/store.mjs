@@ -117,6 +117,9 @@ export function createStore(dataDir) {
     };
     await ensure('roster', { schemaVersion: 1, locked: false, lockedAt: null, sourceCsvSha256: null, participants: [] });
     await ensure('config', defaults);
+    await ensure('race', {
+      schemaVersion: 1, sourceMode: 'local-sim', fallbackMode: 'none', lastSnapshot: null, history: [],
+    });
     await ensure('quiz', {
       schemaVersion: 1, settingsLocked: false, settingsLockedAt: null,
       settings: {
