@@ -11,6 +11,11 @@
 <body>
   <main>
     <div id="connection" role="status">連線中</div>
+    <audio id="gameAudio" preload="none"></audio>
+    <div class="audioControls">
+      <button id="audioUnlockBtn" hidden>解鎖遊戲音訊</button>
+      <span id="audioStatus" role="status"></span>
+    </div>
     <section id="standby">
       <svg viewBox="0 0 400 330" aria-hidden="true">
         <ellipse cx="200" cy="304" rx="120" ry="14" fill="#071f24" opacity=".6"/>

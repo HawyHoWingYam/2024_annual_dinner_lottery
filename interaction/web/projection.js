@@ -1,4 +1,5 @@
 import { createRaceRenderer } from './raceRenderer.js';
+import { createGameAudioController } from './gameAudio.js';
 
 const $ = id => document.getElementById(id);
 function label(tag, text) {
@@ -38,11 +39,20 @@ function draw(winners) {
 }
 
 const race = createRaceRenderer($('raceStage'));
+const audio = createGameAudioController();
+let baseline = true;
 let drawKey;
 const stream = new EventSource('/api/interaction/events');
-stream.onerror = () => { $('connection').textContent = '重新連線中'; };
+stream.onerror = () => {
+  audio.stopNow();
+  baseline = true;
+  $('connection').textContent = '重新連線中';
+};
 stream.addEventListener('projection', event => {
   const state = JSON.parse(event.data);
+  // A reconnect snapshot contains the last persisted cues, not new commands.
+  audio.sync(state.audio, baseline, state.race?.lastCue?.seq);
+  baseline = false;
   $('connection').textContent = '';
   let section = state.stageView === 'race' ? 'raceStage' : state.stageView;
   if (section === 'draw' && !state.winners.length) section = 'standby';

@@ -1,0 +1,92 @@
+# 年會互動｜控台及影音綵排操作卡
+
+**失控先截聲。** 影音員在實體 PA 混音台靜音所有播放聲道，聽實際混音輸出確認全靜，切安全待機畫面。A1 急停、B2 停播、A3「立即靜音」逐路覆核。任何時候只開一個聲源。
+
+## 付印前放行
+
+由節目負責人記錄日期、版本、證據、Go／No-Go 及後備玩法。以下指令在專案根目錄用 PowerShell 執行，Node 24，測試資料及報告放在專案外的受限目錄。
+
+- [ ] **T−21 P0A**　用真實 Basic 試玩場次、已知答案及六位代號匯出 XLSX。按[核對表](p0a-test-checklist.md)核對場次、穩定參加者鍵、暱稱、答對數 C 及原始分 S。手算與重匯一致，試錯答、漏答、重連及重名。失敗即賽前改用原生 Time-based Top 10，私下核對有效代號，只作表揚，取消本機換算及入圍抽籤。
+- [ ] **T−21 P0B**　按[壓測手冊](p0b-runbook.md)用獨立測試帳戶、單一 SQLite RaceRoom。先載入測試密鑰及設定 $origin。700 條 WebSocket，三種模式各一局再重賽。核對六批尖峰、接管、撤銷、漏交重送、亂序衝突、截頂、重啟、零人隊、最低分母、33 秒封盤及中止不可發布。記錄延遲、CPU、錯誤及全日餘額。未通過便撤個人 Portal、競速 QR 及連點，保留共用 Menti QR 和代號，改玩 100 Points 打氣。
+- [ ] **雙閘通過才開完整方案**。T−14 凍結場次 ID、入口、PICS、負責人、查閱及改正聯絡地址、清理日。T−10 正背打稿，用 iPhone／Android 實掃，試無 Teams、手輸、鎖屏、重載及返回 Menti。T−7 簽批後按枱分包，備 20–30 張空白卡。
+
+```powershell
+npm --prefix interaction test
+npm --prefix interaction run p0a -- "D:\Rehearsal\basic.xlsx" --questions 3 --out "D:\Rehearsal\report.json"
+foreach ($mode in 'race','charge','coop') {
+  npm --prefix interaction run p0b:load -- --url $origin --players 700 --rounds 1 --mode $mode --zero-team
+  if ($LASTEXITCODE -ne 0) { throw "P0B 未通過 $mode" }
+}
+```
+
+## 開機及分窗
+
+1. Windows 用延伸顯示，關通知。主控有線上網，試後備網絡及各區手機 4G／5G。A 屏只供操作員，B 屏每次只見一個獨立播放視窗，切勿鏡像或用同窗分頁。
+2. 按[啟動指引](../../docs/start-show.md)先做隔離綵排。正式場另用已核對的停機備份及正式音庫，核對人數、結果、獎項及「語音 · 限本機」。兩組指令只選一組，預檢失敗先停。
+
+```powershell
+# 隔離綵排
+.\start-show.ps1 -Rehearsal -CheckOnly
+.\start-show.ps1 -Rehearsal
+
+# 正式場
+.\start-show.ps1 -Offline -CheckOnly
+.\start-show.ps1 -Offline
+```
+
+3. 等 `ready`。A1 開 http://127.0.0.1:18888/admin.html ，B1 用「開啟獨立投影」，點空白角落解鎖，核對主投影、音訊、角色就緒。自動遮擋測試前先關 B1。A2 編輯及匯出，B2 播指定 Menti 場次，音樂預設關閉。
+4. 另開終端啟動 A3。**正式舞台的隔離選項不會隔離互動資料**。綵排用全新資料夾及試玩場次，正式場指定原有已製卡的資料夾。未指定時預設 `%LOCALAPPDATA%\HanaMusubiInteractionData`。
+
+```powershell
+$env:INTERACTION_DATA_DIR = 'D:\Rehearsal\Interaction'
+npm --prefix interaction start
+```
+
+5. A3 開 http://127.0.0.1:18890/ ，「飯糰大暴走」開唯一 B3 http://127.0.0.1:18890/projection.html 。同機同一瀏覽器設定檔及來源。填操作員、活動設定及獲批的雲端設定。印卡前核對 Worker 網址、玩家 HMAC 及管理密鑰，印後勿換簽卡密鑰。密鑰、名單、匯出及稽核畫面只留 A 屏。
+6. 用 700 筆模擬資料驗代號唯一、Damm、同名、缺漏、同枱同隊。匯入核對後鎖名單、印卡。報到按枱派卡，漏報到、臨時到場、遺失交例外櫃位。試兩櫃位重試、斷網及遺失 ACK。補發沿用原操作編號，收到撤銷 ACK 及確認舊卡失效才交新卡。
+
+## B3 試聲及交接
+
+- 按[聲帶表](../audio/manifest.json)把 13 段粵語短句放在 `$env:INTERACTION_DATA_DIR\audio`。按 basename 找 WAV 再找 MP3，缺檔才查 `interaction/audio/`。A3「重新檢查」核對 13 / 13，逐段試播，數量只代表有檔。毋須啟動正式語音服務。
+- 開機先按「立即靜音」，設定會跨重啟保存。關 B1、B2 聲道，A3 調低音量，選 PA 輸出（可手輸裝置 ID），語音 On，在 B3 按「解鎖遊戲音訊」。影音員只開 B3 聲道，A3 按「PA 試聲」，即使零聲帶也應聽到短響。再播「獎品投票過場」，核對實際喇叭及音量，播完才交 B2 投票。
+- 播音中再發一段，按 Off／「立即靜音」，確認即停、再開不補播。重載 B3 要重新解鎖。拔插裝置後重選及試聲。未能確認、缺聲帶或連線中斷即關 B3 語音，由真人主持接手。
+
+### 單機三道閘
+
+1. **抽獎鍵盤鎖**　等 B1 對白完、結果退場。A1 按「鎖定舞台鍵盤」，核對 B1 鎖定標記。只在隔離綵排把焦點交回 B1，單按 Space、Enter、各方向鍵及點獎品牌，確認無操作、無新增抽獎紀錄，Shift+X 仍有效。
+2. **實體 PA 及十次切換**　逐次執行 **B1 → B2 → B3 → B1 → B3 → B2 → B1 → B2 → B3 → B2 → B1**。每次先報目標、鎖 B1、截舊聲、聽靜音、切畫面、核對後才開新一路。離開 B3 必按立即靜音。回 B1 核對主投影、獎項、紀錄及下一句才手動「解除舞台鍵盤鎖」。逐次記錄無黑屏、誤抽、疊聲、私隱外露及租約異常。
+3. **遮擋 10 分鐘**　正式 Windows 硬件，隔離綵排閒置、可抽、角色開啟、未上鎖、無主投影、無影片或直播。執行下列指令。自動測試用有畫面的瀏覽器及模擬遮擋窗，另開齊六個真實視窗重驗 10 分鐘，B2／B3 每分鐘輪流完全遮住 B1，不可最小化。
+
+```powershell
+npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+```
+
+要求 `leaseDrops=0`（stageChannel 租約 5.2 秒）、`renderStalled=0`、急停有效、紀錄不變。未觀察到角色須開 Studio 重驗。**任一閘失敗即改雙機＋AV switcher**，第一部專責 A1／B1，第二部負責 A2／B2、A3／B3。影音台切換，重做十次交接及急停，未通過維持待機及真人主持。
+
+## 當晚及斷網綵排
+
+- **知識王**　公布題數、權重或字典序、資格、同分、份數及延後期限。A3 儲存專用下載路徑、欄位對照及答案，鎖規則、開監看。A2 封題後 Results → Export results → Spreadsheet。核對場次、雜湊、隔離及人數。重複代號全部隔離，勿即場改分。45 秒未妥即轉過場，保留原 Session，按預告延後。鎖榜後 B3 顯示代號及入圍人數，踩線同分全入，抽一次，核卡、手機及名單才簽領。爭議交裁決人。綵排試重匯及重啟，確認無重派。
+- **大暴走**　綵排用本機離線模擬、開回合、模擬入隊。正式用雲端正式，核對連線、玩法、目標、最低分母及六隊就緒。倒數 5 秒、連點 30 秒、寬限 3 秒，封盤核對後才發布。未封盤或超額即中止，不報臨時勝方。Portal 失效用卡背直達 Menti，改獨立 100 Points 打氣，再失效切離線飯糰彩蛋。
+- **全場急停**　實體 PA 全靜後 B1 按 Shift+X，查「投影已確認靜音」，影片台另按停止。Shift+X 管不到 B2、B3，分別停 B2 及按 A3「立即靜音」。急停不撤銷結果。依[正式操作卡](../../docs/operator-card.md)按「恢復至待命」，必要時轉 3A 備播、3B 影片或 3C 真人。核對模式、位置、下一句及聲道，手動逐路復原。
+- **實體斷網**　隔離綵排停機，拔網線、關 Wi-Fi 及後備外網再冷啟兩套服務。`-Offline` 只限制網上語音。暫停網上計分，保留已確認紀錄。試本機聲帶、真人離線題、抽獎、補抽、頒獎、影片及真人備援。核對互動前後正式設定、狀態、鏡像及稽核檔雜湊不變，測試抽獎另計。
+
+## 停機、復原與 PDPO 三處清理
+
+A3 靜音、停監看及回合，Ctrl+C 停互動服務。正式場輸入 `stop` 等 `stopped`，分開做[正式停機備份及驗證](../../docs/event-backup.md)。在原 A3 終端核對資料夾及專案外空白備份位置。
+
+```powershell
+node interaction/scripts/interactionBackup.mjs create --out "D:\Restricted\Backup01"
+node interaction/scripts/interactionBackup.mjs verify --from "D:\Restricted\Backup01"
+```
+
+驗證成功後由授權人把清單內檔案按原相對路徑複製到全新隔離目錄，勿複製備份清單或覆蓋原場。斷外網，用另一終端指定該 `INTERACTION_DATA_DIR` 重開，核對名單、鎖榜、簽領、回合、聲音設定及稽核。
+
+完場停用憑證。按 PICS 指定會後 **14–30 日** 內日期，由資料負責人逐處記錄時間、範圍、例外及簽名。
+
+1. **本機及副本**　停機，雙人核對實際資料路徑及負責人，才執行不可復原的清理。核對簽署收據及 `audio.json`、備份檔、密鑰、匯入及稽核已移除。另清下載、匯出、列印佇列、印件、備份、復原副本及預收祝福來源。正式抽獎紀錄另按既有程序保管。
+2. **Mentimeter**　刪指定簡報、場次、回應及匯出，核對供應商保留安排。
+3. **Cloudflare**　撤銷密鑰，清 Durable Object 狀態及可識別日誌，核對保留安排。重設回合不會清除撤銷紀錄。收據只證明本機工具所列檔案，三處另行簽記。
+
+```powershell
+node interaction/scripts/interactionBackup.mjs purge --data-dir "$env:INTERACTION_DATA_DIR" --confirm-owner "填入實際負責人" --out-receipt "D:\Restricted\purge-receipt.json"
+```

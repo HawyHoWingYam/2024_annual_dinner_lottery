@@ -79,6 +79,15 @@ dialog::backdrop{background:#0a262577;backdrop-filter:blur(3px)}
 @media(max-width:850px){#teams{grid-template-columns:repeat(3,1fr)}.columns{display:block}article{padding:18px}}
 @media(max-width:540px){#teams{grid-template-columns:repeat(2,1fr)}.row{gap:9px}h1,h2{font-size:20px}#actor{width:85px}.result div{flex-basis:100%}.team{padding:10px}#cloud{order:3;width:100%}}
 #race .raceBar{background:#123f39;color:white}
+#audioStrip{padding:16px 24px}
+#audioStrip .row{gap:10px}
+#audioStrip .audioTools,#customSink{margin:10px 0;align-items:end}
+#audioStrip label{flex:1 1 200px}
+#audioStrip small{margin:0}
+#audioVolume{accent-color:var(--green);height:44px;padding:0}
+#audioLevel{color:var(--green);font-variant-numeric:tabular-nums}
+#audioToggle[aria-pressed=false]{background:#e8f3ef;color:#125e4e}
+#audioStop{background:#b23229}
 #sourceMode{width:auto;margin:0}
 #roundFields,#readiness{display:grid;gap:12px;grid-template-columns:repeat(6,1fr);border:0;padding:0;min-width:0;margin:0}
 #roundFields{align-items:end;grid-template-columns:1.25fr repeat(3,1fr) auto auto}

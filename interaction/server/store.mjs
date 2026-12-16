@@ -6,6 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+export const audioDefaults = Object.freeze({
+  schemaVersion: 1, enabled: false, volume: 0.9, sinkId: '', stopSeq: 0, lastManualCue: null,
+});
 export const defaults = Object.freeze({
   eventTitle: '百農社年度聚餐', portalBaseUrl: 'https://example.workers.dev',
   mentiJoinUrl: 'https://www.menti.com/', mentiPresentationId: '',
@@ -82,6 +85,7 @@ export function createStore(dataDir) {
   const dir = resolveDataDir(dataDir);
   const file = name => outsideRepo(path.join(dir, name));
   const importsDir = () => file('imports');
+  const audioDir = () => file('audio');
   const importPath = name => {
     if (!/^[a-f0-9]{12}-[\p{L}\p{N}_. -]+\.xlsx$/u.test(name)) throw problem('INVALID_IMPORT_NAME');
     return outsideRepo(path.join(importsDir(), name));
@@ -117,6 +121,7 @@ export function createStore(dataDir) {
     };
     await ensure('roster', { schemaVersion: 1, locked: false, lockedAt: null, sourceCsvSha256: null, participants: [] });
     await ensure('config', defaults);
+    await ensure('audio', audioDefaults);
     await ensure('race', {
       schemaVersion: 1, sourceMode: 'local-sim', fallbackMode: 'none', lastSnapshot: null, history: [],
     });
@@ -137,5 +142,5 @@ export function createStore(dataDir) {
     await appendFile(file('audit.ndjson'), '', { mode: 0o600 });
   }
   const ready = withLock(init);
-  return { dir, ready, read, write, audit, withLock, importPath, saveImport };
+  return { dir, ready, read, write, audit, withLock, importPath, saveImport, audioDir };
 }

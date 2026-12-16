@@ -5,6 +5,7 @@ const teams = {
   green: ['綠隊', '#309c72'], blue: ['藍隊', '#418ad4'], purple: ['紫隊', '#905eca'],
 };
 const messages = {
+  AUDIO_DISABLED: '請先開啟 B3 遊戲語音。', INVALID_AUDIO_SINK: '請核對 PA 裝置 ID。',
   ZERO_TEAM_BLOCKED: '有隊伍未就緒，請先核對人數。',
   INVALID_CLOUD_URL: '請填寫 HTTPS 網站根網址。本機測試可使用 http://localhost 或 http://127.0.0.1。',
   CLOUD_NOT_CONFIGURED: '請先設定 Worker 網址及管理密鑰。', UNAUTHORIZED: '請核對管理密鑰。',
@@ -73,6 +74,7 @@ for (const tab of $('tabs').children) {
     }
     $('title').textContent = tab.textContent;
     if (tab.dataset.tab === 'desk') $('q').focus();
+    if (tab.dataset.tab === 'race') action(refreshAudio)();
     action(tab.dataset.tab === 'race' ? refreshRace : tab.dataset.tab === 'quiz' ? refreshQuiz : refresh)();
   };
 }
@@ -353,7 +355,8 @@ for (const button of document.querySelectorAll('[data-view]')) {
   button.onclick = action(() => quizAction('stage', { view: button.dataset.view }));
 }
 const updates = new EventSource(base + '/events');
-updates.addEventListener('projection', async () => {
+updates.addEventListener('projection', async event => {
+  if (audioState && !$('race').hidden) syncAudio(JSON.parse(event.data).audio);
   if ($('quiz').hidden) return;
   try { await refreshQuiz(); }
   catch { $('watchStatus').textContent = '成績更新失敗，請重新開啟此分頁。'; }
@@ -363,6 +366,90 @@ setInterval(async () => {
   try { showWatcher(await api('/quiz/watcher/status')); }
   catch { $('watchStatus').textContent = '連線中斷'; }
 }, 2000);
+
+let audioState, audioRequest = 0;
+let outputs = [];
+function displayOutputs() {
+  const { sinkId } = audioState;
+  const select = $('audioSink');
+  select.replaceChildren(new Option('系統預設', ''));
+  for (const device of outputs) {
+    select.add(new Option(device.label || '輸出裝置 ' + select.length, device.deviceId));
+  }
+  if (sinkId && !outputs.some(d => d.deviceId === sinkId)) {
+    select.add(new Option('已儲存 ID · 請試聲', sinkId));
+  }
+  select.add(new Option('手動輸入裝置 ID…'));
+  select.value = sinkId;
+  select.disabled = false;
+  $('customSink').hidden = true;
+}
+function displayAudio(state) {
+  const changed = state.sinkId !== audioState?.sinkId;
+  audioState = state;
+  $('audioToggle').setAttribute('aria-pressed', String(state.enabled));
+  $('audioToggle').textContent = state.enabled ? '語音 On' : '語音 Off';
+  $('audioToggle').disabled = false;
+  $('audioVolume').disabled = false;
+  $('audioVolume').value = Math.round(state.volume * 100);
+  $('audioLevel').textContent = $('audioVolume').value + '%';
+  $('clipCount').textContent = '離線聲帶 ' + state.availableCount + ' / ' + state.totalCount;
+  $('clipCount').classList.toggle('warn', state.availableCount < state.totalCount);
+  disable('soundcheck', !state.enabled);
+  disable('pollIntro', !state.enabled || !state.clips.some(c => c.id === 'prize_poll_intro' && c.available));
+  if (changed) displayOutputs();
+}
+async function audioAction(route, body) {
+  const request = ++audioRequest;
+  try {
+    const result = await api('/audio/' + route, body, route === 'settings' ? 'PUT' : 'POST');
+    if (request === audioRequest) displayAudio(result);
+  } catch (error) {
+    if (request === audioRequest && audioState) {
+      displayAudio(audioState);
+      displayOutputs();
+    }
+    throw error;
+  }
+}
+async function listOutputs() {
+  try {
+    outputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput' && d.deviceId);
+  } catch { outputs = []; }
+  if (audioState) displayOutputs();
+}
+async function refreshAudio() {
+  await audioAction('state');
+  await listOutputs();
+}
+function syncAudio(audio) {
+  if (['enabled', 'volume', 'sinkId', 'stopSeq'].some(k => audio[k] !== audioState[k])) {
+    displayAudio({ ...audioState, ...audio });
+  }
+}
+globalThis.navigator?.mediaDevices?.addEventListener?.('devicechange', listOutputs);
+$('audioRefresh').onclick = action(refreshAudio);
+$('audioToggle').onclick = action(() => audioAction('settings', { enabled: !audioState.enabled }));
+$('audioStop').onclick = action(() => audioAction('stop', { mute: true }));
+$('audioVolume').oninput = () => { $('audioLevel').textContent = $('audioVolume').value + '%'; };
+$('audioVolume').onchange = action(() => audioAction('settings', { volume: Number($('audioVolume').value) / 100 }));
+$('audioSink').onchange = action(async () => {
+  const select = $('audioSink');
+  if (select.selectedIndex === select.length - 1) {
+    $('customSink').hidden = false;
+    $('sinkId').value = audioState.sinkId;
+    $('sinkId').focus();
+    return;
+  }
+  $('customSink').hidden = true;
+  await audioAction('settings', { sinkId: select.value });
+});
+$('customSink').onsubmit = action(async () => {
+  await audioAction('settings', { sinkId: $('sinkId').value.trim() });
+  displayOutputs();
+});
+$('soundcheck').onclick = action(() => audioAction('cue', { cueId: 'soundcheck' }));
+$('pollIntro').onclick = action(() => audioAction('cue', { cueId: 'prize_poll_intro' }));
 
 const modes = { race: '飯糰競速', charge: '飯糰集氣', coop: '全場合作' };
 const phases = { IDLE: '待機', LOBBY: '等候入隊', COUNTDOWN: '倒數', RUNNING: '比賽中',

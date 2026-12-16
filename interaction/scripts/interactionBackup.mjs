@@ -21,12 +21,14 @@ function directory(value) {
   return dir;
 }
 
-async function inventory(dir, prefix = '') {
+async function inventory(dir, prefix = '', directories) {
   const files = [];
   for (const entry of await readdir(path.join(dir, prefix), { withFileTypes: true })) {
     const name = prefix + entry.name;
-    if (entry.isDirectory()) files.push(...await inventory(dir, name + '/'));
-    else if (entry.isFile()) files.push(name);
+    if (entry.isDirectory()) {
+      files.push(...await inventory(dir, name + '/', directories));
+      directories?.push(name); // Children first, including empty directories.
+    } else if (entry.isFile()) files.push(name);
     else throw problem('UNSAFE_LINK');
   }
   return files.sort();
@@ -91,13 +93,16 @@ export async function purgeData(dataDir, owner, outReceipt) {
   if (!owner?.trim() || owner.startsWith('--')) throw problem('OWNER_REQUIRED');
   const dir = directory(resolveDataDir(dataDir));
   const receipt = outsideRepo(outReceipt || path.join(dir, 'purge-receipt.json'));
-  const names = await inventory(dir);
+  if (contains(path.join(dir, 'audio'), receipt)) throw problem('INVALID_RECEIPT_PATH');
+  const directories = [];
+  const names = await inventory(dir, '', directories);
   if (!names.includes('roster.json') && !names.includes('audit.ndjson')) throw problem('INVALID_DATA_DIRECTORY');
   const deletedFiles = names.filter(name =>
-    /^(?:roster\.json|quiz\.json|race\.json|audit\.ndjson|secrets\.json|config\.json)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
+    name.startsWith('audio/') ||
+    /^(?:(?:roster|quiz|race|audio|secrets|config)\.json|audit\.ndjson)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
     /^imports\/[^/]+\.xlsx\.\d+\.[a-f0-9]+\.tmp$/i.test(name) ||
     /\.(?:xlsx|pdf)(?:\.bak)?$/i.test(name));
-  if (/\.(?:xlsx|pdf)$/i.test(receipt) || /^(roster|quiz|race|secrets|config)\.json$|^audit\.ndjson$/i.test(path.basename(receipt))) {
+  if (/\.(?:xlsx|pdf)$/i.test(receipt) || /^(roster|quiz|race|audio|secrets|config)\.json$|^audit\.ndjson$/i.test(path.basename(receipt))) {
     throw problem('INVALID_RECEIPT_PATH');
   }
   await mkdir(path.dirname(receipt), { recursive: true, mode: 0o700 });
@@ -126,6 +131,9 @@ export async function purgeData(dataDir, owner, outReceipt) {
     await reservation.close();
   }
   for (const name of deletedFiles) await unlink(path.join(dir, name));
+  for (const name of directories) {
+    if (name === 'audio' || name.startsWith('audio/')) await rmdir(path.join(dir, name));
+  }
   await rmdir(path.join(dir, 'imports')).catch(e => {
     if (!['ENOENT', 'ENOTEMPTY'].includes(e.code)) throw e;
   });

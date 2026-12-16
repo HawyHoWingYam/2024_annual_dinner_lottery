@@ -137,6 +137,32 @@
       <div class="row"><button id="showRace">切至 B3 賽道</button>
         <a class="light" href="/projection.html" target="_blank" rel="noopener">開啟 B3 ↗</a></div>
     </article>
+    <article id="audioStrip" aria-labelledby="audioTitle">
+      <div class="row spread">
+        <div class="row">
+          <h3 id="audioTitle">B3 飯糰遊戲語音（獨立開關）</h3>
+          <span class="pill" id="clipCount" role="status">離線聲帶 — / 13</span>
+          <button class="light" id="audioRefresh">重新檢查</button>
+        </div>
+        <div class="row">
+          <button id="audioToggle" aria-pressed="false" disabled>語音 Off</button>
+          <button id="audioStop">立即靜音</button>
+        </div>
+      </div>
+      <div class="row audioTools">
+        <label>音量 <output id="audioLevel" for="audioVolume">90%</output>
+          <input type="range" id="audioVolume" min="0" max="100" value="90" disabled>
+        </label>
+        <label>PA 輸出<select id="audioSink" disabled></select></label>
+        <button id="soundcheck" class="light" disabled>PA 試聲</button>
+        <button id="pollIntro" class="light" disabled>播獎品投票過場</button>
+      </div>
+      <form class="row" id="customSink" hidden>
+        <label>手動輸入裝置 ID<input id="sinkId" maxlength="200" autocomplete="off" required></label>
+        <button>套用</button>
+      </form>
+      <small>開啟後請在 B3 解鎖音訊，再試聲。未能確認 PA 輸出請立即靜音。</small>
+    </article>
     <article>
       <form id="roundForm">
         <fieldset id="roundFields" disabled>

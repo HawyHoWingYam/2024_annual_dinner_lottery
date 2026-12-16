@@ -1,0 +1,93 @@
+[
+  {
+    "id": "countdown",
+    "label": "開賽倒數",
+    "scriptZhHk": "準備好未？五、四、三、二、一！",
+    "basename": "countdown",
+    "filename": "countdown.wav"
+  },
+  {
+    "id": "start",
+    "label": "開賽出發",
+    "scriptZhHk": "出發！快啲連撳啦！",
+    "basename": "start",
+    "filename": "start.wav"
+  },
+  {
+    "id": "leader_red",
+    "label": "紅隊領先",
+    "scriptZhHk": "紅隊衝咗上第一位喇！",
+    "basename": "leader_red",
+    "filename": "leader_red.wav"
+  },
+  {
+    "id": "leader_orange",
+    "label": "橙隊領先",
+    "scriptZhHk": "橙隊衝咗上第一位喇！",
+    "basename": "leader_orange",
+    "filename": "leader_orange.wav"
+  },
+  {
+    "id": "leader_yellow",
+    "label": "黃隊領先",
+    "scriptZhHk": "黃隊衝咗上第一位喇！",
+    "basename": "leader_yellow",
+    "filename": "leader_yellow.wav"
+  },
+  {
+    "id": "leader_green",
+    "label": "綠隊領先",
+    "scriptZhHk": "綠隊衝咗上第一位喇！",
+    "basename": "leader_green",
+    "filename": "leader_green.wav"
+  },
+  {
+    "id": "leader_blue",
+    "label": "藍隊領先",
+    "scriptZhHk": "藍隊衝咗上第一位喇！",
+    "basename": "leader_blue",
+    "filename": "leader_blue.wav"
+  },
+  {
+    "id": "leader_purple",
+    "label": "紫隊領先",
+    "scriptZhHk": "紫隊衝咗上第一位喇！",
+    "basename": "leader_purple",
+    "filename": "leader_purple.wav"
+  },
+  {
+    "id": "final_sprint",
+    "label": "最後五秒衝刺",
+    "scriptZhHk": "最後五秒，齊齊衝刺！",
+    "basename": "final_sprint",
+    "filename": "final_sprint.wav"
+  },
+  {
+    "id": "settling",
+    "label": "衝線結算",
+    "scriptZhHk": "時間到！等我計吓分先。",
+    "basename": "settling",
+    "filename": "settling.wav"
+  },
+  {
+    "id": "winner",
+    "label": "冠軍祝賀",
+    "scriptZhHk": "恭喜冠軍！大家畀啲掌聲！",
+    "basename": "winner",
+    "filename": "winner.wav"
+  },
+  {
+    "id": "coop_unlock",
+    "label": "全場合作彩蛋解鎖",
+    "scriptZhHk": "大家合力成功喇！一齊睇彩蛋啦！",
+    "basename": "coop_unlock",
+    "filename": "coop_unlock.wav"
+  },
+  {
+    "id": "prize_poll_intro",
+    "label": "獎品人氣投票過場",
+    "scriptZhHk": "等陣先！抽之前，我想知道大家最想帶走邊份禮物！",
+    "basename": "prize_poll_intro",
+    "filename": "prize_poll_intro.wav"
+  }
+]

@@ -9,6 +9,8 @@ main:before{left:-15%}
 main:after{right:-15%}
 section{position:relative;height:100%;padding:3cqw 5cqw;display:flex;flex-direction:column;justify-content:space-between;gap:2cqw}
 #connection{position:absolute;bottom:1cqw;right:1.8cqw;color:var(--gold);font-size:1.25cqw;z-index:1}
+.audioControls{position:absolute;bottom:1cqw;left:1.8cqw;z-index:3;color:var(--gold);font-size:1.15cqw}
+#audioUnlockBtn{border:0;border-radius:2em;background:var(--gold);color:#123f39;font:inherit;font-weight:700;padding:.5em 1em;cursor:pointer}
 #standby{justify-content:center;text-align:center;align-items:center;gap:1cqw}
 svg{width:32cqw}
 h1{font-size:8.2cqw;letter-spacing:.09em;line-height:1.22;color:var(--gold)}

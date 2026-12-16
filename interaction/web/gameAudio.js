@@ -1,0 +1,174 @@
+// B3 owns playback. Neither the operator console nor the formal stage plays these cues.
+export function createGameAudioController({
+  documentObj = document, windowObj = window,
+  audioEl = documentObj.getElementById('gameAudio'),
+  AudioContextCtor = windowObj.AudioContext || windowObj.webkitAudioContext,
+} = {}) {
+  const unlockBtn = documentObj.getElementById('audioUnlockBtn');
+  const badge = documentObj.getElementById('audioStatus');
+  let enabled = false, unlocked = false, busy = false, pending = null;
+  let lastStopSeq = 0, lastManualCueSeq = 0, lastRaceCueSeq = 0;
+  let context, destination, oscillator, gain, generation = 0;
+  let sinkId = '', routed = true, routing = Promise.resolve();
+
+  function status(message = '') {
+    badge.textContent = enabled ? (routed ? message : 'PA 輸出未就緒') : '';
+    unlockBtn.hidden = !enabled || unlocked;
+  }
+
+  function stopNow() {
+    generation++;
+    pending = null;
+    busy = false;
+    audioEl.onended = audioEl.onerror = null;
+    audioEl.pause();
+    audioEl.currentTime = 0;
+    if (audioEl.srcObject) audioEl.srcObject = null;
+    if (oscillator) {
+      oscillator.onended = null;
+      oscillator.stop();
+      oscillator.disconnect();
+      gain.disconnect();
+      oscillator = gain = null;
+    }
+  }
+
+  function route(id) {
+    if (id === sinkId) return;
+    stopNow();
+    sinkId = id;
+    routed = false;
+    status();
+    // Serialize changes so a slow device switch cannot supersede a newer selection.
+    routing = routing.then(async () => {
+      if (sinkId !== id) return;
+      try {
+        if (typeof audioEl.setSinkId === 'function') await audioEl.setSinkId(id);
+        else if (id) throw new Error('No output selection');
+        if (sinkId !== id) return;
+        routed = true;
+        status();
+        pump();
+      } catch {
+        if (sinkId === id) {
+          pending = null;
+          status();
+        }
+      }
+    });
+  }
+
+  async function unlock() {
+    if (!enabled || unlocked || unlockBtn.disabled) return;
+    unlockBtn.disabled = true;
+    try {
+      if (AudioContextCtor) {
+        context ??= new AudioContextCtor();
+        destination ??= context.createMediaStreamDestination?.();
+        const resumed = context.resume();
+        // Prime the actual PA element with a silent stream during the gesture.
+        if (destination) audioEl.srcObject = destination.stream;
+        await Promise.all([resumed, destination && audioEl.play()]);
+      } else {
+        audioEl.load();
+      }
+      unlocked = true;
+      status();
+    } catch {
+      status('請再按解鎖音訊');
+    } finally {
+      unlockBtn.disabled = false;
+      audioEl.pause();
+      if (audioEl.srcObject) audioEl.srcObject = null;
+    }
+  }
+
+  async function chime(token) {
+    if (!context || (!destination && sinkId)) throw new Error('No routed soundcheck');
+    await context.resume();
+    if (token !== generation) return;
+    if (destination) {
+      audioEl.srcObject = destination.stream;
+      await audioEl.play();
+      if (token !== generation) return;
+    }
+    const start = context.currentTime;
+    oscillator = context.createOscillator();
+    gain = context.createGain();
+    oscillator.frequency.value = 880;
+    gain.gain.setValueAtTime(0, start);
+    gain.gain.linearRampToValueAtTime(0.18 * (destination ? 1 : audioEl.volume), start + 0.01);
+    gain.gain.linearRampToValueAtTime(0, start + 0.35);
+    oscillator.connect(gain);
+    gain.connect(destination || context.destination);
+    oscillator.onended = () => finish(token);
+    oscillator.start(start);
+    oscillator.stop(start + 0.35);
+  }
+
+  function finish(token, error) {
+    if (token !== generation || !busy) return;
+    if (error?.name === 'NotAllowedError') unlocked = false;
+    const next = pending;
+    stopNow();
+    if (error) status(unlocked ? '音訊未能播放' : '請再按解鎖音訊');
+    pending = next;
+    pump();
+  }
+
+  async function pump() {
+    if (!enabled || !unlocked || !routed || busy || !pending) return;
+    const id = pending;
+    pending = null;
+    busy = true;
+    const token = ++generation;
+    status();
+    try {
+      if (id === 'soundcheck') {
+        await chime(token);
+      } else {
+        audioEl.src = '/api/interaction/audio/clip/' + encodeURIComponent(id);
+        audioEl.onended = () => finish(token);
+        audioEl.onerror = () => finish(token, new Error('Clip unavailable'));
+        await audioEl.play();
+      }
+    } catch (error) {
+      finish(token, error);
+    }
+  }
+
+  function enqueue(id) {
+    if (!enabled || !unlocked || typeof id !== 'string' || !/^[a-z0-9_]+$/.test(id)) return;
+    pending = id;
+    pump();
+  }
+
+  function raceCue({ detail: cue }) {
+    if (!(cue?.seq > lastRaceCueSeq)) return;
+    lastRaceCueSeq = cue.seq;
+    enqueue(cue.id === 'leader_change' ? 'leader_' + cue.teamId : cue.id);
+  }
+
+  function sync(audio, baseline = false, raceCueSeq = 0) {
+    if (baseline) lastRaceCueSeq = raceCueSeq;
+    enabled = audio?.enabled === true;
+    const stopped = !enabled || audio.stopSeq > lastStopSeq;
+    if (stopped) stopNow();
+    if (!audio) return status();
+    lastStopSeq = audio.stopSeq;
+    audioEl.volume = audio.volume;
+    route(audio.sinkId);
+    unlockBtn.hidden = !enabled || unlocked;
+    if (!enabled || !routed) status();
+    const cue = audio.manualCue;
+    if (cue?.seq > lastManualCueSeq) {
+      lastManualCueSeq = cue.seq;
+      if (!baseline && !stopped) enqueue(cue.id);
+    }
+  }
+
+  unlockBtn.onclick = unlock;
+  windowObj.addEventListener('interaction:race-cue', raceCue);
+  status();
+  return { sync, stopNow, unlock };
+}

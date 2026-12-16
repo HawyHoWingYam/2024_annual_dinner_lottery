@@ -2,6 +2,8 @@ import express from 'express';
 import { createDownloadsWatcher } from './downloadsWatcher.mjs';
 import { createQuizService } from './quizService.mjs';
 import { createRaceService } from './raceService.mjs';
+import { createAudioService } from './audioService.mjs';
+import audioManifest from '../audio/manifest.json' with { type: 'json' };
 import { fileURLToPath } from 'node:url';
 import { createStore, defaults, problem } from './store.mjs';
 import { createRosterService, findParticipant, hasCloudConfig } from './rosterService.mjs';
@@ -32,19 +34,25 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     for (const client of clients) send(client, message);
   }
   const event = snapshot => 'event: projection\ndata: ' + JSON.stringify(snapshot) + '\n\n';
+  function snapshotWithLiveState(snapshot) {
+    return { ...snapshot, race: race.getPublicRaceView(), audio: audio.getPublicAudioView() };
+  }
+  const projection = async () => snapshotWithLiveState(await quiz.getPublicProjectionState());
+  async function broadcastProjection() {
+    if (clients.size) broadcast(event(await projection()));
+  }
+  const audio = createAudioService({ store, onProjection: broadcastProjection });
+  app.locals.audioService = audio;
   const quiz = createQuizService({
     store, watcherStatus: () => watcher.status(),
     onProjection(snapshot) {
-      broadcast(event({ ...snapshot, race: race.getPublicRaceView() }));
+      broadcast(event(snapshotWithLiveState(snapshot)));
     },
   });
   const race = createRaceService({
     ...raceOptions, store,
-    async onProjection(snapshot) {
-      if (clients.size) broadcast(event({ ...await quiz.getPublicProjectionState(), race: snapshot }));
-    },
+    onProjection: broadcastProjection,
   });
-  const projection = async () => ({ ...await quiz.getPublicProjectionState(), race: race.getPublicRaceView() });
   app.locals.raceService = race;
   const watcher = createDownloadsWatcher({
     ...watcherOptions,
@@ -87,7 +95,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     const host = req.get('host');
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
         (req.get('origin') && req.get('origin') !== 'http://' + host)) throw problem('LOCAL_ONLY', 403);
-    await race.ready;
+    await Promise.all([race.ready, audio.ready]);
     next();
   });
   app.use('/api/interaction', api);
@@ -177,6 +185,18 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     res.set('Content-Type', 'application/javascript; charset=utf-8');
     res.sendFile(fileURLToPath(new URL('../node_modules/gsap/dist/gsap.min.js', import.meta.url)));
   });
+  api.get('/audio/state', (req, res) => res.json(audio.getAdminState()));
+  api.put('/audio/settings', async (req, res) => res.json(await audio.updateSettings(req.body)));
+  api.post('/audio/stop', async (req, res) => res.json(await audio.stopAll(req.body.actor, req.body.mute)));
+  api.post('/audio/cue', async (req, res) => res.json(await audio.triggerCue(req.body)));
+  api.get('/audio/clip/:cueId', (req, res) => {
+    const clip = audio.resolveClip(req.params.cueId);
+    if (!clip) {
+      const known = audioManifest.some(cue => cue.id === req.params.cueId);
+      throw problem(known ? 'CLIP_NOT_RECORDED' : 'CLIP_NOT_FOUND', 404);
+    }
+    res.type(clip.contentType).sendFile(clip.filePath, { cacheControl: false });
+  });
   api.get('/race/state', (req, res) => res.json(race.getAdminState()));
   api.put('/race/cloud-config', async (req, res) => res.json(await race.updateCloudConfig(req.body)));
   api.post('/race/source-mode', async (req, res) =>
@@ -212,7 +232,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     });
   });
 
-  registerRoutes?.(api, { store, service, quiz, race });
+  registerRoutes?.(api, { store, service, quiz, race, audio });
   app.use(express.static(fileURLToPath(new URL('../web/', import.meta.url)), { cacheControl: false }));
   app.use((req, res) => res.status(404).json({ error: 'NOT_FOUND' }));
   app.use((err, req, res, next) => {

@@ -242,7 +242,7 @@ test('backup includes quiz and raw copy, detects tampering and purges all quiz a
 
 function checkPublic(snapshot) {
   assert.doesNotMatch(JSON.stringify(snapshot), /name|department|participantId|ticket_?no|FFT-|SPT-|GST-|Secret|Private|token|voterKey|claimedBy|actor|answerKey|downloadsDir/i);
-  assert.deepEqual(Object.keys(snapshot), ['stageView', 'rankingLocked', 'settingsSummary', 'stats', 'top10', 'winners', 'race']);
+  assert.deepEqual(Object.keys(snapshot), ['stageView', 'rankingLocked', 'settingsSummary', 'stats', 'top10', 'winners', 'race', 'audio']);
   for (const entry of snapshot.top10) {
     assert.deepEqual(Object.keys(entry), ['rank', 'codeGrouped', 'displayScore', 'correctCount']);
     assert.match(entry.codeGrouped, /^\d{3} \d{3}$/);
