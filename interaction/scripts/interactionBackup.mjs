@@ -1,6 +1,6 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, copyFile, mkdir, open, readdir, readFile, unlink } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, open, readdir, readFile, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -94,9 +94,10 @@ export async function purgeData(dataDir, owner, outReceipt) {
   const names = await inventory(dir);
   if (!names.includes('roster.json') && !names.includes('audit.ndjson')) throw problem('INVALID_DATA_DIRECTORY');
   const deletedFiles = names.filter(name =>
-    /^(?:roster\.json|audit\.ndjson|secrets\.json|config\.json)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
+    /^(?:roster\.json|quiz\.json|audit\.ndjson|secrets\.json|config\.json)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
+    /^imports\/[^/]+\.xlsx\.\d+\.[a-f0-9]+\.tmp$/i.test(name) ||
     /\.(?:xlsx|pdf)(?:\.bak)?$/i.test(name));
-  if (/\.(?:xlsx|pdf)$/i.test(receipt) || /^(roster|secrets|config)\.json$|^audit\.ndjson$/i.test(path.basename(receipt))) {
+  if (/\.(?:xlsx|pdf)$/i.test(receipt) || /^(roster|quiz|secrets|config)\.json$|^audit\.ndjson$/i.test(path.basename(receipt))) {
     throw problem('INVALID_RECEIPT_PATH');
   }
   await mkdir(path.dirname(receipt), { recursive: true, mode: 0o700 });
@@ -125,6 +126,9 @@ export async function purgeData(dataDir, owner, outReceipt) {
     await reservation.close();
   }
   for (const name of deletedFiles) await unlink(path.join(dir, name));
+  await rmdir(path.join(dir, 'imports')).catch(e => {
+    if (!['ENOENT', 'ENOTEMPTY'].includes(e.code)) throw e;
+  });
   const signature = sign(null, Buffer.from(JSON.stringify(record)), privateKey).toString('base64');
   await writeJsonAtomic(receipt, { ...record, signature }, { keepBackup: false });
   return { ok: true, count: deletedFiles.length, receipt };

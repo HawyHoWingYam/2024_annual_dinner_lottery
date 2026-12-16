@@ -1,4 +1,6 @@
 import express from 'express';
+import { createDownloadsWatcher } from './downloadsWatcher.mjs';
+import { createQuizService } from './quizService.mjs';
 import { fileURLToPath } from 'node:url';
 import { createStore, defaults, problem } from './store.mjs';
 import { createRosterService, findParticipant, hasCloudConfig } from './rosterService.mjs';
@@ -7,12 +9,65 @@ import { renderBlankSparesHtml, renderPrintSheetHtml, renderSingleCardHtml, vali
 const configFields = Object.keys(defaults);
 const selectConfig = obj => Object.fromEntries(configFields.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
 
-export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes } = {}) {
+export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions } = {}) {
   const app = express();
   const api = express.Router();
   const service = createRosterService({ store, cloudAdminClient });
   app.locals.store = store;
   app.locals.rosterService = service;
+  const clients = new Set();
+  function send(client, message) {
+    if (client.writableEnded || client.destroyed || client.closed) {
+      clients.delete(client);
+      return;
+    }
+    try { client.write(message); }
+    catch {
+      clients.delete(client);
+      client.destroy();
+    }
+  }
+  function broadcast(message) {
+    for (const client of clients) send(client, message);
+  }
+  const event = snapshot => 'event: projection\ndata: ' + JSON.stringify(snapshot) + '\n\n';
+  const quiz = createQuizService({
+    store, watcherStatus: () => watcher.status(),
+    onProjection(snapshot) {
+      broadcast(event(snapshot));
+    },
+  });
+  const watcher = createDownloadsWatcher({
+    ...watcherOptions,
+    hasImported: async sha256 => (await store.read('quiz')).importedHashes.includes(sha256),
+    onFileReady: file => quiz.importXlsx({ ...file, source: 'watcher', actor: 'Downloads' }),
+  });
+  app.locals.quizService = quiz;
+  app.locals.downloadsWatcher = watcher;
+  let closing;
+  const heartbeat = setInterval(() => {
+    broadcast(': keepalive\n\n');
+  }, 15000);
+  heartbeat.unref();
+  app.locals.close = () => {
+    if (closing) return closing;
+    clearInterval(heartbeat);
+    for (const client of clients) client.end();
+    clients.clear();
+    closing = watcher.stop();
+    return closing;
+  };
+  // A live event stream would otherwise keep server.close() waiting indefinitely.
+  const listen = app.listen.bind(app);
+  app.listen = (...args) => {
+    const server = listen(...args);
+    const close = server.close.bind(server);
+    server.close = callback => {
+      app.locals.close();
+      return close(callback);
+    };
+    return server;
+  };
   app.disable('x-powered-by');
   app.use(async (req, res, next) => {
     res.set({
@@ -26,6 +81,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     next();
   });
   app.use('/api/interaction', api);
+  api.use('/quiz/import', express.json({ limit: '15mb' }));
   api.use(express.json({ limit: '5mb' }));
   api.use((req, res, next) => {
     if (['POST', 'PUT'].includes(req.method)) {
@@ -80,7 +136,49 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     res.send(await renderSingleCardHtml(p, await store.read('config'), (await store.read('secrets')).playerHmacSecret));
   });
 
-  registerRoutes?.(api, { store, service });
+  api.get(['/quiz', '/quiz/state'], async (req, res) => res.json(await quiz.getAdminState()));
+  api.put('/quiz/settings', async (req, res) => res.json(await quiz.updateSettings(req.body, req.body.actor)));
+  api.post(['/quiz/settings/lock', '/quiz/lock-settings'], async (req, res) =>
+    res.json(await quiz.lockSettings(req.body.actor)));
+  api.post('/quiz/import', async (req, res) => {
+    const { fileName, base64, bufferBase64, actor } = req.body;
+    const data = base64 ?? bufferBase64;
+    if (typeof data !== 'string' || (fileName != null && typeof fileName !== 'string')) throw problem('INVALID_REQUEST');
+    res.json(await quiz.importXlsx({ buffer: Buffer.from(data, 'base64'), fileName, actor }));
+  });
+  api.post(['/quiz/ranking/lock', '/quiz/lock-ranking'], async (req, res) => {
+    const result = await quiz.lockRanking(req.body.actor, req.body.expectedSha256);
+    await watcher.stop();
+    res.json({ ...result, watcherStatus: watcher.status() });
+  });
+  api.post('/quiz/draw', async (req, res) => res.json(await quiz.drawWinners(req.body)));
+  api.post('/quiz/claim', async (req, res) => res.json(await quiz.claimPrize(req.body)));
+  api.post(['/quiz/stage', '/quiz/stage-view'], async (req, res) =>
+    res.json(await quiz.setStageView(req.body.view, req.body.actor)));
+  api.get('/quiz/watcher/status', (req, res) => res.json(watcher.status()));
+  api.post('/quiz/watcher/start', async (req, res) => {
+    const state = await store.read('quiz');
+    if (closing || state.rankingLocked) throw problem('QUIZ_RANKING_LOCKED', 409);
+    res.json(await watcher.start(req.body.dirPath ?? req.body.downloadsDir ?? state.settings.downloadsDir));
+  });
+  api.post('/quiz/watcher/stop', async (req, res) => res.json(await watcher.stop()));
+  api.post('/quiz/watcher/scan', async (req, res) => res.json(await watcher.scanNow()));
+  api.get('/public/projection', async (req, res) => res.json(await quiz.getPublicProjectionState()));
+  api.get('/events', async (req, res) => {
+    // Serialize registration with writes so an older initial snapshot cannot replace a live update.
+    await store.withLock(async () => {
+      const snapshot = await quiz.getPublicProjectionState();
+      if (res.closed || res.destroyed || res.writableEnded) return;
+      if (closing) return res.end();
+      res.set({ 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
+      clients.add(res);
+      res.once('close', () => clients.delete(res));
+      res.once('error', () => clients.delete(res));
+      send(res, event(snapshot));
+    });
+  });
+
+  registerRoutes?.(api, { store, service, quiz });
   app.use(express.static(fileURLToPath(new URL('../web/', import.meta.url)), { cacheControl: false }));
   app.use((req, res) => res.status(404).json({ error: 'NOT_FOUND' }));
   app.use((err, req, res, next) => {

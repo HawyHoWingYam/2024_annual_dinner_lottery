@@ -61,7 +61,71 @@
       <div id="results" aria-live="polite"></div>
     </article>
   </section>
-  <section id="quiz" hidden><article>第 6 單元 · 稍後開放成績匯入及抽籤。</article></section>
+  <section id="quiz" hidden>
+    <article class="row spread" id="stageBar">
+      <div class="row"><h3>B3 投影</h3>
+        <button data-view="standby">待機</button><button data-view="leaderboard">公布 Top 10</button>
+        <button data-view="draw">公布遊戲得獎者</button>
+      </div>
+      <a class="light" href="/projection.html" target="_blank" rel="noopener">開啟 B3 投影頁 ↗</a>
+    </article>
+    <div class="columns">
+      <article>
+        <div class="row spread"><h3>01　賽前規則</h3><span class="pill" id="rulesStatus"></span></div>
+        <form id="quizRules">
+          <fieldset id="ruleFields" disabled>
+            <label>題數 Q<input type="number" name="questionCount" min="1" required></label>
+            <label>節數<select name="sessionBlocks"><option>1</option><option>2</option></select></label>
+            <label>速度權重 W<input type="number" name="speedWeight" min="0" max="50" step="5" required></label>
+            <label class="wide">排序模式<select name="rankMode">
+              <option value="weighted">加權分數</option><option value="lexicographic">字典序（先答對題數 C，再原始分 S）</option>
+            </select></label>
+            <div id="crossover" role="alert" class="wide pill warn" hidden></div>
+            <label>入圍人數<input type="number" name="topN" min="1" required></label>
+            <label>獎品數<input type="number" name="prizeCount" min="1" required></label>
+            <label>最少答對<input type="number" name="minCorrect" min="1" required></label>
+            <label class="inline wide"><input type="checkbox" name="allowGuests">嘉賓可領獎</label>
+            <label class="inline wide"><input type="checkbox" name="allowIneligible">非抽獎資格人員可領獎</label>
+            <details class="wide"><summary>欄位對照及答案（選填）</summary>
+              <label>欄位對照 JSON<textarea name="mapping" rows="4" placeholder="留空自動偵測"></textarea></label>
+              <label>答案 JSON<textarea name="answerKey" rows="3" placeholder='{"Q1":"A","Q2":"B"}'></textarea></label>
+            </details>
+            <div class="row wide"><button class="light">儲存規則</button><button id="lockRules">鎖定賽前規則</button></div>
+          </fieldset>
+        </form>
+      </article>
+      <article>
+        <div class="row spread"><h3>02　匯入成績</h3><span class="pill" id="watchStatus"></span></div>
+        <p>請使用專用的 Chrome 下載資料夾。每個新檔會取代未鎖定的成績。兩節賽事請匯出同一場的累積成績。</p>
+        <label>下載資料夾（鎖定規則前儲存）<input id="downloadsDir" name="downloadsDir" form="quizRules" placeholder="C:\Downloads\Quiz"></label>
+        <div class="row watchControls">
+          <button id="watchStart">開始監看</button><button class="light" id="watchStop">停止</button>
+          <button class="light" id="watchScan">立即掃描</button>
+        </div>
+        <p id="watchError" class="warn" role="alert"></p>
+        <form id="quizUpload" class="divider">
+          <label>手動選取 Excel 檔案<input id="workbook" type="file" accept=".xlsx" required></label>
+          <button id="uploadQuiz" class="light">手動匯入</button>
+        </form>
+        <div class="divider" id="receipt"></div>
+      </article>
+    </div>
+    <article>
+      <div class="row spread"><h3>03　核對成績與抽籤</h3><span class="pill" id="rankStatus"></span></div>
+      <div class="stats" id="quizStats"></div>
+      <div class="row"><button id="lockRanking">鎖定排名</button><button id="drawQuiz">抽出得獎者</button></div>
+      <details id="quarantine"><summary id="quarantineTitle">隔離紀錄</summary>
+        <div class="tableWrap"><table><thead><tr><th>代號</th><th>原因</th><th>原檔行號</th></tr></thead><tbody id="exceptions"></tbody></table></div>
+      </details>
+      <details><summary>Top 50 · 工作人員查閱</summary>
+        <div class="tableWrap"><table><thead><tr><th>排名</th><th>代號</th><th>姓名</th><th>部門</th><th>枱號</th><th>答對</th><th>原始分</th><th>分數</th></tr></thead><tbody id="staffRanks"></tbody></table></div>
+      </details>
+    </article>
+    <article>
+      <h3>04　得獎者簽領</h3><p>請逐一核對遊戲卡、手機及名單。每位得獎者只能簽領一次。</p>
+      <div class="tableWrap"><table><thead><tr><th>次序</th><th>代號</th><th>姓名</th><th>部門</th><th>枱號</th><th>簽領</th></tr></thead><tbody id="staffWinners"></tbody></table></div>
+    </article>
+  </section>
   <section id="race" hidden><article>第 7 單元 · 稍後開放賽事控制。</article></section>
 </main>
 <dialog id="configDialog"><form id="config">

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>飯糰知識王 · B3</title>
+  <link rel="stylesheet" href="/projection.css">
+  <script type="module" src="/projection.js"></script>
+</head>
+<body>
+  <main>
+    <div id="connection" role="status">連線中</div>
+    <section id="standby">
+      <svg viewBox="0 0 400 330" aria-hidden="true">
+        <ellipse cx="200" cy="304" rx="120" ry="14" fill="#071f24" opacity=".6"/>
+        <path fill="#ffda82" d="M45 78l8 23 22 7-22 7-8 23-7-23-23-7 23-7zm298 76 10 28 28 10-28 9-10 29-9-29-28-9 28-10z"/>
+        <g transform="rotate(-7 200 190)">
+          <path fill="#fffaf0" stroke="#ffda82" stroke-width="7" d="M71 215Q74 182 158 79Q200 32 242 79Q326 182 329 215Q337 276 274 278H126Q63 276 71 215"/>
+          <path fill="#123f39" d="M155 282v-55q0-10 10-10h70q10 0 10 10v55z"/>
+          <path fill="none" stroke="#123f39" stroke-width="10" stroke-linecap="round" d="M139 167q11-24 23 0m76 0q11-24 23 0"/>
+          <path fill="#eb674d" d="M181 170h38q-2 28-19 28t-19-28"/>
+          <g fill="#ffa08a"><ellipse cx="137" cy="187" rx="16" ry="8"/><ellipse cx="263" cy="187" rx="16" ry="8"/></g>
+          <path fill="#ffcf56" stroke="#ffda82" stroke-width="6" stroke-linejoin="round" d="M151 63l-12-48 38 22 23-32 23 32 38-22-12 48z"/>
+        </g>
+      </svg>
+      <h1>飯糰知識王</h1><p>準備好你的六位數遊戲代號</p>
+    </section>
+    <section id="leaderboard" hidden>
+      <header><h2>飯糰知識王 <em>TOP 10</em></h2><span id="mode"></span></header>
+      <div id="leaders"></div>
+      <footer id="cutoff"></footer>
+    </section>
+    <section id="draw" hidden>
+      <header><h2>恭喜得獎者</h2><span id="page"></span></header>
+      <div id="cards"></div>
+      <footer>請帶同遊戲卡及手機向工作人員領獎</footer>
+    </section>
+    <section id="raceStage" hidden></section>
+  </main>
+</body>
+</html>

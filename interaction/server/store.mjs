@@ -49,12 +49,16 @@ export function resolveDataDir(explicitDir) {
 }
 
 export async function writeJsonAtomic(filePath, obj, { keepBackup = true } = {}) {
+  return writeAtomic(filePath, JSON.stringify(obj, null, 2) + '\n', keepBackup);
+}
+
+async function writeAtomic(filePath, data, keepBackup) {
   const file = outsideRepo(filePath);
   const temp = file + '.' + process.pid + '.' + randomBytes(8).toString('hex') + '.tmp';
   try {
     const handle = await open(temp, 'wx', 0o600);
     try {
-      await handle.writeFile(JSON.stringify(obj, null, 2) + '\n');
+      await handle.writeFile(data);
       await handle.sync();
     } finally {
       await handle.close();
@@ -77,6 +81,15 @@ const queues = new Map();
 export function createStore(dataDir) {
   const dir = resolveDataDir(dataDir);
   const file = name => outsideRepo(path.join(dir, name));
+  const importsDir = () => file('imports');
+  const importPath = name => {
+    if (!/^[a-f0-9]{12}-[\p{L}\p{N}_. -]+\.xlsx$/u.test(name)) throw problem('INVALID_IMPORT_NAME');
+    return outsideRepo(path.join(importsDir(), name));
+  };
+  const saveImport = async (name, bytes) => {
+    await mkdir(importsDir(), { recursive: true, mode: 0o700 });
+    await writeAtomic(importPath(name), bytes, false);
+  };
   function withLock(fn) {
     const task = (queues.get(dir) || Promise.resolve()).then(fn);
     const tail = task.catch(() => {}).finally(() => {
@@ -104,11 +117,22 @@ export function createStore(dataDir) {
     };
     await ensure('roster', { schemaVersion: 1, locked: false, lockedAt: null, sourceCsvSha256: null, participants: [] });
     await ensure('config', defaults);
+    await ensure('quiz', {
+      schemaVersion: 1, settingsLocked: false, settingsLockedAt: null,
+      settings: {
+        questionCount: 6, sessionBlocks: 1, speedWeight: 15, rankMode: 'weighted',
+        topN: 50, prizeCount: 3, minCorrect: 1, allowGuests: true, allowIneligible: true,
+        downloadsDir: '', mapping: null, answerKey: null,
+      },
+      rankingLocked: false, rankingLockedAt: null, stageView: 'standby',
+      importedHashes: [], lastImport: null, ranked: [], qualifiedTopN: [],
+      cutoffRank: null, cutoffScoreDisplay: null, quarantined: [], winners: [],
+    });
     const generate = () => randomBytes(32).toString('hex');
     const secrets = await ensure('secrets', { playerHmacSecret: generate(), adminBearerSecret: '', cloudBaseUrl: '' });
     if (!secrets.playerHmacSecret) await write('secrets', { ...secrets, playerHmacSecret: generate() });
     await appendFile(file('audit.ndjson'), '', { mode: 0o600 });
   }
   const ready = withLock(init);
-  return { dir, ready, read, write, audit, withLock };
+  return { dir, ready, read, write, audit, withLock, importPath, saveImport };
 }

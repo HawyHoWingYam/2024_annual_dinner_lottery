@@ -10,7 +10,13 @@ const messages = {
   INVALID_URL: '請使用 HTTPS 入口及有效的 Mentimeter 參加網址。',
   TABLE_TEAM_CONFLICT: '此枱已有其他隊伍，請核對枱號。', ROSTER_LOCKED: '名單已鎖定。',
   INVALID_CONFIG: '設定不能留空，文字上限為 100 字。', UNSAFE_CARD_OUTPUT: '卡面包含內部資料，請檢查。',
-  REISSUE_CONFLICT: '已有補發申請，請重新搜尋並重試。', BODY_TOO_LARGE: '檔案合計超過 5 MB。',
+  REISSUE_CONFLICT: '已有補發申請，請重新搜尋並重試。', BODY_TOO_LARGE: '上傳資料超過容量上限。',
+  QUIZ_XLSX_INVALID: 'Excel 檔案無法解析，請核對欄名、答案及工作表配對。',
+  WATCH_DIR_INVALID: '請選用專案以外已存在的下載資料夾。',
+  QUIZ_SETTINGS_INVALID: '請檢查題數、權重、答對下限及欄位對照。',
+  QUIZ_SETTINGS_LOCKED: '賽前規則已鎖定。', QUIZ_RANKING_LOCKED: '排名已鎖定。',
+  QUIZ_IMPORT_CHANGED: '已匯入另一個檔案，請重新核對成績後再鎖榜。',
+  QUIZ_ALREADY_DRAWN: '已完成抽籤。', ALREADY_CLAIMED: '得獎者已簽領。',
 };
 function element(tag, text, className = '') {
   const node = document.createElement(tag);
@@ -51,7 +57,7 @@ function action(fn) {
 }
 const fields = form => Object.fromEntries(new FormData(form));
 const grouped = code => code.slice(0, 3) + ' ' + code.slice(3);
-for (const select of document.querySelectorAll('select')) {
+for (const select of document.querySelectorAll('select[name="team"], select[name="teamId"]')) {
   for (const [id, [label]] of Object.entries(teams)) select.add(new Option(label, id));
 }
 for (const tab of $('tabs').children) {
@@ -63,7 +69,7 @@ for (const tab of $('tabs').children) {
     }
     $('title').textContent = tab.textContent;
     if (tab.dataset.tab === 'desk') $('q').focus();
-    action(refresh)();
+    action(tab.dataset.tab === 'quiz' ? refreshQuiz : refresh)();
   };
 }
 for (const button of document.querySelectorAll('.close')) {
@@ -200,3 +206,156 @@ $('walk').onsubmit = action(async () => {
   await search();
 });
 action(async () => { showConfig(await api('/config')); await refresh(); })();
+
+const rules = $('quizRules');
+let quizState, dirty = false, refreshNumber = 0;
+function disable(id, locked) {
+  const button = $(id);
+  button.disabled = locked;
+  button.dataset.locked = String(locked);
+}
+function previewRules() {
+  const inputs = rules.elements;
+  const q = Number(inputs.questionCount.value);
+  const w = Number(inputs.speedWeight.value);
+  inputs.minCorrect.max = q;
+  $('crossover').hidden = inputs.rankMode.value !== 'weighted' ||
+    !Number.isFinite(w) || !Number.isFinite(q) || w * q < 100;
+  $('crossover').textContent = '加權模式下，少答對一題也可能' + (w * q === 100 ? '平手' : '反勝') +
+    '。要確保答對較多者優先，請將 W 設為小於 ' + (100 / q).toFixed(2) + '，或選字典序。';
+  $('rulesStatus').textContent = quizState?.settingsLocked ? '已鎖定' : dirty ? '尚未儲存' : '可修改';
+}
+function showWatcher(status) {
+  $('watchStatus').textContent = status.running ? '● 監看中' : '○ 已停止';
+  $('watchStatus').title = status.dirPath;
+  $('watchError').textContent = messages[status.lastError] || status.lastError || '';
+  disable('watchStart', status.running || quizState.rankingLocked);
+  disable('watchStop', !status.running);
+  disable('watchScan', !status.running);
+}
+function staffRow(...values) {
+  const row = element('tr');
+  for (const value of values) {
+    const cell = element('td');
+    cell.append(value ?? '—');
+    row.append(cell);
+  }
+  return row;
+}
+function identity(row) { return [grouped(row.code), row.name, row.department, row.tableNo]; }
+async function refreshQuiz() {
+  const request = ++refreshNumber;
+  const state = await api('/quiz/state');
+  if (request !== refreshNumber) return;
+  quizState = state;
+  const { settingsLocked, rankingLocked, lastImport, settings, winners, ranked, quarantined, qualifiedTopN } = state;
+  if (!dirty || settingsLocked) {
+    dirty = false;
+    for (const [key, value] of Object.entries(settings)) {
+      const input = rules.elements.namedItem(key);
+      if (input.type === 'checkbox') input.checked = value;
+      else input.value = typeof value === 'object' ? (value ? JSON.stringify(value, null, 2) : '') : value;
+    }
+  }
+  $('ruleFields').disabled = settingsLocked;
+  $('downloadsDir').disabled = settingsLocked;
+  previewRules();
+  showWatcher(state.watcherStatus);
+  $('receipt').textContent = lastImport ?
+    lastImport.fileName + ' · ' + new Date(lastImport.importedAt).toLocaleString('zh-HK') +
+    '\n解析 ' + lastImport.parseMs.toFixed(1) + ' ms · SHA-256\n' + lastImport.sha256 +
+    (lastImport.warnings.length ? '\n' + lastImport.warnings.join('、') : '') : '尚未匯入成績';
+  $('rankStatus').textContent = rankingLocked ? '已鎖榜' : '尚未鎖榜';
+  $('quizStats').textContent = '有效 ' + ranked.length + ' 人　入圍 ' + qualifiedTopN.length +
+    ' 人　截止名次 ' + (state.cutoffRank ?? '—') + '　入圍分數 ' + (state.cutoffScoreDisplay ?? '—');
+  disable('uploadQuiz', rankingLocked);
+  disable('lockRanking', rankingLocked || !lastImport);
+  disable('drawQuiz', !rankingLocked || winners.length > 0 || !qualifiedTopN.length);
+  $('quarantineTitle').textContent = '隔離紀錄（' + quarantined.length + '）';
+  $('exceptions').replaceChildren(...quarantined.map(r => staffRow(r.rawCode, r.reason, r.sourceRow)));
+  $('staffRanks').replaceChildren(...ranked.slice(0, 50).map(r =>
+    staffRow(r.rank, ...identity(r), r.correctCount, r.rawScore, r.displayScore)));
+  $('staffWinners').replaceChildren(...winners.map(w => staffRow(w.order, ...identity(w),
+    w.claimedAt ? '已簽領 · ' + w.claimedBy : control('確認簽領', async () => {
+      if (confirm('已核對 ' + grouped(w.code) + ' ' + (w.name || '') + ' 的身分並確認簽領？')) {
+        await quizAction('claim', { gameCode: w.code });
+      }
+    }))));
+  for (const button of document.querySelectorAll('[data-view]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.view === state.stageView));
+    button.disabled = button.dataset.view === 'draw' && !winners.length ||
+      button.dataset.view === 'leaderboard' && !lastImport;
+  }
+}
+function editRules() { dirty = true; previewRules(); }
+rules.oninput = editRules;
+rules.elements.rankMode.onchange = editRules;
+$('downloadsDir').oninput = editRules;
+async function quizAction(route, body = {}) {
+  const result = await api('/quiz/' + route, body);
+  await refreshQuiz();
+  return result;
+}
+rules.onsubmit = event => {
+  const lock = event.submitter === $('lockRules');
+  return action(async () => {
+    if (lock && !confirm('已公布規則及核對下載路徑？鎖定後不能再更改。')) return;
+    const patch = {};
+    for (const key of Object.keys(quizState.settings)) {
+      const input = rules.elements.namedItem(key);
+      if (input.type === 'checkbox') patch[key] = input.checked;
+      else if (input.type === 'textarea') patch[key] = input.value.trim() ? JSON.parse(input.value) : null;
+      else if (input.type === 'number' || key === 'sessionBlocks') patch[key] = Number(input.value);
+      else patch[key] = input.value.trim();
+    }
+    await api('/quiz/settings', patch, 'PUT');
+    dirty = false;
+    if (lock) await api('/quiz/settings/lock', {});
+    await refreshQuiz();
+    notify(lock ? '已鎖定賽前規則。' : '規則已儲存。');
+  })(event);
+};
+function requireSaved() {
+  if (dirty) throw new Error('請先儲存賽前規則及下載路徑。');
+}
+$('watchStart').onclick = action(async () => { requireSaved(); await quizAction('watcher/start'); });
+$('watchStop').onclick = action(() => quizAction('watcher/stop'));
+$('watchScan').onclick = action(() => quizAction('watcher/scan'));
+$('quizUpload').onsubmit = action(async () => {
+  requireSaved();
+  const file = $('workbook').files[0];
+  const base64 = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',')[1]);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+  const result = await quizAction('import', { fileName: file.name, base64 });
+  notify(result.duplicateFile ? '此檔已匯入，保留現有成績。' : '已匯入，請核對成績和隔離紀錄。');
+});
+$('lockRanking').onclick = action(async () => {
+  requireSaved();
+  const expectedSha256 = quizState.lastImport.sha256;
+  if (confirm('鎖定排名及規則後無法再次匯入。確定已核對成績？')) {
+    await quizAction('ranking/lock', { expectedSha256 });
+  }
+});
+$('drawQuiz').onclick = action(async () => {
+  if (confirm('將抽出最多 ' + quizState.settings.prizeCount + ' 位得獎者，結果不可重抽。確定繼續？')) {
+    await quizAction('draw');
+  }
+});
+for (const button of document.querySelectorAll('[data-view]')) {
+  button.onclick = action(() => quizAction('stage', { view: button.dataset.view }));
+}
+const updates = new EventSource(base + '/events');
+updates.addEventListener('projection', async () => {
+  if ($('quiz').hidden) return;
+  try { await refreshQuiz(); }
+  catch { $('watchStatus').textContent = '成績更新失敗，請重新開啟此分頁。'; }
+});
+setInterval(async () => {
+  if ($('quiz').hidden || !quizState) return;
+  try { showWatcher(await api('/quiz/watcher/status')); }
+  catch { $('watchStatus').textContent = '連線中斷'; }
+}, 2000);

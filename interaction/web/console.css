@@ -55,6 +55,23 @@ summary{font-weight:600;cursor:pointer}
 .result b{margin-right:12px}
 dialog{width:min(470px,95%);max-height:94vh}
 dialog::backdrop{background:#0a262577;backdrop-filter:blur(3px)}
+#stageBar{background:#123f39;color:white}
+#stageBar button{background:#29554e}
+#stageBar [aria-pressed=true]{background:#ffda82;color:#123f39}
+#ruleFields{border:0;padding:0;margin:18px 0 0;min-width:0;display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+#ruleFields .wide{grid-column:1/-1}
+#ruleFields details{margin-top:0}
+#quiz textarea{display:block;width:100%;resize:vertical;border:1px solid #cbd8d3;border-radius:9px;padding:8px}
+.watchControls,#receipt,.tableWrap{margin-top:16px}
+#receipt{overflow-wrap:anywhere;color:var(--muted);font-size:14px;white-space:pre-line}
+.tableWrap{overflow:auto;max-height:55vh}
+#quiz table{width:100%;border-collapse:collapse;text-align:left;font-variant-numeric:tabular-nums}
+#quiz th,#quiz td{border-bottom:1px solid var(--line);padding:10px;min-width:5em;overflow-wrap:anywhere}
+#quiz th{position:sticky;top:0;background:#edf4ef}
+#quiz td:nth-child(2){font-weight:600;min-width:7em}
+#quizStats{font-size:18px;color:var(--green);font-weight:600}
+#watchStatus{overflow-wrap:anywhere}
+@media(max-width:540px){#ruleFields{grid-template-columns:repeat(2,1fr)}}
 #response{text-align:center;overflow-wrap:anywhere}
 #response svg{display:block;width:min(100%,330px);margin:12px auto}
 #response strong{font-size:32px;letter-spacing:3px}
