@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>A3 · 互動遊戲工作站</title>
+  <link rel="stylesheet" href="/console.css">
+  <script type="module" src="/console.js"></script>
+</head>
+<body>
+<header><div class="wrap row">
+  <svg viewBox="0 0 48 48" width="48" aria-hidden="true"><rect width="48" height="48" rx="14" fill="#ffda82"/>
+    <path d="M6 32Q6 25 17 11Q24 3 31 11Q42 25 42 32Q42 39 35 39H13Q6 39 6 32" fill="white"/>
+    <path fill="#123f39" d="M17 26H31V40H17Z"/><circle cx="24" cy="18" r="4" fill="#ef7159"/></svg>
+  <div class="grow"><span id="event">百農社年度聚餐</span><h1>互動遊戲工作站 <b>A3</b></h1></div>
+  <span id="cloud">連線設定檢查中</span><button id="settings" class="light">活動設定</button>
+</div></header>
+<nav><div class="wrap row" id="tabs">
+  <button data-tab="studio" aria-pressed="true">名單與製卡</button><button data-tab="desk">報到與補發</button>
+  <button data-tab="quiz">Quiz 成績與抽籤</button><button data-tab="race">飯糰大暴走</button>
+</div></nav>
+<main class="wrap">
+  <div class="row spread"><h2 id="title">名單與製卡</h2><label class="inline">經辦人 <input id="actor" placeholder="A3" maxlength="60"></label></div>
+  <div id="notice" role="status" hidden></div>
+  <section id="studio">
+    <article>
+      <div class="row spread"><h3>六隊分佈</h3><span id="lockState" class="pill"></span></div>
+      <div class="stats" id="stats"></div><div id="teams"></div>
+      <details id="issues"><summary id="issuesLabel">名單檢查</summary><div id="issuesBody"></div></details>
+    </article>
+    <div class="columns">
+      <article><h3>匯入及鎖定名單</h3>
+        <form id="import">
+          <label class="inline"><input type="checkbox" id="snapshot" checked> 唯讀匯入正式名單快照</label>
+          <label id="csvLabel" hidden>參加者 CSV<input id="participants" type="file" accept=".csv"></label>
+          <label>座位表 CSV <small>participant_id, table_no</small><input id="seats" type="file" accept=".csv" required></label>
+          <label>分隊表 CSV <small>table_no, team_id</small><input id="mapping" type="file" accept=".csv" required></label>
+          <div class="row"><button>匯入並檢查</button><button type="button" class="light" id="lock">鎖定名單</button></div>
+        </form>
+      </article>
+      <article><h3>雙面遊戲卡</h3>
+        <p>按枱號排序，每張 A4 紙印四張卡。請選直向、長邊翻頁、原大列印，先試印一頁正背面。</p>
+        <p id="warning"></p>
+        <form id="print" method="get" action="/api/interaction/cards/print" target="_blank" rel="noopener">
+          <div class="row"><label>隊伍<select name="team"><option value="">全部隊伍</option></select></label>
+          <label>枱號<input name="table" placeholder="全部枱號"></label></div>
+          <button id="openPrint">開啟列印頁 ↗</button>
+        </form>
+        <form class="row divider" method="get" action="/api/interaction/cards/spares" target="_blank" rel="noopener">
+          <label>空白後備卡數量<input name="count" type="number" min="1" max="500" value="25" required></label>
+          <button class="light">開啟後備卡 ↗</button>
+        </form>
+      </article>
+    </div>
+  </section>
+  <section id="desk" hidden>
+    <article>
+      <div class="row spread"><h3 id="checkStats">接待處</h3><button id="addWalkIn" class="light">＋ 臨時登記</button></div>
+      <form id="search" class="row"><input id="q" class="grow" type="search" aria-label="搜尋" placeholder="輸入姓名、部門、枱號或六位數代號" autocomplete="off"><button>搜尋</button></form>
+      <p>請先核對姓名、部門及枱號。補發後舊卡將失效。</p>
+      <div id="results" aria-live="polite"></div>
+    </article>
+  </section>
+  <section id="quiz" hidden><article>第 6 單元 · 稍後開放成績匯入及抽籤。</article></section>
+  <section id="race" hidden><article>第 7 單元 · 稍後開放賽事控制。</article></section>
+</main>
+<dialog id="configDialog"><form id="config">
+  <div class="row spread"><h3>活動設定</h3><button type="button" class="light close">關閉</button></div>
+  <label>活動名稱<input name="eventTitle" required></label>
+  <label>個人入口網址<input name="portalBaseUrl" type="url" required></label>
+  <label>Menti 參加網址<input name="mentiJoinUrl" type="url" required></label>
+  <label>Menti 簡報編號<input name="mentiPresentationId"></label>
+  <label>查閱及改正資料聯絡人<input name="picsContact" required></label>
+  <label>聯絡地址<input name="picsAddress" required></label>
+  <label>清理日期<input name="purgeDate" required></label>
+  <button>儲存設定</button>
+</form></dialog>
+<dialog id="walkDialog"><form id="walk">
+  <div class="row spread"><h3>臨時登記</h3><button type="button" class="light close">關閉</button></div>
+  <p>只加入互動遊戲名單。請先向參加者展示收集個人資料聲明。</p>
+  <label>姓名<input name="name" required></label><label>部門<input name="department"></label>
+  <label>枱號<input name="tableNo" required></label><label>隊伍<select name="teamId" required></select></label>
+  <button>登記並查閱</button>
+</form></dialog>
+<dialog id="replacement">
+  <div class="row spread"><h3 id="replaceTitle">補發遊戲卡</h3><button class="light close">關閉</button></div>
+  <div id="response"></div>
+</dialog>
+</body>
+</html>

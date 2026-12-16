@@ -12,6 +12,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "start": "node server/index.mjs",
+    "backup": "node scripts/interactionBackup.mjs",
     "drill:occlusion": "node scripts/single-pc-occlusion-drill.mjs",
     "p0a": "node scripts/p0a-inspect-menti-xlsx.mjs",
     "p0b:load": "node scripts/p0b-loadtest.mjs",
