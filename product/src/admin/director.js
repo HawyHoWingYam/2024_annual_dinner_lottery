@@ -71,6 +71,7 @@ function mount(root) {
     <div class="mc-round-id"><strong id="mc-round-text"></strong><span id="mc-round-detail"></span></div>
     <div class="mc-actions">
       ${action("draw", "開抽 " + key("D"), 'id="mc-draw"', "primary")}
+      ${action("set-draw-key-lock", "鎖定舞台鍵盤", 'id="mc-key-lock" aria-pressed="false"')}
       ${action("dismiss", "結果退場 " + key("G"), 'id="mc-dismiss"')}
       ${action("redisplay", "重顯本輪", 'id="mc-replay"')}
       ${action("repair", "重建稽核檔", 'id="mc-repair"')}
@@ -92,6 +93,7 @@ function mount(root) {
       </div>
     </div>
     <div class="mc-summary" aria-label="舞台狀態">
+      <span id="mc-key-lock-status" role="status" hidden>鍵盤已鎖 · 防誤抽</span>
       <span id="mc-owner"></span><span id="mc-engine"></span><span id="mc-rig"></span>
       <span id="mc-unlock"></span><span id="mc-vc"></span>
       <span id="mc-offline" class="mc-good" hidden>語音 · 限本機</span>
@@ -651,9 +653,14 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     display("mc-dismiss", !!opened);
     display("mc-replay", !!r && r.status !== "completed");
     display("mc-draw", !opened && s.stageMode === "lottery");
+    const locked = Boolean(s.drawKeyLocked);
+    text("mc-key-lock", locked ? "解除舞台鍵盤鎖" : "鎖定舞台鍵盤");
+    $("mc-key-lock").setAttribute("aria-pressed", String(locked));
+    display("mc-key-lock-status", locked);
     const allowed = {
+      "set-draw-key-lock": true,
       "panic-hide": true, restore: disabled, "cancel-role": true,
-      draw: st.connected && !s.drawBlocked && !!prize && !rounds.busy && !blocked(),
+      draw: !locked && st.connected && !s.drawBlocked && !!prize && !rounds.busy && !blocked(),
       dismiss: r?.status === "started" && !!r.revealedAt && st.phase === "holding",
       redisplay: !!opened && !rounds.busy && !!st.connected && !pendingMic && !d.pendingMode,
       repair: !!s.auditPending,
@@ -767,8 +774,9 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     if (!cueAllowed(s, cmd)) return;
     if (action === "panic-hide") preview.stop("stopped");
     if (action === "speak-preset") return speak({ presetId: cmd.presetId });
+    if (action === "set-draw-key-lock") return control({ action, locked: !s.drawKeyLocked });
     if (action === "draw") {
-      if (!s.director.stage.connected || blocked() || rounds.busy || Date.now() - lastPress < 600) return;
+      if (s.drawKeyLocked || !s.director.stage.connected || blocked() || rounds.busy || Date.now() - lastPress < 600) return;
       lastPress = Date.now();
       const job = rounds.draw(s);
       render();

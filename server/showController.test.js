@@ -197,6 +197,24 @@ test("presentAwardWithLinkedVideo atomically enters award winners and starts lin
   assert.equal(res.showState.video.mode, "corner");
 });
 
+test("draw key lock is transient show state and never interrupts playback", () => {
+  const { applyAvatarControl } = require("./showController");
+  const initial = createDefaultShowState();
+  assert.equal(initial.drawKeyLocked, false);
+  initial.video.active = true;
+  initial.video.status = "playing";
+  initial.avatar.speakingText = "繼續";
+  let show = initial;
+  for (const locked of [true, false]) {
+    const result = applyAvatarControl(show, { action: "set-draw-key-lock", locked });
+    assert.equal(result.ok, true);
+    assert.equal(result.interruptRequired, false);
+    assert.deepEqual(result.showState, { ...show, drawKeyLocked: locked, showSeq: show.showSeq + 1 });
+    assert.equal(show.drawKeyLocked, !locked);
+    show = result.showState;
+  }
+});
+
 test("applyAvatarControl supports panic-hide, voice selection, award presenter mode, and video suppression", () => {
   const { applyAvatarControl, buildStageAvatarView } = require("./showController");
   let show = createDefaultShowState();

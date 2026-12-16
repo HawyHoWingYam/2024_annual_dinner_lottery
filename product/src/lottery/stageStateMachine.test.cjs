@@ -19,6 +19,51 @@ const {
   formatRevealViewModel
 } = require("./stageStateMachine.cjs");
 
+test("draw key lock swallows stage controls across phases, repeats and award mode", () => {
+  for (const phase of Object.values(STAGE_PHASES)) {
+    for (const stageMode of ["lottery", "award"]) {
+      const context = { drawKeyLocked: true, stageMode };
+      for (const code of ["Space", "Enter", "NumpadEnter", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"]) {
+        assert.equal(resolveKeyAction(phase, { code }, context), "ignore");
+        assert.equal(shouldSwallowKey(phase, { code }, context), true);
+        assert.equal(shouldSwallowKey(phase, { code, repeat: true }, context), true);
+        assert.equal(shouldSwallowKey(phase, { code, isEditableTarget: true }, context), true);
+      }
+      assert.equal(shouldSwallowKey(phase, { code: "KeyX", shiftKey: true }, context), false);
+      assert.equal(shouldSwallowKey(phase, { code: "KeyA" }, context), false);
+    }
+  }
+});
+
+test("lock alone blocks draw and selection, including the manual reminder exception", () => {
+  const phase = STAGE_PHASES.STANDBY;
+  const ready = { nextPrize: { itemName: "禮物", count: 1 }, drawKeyLocked: false };
+  const locked = { ...ready, drawKeyLocked: true };
+  assert.equal(canStartDraw(phase, ready), true);
+  assert.equal(canSelectPrize(phase, ready), true);
+  assert.equal(canStartDraw(phase, locked), false);
+  assert.equal(formatNextDrawViewModel(locked).drawDisabled, true);
+  assert.equal(canSelectPrize(phase, locked), false);
+  assert.equal(canSelectPrize(phase, { ...locked, voidPrompt: "manual", selectPrizeBlocked: false }), false);
+});
+
+test("lock-only diffs apply immediately even while the next prize is deferred", () => {
+  const initial = { version: 1, showSeq: 5, drawKeyLocked: false, selectedPrizeId: "A" };
+  const locked = { ...initial, drawKeyLocked: true };
+  const update = receiveStageState(createStageMachine(initial), locked);
+  assert.equal(update.applied, true);
+  assert.equal(receiveStageState(update.machine, locked).applied, false);
+  assert.equal(receiveStageState(update.machine, initial).applied, true);
+  const holding = { ...update.machine, phase: STAGE_PHASES.HOLDING };
+  const next = { ...initial, showSeq: 6, selectedPrizeId: "B" };
+  const { machine, deferred } = receiveStageState(holding, next);
+  assert.equal(deferred, true);
+  assert.equal(machine.stageState.drawKeyLocked, false);
+  assert.equal(machine.stageState.selectedPrizeId, "A");
+  assert.equal(machine.pendingStageState, next);
+  assert.equal(receiveStageState(machine, locked).machine, machine);
+});
+
 test("standby keyboard mapping triggers draw, prize navigation, and ignores destructive shortcuts", () => {
   assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Space" }), "draw");
   assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Enter" }), "draw");

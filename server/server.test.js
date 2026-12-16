@@ -126,6 +126,64 @@ async function drawAndComplete(srv, prizeId) {
   return result;
 }
 
+test("draw key lock protects both consoles without persisting changes or blocking panic and restore", async t => {
+  const fixture = createTempFixture();
+  const srv = await startTestServer(fixture);
+  t.after(async () => {
+    await srv.close();
+    fixture.cleanup();
+  });
+  const get = async route => (await fetchJson(srv.baseUrl + "/api/" + route)).body;
+  const post = (route, body) => fetchJson(srv.baseUrl + "/api/" + route, {
+    method: "POST", body: JSON.stringify(body)
+  });
+  const control = body => post("admin/avatar/control", body);
+  const snapshot = () => ["state.json", "lottery_results.csv"].map(name => {
+    const file = path.join(fixture.cacheDir, name);
+    return fs.existsSync(file) ? fs.readFileSync(file) : null;
+  });
+  const initial = await get("state");
+  assert.equal(initial.drawKeyLocked, false);
+  const before = snapshot();
+  const action = "set-draw-key-lock";
+  const lock = await control({ action, locked: true });
+  assert.equal(lock.status, 200);
+  assert.equal(lock.body.drawKeyLocked, true);
+  assert.equal(lock.body.state.drawKeyLocked, true);
+  assert.equal(lock.body.state.showSeq, initial.showSeq + 1);
+  assert.equal((await control({ action })).status, 400);
+  const stage = await get("stage/state?view=admin");
+  assertNoForbiddenKeys(stage);
+  assert.equal(stage.drawKeyLocked, true);
+  assert.equal((await get("admin/state")).drawKeyLocked, true);
+  assert.equal((await get("state?view=admin")).drawKeyLocked, true);
+  for (const route of ["draw", "stage/select-prize", "admin/select-prize"]) {
+    const result = await post(route, { prizeId: stage.selectedPrizeId, requestId: randomUUID(),
+      roundId: stage.nextRoundId, expectedVersion: stage.version, expectedShowSeq: stage.showSeq });
+    assert.equal(result.status, 409);
+    assert.equal(result.body.code, "DRAW_KEY_LOCKED");
+  }
+  const panic = await control({ action: "panic-hide" });
+  assert.equal(panic.body.state.avatar.enabled, false);
+  assert.equal(panic.body.state.drawKeyLocked, true);
+  const restore = await control({ action: "restore", panicRevision: panic.body.state.director.panicRevision });
+  assert.equal(restore.body.state.avatar.enabled, true);
+  assert.equal(restore.body.state.drawKeyLocked, true);
+  const unlock = await control({ action, locked: false });
+  assert.equal(unlock.body.drawKeyLocked, false);
+  assert.equal((await get("state")).drawKeyLocked, false);
+  assert.deepEqual(snapshot(), before);
+  const request = { prizeId: stage.selectedPrizeId, requestId: randomUUID(),
+    roundId: stage.nextRoundId, expectedVersion: stage.version };
+  assert.equal((await post("draw", request)).status, 200);
+  const saved = snapshot();
+  await control({ action, locked: true });
+  const receipt = await post("draw", request);
+  assert.equal(receipt.body.replayed, true);
+  assert.equal(receipt.body.state.drawKeyLocked, true);
+  assert.deepEqual(snapshot(), saved);
+});
+
 test("static routes return text/html, /admin redirects, and /api handles CORS cleanly", async t => {
   const fixture = createTempFixture();
   const srv = await startTestServer({

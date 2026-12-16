@@ -101,6 +101,7 @@ function receiveStageState(machine, incomingState) {
     latestKnown.avatar?.online === incomingState.avatar?.online &&
     latestKnown.avatar?.embedUrl === incomingState.avatar?.embedUrl &&
     latestKnown.drawBlocked === incomingState.drawBlocked &&
+    latestKnown.drawKeyLocked === incomingState.drawKeyLocked &&
     latestKnown.voidPrompt === incomingState.voidPrompt &&
     latestKnown.selectPrizeBlocked === incomingState.selectPrizeBlocked &&
     latestKnown.healthOk === incomingState.healthOk &&
@@ -125,6 +126,10 @@ function receiveStageState(machine, incomingState) {
   return {
     machine: {
       ...machine,
+      // Defer presentation changes during a reveal, but apply input safety immediately.
+      stageState: machine.stageState && machine.stageState.drawKeyLocked !== incomingState.drawKeyLocked
+        ? { ...machine.stageState, drawKeyLocked: incomingState.drawKeyLocked }
+        : machine.stageState,
       pendingStageState: incomingState
     },
     applied: false,
@@ -150,7 +155,7 @@ function isRoundBlocked(stageState, blocked = stageState?.drawBlocked) {
 }
 
 function canStartDraw(phase, stageState) {
-  if (isRoundBlocked(stageState)) return false;
+  if (stageState?.drawKeyLocked || isRoundBlocked(stageState)) return false;
   if (phase !== STAGE_PHASES.STANDBY || !stageState || stageState.allCompleted || !stageState.nextPrize) {
     return false;
   }
@@ -164,7 +169,7 @@ function canSelectPrize(phase, stageState) {
   // A manually played reminder has no associated prize. Honour the original
   // draw lock on older servers and all other blocks, including handoffs.
   const blocked = stageState?.voidPrompt === "manual" ? stageState.selectPrizeBlocked : stageState?.drawBlocked;
-  if (isRoundBlocked(stageState, blocked)) return false;
+  if (stageState?.drawKeyLocked || isRoundBlocked(stageState, blocked)) return false;
   if (stageState?.stageMode === "award" || isVideoFullscreenActive(stageState)) {
     return false;
   }
@@ -202,7 +207,7 @@ function resolveKeyAction(phase, keyEvent = {}, context = {}) {
   if (!keyEvent || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.repeat || keyEvent.isEditableTarget) {
     return "ignore";
   }
-  if (context?.videoFullscreen) {
+  if (context?.drawKeyLocked || context?.videoFullscreen) {
     return "ignore";
   }
   if (phase === STAGE_PHASES.STANDBY) {
@@ -225,6 +230,7 @@ function resolveKeyAction(phase, keyEvent = {}, context = {}) {
 }
 
 function shouldSwallowKey(phase, keyEvent = {}, context = {}) {
+  if (context?.drawKeyLocked) return Boolean(keyEvent && isControlledStageKey(keyEvent));
   if (!keyEvent || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.isEditableTarget) {
     return false;
   }

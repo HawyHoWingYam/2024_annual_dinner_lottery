@@ -156,10 +156,13 @@ app.innerHTML = `
     <iframe id="avatarIframe" class="avatar-iframe" allow="autoplay; camera" referrerpolicy="origin" title="百農社 AI MC"></iframe>
   </aside>
   <div id="avatarSpeechPill" class="avatar-speech-pill" hidden></div>
+  <span id="stageKeyLockBadge" role="status" hidden
+    style="position:fixed;bottom:1rem;left:1rem;z-index:1000;pointer-events:none;padding:.35em .8em;border-radius:1em;background:#17212eed;color:#fff3c4;font:600 14px/1.4 system-ui">舞台鍵盤已鎖</span>
   <div id="toast" class="toast is-hidden" role="status"></div>`;
 
 const dom = {
   stagePrizeBoard: document.querySelector("#stagePrizeBoard"),
+  stageKeyLockBadge: document.querySelector("#stageKeyLockBadge"),
   stagePrizeBadge: document.querySelector("#stagePrizeBadge"),
   stagePrizeTitle: document.querySelector("#stagePrizeTitle"),
   rackBay: document.querySelector("#rackBay"),
@@ -432,6 +435,7 @@ function showToast(message) {
 }
 
 function render(options = {}) {
+  dom.stageKeyLockBadge.hidden = !state.machine.stageState?.drawKeyLocked;
   const view = formatNextDrawViewModel(state.machine.stageState, state.machine.phase);
   if (!view.visible) {
     dom.stagePrizeBoard.hidden = true;
@@ -1558,6 +1562,7 @@ function applyIncomingStageState(latest, { animateSwitch = false } = {}) {
 
   const update = receiveStageState(state.machine, latest);
   state.machine = update.machine;
+  if (update.deferred) dom.stageKeyLockBadge.hidden = !latest.drawKeyLocked;
 
   if (update.applied) {
     render({ animateSwitch });
@@ -1911,7 +1916,10 @@ function bindEvents() {
         }).catch(() => {});
         return;
       }
-      if (shortcut.action === "draw") return void runDraw();
+      if (shortcut.action === "draw") {
+        if (!state.machine.stageState?.drawKeyLocked) void runDraw();
+        return;
+      }
       if (shortcut.action === "dismiss") return dismissReveal();
       if (shortcut.action === "panic-hide") {
         void projection.panic(() => postJson("/api/admin/avatar/control", shortcut));
@@ -1945,6 +1953,7 @@ function bindEvents() {
       isEditableTarget: ["INPUT", "TEXTAREA", "SELECT"].includes(activeTag) || Boolean(activeElement?.isContentEditable)
     };
     const keyContext = {
+      drawKeyLocked: Boolean(state.machine.stageState?.drawKeyLocked),
       stageMode: state.machine.stageState?.stageMode || "lottery",
       videoFullscreen: isVideoFullscreenActive(state.machine.stageState) || (state.videoVisible && dom.videoStage.classList.contains("is-fullscreen"))
     };

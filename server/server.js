@@ -562,6 +562,7 @@ function createApp({
         vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
       version: state.version,
       showSeq: showState.showSeq,
+      drawKeyLocked: Boolean(showState.drawKeyLocked),
       stageMode: effectiveStageMode,
       selectedPrizeId: effectiveSelectedId,
       nextPrize,
@@ -627,6 +628,7 @@ function createApp({
     return {
       version: state.version,
       showSeq: showState.showSeq,
+      drawKeyLocked: Boolean(showState.drawKeyLocked),
       stageMode: effectiveStageMode,
       selectedPrizeId: effectiveSelectedId,
       hasHistory: state.records.length > 0,
@@ -917,14 +919,23 @@ function createApp({
   });
 
   // 1. GET /api/state?view=stage|admin
-  apiRouter.get("/state", (req, res) => {
+  apiRouter.get(["/state", "/admin/state", "/stage/state"], (req, res) => {
     res.set("Cache-Control", "no-store");
     refreshLive2dHealthInBackground();
-    const view = String(req.query.view || "stage").trim().toLowerCase();
-    if (view === "admin") {
+    const route = req.path.split("/")[1].toLowerCase();
+    if (route === "admin" || (route === "state" && String(req.query.view).trim().toLowerCase() === "admin")) {
       return res.json(buildAdminState());
     }
     return res.json(buildStageState());
+  });
+
+  apiRouter.post(["/draw", "/stage/select-prize", "/admin/select-prize"], (req, res, next) => {
+    if (!showState.drawKeyLocked) return next();
+    // Let the round handler verify and replay an existing receipt without drawing again.
+    if (req.path === "/draw" && state.rounds.some(round => round.requestId === req.body?.requestId)) {
+      return next();
+    }
+    return res.status(409).json({ ok: false, code: "DRAW_KEY_LOCKED", error: "舞台鍵盤已鎖" });
   });
 
   lotteryRounds.attachLotteryRounds(apiRouter, {
@@ -1580,6 +1591,14 @@ function createApp({
   apiRouter.post("/admin/avatar/control", async (req, res) => {
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
+    if (command === "set-draw-key-lock") {
+      if (typeof body.locked !== "boolean") {
+        return res.status(400).json({ ok: false, error: "請指定舞台鍵盤鎖定狀態。" });
+      }
+      showState = showController.applyAvatarControl(showState, body).showState;
+      broadcastStateChange(command);
+      return res.json({ ok: true, drawKeyLocked: showState.drawKeyLocked, state: buildAdminState() });
+    }
     if (rehearsal && !rehearsal.enableDevices && (
       ["takeover", "sound-check", "refresh-devices", "set-devices", "set-aec-ns", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
       (command === "set-mode" && ["live", "face", "upper", "full"].includes(body.mode)))) {

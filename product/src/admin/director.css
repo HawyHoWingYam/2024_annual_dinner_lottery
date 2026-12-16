@@ -45,6 +45,10 @@ html { scroll-padding-block:80px 150px; }
 .mc-summary span { font-size:12px; font-weight:700; }
 .mc-summary span::before { content:""; width:6px; height:6px; margin-right:6px; display:inline-block; background:currentColor; border-radius:50%; vertical-align:2px; }
 .mc-summary .mc-good { color:#1e664c; }
+#mc-key-lock[aria-pressed=true], #mc-key-lock-status {
+  color:#653100; background:#ffdf91; border-color:#a36414;
+}
+#mc-key-lock-status { border-radius:12px; padding:2px 8px; }
 .mc-notice { color:#734008; font-size:13px; font-weight:700; padding:9px 13px; margin:12px 0 4px; border-left:3px solid #ca8b32; background:#fff3db; border-radius:0 9px 9px 0; overflow-wrap:anywhere; }
 .mc-mode-grid, .mc-routes, .mc-roles { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }
 .mc-mode-grid { margin:18px 0; }

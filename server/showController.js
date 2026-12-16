@@ -74,6 +74,7 @@ function clampVolume(volume, fallback = 1) {
 function createDefaultShowState() {
   return {
     showSeq: 1,
+    drawKeyLocked: false,
     stageMode: "lottery",
     award: {
       activeSectionId: null,
@@ -853,6 +854,14 @@ function buildStageAvatarView(
 function applyAvatarControl(showState, command = {}) {
   const action = String(command.action || "").trim().toLowerCase();
   const prev = showState.avatar;
+
+  if (action === "set-draw-key-lock") {
+    return {
+      ok: true,
+      interruptRequired: false,
+      showState: { ...showState, showSeq: showState.showSeq + 1, drawKeyLocked: Boolean(command.locked) }
+    };
+  }
 
   if (action === "panic-hide") {
     const paused = showState.video.active && showState.video.status === "playing"
