@@ -13,6 +13,7 @@
   "main": "index.js",
   "scripts": {
     "p0a": "node scripts/p0a-inspect-menti-xlsx.mjs",
+    "p0b:load": "node scripts/p0b-loadtest.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "keywords": [],

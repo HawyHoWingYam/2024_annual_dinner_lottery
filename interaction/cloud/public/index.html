@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#103b33">
+  <meta name="referrer" content="no-referrer">
+  <title>百農社年度聚餐｜個人遊戲卡</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true" fill="currentColor">
+        <ellipse cx="18" cy="8" rx="4" ry="8"/>
+        <ellipse cx="18" cy="28" rx="4" ry="8"/>
+        <g transform="rotate(60 18 18)">
+          <ellipse cx="18" cy="8" rx="4" ry="8"/><ellipse cx="18" cy="28" rx="4" ry="8"/>
+        </g>
+        <g transform="rotate(-60 18 18)">
+          <ellipse cx="18" cy="8" rx="4" ry="8"/><ellipse cx="18" cy="28" rx="4" ry="8"/>
+        </g>
+      </svg>
+      <strong>百農社年度聚餐</strong><span>個人遊戲卡</span>
+    </header>
+
+    <section class="pass" aria-label="我的隊伍及遊戲代號">
+      <div class="identity">
+        <div class="badge"><i></i><b id="team">待入隊</b></div>
+        <strong id="mascot">掃描個人遊戲卡</strong>
+      </div>
+      <div class="stub">
+        <span>我的遊戲代號</span>
+        <strong id="code" dir="ltr">––– –––</strong>
+      </div>
+      <svg class="rice" viewBox="0 0 164 162" aria-hidden="true">
+        <ellipse cx="80" cy="143" rx="64" ry="9" fill="#233e3020"/>
+        <g stroke="#132f2a" stroke-width="4.5" stroke-linejoin="round" stroke-linecap="round">
+          <path d="M126 59 Q156 25 155 54 L141 57 L157 76 Q141 82 125 70Z" fill="var(--team)"/>
+          <path d="M55 32 Q84 -3 110 35 Q132 62 146 103 Q156 139 118 141 H43 Q6 139 17 101 Q31 60 55 32Z" fill="#fffef6"/>
+          <path d="M36 61 Q79 69 128 60 L120 48 Q84 56 45 48Z" fill="var(--team)"/>
+          <path d="M57 141 V117 Q57 110 65 110 H99 Q106 110 106 117 V141Z" fill="#184c40"/>
+          <path d="M65 120 L73 117 M78 129 L86 126 M91 119 L98 117" stroke="#48816a" stroke-width="3"/>
+          <path d="M58 82 V87 M103 82 V87" stroke-width="7"/>
+          <path d="M74 91 Q81 101 89 91" fill="none"/>
+          <path d="M77 32 L81 28 M92 37 L96 34 M66 40 L70 38" stroke="#dfdccd" stroke-width="3"/>
+          <ellipse cx="44" cy="94" rx="9" ry="5" fill="#ff9980" stroke="none"/>
+          <ellipse cx="117" cy="94" rx="9" ry="5" fill="#ff9980" stroke="none"/>
+          <path d="M14 25 L19 36 M3 43 L12 46 M35 13 L34 23" stroke="var(--team)" stroke-width="5"/>
+        </g>
+      </svg>
+    </section>
+
+    <p id="invalid" role="alert" hidden>未能讀取遊戲卡，請重新掃描卡面 QR 碼。你亦可用卡背 QR 碼進入 Menti。</p>
+    <noscript>請開啟 JavaScript 或掃描卡背 QR 碼。</noscript>
+
+    <section id="menti">
+      <h1>Menti 互動卡</h1>
+      <p>首次參加問答時，請在「暱稱」欄貼上六位數代號。手動輸入時毋須留空格。</p>
+      <a class="action" id="copy" target="_blank" rel="noopener noreferrer">一鍵複製代號 → 打開 Menti</a>
+      <div class="fallback">
+        <span id="toast" role="status">未能開啟？</span>
+        <a id="direct" target="_blank" rel="noopener noreferrer" href="https://www.menti.com/">直接前往 Menti ↗</a>
+      </div>
+      <div class="next">
+        <p>主持人示意後，請按下方按鈕入隊</p>
+        <button class="action outline" id="join" disabled>進入飯糰大暴走 <span>→</span></button>
+      </div>
+    </section>
+
+    <section id="race" hidden>
+      <div class="row"><h1>飯糰大暴走</h1><strong id="mode"></strong></div>
+      <p id="goal"></p>
+      <p id="status" role="status">正在連線…</p>
+      <button id="tap" disabled>
+        <span id="time">準備</span>
+        <strong id="tapLabel">等候入隊</strong>
+      </button>
+      <div class="row scores">
+        <div>我的點擊 <b id="local">0</b></div>
+        <div>已同步 <b id="confirmed">0</b></div>
+      </div>
+      <button id="retry" class="action" hidden>重新連線</button>
+      <button id="back" class="action outline">← 返回 Menti 互動卡</button>
+    </section>
+  </main>
+</body>
+</html>

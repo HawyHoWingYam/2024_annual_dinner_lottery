@@ -1,0 +1,265 @@
+'use strict';
+
+const $ = id => document.getElementById(id);
+const teams = {
+  red: ['紅隊', '三文魚飯糰', '#f45144'], orange: ['橙隊', '明太子飯糰', '#ff8f32'],
+  yellow: ['黃隊', '玉子飯糰', '#ffd43a'], green: ['綠隊', '紫菜飯糰', '#50b86b'],
+  blue: ['藍隊', '吞拿魚飯糰', '#4296fa'], purple: ['紫隊', '梅子飯糰', '#ac75ed'],
+};
+
+// Same Damm table as the offline code checker, without Node or a CDN.
+function validCode(code) {
+  if (typeof code !== 'string' || !/^[1-9]\d{5}$/.test(code)) return false;
+  const rows = ['0317598642', '7092154863', '4206871359', '1750983426', '6123045978',
+    '3674209581', '5869720134', '8945362017', '9438617205', '2581436790'];
+  let state = '0';
+  for (const digit of code) state = rows[state][digit];
+  return state === '0';
+}
+
+function mentiLink(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' && !url.username && !url.password && !url.port
+        && /^(www\.)?(menti|mentimeter)\.com$/.test(url.hostname)) return url.href;
+  } catch { /* Use the general entry point. */ }
+  return 'https://www.menti.com/';
+}
+
+function readCard() {
+  const key = 'onigiri.card.v1';
+  let data;
+  if (location.hash) {
+    const params = new URLSearchParams(location.hash.slice(1));
+    history.replaceState(null, '', location.pathname);
+    data = { token: params.get('t'), code: params.get('c'), menti: params.get('m') };
+    try { sessionStorage.removeItem(key); } catch { /* Private browsing. */ }
+  } else {
+    try { data = JSON.parse(sessionStorage.getItem(key)); } catch { return null; }
+  }
+  const match = /^([a-z]+)\.[\w-]{6,32}\.([1-9]\d{0,15})\.[\w-]{16}$/.exec(data?.token ?? '');
+  if (!match || !Object.hasOwn(teams, match[1]) || !Number.isSafeInteger(Number(match[2]))
+      || !validCode(data.code)) return null;
+  data.menti = mentiLink(data.menti);
+  try { sessionStorage.setItem(key, JSON.stringify(data)); } catch { /* Still works on this page. */ }
+  return { ...data, teamId: match[1] };
+}
+
+async function copyCode(code) {
+  try {
+    await navigator.clipboard.writeText(code);
+    return true;
+  } catch {
+    const field = document.createElement('textarea');
+    field.className = 'clip';
+    field.readOnly = true;
+    field.value = code;
+    document.body.append(field);
+    try {
+      field.select();
+      field.setSelectionRange(0, code.length);
+      return document.execCommand('copy');
+    } catch { return false; } finally { field.remove(); }
+  }
+}
+
+const card = readCard();
+if (!card) {
+  $('invalid').hidden = false;
+  $('copy').setAttribute('aria-disabled', 'true');
+} else {
+  const [team, mascot, color] = teams[card.teamId];
+  $('team').textContent = team;
+  $('mascot').textContent = mascot;
+  document.documentElement.style.setProperty('--team', color);
+  $('code').textContent = card.code.slice(0, 3) + ' ' + card.code.slice(3);
+  $('copy').href = $('direct').href = card.menti;
+  // Let the link open in the original user gesture, even if clipboard access stalls.
+  $('copy').addEventListener('click', async () => {
+    $('toast').textContent = await copyCode(card.code) ? '已複製六位數代號。' : '請照卡輸入六位數代號。';
+  });
+  $('join').disabled = false;
+}
+
+const finished = new Set(['SEALED', 'PUBLISHED', 'ABORTED']);
+let socket, ticker, reconnect, round;
+let resumeOnShow = false;
+let offset = 0;
+let retries = 0;
+let nextHeartbeat = 0;
+let local = 0;
+let acked = new Set();
+const deltas = new Map();
+const frozen = new Map();
+const now = () => Date.now() + offset;
+const connected = () => socket?.readyState === WebSocket.OPEN;
+const send = frame => socket.send(JSON.stringify(frame));
+
+function syncReceipt(msg) {
+  acked = new Set(msg.ackedSeqs);
+  $('confirmed').textContent = msg.confirmedTaps;
+  local = Math.max(local, msg.confirmedTaps);
+  $('local').textContent = local;
+}
+
+function syncRound(msg) {
+  offset = msg.serverNow - Date.now();
+  if (round?.roundId !== msg.roundId) {
+    frozen.clear();
+    deltas.clear();
+    acked.clear();
+    local = 0;
+    $('local').textContent = $('confirmed').textContent = '0';
+  }
+  round = msg;
+  if (msg.type === 'hello') {
+    retries = 0;
+    nextHeartbeat = now() + 8000;
+    syncReceipt(msg);
+  }
+  const [title, goal] = {
+    race: ['飯糰競速', '全隊合力，爭取最高人均點擊次數！'],
+    charge: ['飯糰集氣', '全隊人均達 ' + msg.chargeTarget + ' 下，越早達標越好！'],
+    coop: ['全場合作', '六隊一齊按，挑戰全場 ' + msg.coopTarget.toLocaleString('zh-HK') + ' 下！'],
+  }[msg.mode];
+  $('mode').textContent = title;
+  $('goal').textContent = goal;
+  tick();
+  if (finished.has(msg.state)) clearInterval(ticker);
+}
+
+function flushBatches(t) {
+  const { startAt, sealAt, batchIntervalMs, batchCount, roundId } = round;
+  const complete = Math.min(batchCount, Math.floor((t - startAt) / batchIntervalMs));
+  for (let seq = 1; seq <= complete; seq++) {
+    if (acked.has(seq)) continue;
+    const last = seq === batchCount;
+    if (!frozen.has(seq)) {
+      const jitter = Math.random() * Math.min(last ? 2000 : 2500, batchIntervalMs / 2);
+      frozen.set(seq, { delta: deltas.get(seq) ?? 0, due: startAt + seq * batchIntervalMs + jitter });
+    }
+    const batch = frozen.get(seq);
+    if (!connected() || t < batch.due || t >= sealAt) continue;
+    const missedBatches = [];
+    for (const [n, prior] of frozen) {
+      if (n < seq && !acked.has(n)) missedBatches.push({ seq: n, delta: prior.delta });
+    }
+    send({ type: 'batch', roundId, seq, delta: batch.delta, missedBatches });
+    // The next batch carries prior losses. The last one gets its own retry.
+    batch.due = last ? t + 550 : Infinity;
+  }
+}
+
+function renderTap(label, time, status, enabled = false) {
+  $('tap').disabled = !enabled;
+  if ($('tapLabel').textContent !== label) $('tapLabel').textContent = label;
+  if ($('time').textContent !== String(time)) $('time').textContent = time;
+  if ($('status').textContent !== status) $('status').textContent = status;
+}
+
+function tick() {
+  if (!round) return;
+  const t = now();
+  const { state, startAt, endAt, sealAt } = round;
+  if (finished.has(state)) {
+    const status = state === 'ABORTED' ? '回合已中止，請留意主持人指示。'
+      : state === 'PUBLISHED' ? '成績已公布，請看大屏幕！' : '已封盤，請留意大屏幕。';
+    renderTap('多謝參與', '完場', status);
+  } else if (state === 'LOBBY') {
+    if (connected() && t >= nextHeartbeat) {
+      send({ type: 'heartbeat' });
+      nextHeartbeat = t + 8000;
+    }
+    renderTap('等候倒數', '就緒', connected() ? '已入隊，請保持畫面開啟。' : '正在重新連線…');
+  } else if (t < startAt) {
+    renderTap('準備好！', Math.ceil((startAt - t) / 1000), '倒數後，盡快連按大按鈕。');
+  } else {
+    flushBatches(t);
+    if (t < endAt) {
+      const status = connected() ? '不停連按，為隊伍打氣！' : '正在重新連線，可繼續點擊。';
+      renderTap('按我！', Math.ceil((endAt - t) / 1000) + ' 秒', status, true);
+    } else {
+      renderTap('停止點擊', '完場', t < sealAt ? '同步最後一批點擊中…' : '結算中，請稍候。');
+    }
+  }
+}
+
+$('tap').addEventListener('click', ev => {
+  if (!ev.isTrusted) return;
+  const t = now();
+  if (!round || $('tap').disabled || t < round.startAt || t >= round.endAt) return;
+  const seq = Math.floor((t - round.startAt) / round.batchIntervalMs) + 1;
+  if (seq > round.batchCount || frozen.has(seq) || acked.has(seq)) return;
+  deltas.set(seq, (deltas.get(seq) ?? 0) + 1);
+  $('local').textContent = ++local;
+});
+
+function stop() {
+  clearTimeout(reconnect);
+  clearInterval(ticker);
+  const previous = socket;
+  socket = null;
+  previous?.close(1000);
+}
+
+function connect() {
+  stop();
+  $('retry').hidden = true;
+  renderTap('等候入隊', '準備', '正在連線…');
+  const url = new URL('/ws/player', location.origin);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.searchParams.set('token', card.token);
+  const live = socket = new WebSocket(url);
+  let joined = false;
+  live.onmessage = event => {
+    if (socket !== live) return;
+    const msg = JSON.parse(event.data);
+    if (msg.type === 'hello' || msg.type === 'state') {
+      if (msg.type === 'hello') {
+        joined = true;
+        ticker = setInterval(tick, 80);
+      }
+      syncRound(msg);
+    } else if (msg.type === 'ack' && msg.roundId === round?.roundId) {
+      if (msg.ackedSeqs) syncReceipt(msg);
+      if (msg.code === 'EARLY_BATCH' && frozen.has(msg.seq)) frozen.get(msg.seq).due = now() + 550;
+    }
+  };
+  live.onclose = event => {
+    if (socket !== live) return;
+    socket = null;
+    if (joined && finished.has(round?.state)) return;
+    const reason = {
+      4009: '此卡已在另一個瀏覽器入隊。',
+      4003: '此卡已失效，請到接待處補發。',
+      4004: event.reason === 'LATE_JOIN_SPECTATE' ? '本回合已鎖定席位，請看大屏幕。' : '未開放入隊，請等候主持人指示。',
+    }[event.code];
+    if (!reason && retries++ < 3) {
+      reconnect = setTimeout(connect, 600 * retries + Math.random() * 600);
+      return;
+    }
+    stop();
+    renderTap('暫停', '—', reason ?? '未能連線，請檢查網絡或重新掃卡。');
+    $('retry').hidden = event.code === 4003 || event.code === 4009;
+    if (event.code === 4003) $('join').disabled = true;
+  };
+}
+
+function showRace(play) {
+  $('race').hidden = !play;
+  $('menti').hidden = play;
+  document.body.classList.toggle('playing', play);
+  retries = 0;
+  if (play) connect();
+  else stop();
+}
+$('join').addEventListener('click', () => showRace(true));
+$('retry').addEventListener('click', () => showRace(true));
+$('back').addEventListener('click', () => showRace(false));
+window.addEventListener('pagehide', () => {
+  resumeOnShow = !!socket && !finished.has(round?.state);
+  stop();
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted && resumeOnShow && !$('race').hidden) connect();
+});
