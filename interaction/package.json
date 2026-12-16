@@ -12,6 +12,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "p0a": "node scripts/p0a-inspect-menti-xlsx.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "keywords": [],

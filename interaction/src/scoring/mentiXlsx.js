@@ -1,0 +1,326 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import ExcelJS from 'exceljs';
+
+function failure(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function valueOfCell(cell) {
+  const value = cell?.value;
+  if (value?.formula != null || value?.sharedFormula != null) return cell.result ?? value.result;
+  return value;
+}
+
+export function cellToCleanString(cell) {
+  const value = valueOfCell(cell);
+  if (value == null) return '';
+  if (value.richText) return value.richText.map(run => run.text).join('');
+  if (value.hyperlink) return String(value.text ?? cell.text ?? '');
+  if (value.error) return String(value.error);
+  // In particular, never trim a join key or silently pad a numeric nickname.
+  return String(value);
+}
+
+export async function readBuffer(buffer) {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer);
+  return workbook;
+}
+
+const roles = {
+  voterKeyColumn: /^(?:(?:participant|voter|player|respondent|user)(?: id| key| identifier)?|id)$/i,
+  nicknameColumn: /^(?:(?:participant|voter|player|quiz|user) )?(?:nick ?name|name|alias|game code|code)$/i,
+  rawScoreColumn: /^(?:(?:quiz|total|raw|final) )*(?:score|points|total)(?: \(points\))?$/i,
+  correctCountColumn: /^(?:(?:number of|no\.? of|#|total) )?correct(?: answers?| count| responses?| questions?)?$/i,
+  questionColumns: /^(?:q(?:uestion)?|quiz(?: question)?)\s*#?\d+\b/i,
+  nonQuizColumns: /word cloud|open[ -]?ended|multiple choice|warm[ -]?up|poll\b/i,
+};
+
+function diagnose(headers) {
+  const matches = {};
+  for (const [role, pattern] of Object.entries(roles)) {
+    matches[role] = headers.filter(header => {
+      const name = header.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_\s-]+/g, ' ');
+      return pattern.test(name) && (role !== 'questionColumns' || !roles.nonQuizColumns.test(name));
+    });
+  }
+  return matches;
+}
+
+function describeSheet(sheet) {
+  const rows = [];
+  const headers = [];
+  const duplicates = new Set();
+  const seen = new Set();
+  let headerRow = null;
+  sheet.eachRow(row => {
+    const values = [];
+    row.eachCell((cell, index) => { values[index - 1] = cellToCleanString(cell); });
+    if (!values.some(value => value.trim())) return;
+    if (headerRow === null) {
+      headerRow = row.number;
+      for (const value of values) {
+        const name = value?.trim() ?? '';
+        headers.push(name);
+        const canonical = name.toLowerCase();
+        if (name && seen.has(canonical)) duplicates.add(name);
+        seen.add(canonical);
+      }
+    } else {
+      rows.push({ number: row.number, values, row });
+    }
+  });
+  return {
+    name: sheet.name, rowCount: sheet.rowCount, headerRow, headers,
+    duplicateHeaders: [...duplicates], dataRowCount: rows.length, columns: diagnose(headers), rows,
+  };
+}
+
+async function load(source) {
+  const start = performance.now();
+  let workbook, bytes;
+  if (Buffer.isBuffer(source) || source instanceof Uint8Array) {
+    bytes = source;
+    workbook = await readBuffer(bytes);
+  } else {
+    workbook = new ExcelJS.Workbook();
+    [bytes] = await Promise.all([readFile(source), workbook.xlsx.readFile(source)]);
+  }
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const sheets = workbook.worksheets.map(describeSheet);
+  return { sha256, parseMs: performance.now() - start, sheets };
+}
+
+function numericRisk(sheet, names) {
+  return names.some(name => {
+    const index = sheet.headers.indexOf(name);
+    return index >= 0 && sheet.rows.some(({ row }) => {
+      const value = valueOfCell(row.getCell(index + 1));
+      return typeof value === 'number' && value >= 0 && value < 100000;
+    });
+  });
+}
+
+function summarize(sheet, redact) {
+  const { rows, ...summary } = sheet;
+  const { nicknameColumn, voterKeyColumn } = sheet.columns;
+  const sampleRows = rows.slice(0, 3).map(({ values }) => sheet.headers.map((header, i) => {
+    const value = values[i] ?? '';
+    if (!redact || !value) return value;
+    return nicknameColumn.includes(header) || voterKeyColumn.includes(header) ||
+      !/^\d{1,8}$/.test(value) ? '***' : value;
+  }));
+  return { ...summary, sampleRows, numericLeadingZeroRisk: numericRisk(sheet, nicknameColumn) };
+}
+
+function mappedSheet(sheets, name) {
+  const sheet = sheets.find(sheet => sheet.name === name);
+  if (!sheet) throw failure('MISSING_SHEET', 'Missing worksheet: ' + name);
+  if (sheet.duplicateHeaders.length) {
+    throw failure('DUPLICATE_HEADER', `${name}: duplicate headers: ${sheet.duplicateHeaders.join(', ')}`);
+  }
+  return sheet;
+}
+
+function column(sheet, name) {
+  const index = sheet.headers.indexOf(name);
+  if (!name || index < 0) throw failure('MISSING_COLUMN', `${sheet.name}: missing column ${name}`);
+  return row => row.values[index] ?? '';
+}
+
+function keyOf(sheet, row, key) {
+  const value = key(row);
+  if (!value.trim()) throw failure('EMPTY_KEY', `${sheet.name}: empty voter key at row ${row.number}`);
+  return value;
+}
+
+function pairRows(score, answers, mapping) {
+  const key = column(score, mapping.voterKeyColumn);
+  if (!score.rows.length) throw failure('EMPTY_SHEET', score.name + ': no score rows');
+  const otherRows = new Map();
+  if (answers !== score) {
+    const otherKey = column(answers, mapping.answersVoterKeyColumn ?? mapping.voterKeyColumn);
+    for (const row of answers.rows) {
+      const id = keyOf(answers, row, otherKey);
+      if (otherRows.has(id)) throw failure('DUPLICATE_KEY', `${answers.name}: repeated voter key at row ${row.number}`);
+      otherRows.set(id, row);
+    }
+  }
+  const pairs = score.rows.map(row => {
+    const voterKey = keyOf(score, row, key);
+    const answerRow = score === answers ? row : otherRows.get(voterKey);
+    if (!answerRow) throw failure('JOIN_FAILED', `${score.name}: missing or reused voter key at row ${row.number}`);
+    otherRows.delete(voterKey);
+    return { row, answerRow, voterKey };
+  });
+  if (otherRows.size) throw failure('JOIN_FAILED', `${answers.name}: unmatched voter keys`);
+  return pairs;
+}
+
+function suggest(score, answers) {
+  const a = score.columns;
+  const b = answers.columns;
+  const voterKeyColumn = a.voterKeyColumn[0];
+  const mapping = {
+    scoreSheet: score.name, voterKeyColumn,
+    nicknameColumn: a.nicknameColumn[0] ?? b.nicknameColumn[0],
+    rawScoreColumn: a.rawScoreColumn[0],
+  };
+  if (score !== answers) {
+    mapping.answersSheet = answers.name;
+    if (voterKeyColumn !== b.voterKeyColumn[0]) mapping.answersVoterKeyColumn = b.voterKeyColumn[0];
+  }
+  const correctCount = a.correctCountColumn[0] ?? b.correctCountColumn[0];
+  if (correctCount) mapping.correctCountColumn = correctCount;
+  else {
+    mapping.questionColumns = b.questionColumns.length ? b.questionColumns : a.questionColumns;
+    mapping.answerKey = Object.fromEntries(mapping.questionColumns.map(name => [name, '']));
+  }
+  return mapping;
+}
+
+function detect(sheets) {
+  const has = role => sheets.some(sheet => sheet.columns[role].length);
+  const missing = [];
+  if (!has('voterKeyColumn')) missing.push('stable voter key');
+  if (!has('nicknameColumn')) missing.push('nickname');
+  if (!has('rawScoreColumn')) missing.push('raw score');
+  if (missing.length) return { verdict: 'NO_GO', warnings: ['Missing ' + missing.join(', ')], mappingTemplate: null };
+
+  const candidates = [];
+  const problems = new Set();
+  const hasAnswerEvidence = has('correctCountColumn') || has('questionColumns');
+  let needsMapping = false;
+  let template = null;
+  for (const score of sheets) {
+    if (!score.columns.rawScoreColumn.length) continue;
+    for (const answers of [score, ...sheets.filter(s => s !== score)]) {
+      const mapping = suggest(score, answers);
+      if (!mapping.nicknameColumn) continue;
+      if (!mapping.correctCountColumn && !mapping.questionColumns.length && hasAnswerEvidence) continue;
+      if (score !== answers && score.columns.nicknameColumn.length &&
+          (score.columns.correctCountColumn.length || score.columns.questionColumns.length)) continue;
+      template ??= mapping;
+      if (!mapping.voterKeyColumn || !answers.columns.voterKeyColumn.length) {
+        problems.add('Missing stable voter key on a required sheet');
+        continue;
+      }
+      if (!mapping.correctCountColumn && !mapping.questionColumns.length) {
+        problems.add('Missing correct count or identifiable Quiz answer columns');
+        needsMapping = true;
+        continue;
+      }
+      const ambiguous = [score, answers].some(s => s.duplicateHeaders.length ||
+        Object.entries(s.columns).some(([role, names]) => role.endsWith('Column') && names.length > 1));
+      if (ambiguous) {
+        problems.add('Duplicate or ambiguous columns require review');
+        needsMapping = true;
+        continue;
+      }
+      try {
+        const pairs = pairRows(score, answers, mapping);
+        checkData(score, answers, mapping, pairs);
+        candidates.push(mapping);
+      } catch (error) {
+        if (!error.code) throw error;
+        problems.add(error.message);
+      }
+    }
+  }
+  if (candidates.length === 1) return { verdict: 'GO', warnings: [], mappingTemplate: candidates[0] };
+  if (candidates.length > 1) {
+    problems.add('Multiple possible Quiz mappings');
+    needsMapping = true;
+  }
+  const warnings = [...problems];
+  if (!warnings.length) warnings.push('Cannot locate nickname and score in joinable sheets');
+  return { verdict: needsMapping ? 'NEEDS_MAPPING' : 'NO_GO', warnings, mappingTemplate: candidates[0] ?? template };
+}
+
+// A header-only export or an empty result column cannot establish a usable mapping.
+function checkData(score, answers, mapping, pairs) {
+  for (const name of [mapping.nicknameColumn, mapping.rawScoreColumn, mapping.correctCountColumn]) {
+    if (!name) continue;
+    const onScore = score.headers.includes(name);
+    const get = column(onScore ? score : answers, name);
+    if (!pairs.some(({ row, answerRow }) => get(onScore ? row : answerRow).trim())) {
+      throw failure('EMPTY_COLUMN', 'No data in column ' + name);
+    }
+  }
+}
+
+export async function inspectMentiWorkbook(filePath, { redactSamples = true } = {}) {
+  const data = await load(filePath);
+  const result = detect(data.sheets);
+  const sheets = data.sheets.map(sheet => summarize(sheet, redactSamples));
+  for (const sheet of sheets) {
+    if (sheet.numericLeadingZeroRisk) result.warnings.push(sheet.name + ': numericLeadingZeroRisk (short numeric code)');
+    if (sheet.duplicateHeaders.length) result.warnings.push(sheet.name + ': duplicate headers: ' + sheet.duplicateHeaders.join(', '));
+    if (sheet.columns.nonQuizColumns.length) result.warnings.push(sheet.name + ': exclude non-Quiz slides from scoring');
+  }
+  if (result.verdict === 'NO_GO') result.warnings.push('If unresolved, use the Menti native leaderboard before play.');
+  return { sha256: data.sha256, parseMs: data.parseMs, sheets, ...result };
+}
+
+function integer(value) {
+  const text = value.trim();
+  return /^\d+$/.test(text) && Number.isSafeInteger(Number(text)) ? Number(text) : null;
+}
+
+function canonicalAnswer(value) {
+  return String(value).trim().toLowerCase();
+}
+
+export async function extractQuizRows(filePath, { mapping, answerKey } = {}) {
+  const { sha256, parseMs, sheets } = await load(filePath);
+  if (!mapping) {
+    const result = detect(sheets);
+    if (result.verdict !== 'GO') {
+      const duplicate = sheets.find(s => s.duplicateHeaders.length);
+      if (duplicate) mappedSheet(sheets, duplicate.name);
+      throw failure(result.verdict, result.warnings.join('. '));
+    }
+    mapping = result.mappingTemplate;
+  }
+  const score = mappedSheet(sheets, mapping.scoreSheet);
+  const answers = mapping.answersSheet ? mappedSheet(sheets, mapping.answersSheet) : score;
+  const nickSheet = score.headers.includes(mapping.nicknameColumn) ? score : answers;
+  const nickname = column(nickSheet, mapping.nicknameColumn);
+  const points = column(score, mapping.rawScoreColumn);
+  const warnings = [];
+  if (numericRisk(nickSheet, [mapping.nicknameColumn])) warnings.push('numericLeadingZeroRisk: short numeric nickname');
+
+  const correctSheet = score.headers.includes(mapping.correctCountColumn) ? score : answers;
+  const correct = mapping.correctCountColumn && column(correctSheet, mapping.correctCountColumn);
+  const questions = mapping.questionColumns ?? [];
+  const key = answerKey ?? mapping.answerKey;
+  if (!Array.isArray(questions) || new Set(questions).size !== questions.length) {
+    throw failure('INVALID_QUESTIONS', 'questionColumns must be a list of distinct headers');
+  }
+  if (!correct && (!questions.length || questions.some(name =>
+    !key || !Object.hasOwn(key, name) || typeof key[name] !== 'string' || !key[name].trim()))) {
+    throw failure('MISSING_ANSWER_KEY', 'Provide correctCountColumn or questionColumns with a complete answerKey');
+  }
+  const getters = questions.map(name => {
+    const sheet = answers.headers.includes(name) ? answers : score;
+    const get = column(sheet, name);
+    return pair => get(sheet === score ? pair.row : pair.answerRow);
+  });
+  const pairs = pairRows(score, answers, mapping);
+  checkData(score, answers, mapping, pairs);
+  const entries = pairs.map(pair => {
+    const { voterKey, row, answerRow } = pair;
+    const responses = Object.fromEntries(questions.map((name, i) => [name, getters[i](pair)]));
+    const correctCount = correct
+      ? integer(correct(correctSheet === score ? row : answerRow))
+      : questions.filter(name => canonicalAnswer(responses[name]) === canonicalAnswer(key[name])).length;
+    const entry = {
+      voterKey, rawCode: nickname(nickSheet === score ? row : answerRow),
+      rawScore: integer(points(row)), correctCount, sourceRow: row.number,
+    };
+    if (questions.length) entry.answers = responses;
+    return entry;
+  });
+  return { sha256, parseMs, entries, warnings, sheetsUsed: [...new Set([score.name, answers.name])] };
+}
