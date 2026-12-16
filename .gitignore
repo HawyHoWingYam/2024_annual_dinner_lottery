@@ -36,3 +36,11 @@ docs/*.xlsx
 docs/*.docx
 docs/*.jpg
 tools.md
+
+# interaction system runtime data, exports, credentials & Wrangler caches
+interaction/cloud/.wrangler/
+interaction/cloud/.dev.vars
+interaction-data/
+*.xlsx
+*.pdf
+interaction/audio/*.wav
