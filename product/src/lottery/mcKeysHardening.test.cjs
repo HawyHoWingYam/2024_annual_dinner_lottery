@@ -79,7 +79,10 @@ test("animation timings are frozen positive finite seconds", () => {
 
 function workspace(t) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "product tests "));
-  t.after(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+  t.after(() => {
+    t.mock.reset();
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  });
   return rootDir;
 }
 
@@ -119,13 +122,17 @@ for (const includeTest of [false, true]) {
 test("runner fails closed on empty discovery, spawn errors and missing status", t => {
   const rootDir = workspace(t);
   const error = t.mock.method(console, "error", () => {});
-  assert.equal(runTests({ rootDir, spawn: assert.fail }), 1);
-  assert.match(error.mock.calls[0].arguments[0], /No .*test/);
-  write(rootDir, "src/lottery/a.test.cjs", "");
-  const failure = new Error("spawn failed");
-  assert.equal(runTests({ rootDir, spawn: () => ({ error: failure, status: 0 }) }), 1);
-  assert.equal(error.mock.calls[1].arguments[0], failure);
-  assert.equal(runTests({ rootDir, spawn: () => ({ status: null }) }), 1);
+  try {
+    assert.equal(runTests({ rootDir, spawn: assert.fail }), 1);
+    assert.match(error.mock.calls[0].arguments[0], /No .*test/);
+    write(rootDir, "src/lottery/a.test.cjs", "");
+    const failure = new Error("spawn failed");
+    assert.equal(runTests({ rootDir, spawn: () => ({ error: failure, status: 0 }) }), 1);
+    assert.equal(error.mock.calls[1].arguments[0], failure);
+    assert.equal(runTests({ rootDir, spawn: () => ({ status: null }) }), 1);
+  } finally {
+    error.mock.restore();
+  }
 });
 
 test("runner forwards options before paths and propagates the child status", t => {
