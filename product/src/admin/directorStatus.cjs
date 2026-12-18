@@ -36,10 +36,17 @@ function stageWarningNotice(warning, detail) {
     ({ status: warning, detail } = warning);
   }
   const status = typeof warning === "string" ? warning.trim() : "";
+  if (!status) return "";
   if (status === "error") {
     return typeof detail === "string" && Object.hasOwn(STUDIO_NOT_READY_DETAILS, detail)
       ? STUDIO_NOT_READY_DETAILS[detail] : "角色載入失敗";
   }
+  const notices = warning.split(" · ").map(translateStageSegment).filter(Boolean);
+  return [...new Set(notices)].join(" · ");
+}
+
+function translateStageSegment(segment) {
+  const status = segment.trim();
   const match = status.match(/[（(]\s*([a-z-]+)\s*[）)]|[:：]\s*([a-z-]+)$/);
   const code = match?.[1] || match?.[2] || status;
   if (Object.hasOwn(STUDIO_STATUSES, code)) return STUDIO_STATUSES[code];

@@ -53,6 +53,31 @@ test("Studio camera and stage codes give neutral operational notices", () => {
   for (const empty of ["", null, undefined]) assert.equal(stageWarningNotice(empty), "");
 });
 
+test("Stage warnings preserve concurrent alerts in order when translating Studio codes", () => {
+  const hidden = "主投影分頁已隱藏，請切回舞台畫面";
+  const concurrent = hidden + " · 未找到所選咪高峰 · 變聲伺服器逾時";
+  assert.equal(stageWarningNotice(hidden + " · 角色載入失敗（duplicate-primary）"),
+    hidden + " · 偵測到重複主投影，已停用此角色實例，請關閉多餘分頁");
+  assert.equal(stageWarningNotice(concurrent + " · 角色載入失敗（rig-timeout）"),
+    concurrent + " · 角色模型載入逾時，請檢查本機資源並重載主投影");
+  assert.equal(stageWarningNotice("角色載入失敗（render-failed） · 未授權咪高峰"),
+    "角色畫面渲染異常，已自動停用，請核對顯示卡或重載主投影 · 未授權咪高峰");
+  assert.equal(stageWarningNotice(hidden + " · registration-reconnecting"),
+    hidden + " · 角色連線中斷，正在自動重連");
+  assert.equal(stageWarningNotice(hidden + " · context-lost"), hidden + " · 角色畫面中斷，等候首幀");
+  const unknown = hidden + " · 角色載入失敗（constructor）";
+  assert.equal(stageWarningNotice(unknown), unknown);
+});
+
+test("Stage warnings translate multiple codes and omit empty or duplicate notices", () => {
+  assert.equal(stageWarningNotice("context-lost · 角色載入失敗: registration-lost"),
+    "角色畫面中斷，等候首幀 · 角色與 Studio 連線中斷，請檢查 Studio 服務並重載主投影");
+  assert.equal(stageWarningNotice("角色連線中斷，正在自動重連 · registration-reconnecting"),
+    "角色連線中斷，正在自動重連");
+  assert.equal(stageWarningNotice(" · duplicate-primary · "),
+    "偵測到重複主投影，已停用此角色實例，請關閉多餘分頁");
+});
+
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
 function deviceCheck(scenario) {
