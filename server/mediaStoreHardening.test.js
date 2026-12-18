@@ -12,7 +12,10 @@ const buildFixturePack = require("./testing/buildFixturePack");
 
 function temporary(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "media-hardening-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    t.mock.reset();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -59,10 +62,15 @@ test("config load, atomic save and directory scan apply identical filename rules
   assert.deepEqual(names(media.loadMediaConfig(dir).items), valid);
   assert.deepEqual(names(media.saveMediaConfigAtomic(dir, { items }).items), valid);
   // Simulate directory entries without ever opening a Windows device.
-  t.mock.method(fs, "readdirSync", () => items.map(({ filename }) => ({ name: filename, isFile: () => true })));
+  const readdir = t.mock.method(fs, "readdirSync", () => items.map(({ filename }) => ({ name: filename, isFile: () => true })));
   const stat = t.mock.method(fs, "statSync", () => ({ size: 1, mtimeMs: 1 }));
-  assert.deepEqual(names(media.scanVideoFiles(dir)).sort(), [...valid].sort());
-  assert.equal(stat.mock.callCount(), valid.length);
+  try {
+    assert.deepEqual(names(media.scanVideoFiles(dir)).sort(), [...valid].sort());
+    assert.equal(stat.mock.callCount(), valid.length);
+  } finally {
+    readdir.mock.restore();
+    stat.mock.restore();
+  }
 });
 
 const preset = SOUNDBOARD_PRESETS[0];
@@ -93,17 +101,24 @@ test("legacy I/O failures are transient and healthy coverage is memoized", t => 
       if (file.endsWith(cue.clipKey + ".wav")) throw Object.assign(new Error(code), { code });
       return original(file, opts);
     });
-    const degraded = svc.inspectCacheCoverage();
-    assert.ok(degraded.ioError && Object.isFrozen(degraded));
-    assert.ok(degraded.missingKeys.includes(cue.clipKey));
-    mock.mock.restore();
+    try {
+      const degraded = svc.inspectCacheCoverage();
+      assert.ok(degraded.ioError && Object.isFrozen(degraded));
+      assert.ok(degraded.missingKeys.includes(cue.clipKey));
+    } finally {
+      mock.mock.restore();
+    }
   }
   const healthy = svc.inspectCacheCoverage();
   assert.equal(healthy.readyTotal, 1);
   const stat = t.mock.method(fs, "lstatSync");
-  assert.strictEqual(svc.inspectCacheCoverage({ edgeOnly: 0 }), healthy);
-  assert.equal(stat.mock.callCount(), 0);
-  assert.strictEqual(svc.inspectCacheCoverage({ edgeOnly: 1 }), svc.inspectCacheCoverage({ edgeOnly: true }));
+  try {
+    assert.strictEqual(svc.inspectCacheCoverage({ edgeOnly: 0 }), healthy);
+    assert.equal(stat.mock.callCount(), 0);
+    assert.strictEqual(svc.inspectCacheCoverage({ edgeOnly: 1 }), svc.inspectCacheCoverage({ edgeOnly: true }));
+  } finally {
+    stat.mock.restore();
+  }
 });
 
 test("corrupt WAV falls through to hash MP3 and invalidates coverage", t => {
@@ -140,41 +155,54 @@ test("partial write is removed and cleanup cannot mask rename error", async t =>
     write(file, "partial");
     throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
   });
-  await assert.rejects(svc.synthesizeToCache(cue), /ENOSPC/);
-  partial.mock.restore();
+  try {
+    await assert.rejects(svc.synthesizeToCache(cue), /ENOSPC/);
+  } finally {
+    partial.mock.restore();
+  }
   assert.deepEqual(fs.readdirSync(path.join(dir, cue.voiceId)), []);
   const rename = t.mock.method(fs, "renameSync", () => { throw Object.assign(new Error("rename"), { code: "EPERM" }); });
   const cleanup = t.mock.method(fs, "rmSync", () => { throw new Error("cleanup"); });
   try {
     await assert.rejects(svc.synthesizeToCache(cue), /rename/);
     assert.equal(rename.mock.callCount(), 3);
-  } finally { cleanup.mock.restore(); }
+  } finally {
+    cleanup.mock.restore();
+    rename.mock.restore();
+  }
 });
 
 test("watch callbacks contain exceptions and close prevents late synthesis from restarting watchers", async t => {
   const watch = t.mock.method(fs, "watchFile", () => {});
-  t.mock.method(fs, "unwatchFile", () => {});
-  const svc = service(t, temporary(t));
-  const listener = watch.mock.calls[0].arguments[2];
-  const trigger = () => listener({ mtimeMs: 1 }, { mtimeMs: 0 });
-  svc.setPackRefreshGuard(() => { throw new Error("busy"); });
-  trigger();
-  assert.ok(svc.getPackStatus().pendingRefresh);
-  svc.setPackRefreshGuard(() => true);
-  const notify = t.mock.fn(() => { throw new Error("listener"); });
-  svc.setPackChangeHandler(notify);
-  trigger();
-  const { EdgeTTS } = require("node-edge-tts");
-  t.mock.method(EdgeTTS.prototype, "streamAudio", async function* () { yield mp3(); });
-  const count = watch.mock.callCount();
-  const pending = svc.synthesizeToCache(cue);
-  svc.close();
-  await pending;
-  trigger();
-  svc.refreshPacks();
-  assert.equal(watch.mock.callCount(), count);
-  assert.equal(notify.mock.callCount(), 1);
-  assert.equal(svc.getPackStatus().pendingRefresh, false);
+  const unwatch = t.mock.method(fs, "unwatchFile", () => {});
+  let streamMock = null;
+  try {
+    const svc = service(t, temporary(t));
+    const listener = watch.mock.calls[0].arguments[2];
+    const trigger = () => listener({ mtimeMs: 1 }, { mtimeMs: 0 });
+    svc.setPackRefreshGuard(() => { throw new Error("busy"); });
+    trigger();
+    assert.ok(svc.getPackStatus().pendingRefresh);
+    svc.setPackRefreshGuard(() => true);
+    const notify = t.mock.fn(() => { throw new Error("listener"); });
+    svc.setPackChangeHandler(notify);
+    trigger();
+    const { EdgeTTS } = require("node-edge-tts");
+    streamMock = t.mock.method(EdgeTTS.prototype, "streamAudio", async function* () { yield mp3(); });
+    const count = watch.mock.callCount();
+    const pending = svc.synthesizeToCache(cue);
+    svc.close();
+    await pending;
+    trigger();
+    svc.refreshPacks();
+    assert.equal(watch.mock.callCount(), count);
+    assert.equal(notify.mock.callCount(), 1);
+    assert.equal(svc.getPackStatus().pendingRefresh, false);
+  } finally {
+    if (streamMock) streamMock.mock.restore();
+    unwatch.mock.restore();
+    watch.mock.restore();
+  }
 });
 
 test("closing during pack import suppresses late notifications and watcher registration", async t => {
@@ -182,18 +210,23 @@ test("closing during pack import suppresses late notifications and watcher regis
   await buildFixturePack({ cacheDir, edgeOnly: false });
   const source = service(t, cacheDir, mp3).resolveCachedClip(cue);
   const watch = t.mock.method(fs, "watchFile", () => {});
-  t.mock.method(fs, "unwatchFile", () => {});
-  const svc = service(t, temporary(t));
-  const count = watch.mock.callCount();
-  const notify = t.mock.fn();
-  svc.setPackChangeHandler(notify);
-  const pending = svc.importPack(path.dirname(path.dirname(source.filePath)), {
-    synthetic: true, awardsSections: [], prizes: [], edgeOnly: false
-  });
-  svc.close();
-  await pending;
-  assert.equal(watch.mock.callCount(), count);
-  assert.equal(notify.mock.callCount(), 0);
+  const unwatch = t.mock.method(fs, "unwatchFile", () => {});
+  try {
+    const svc = service(t, temporary(t));
+    const count = watch.mock.callCount();
+    const notify = t.mock.fn();
+    svc.setPackChangeHandler(notify);
+    const pending = svc.importPack(path.dirname(path.dirname(source.filePath)), {
+      synthetic: true, awardsSections: [], prizes: [], edgeOnly: false
+    });
+    svc.close();
+    await pending;
+    assert.equal(watch.mock.callCount(), count);
+    assert.equal(notify.mock.callCount(), 0);
+  } finally {
+    unwatch.mock.restore();
+    watch.mock.restore();
+  }
 });
 
 test("NaN concurrency still runs all jobs and synthesis shares clip limits", async t => {
