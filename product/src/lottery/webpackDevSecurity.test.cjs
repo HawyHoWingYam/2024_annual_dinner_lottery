@@ -63,10 +63,13 @@ test("production webpack excludes dev server, eval devtools and worker PNGs", ()
   assert.doesNotMatch(fs.readFileSync(path.join(root, "product/webpack.config.js"), "utf8"), /webpack-dev-server/);
   assert.equal(config.devServer, undefined);
   assert.doesNotMatch(String(config.devtool), /eval/i);
-  const workers = config.plugins
+  const patterns = config.plugins
     .filter(plugin => plugin instanceof CopyPlugin)
-    .flatMap(plugin => plugin.patterns)
-    .filter(pattern => pattern.from === "src/worker");
+    .flatMap(plugin => plugin.patterns);
+  for (const filename of ["mc-voice-worker.js", "mc-voice-worklet.js"]) {
+    assert.ok(!patterns.some(pattern => pattern.to === filename), filename);
+  }
+  const workers = patterns.filter(pattern => pattern.from === "src/worker");
   assert.ok(workers.length > 0);
   for (const worker of workers) {
     assert.ok(worker.globOptions.ignore.includes("**/*.png"));

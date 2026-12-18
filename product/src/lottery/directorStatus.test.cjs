@@ -4,9 +4,9 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const {
   stageWarningNotice,
-  QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  effectiveRole, guideActionGuard, formatPackInfo,
-  liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
+  QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable,
+  effectiveRole, formatPackInfo,
+  cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 } = require("../admin/directorStatus.cjs");
 const {mcShortcut, MODES} = require("./mcKeys.cjs");
 
@@ -55,13 +55,13 @@ test("Studio camera and stage codes give neutral operational notices", () => {
 
 test("Stage warnings preserve concurrent alerts in order when translating Studio codes", () => {
   const hidden = "主投影分頁已隱藏，請切回舞台畫面";
-  const concurrent = hidden + " · 未找到所選咪高峰 · 變聲伺服器逾時";
+  const concurrent = hidden + " · 未找到所選輸出裝置 · 鏡頭連線逾時";
   assert.equal(stageWarningNotice(hidden + " · 角色載入失敗（duplicate-primary）"),
     hidden + " · 偵測到重複主投影，已停用此角色實例，請關閉多餘分頁");
   assert.equal(stageWarningNotice(concurrent + " · 角色載入失敗（rig-timeout）"),
     concurrent + " · 角色模型載入逾時，請檢查本機資源並重載主投影");
-  assert.equal(stageWarningNotice("角色載入失敗（render-failed） · 未授權咪高峰"),
-    "角色畫面渲染異常，已自動停用，請核對顯示卡或重載主投影 · 未授權咪高峰");
+  assert.equal(stageWarningNotice("角色載入失敗（render-failed） · 未授權鏡頭"),
+    "角色畫面渲染異常，已自動停用，請核對顯示卡或重載主投影 · 未授權鏡頭");
   assert.equal(stageWarningNotice(hidden + " · registration-reconnecting"),
     hidden + " · 角色連線中斷，正在自動重連");
   assert.equal(stageWarningNotice(hidden + " · context-lost"), hidden + " · 角色畫面中斷，等候首幀");
@@ -76,85 +76,6 @@ test("Stage warnings translate multiple codes and omit empty or duplicate notice
     "角色連線中斷，正在自動重連");
   assert.equal(stageWarningNotice(" · duplicate-primary · "),
     "偵測到重複主投影，已停用此角色實例，請關閉多餘分頁");
-});
-
-const nextTurn = () => new Promise(resolve => setImmediate(resolve));
-
-function deviceCheck(scenario) {
-  const source = fs.readFileSync(require.resolve("../admin/director.js"), "utf8");
-  const fn = source.slice(source.indexOf("async function applyAndCheck("), source.indexOf("function runGuide("));
-  const timers = new Map(), actions = [], errors = [], renders = [];
-  const deferred = Promise.withResolvers();
-  const draft = { input: "mic", output: "speaker", camera: "cam" };
-  const initial = { serverEpoch: 1, director: { stage: { selected: {} } }, avatar: {} };
-  const latest = structuredClone(initial);
-  if (scenario === "changed") latest.serverEpoch++;
-  const context = {
-    deviceEdit: 0, guideBusy: false, state: () => latest, deviceDraft: () => draft,
-    blocked: () => false, liveVoiceGuide: () => ({}), error: message => errors.push(message),
-    renderGuide: () => renders.push(context.guideBusy),
-    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
-    clearTimeout(id) { timers.delete(id); },
-    control({ action }) {
-      actions.push([action, timers.size]);
-      if (scenario === "control") return deferred.promise;
-      return scenario !== "false";
-    },
-    refresh() {
-      actions.push(["refresh", timers.size]);
-      return deferred.promise;
-    }
-  };
-  const done = vm.runInNewContext("(" + fn + ")", context)(initial, draft);
-  async function fire(ms) {
-    const callbacks = [...timers.keys()].filter(fn => timers.get(fn) === ms);
-    assert.equal(callbacks.length, 1);
-    timers.delete(callbacks[0]);
-    callbacks[0]();
-    await nextTurn();
-  }
-  async function finish(expectedErrors) {
-    await done;
-    assert.equal(timers.size, 0);
-    assert.equal(context.guideBusy, false);
-    assert.deepEqual(renders, [true, false]);
-    assert.deepEqual(errors, expectedErrors);
-  }
-  return { timers, actions, deferred, latest, draft, fire, finish };
-}
-
-test("applyAndCheck cancels polling and handles late rejections on every exit", async t => {
-  const unhandled = [];
-  const collect = reason => unhandled.push(reason);
-  process.on("unhandledRejection", collect);
-  t.after(() => process.off("unhandledRejection", collect));
-  for (const scenario of ["sleep", "control", "refresh"]) {
-    const check = deviceCheck(scenario);
-    await nextTurn();
-    if (scenario === "sleep") assert.deepEqual([...check.timers.values()], [3500, 100]);
-    if (scenario === "refresh") {
-      for (let tick = 0; tick < 5; tick++) await check.fire(100);
-      assert.deepEqual(check.actions.at(-1), ["refresh", 1]);
-    }
-    await check.fire(3500);
-    await check.finish(["主投影未確認裝置，請核對後再試"]);
-    if (scenario !== "sleep") check.deferred.reject(new Error("late " + scenario));
-    await nextTurn();
-    assert.deepEqual(unhandled, []);
-  }
-  const success = deviceCheck("success");
-  await nextTurn();
-  success.latest.director.stage.selected = success.draft;
-  await success.fire(100);
-  await success.finish([]);
-  assert.deepEqual(success.actions, [["set-devices", 1], ["sound-check", 0]]);
-  for (const scenario of ["false", "changed"]) {
-    const check = deviceCheck(scenario);
-    await check.finish([scenario === "false" ? "未能套用裝置，請核對後再試" : "狀態或裝置已變更，已取消自檢"]);
-    assert.deepEqual(check.actions, [["set-devices", 1]]);
-  }
-  await nextTurn();
-  assert.deepEqual(unhandled, []);
 });
 
 test("Admin groups the eight mode buttons by plan with matching keyboard labels", () => {
@@ -304,41 +225,6 @@ test("quick mood presets scope cleanly to installed pack.roles and roleNotice tr
     /待切角色/
   );
 });
-
-test("voiceTrim suggestion key requires unambiguous unique device labels and includes the verified profile revision + AEC/NS", () => {
-  const devices = [
-    { id: "default", kind: "audioinput", label: "Default - USB Headset" },
-    { id: "mic-1", kind: "audioinput", label: "Shure MV7 Headset" },
-    { id: "mic-dup-a", kind: "audioinput", label: "USB Microphone" },
-    { id: "mic-dup-b", kind: "audioinput", label: "USB Microphone" },
-    { id: "out-1", kind: "audiooutput", label: "Focusrite PA Out" },
-    { id: "out-default", kind: "audiooutput", label: "Default - Speakers" }
-  ];
-  const baseStage = {
-    engine: "LLVC · CUDA", profileRevision: "a".repeat(64),
-    devices,
-    selected: { input: "mic-1", output: "out-1", camera: "", aecNs: true }
-  };
-  const k1 = trimSuggestionKey({ voiceId: "female_lively", stage: baseStage });
-  const k2 = trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, aecNs: false } } });
-  const k3 = trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, profileRevision: "b".repeat(64) } });
-  assert.ok(k1 && k2 && k3);
-  assert.notEqual(k1, k2);
-  assert.notEqual(k1, k3);
-  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, engine: "renamed" } }), k1);
-  for (const profileRevision of [undefined, "", "unknown", "123", "g".repeat(64)]) {
-    assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, profileRevision } }), null);
-  }
-  assert.equal(trimSuggestionKey({ voiceId: "male_host", stage: { ...baseStage, profileVoiceId: "female_lively" } }), null);
-  // Suppress ambiguous default, blank, or duplicate labels
-  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, input: "default" } } }), null);
-  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, output: "" } } }), null);
-  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, input: "mic-dup-a" } } }), null);
-  assert.equal(trimSuggestionKey({ voiceId: "female_lively", stage: { ...baseStage, selected: { ...baseStage.selected, output: "out-default" } } }), null);
-  assert.equal(formatTrimSuggestionLabel(2.5), "套用上次校準 (+2.5 dB)");
-  assert.equal(formatTrimSuggestionLabel(-1), "套用上次校準 (-1.0 dB)");
-});
-
 test("ordinary dropdown changes select only complete installed tuples", () => {
   const base = { voiceId: "female_lively", personality: "lively", emotion: "neutral" };
   const playful = { ...base, personality: "playful", emotion: "playful" };
@@ -352,15 +238,6 @@ test("ordinary dropdown changes select only complete installed tuples", () => {
   assert.equal(installedRoles({ pack, mode: "audio" }), null);
   assert.equal(installedRoles({ pack, rehearsal: { demoVoices: true } }), null);
   assert.equal(installedRoles({}), null);
-});
-
-test("voiceLatencyNotice warns only for MeanVC2", () => {
-  for (const engine of ["MeanVC2", "MeanVC2 · CUDA · 限後台無返聽 (~230 ms)", " meanvc2 "]) {
-    assert.equal(voiceLatencyNotice(engine), "限後台無返聽模式（約 230 ms，勿開耳機返聽）");
-  }
-  for (const engine of ["LLVC", "LLVC · CPU", "RVC · CUDA", "", undefined, "MeanVC20"]) {
-    assert.equal(voiceLatencyNotice(engine), "");
-  }
 });
 
 test("installed edits preserve the pending voice and release only their own selections", () => {
@@ -407,93 +284,4 @@ test("pack errors describe recovery without promising fallback or missing import
   const pack = { activeVersion: "v2", roles: [{}], edgeVersion: "e1", previousVersion: "v1" };
   assert.equal(formatPackInfo({ pack, rehearsal: {} }), "角色音庫　v2　·　合成示範組合 1　·　Edge 備援 e1　·　上一版 v1");
   assert.match(formatPackInfo({ pack: { ...pack, edgeError: true } }), /e1.*異常.*重新驗證/);
-});
-
-test("guide clicks cannot escalate an armed sound check into a live takeover", () => {
-  const guard = guideActionGuard();
-  guard.arm("sound-check");
-  assert.equal(guard.consume("takeover", "takeover"), null);
-  guard.arm("takeover");
-  assert.equal(guard.consume("takeover", "takeover"), "takeover");
-  guard.arm("takeover", true);
-  assert.equal(guard.consume("takeover", "takeover"), null);
-  assert.equal(guard.consume("takeover", "takeover"), "takeover");
-  guard.arm("sound-check");
-  guard.cancel();
-  assert.equal(guard.consume("takeover", "takeover"), "takeover");
-  assert.equal(guard.consume("takeover", "sound-check"), null);
-  assert.equal(guard.consume("", ""), null);
-  guard.arm("takeover");
-  assert.equal(guard.consume("takeover", "sound-check"), null);
-  assert.equal(guard.consume("takeover", "takeover", true), null);
-});
-
-function guideState(director = {}, stage = {}) {
-  return {
-    avatar: { enabled: true },
-    director: { live: "off", ...director, stage: { connected: true, audioReady: true, ...stage } }
-  };
-}
-
-test("live guide blocks unsafe states before offering any transport action", () => {
-  const live = guideState({ live: "on" });
-  for (const [state, step, summary] of [
-    [undefined, "等待主投影", "請先開啟主投影分頁"],
-    [{ director: {} }, "等待主投影", "請先開啟主投影分頁"],
-    [guideState({ live: "on" }, { connected: false }), "等待主投影", "請先開啟主投影分頁"],
-    [{ ...live, avatar: { enabled: false } }, "急停維持中", "已急停靜音，請先按「恢復至待命」"],
-    [{ ...live, videos: { active: { active: true } } }, "影片播放中", "影片播放期間停用即時變聲"],
-    [guideState({ voiceDisabled: true, live: "on" }), "已停用", "本場以無變聲模式啟動"],
-    [guideState({ rehearsal: { enableDevices: false }, live: "on" }), "綵排鎖定", "綵排未啟用裝置，需加 -EnableDevices 重開"],
-    [guideState({ noRig: true }), "未啟用角色", "未載入飯糰角色，無法接手即時變聲"]
-  ]) {
-    const guide = liveVoiceGuide(state);
-    assert.deepEqual([guide.tone, guide.step, guide.summary, guide.action, guide.disabled],
-      ["blocked", step, summary, null, true]);
-  }
-  const locked = liveVoiceGuide(guideState({ noRig: true }, { audioReady: false }));
-  assert.deepEqual([locked.tone, locked.step, locked.action, locked.buttonLabel, locked.disabled],
-    ["setup", "步驟 1 / 3", null, "等待主投影解鎖", true]);
-});
-
-test("live guide requires confirmation of both routes, a check and a separate takeover", () => {
-  const selected = { input: "mic", output: "pa" };
-  const checked = { selected, liveReady: true };
-  for (const [stage, draft, step, action, label] of [
-    [{}, {}, 1, "refresh-devices", "授權並列出耳麥"],
-    [{}, selected, 2, "apply-and-check", "套用並自檢"],
-    [checked, { input: "headset" }, 2, "apply-and-check", "套用並自檢"],
-    [checked, { output: "" }, 2, "apply-and-check", "套用並自檢"],
-    [{ selected }, undefined, 2, "sound-check", "執行變聲自檢"],
-    [{ selected }, { input: "" }, 1, "refresh-devices", "授權並列出耳麥"],
-    [checked, { input: "" }, 1, "refresh-devices", "授權並列出耳麥"],
-    [checked, { input: "", output: "other" }, 1, "refresh-devices", "授權並列出耳麥"]
-  ]) {
-    for (const active of [null, { status: "playing" }]) {
-      const guide = liveVoiceGuide(guideState({ active }, stage), draft);
-      assert.deepEqual([guide.tone, guide.step, guide.action, guide.buttonLabel, guide.disabled],
-        ["setup", "步驟 " + step + " / 3", action, label, !!active]);
-    }
-  }
-  const ready = guideState({ active: {}, rehearsal: { enableDevices: true } }, checked);
-  for (const draft of [undefined, selected, { input: "mic" }, { output: "pa" }]) {
-    const guide = liveVoiceGuide(ready, draft);
-    assert.deepEqual([guide.tone, guide.step, guide.action, guide.buttonLabel, guide.disabled],
-      ["ready", "步驟 3 / 3 · 就緒", "takeover", "接手講嘢 (Shift+M)", false]);
-  }
-});
-
-test("live guide prioritizes cancel and return over device setup and waits for shutdown", () => {
-  for (const [director, tone, step, summary, action, label] of [
-    [{ pendingLive: true, active: {} }, "pending", "準備接手", "讀完目前台詞後自動開麥", "return", "取消接手"],
-    [{ pendingMode: "live" }, "pending", "準備接手", "正在連接變聲器，請稍候", "return", "取消接手"],
-    [{ live: "starting" }, "pending", "準備接手", "正在連接變聲器，請稍候", "return", "取消接手"],
-    [{ live: "on", pendingLive: true }, "live", "直播中", "可以講嘢！講完按右邊「交回停麥」", "return", "交回停麥 (Shift+B)"],
-    [{ live: "stopping" }, "pending", "正在停麥", "正在關閉咪高峰，請稍候", null, "停麥中…"],
-    [{ live: "returning" }, "pending", "正在停麥", "正在關閉咪高峰，請稍候", null, "停麥中…"]
-  ]) {
-    const guide = liveVoiceGuide(guideState(director, { audioReady: false }));
-    assert.deepEqual([guide.tone, guide.step, guide.summary, guide.action, guide.buttonLabel, guide.disabled],
-      [tone, step, summary, action, label, !action]);
-  }
 });

@@ -41,7 +41,6 @@ test("cue guards reject malformed commands and prevent fallback gestures without
     }
   }
   assert.equal(cueAllowed(state, press("KeyW")), true);
-  assert.equal(cueAllowed({ ...state, director: { pendingLive: true } }, press("KeyW")), false);
   const suppressed = { ...state, avatar: { enabled: true, suppressedByVideo: true } };
   for (const code of ["KeyW", "KeyO"]) assert.equal(cueAllowed(suppressed, press(code)), false);
 });

@@ -8,7 +8,6 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const script = new vm.Script(fs.readFileSync(path.join(__dirname, "../src/lottery/mcAudio.js"), "utf8")
-  .replace(/^import \{ openConvertedInput \} from "\.\/voiceInput";\r?\n/, "")
   .replace("export function createMcAudio", "function createMcAudio") + "\ncreateMcAudio");
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const cue = { cueId: "speech", audioUrl: "/api/avatar/audio/test.wav" };
@@ -71,7 +70,6 @@ function harness({ linear = false } = {}) {
       this.destination = new Node();
       this.decodes = 0;
       this.sinks = [];
-      this.audioWorklet = { addModule: async () => this.check("worklet") };
     }
     check(method) {
       if (this.state === "closed") h.closedCalls.push(method);
@@ -118,9 +116,6 @@ function harness({ linear = false } = {}) {
   let id = 0;
   const create = script.runInNewContext({
     require: () => ({ decodedMotion: () => undefined }),
-    openConvertedInput: async () => ({
-      converted: h.live = new Node(), primed: true, close() { throw new Error("close failed"); }
-    }),
     AudioContext: Context, URL, location: new URL("https://stage.test/"),
     AbortController: class extends AbortController {
       constructor() { super(); h.signals.push(this.signal); }
@@ -272,7 +267,6 @@ test("closure before queued routing or resume completion cannot affect a new gra
   h.ctx.state = "closed";
   await assert.rejects(route);
   await mc.play(cue);
-  await mc.live(cue);
   await mc.playSfx("bell");
   mc.hide();
   mc.unlock();
@@ -399,20 +393,19 @@ for (const linear of [false, true]) {
   });
 }
 
-test("throwing automation and live close still allow emergency teardown", async () => {
+test("throwing automation still allows emergency teardown", async () => {
   const h = harness();
   h.mc.unlock();
   h.fault = true;
   h.ctx.currentTime = NaN;
   await h.mc.playSfx("bell");
-  await h.mc.live(cue);
+  await h.mc.play(cue);
   const item = h.mc.active();
   assert.equal(item.start, 0);
-  assert.equal(item.liveNode, h.live);
+  const source = item.source;
   h.mc.panicCut();
-  assert.equal(h.live.disconnected, true);
-  assert.equal(item.liveNode, null);
-  assert.equal(item.release, null);
+  assert.equal(source.disconnected, true);
+  assert.equal(item.source, null);
   clean(h);
 });
 

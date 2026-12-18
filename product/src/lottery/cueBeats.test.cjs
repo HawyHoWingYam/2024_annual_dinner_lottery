@@ -94,9 +94,9 @@ test("speech without distinct pauses keeps the existing movement", () => {
   assert.equal(decodedMotion(scene,{...signal(24000),numberOfChannels:2}),undefined);
 });
 
-test("names, live takeover, silent cues, backup and non-designated cards never inspect samples", () => {
+test("names, silent cues, backup and non-designated cards never inspect samples", () => {
   const guarded = new Proxy({}, {get() {throw Error("read audio");}});
-  for (const flag of ["nameReading","live","silent","noRig"]) {
+  for (const flag of ["nameReading","silent","noRig"]) {
     assert.equal(decodedMotion({...scene,[flag]:true},guarded),undefined);
   }
   for (const card of ["welcome","__proto__","toString",null,"","void_redraw"]) {
@@ -169,7 +169,7 @@ test("the opening fan and third vowel end at the call, even when the question ha
   }
 });
 
-test("automatic drawings keep human pronunciation notes and silent, ambiguous or live input untouched", () => {
+test("automatic drawings keep human pronunciation notes and silent or ambiguous input untouched", () => {
   const cue={phrase:"auto_open",motionPreset:"roof_open_hype",text:"開獎喇！邊位咁好彩呢？"};
   const span={lang:"yue",text:cue.text,startMs:0,endMs:2600};
   const sound=signal(24000,[[120,660],[920,2060]]);
@@ -179,7 +179,7 @@ test("automatic drawings keep human pronunciation notes and silent, ambiguous or
   }
   assert.equal(decodedMotion(cue,signal(24000,[[60,2460]])),undefined);
   const guarded = new Proxy({}, {get() {throw Error("read audio");}});
-  for (const flag of ["nameReading","live","silent","noRig"]) {
+  for (const flag of ["nameReading","silent","noRig"]) {
     assert.equal(decodedMotion({...cue,[flag]:true},guarded),undefined);
   }
   for (const phrase of ["__proto__",null,"toString","auto_other"]) {

@@ -1723,7 +1723,7 @@ test("video delete rejects same-filename replacement during async confirmation, 
   assert.equal(fs.existsSync(path.join(fixture.dataDir, "videos", "clip.mp4")), false);
 });
 
-test("Wave-2 integration: /api/sfx routes, set-sfx, set-preset, set-aec-ns, and GPU delegate presence work end-to-end", async t => {
+test("Wave-2 integration: /api/sfx routes, set-sfx, set-preset, set-devices, and GPU delegate presence work end-to-end", async t => {
   const fixture = createTempFixture({ t });
   const srv = await startTestServer({
     fixture,
@@ -1745,17 +1745,16 @@ test("Wave-2 integration: /api/sfx routes, set-sfx, set-preset, set-aec-ns, and 
   const wavBuf = Buffer.from(await wavRes.arrayBuffer());
   assert.equal(wavBuf.subarray(0, 4).toString("ascii"), "RIFF");
 
-  // 2. Register primary stage with per-detector GPU delegates + AEC/NS
+  // 2. Register primary stage with per-detector GPU delegates and selected devices
   const pres = await fetchJson(`${srv.baseUrl}/api/stage/presence`, {
     method: "POST",
     body: JSON.stringify({
       stageId: "stage-w2",
       claim: true,
       stats: {
-        profileRevision: "a".repeat(64), profileVoiceId: "female_lively",
         audioReady: true,
         rigReady: true,
-        selected: { input: "mic-1", output: "out-1", camera: "", aecNs: true },
+        selected: { output: "out-1", camera: "cam-1" },
         delegates: { face: "GPU", hand: "GPU", pose: "GPU" },
         requestedDelegate: "GPU"
       }
@@ -1767,9 +1766,7 @@ test("Wave-2 integration: /api/sfx routes, set-sfx, set-preset, set-aec-ns, and 
   const adminBefore = await fetchJson(`${srv.baseUrl}/api/state?view=admin`);
   assert.deepEqual(adminBefore.body.director.stage.delegates, { face: "GPU", hand: "GPU", pose: "GPU" });
   assert.equal(adminBefore.body.director.stage.requestedDelegate, "GPU");
-  assert.equal(adminBefore.body.director.stage.profileRevision, "a".repeat(64));
-  assert.equal(adminBefore.body.director.stage.profileVoiceId, "female_lively");
-  assert.equal(adminBefore.body.director.stage.selected.aecNs, true);
+  assert.deepEqual(adminBefore.body.director.stage.selected, { output: "out-1", camera: "cam-1" });
 
   // 3. set-sfx updates both admin and stage views cleanly
   const sfxCtrl = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
@@ -1793,53 +1790,22 @@ test("Wave-2 integration: /api/sfx routes, set-sfx, set-preset, set-aec-ns, and 
   assert.equal(presetCtrl.body.state.director.personality, "playful");
   assert.equal(presetCtrl.body.state.director.emotion, "playful");
 
-  // 5. set-aec-ns accepted when stage connected and idle
-  const aecCtrl = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
+  // 5. Apply output and camera selection on the idle primary.
+  const deviceCtrl = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
     method: "POST",
-    body: JSON.stringify({ action: "set-aec-ns", aecNs: false })
+    body: JSON.stringify({ action: "set-devices", output: "out-1", camera: "cam-1" })
   });
-  assert.equal(aecCtrl.status, 200);
-  assert.equal(aecCtrl.body.ok, true);
+  assert.equal(deviceCtrl.status, 200);
+  assert.equal(deviceCtrl.body.ok, true);
 
   const presence = body => fetchJson(srv.baseUrl + "/api/stage/presence", {
     method: "POST", body: JSON.stringify(body)
   });
-  const profile = async () => (await fetchJson(srv.baseUrl + "/api/state?view=admin")).body.director.stage.profileRevision;
-  await presence({ stageId: "standby", stats: { profileRevision: "b".repeat(64) } });
-  assert.equal(await profile(), "a".repeat(64));
+  const output = async () => (await fetchJson(srv.baseUrl + "/api/state?view=admin")).body.director.stage.selected?.output;
+  await presence({ stageId: "standby", stats: { selected: { output: "out-2" } } });
+  assert.equal(await output(), "out-1");
   await presence({ stageId: "stage-w2", release: true });
-  assert.equal(await profile(), undefined);
-  await presence({ stageId: "standby", stats: { profileRevision: "unknown" } });
-  assert.equal(await profile(), undefined);
-});
-
-test("stage channel orders profile-only updates and clears invalid or released profile metadata", t => {
-  const { createStageChannel } = require("./stageChannel");
-  const changes = [];
-  const channel = createStageChannel({ emit() {}, onLost() {}, changed: reason => changes.push(reason) });
-  t.after(() => channel.close());
-  const beat = (profileRevision, profileVoiceId = "female_lively") => {
-    channel.presence({ stageId: "main", stats: { profileRevision, profileVoiceId } });
-    return channel.view();
-  };
-  const first = beat("a".repeat(64));
-  assert.equal(first.profileRevision, "a".repeat(64));
-  assert.equal(beat(first.profileRevision).revision, first.revision);
-  const second = beat("b".repeat(16));
-  assert.equal(second.revision, first.revision + 1);
-  const third = beat(second.profileRevision, "male_host");
-  assert.equal(third.profileVoiceId, "male_host");
-  assert.equal(third.revision, second.revision + 1);
-  assert.equal(changes.length, 3);
-  assert.equal(beat(second.profileRevision, "__proto__").profileVoiceId, undefined);
-  for (const invalid of ["unknown", "a".repeat(15), "x".repeat(16), "f".repeat(65), null]) {
-    const stage = beat(invalid);
-    assert.equal(stage.profileRevision, undefined);
-    assert.equal(stage.profileVoiceId, undefined);
-  }
-  beat(first.profileRevision);
-  channel.presence({ stageId: "main", release: true });
-  assert.equal(channel.view().profileRevision, undefined);
+  assert.equal(await output(), undefined);
 });
 
 test("fixture closes in reverse order, isolates Studio, and reads buffered SSE with a deadline", async t => {

@@ -551,7 +551,6 @@ function createApp({
   const activeTtsService =
     ttsService || ttsModule.createTtsService({ cacheDir: resolvedAudioCacheDir, offline: offlinePlayback });
   const studioDisabled = process.env.MC_NO_STUDIO === "1";
-  const voiceDisabled = process.env.MC_NO_VOICE === "1";
   const disabledHealth = () => ({
     online: false, studioUrl: null, characterId: null, expressions: [], props: [],
     checkedAt: Date.now(), lastError: "本場未啟用 Studio"
@@ -629,7 +628,7 @@ function createApp({
   activeTtsService.setPackChangeHandler?.(packChanged);
   activeTtsService.setPackRefreshGuard?.(() => {
     const d = director.view();
-    return !d.active && d.live === "off" && !d.segment;
+    return !d.active && !d.segment;
   });
   function isPrimaryStage(req) {
     const stageId = extractStageId(req);
@@ -835,13 +834,12 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
-    const { mode, noRig, personality, emotion, revision, progress, active, failed, live, playbackRevision, sfxMuted, sfxVolume } = director.view();
+    const { mode, noRig, personality, emotion, revision, progress, active, failed, playbackRevision, sfxMuted, sfxVolume } = director.view();
 
     return {
       director: { mode, panicked: !showState.avatar.enabled, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
-        live, playbackRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
-        sfxMuted, sfxVolume,
-        vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
+        playbackRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
+        sfxMuted, sfxVolume },
       version: state.version,
       showSeq: showState.showSeq,
       drawKeyLocked: Boolean(showState.drawKeyLocked),
@@ -913,7 +911,7 @@ function createApp({
       stageMode: effectiveStageMode,
       selectedPrizeId: effectiveSelectedId,
       hasHistory: state.records.length > 0,
-      // A highlight or microphone change must not rebuild every table in both
+      // A highlight change must not rebuild every table in both
       // consoles. Keep showSeq intact for command ordering and optimistic edits.
       contentSeq: showState.showSeq - presenterSteps,
       ...roundView(health),
@@ -921,7 +919,7 @@ function createApp({
       // presentation. selectedPrizeId can already point to a future draw.
       currentRoundPrizeId: lotteryStore.active() ? lotteryStore.latest().prizeId : null,
       director: {
-        ...director.view(), settingsWarning: settings.warning(), studioDisabled, voiceDisabled,
+        ...director.view(), settingsWarning: settings.warning(), studioDisabled,
         offline: offlinePlayback, ...(rehearsal ? { rehearsal } : {}),
         stage: channel.view(), personalities: ttsModule.PERSONALITIES,
         emotions: ttsModule.EMOTIONS, pack: activeTtsService.getPackStatus?.()
@@ -1194,9 +1192,6 @@ function createApp({
 
   apiRouter.post("/stage/presence", (req, res) => {
     const result = channel.presence(req.body || {});
-    if (result.primary && result.instanceId === req.body.instanceId && Object.hasOwn(req.body, "activeLive")) {
-      director.observeOutput(req.body);
-    }
     res.status(result.ok ? 200 : 400).json(result);
   });
 
@@ -1545,7 +1540,7 @@ function createApp({
   // button press must not skip another page or exit the following section.
   function currentAwardRequest(req, res, fromStage = false) {
     const body = req.body || {};
-    const { progress, pendingLive, pendingMode } = director.view();
+    const { progress, pendingMode } = director.view();
     const revision = progress?.revision;
     const stale = body.expectedAwardRevision != null
       ? !revision || revision !== body.expectedAwardRevision
@@ -1559,14 +1554,9 @@ function createApp({
       return false;
     }
     // A page change interrupts the speaking cue and drops its continuation.
-    // Let the handoff finish or be explicitly cancelled before changing pages.
-    if (pendingLive || pendingMode === "live") {
-      res.status(409).json({ ok: false, error: "正在等候接手，請先完成或取消接手再切換頒獎頁面" });
-      return false;
-    }
     if (pendingMode) {
       const target = pendingMode === "manual" ? "手動聲卡" : "演出模式";
-      res.status(409).json({ ok: false, error: "正在切換" + target + "，請待當句結束或交還咪後再切換頒獎頁面" });
+      res.status(409).json({ ok: false, error: "正在切換" + target + "，請待當句結束後再切換頒獎頁面" });
       return false;
     }
     if (!stale) return true;
@@ -1964,16 +1954,12 @@ function createApp({
       return res.json({ ok: true, drawKeyLocked: showState.drawKeyLocked, state: wantsStageView(req) ? buildStageState() : buildAdminState() });
     }
     if (rehearsal && !rehearsal.enableDevices && (
-      ["takeover", "sound-check", "refresh-devices", "set-devices", "set-aec-ns", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
-      (command === "set-mode" && ["live", "face", "upper", "full"].includes(body.mode)))) {
+      ["refresh-devices", "set-devices", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
+      (command === "set-mode" && ["face", "upper", "full"].includes(body.mode)))) {
       return res.status(409).json({ok:false, error:"隔離綵排未開放裝置，請用 -Rehearsal -EnableDevices 重新啟動"});
     }
     if (rehearsal?.demoVoices && body.voiceId === "female_warm") {
       return res.status(409).json({ok:false, error:"試聽包只提供活潑女聲及男聲，性格與情緒可獨立選擇"});
-    }
-    if (voiceDisabled && (["takeover", "sound-check", "set-live-trim", "set-aec-ns"].includes(command) ||
-        (command === "set-mode" && body.mode === "live"))) {
-      return res.status(409).json({ ok: false, error: "本場未啟用即時變聲" });
     }
     if (studioDisabled && (["calibrate", "reconnect-camera", "retry-rig", "preload-tracking"].includes(command) ||
         (command === "set-mode" && ["face", "upper", "full"].includes(body.mode)))) {
@@ -1985,7 +1971,7 @@ function createApp({
     }
     if (body.action === "refresh-pack") {
       const d = director.view();
-      if (d.segment || d.active || d.live !== "off") return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
+      if (d.segment || d.active) return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
       await activeTtsService.refreshPacks?.();
       if (!activeTtsService.setPackChangeHandler) packChanged();
     } else {
@@ -2011,7 +1997,7 @@ function createApp({
     }
 
     // New consoles send the playback revision seen at key-down. Panic and
-    // restore each change it, even when the mic remained closed.
+    // restore each invalidate earlier requests.
     if (Object.hasOwn(body, "expectedPlaybackRevision") &&
         body.expectedPlaybackRevision !== director.view().playbackRevision) {
       return res.status(409).json({ ok: false, code: "STALE_SPEECH", error: "播音狀態已改變，請核對後再播" });

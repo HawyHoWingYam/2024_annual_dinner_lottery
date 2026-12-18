@@ -64,7 +64,7 @@ function setup(t) {
   return { channel, director, timeouts, intervals, counts, tick, message, report, control };
 }
 
-for (const phase of ["guard", "gap", "starting", "returning", "panic"]) {
+for (const phase of ["guard", "gap", "pending mode", "panic"]) {
   test("L09: close during " + phase + " fences late calls and timers", async t => {
     const { channel, director, timeouts, intervals, counts, tick, message, report, control } = setup(t);
     channel.presence({ stageId: "A", stats: { audioReady: true } });
@@ -78,14 +78,7 @@ for (const phase of ["guard", "gap", "starting", "returning", "panic"]) {
     } else if (phase === "panic") {
       assert.ok(control("panic-hide").ok);
     } else {
-      assert.ok(control("takeover").waiting);
-      assert.ok(report("ended", play));
-      assert.equal(director.view().live, "starting");
-      if (phase === "returning") {
-        assert.ok(report("live-started", message("live-start")));
-        assert.ok(control("return").ok);
-        assert.equal(director.view().live, "returning");
-      }
+      assert.ok(control("set-mode", { mode: "manual" }).waiting);
     }
     assert.equal(timeouts.size, 1);
     assert.equal(intervals.size, 1);
@@ -95,7 +88,6 @@ for (const phase of ["guard", "gap", "starting", "returning", "panic"]) {
     const frozen = director.view();
     assert.equal(frozen.active, null);
     assert.equal(frozen.queued, "");
-    assert.equal(frozen.live, "off");
     assert.equal(director.handoffPending(), false);
     // Keep a real owner long enough to catch a late stop even if send is fenced on close.
     director.stop("late", { panic: true });
@@ -103,7 +95,7 @@ for (const phase of ["guard", "gap", "starting", "returning", "panic"]) {
     channel.close();
     assert.equal(intervals.size, 0);
     director.stop("late", { panic: true });
-    for (const action of ["panic-hide", "takeover", "return"]) {
+    for (const action of ["panic-hide", "pause", "resume"]) {
       assert.deepEqual(control(action), { ok: false, error: "主持服務已關閉" });
     }
     assert.equal(report("started", play), false);
@@ -112,7 +104,6 @@ for (const phase of ["guard", "gap", "starting", "returning", "panic"]) {
     director.page();
     director.exitAward();
     director.round("started", { roundId: "late" });
-    director.observeOutput({ receivedSeq: 100 });
     assert.equal(director.onVoid(cue), undefined);
     assert.equal(director.reconcilePackRoles(), false);
     assert.deepEqual(channel.presence({ stageId: "A" }), rejected);
@@ -154,9 +145,9 @@ test("invalid presence and secondary release leave the owner unchanged", t => {
   assert.deepEqual(counts, callbacks);
 });
 
-test("200 award, mic, panic and restore cycles across 201 exclusive leases", async t => {
+test("200 award, mode change, panic and restore cycles across 201 exclusive leases", async t => {
   const { director, channel, control, report, message, counts, tick, timeouts, intervals } = setup(t);
-  const devices = Array.from({ length: 80 }, (_, i) => ({ id: String(i), kind: "audioinput" }));
+  const devices = Array.from({ length: 80 }, (_, i) => ({ id: String(i), kind: "audiooutput" }));
   function claim(stageId, id) {
     const lease = channel.presence({ stageId, stats: { devices } });
     assert.ok(lease.primary);
@@ -181,12 +172,11 @@ test("200 award, mic, panic and restore cycles across 201 exclusive leases", asy
     assert.equal(play.stageId, owner);
     assert.ok(report("started", play));
     const stale = director.view().playbackRevision;
-    assert.ok(control("takeover", { expectedPlaybackRevision: stale }).waiting);
+    const mode = i % 2 ? "manual" : "face";
+    assert.ok(control("set-mode", { mode, expectedPlaybackRevision: stale }).waiting);
     assert.ok(report("ended", play));
-    assert.ok(report("live-started", message("live-start")));
-    assert.equal(control("return", { expectedPlaybackRevision: stale }).ok, false);
-    assert.ok(control("return", { expectedPlaybackRevision: director.view().playbackRevision }).ok);
-    assert.equal(director.view().live, "returning");
+    assert.equal(director.view().mode, mode);
+    assert.equal(control("resume", { expectedPlaybackRevision: stale }).ok, false);
     assert.ok(control("panic-hide").ok);
     const stop = message("stop");
     assert.ok(stop.panic);
@@ -194,7 +184,7 @@ test("200 award, mic, panic and restore cycles across 201 exclusive leases", asy
     assert.equal(control("restore", { panicRevision: previousPanic }).ok, false);
     previousPanic = director.view().panicRevision;
     assert.ok(control("restore", { panicRevision: previousPanic }).ok);
-    assert.equal(control("takeover", { expectedPlaybackRevision: stale }).ok, false);
+    assert.equal(control("resume", { expectedPlaybackRevision: stale }).ok, false);
     assert.equal(report("muted", stop), false);
     assert.equal(report("ended", play), false);
     assert.equal(director.view().mute, "idle");

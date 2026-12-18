@@ -8,7 +8,6 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const script = new vm.Script(fs.readFileSync(path.join(__dirname, "../src/lottery/mcAudio.js"), "utf8")
-  .replace(/^import \{ openConvertedInput \} from "\.\/voiceInput";\r?\n/, "")
   .replace("export function createMcAudio", "function createMcAudio") + "\ncreateMcAudio");
 const cue = { cueId: "speech", voiceId: "mc", audioUrl: "/api/avatar/audio/test.wav" };
 const messages = {
@@ -28,7 +27,7 @@ const exception = name => new DOMException("Unknown device failure", name);
 function harness() {
   const h = {
     output: "", sinks: [], statuses: [], reports: [], signals: [], contexts: [], sources: [],
-    timers: new Set(), frames: new Set(), inputs: new Set(), primed: true
+    timers: new Set(), frames: new Set()
   };
   class Controller extends AbortController {
     constructor() {
@@ -51,9 +50,6 @@ function harness() {
       this.state = h.initialState || "running";
       this.currentTime = 1;
       this.destination = new Node();
-      this.audioWorklet = { addModule: async () => {
-        if (h.workletError) throw h.workletError;
-      } };
     }
     close() {
       this.state = "closed";
@@ -99,12 +95,6 @@ function harness() {
       if (h.fetchError) throw h.fetchError;
       return { ok: true, arrayBuffer: async () => new ArrayBuffer(8) };
     },
-    openConvertedInput: async () => {
-      if (h.inputError) throw h.inputError;
-      const converted = new Node();
-      h.inputs.add(converted);
-      return { converted, primed: Promise.resolve(h.primed), close: () => h.inputs.delete(converted) };
-    }
   });
   h.mc = createMcAudio({
     selected: () => ({ output: h.output }), isOutput: () => true, frame() {},
@@ -119,7 +109,7 @@ function harness() {
 
 function assertClean(h) {
   assert.equal(h.mc.quiet(), true);
-  for (const set of [h.timers, h.frames, h.inputs]) assert.equal(set.size, 0);
+  for (const set of [h.timers, h.frames]) assert.equal(set.size, 0);
   for (const signal of h.signals) assert.equal(getEventListeners(signal, "abort").length, 0);
   for (const source of h.sources) assert.equal(source.onended, null);
   for (const ctx of h.contexts) if (ctx.state === "closed") assert.equal(ctx.onstatechange, null);
@@ -207,41 +197,7 @@ test("context closes during playback", async () => {
   assertFailure(h, closed);
 });
 
-for (const checkOnly of [true, false]) {
-  for (const [key, error, expected] of [
-    ["sink", exception("NotFoundError"), messages.NotFoundError],
-    ["workletError", exception("SecurityError"), messages.SecurityError],
-    ["inputError", exception("NotReadableError"), messages.NotReadableError],
-    ["inputError", new DOMException("取消接手", "AbortError"), "取消接手"],
-    ["workletError", exception("Unmapped"), checkOnly ? "變聲自檢失敗" : "請先喺主投影按一下啟用音訊"]
-  ]) {
-    test([checkOnly ? "check" : "live", key, error.name].join(" "), async () => {
-      const h = harness();
-      h.mc.unlock();
-      if (key === "sink") {
-        h.output = "PA";
-        h.sink = async () => { throw error; };
-      } else h[key] = error;
-      await h.mc.live(cue, checkOnly);
-      assert.equal(h.statuses.at(-1).liveReady, false);
-      if (checkOnly) {
-        assert.equal(h.statuses.at(-1).warning, expected);
-        assert.deepEqual(h.reports, []);
-        assertClean(h);
-      } else assertFailure(h, expected, "live-error");
-    });
-  }
-}
-
-test("live input fails to prime", async () => {
-  const h = harness();
-  h.mc.unlock();
-  h.primed = false;
-  await h.mc.live(cue);
-  assertFailure(h, "未能啟動即時變聲輸入，請核對咪高峰及變聲服務", "live-error");
-});
-
-test("repeated sink recovery, context replacement and panic during speech and live input", async () => {
+test("repeated sink recovery, context replacement and panic during speech and effects", async () => {
   const h = harness();
   for (let i = 0; i < 24; i++) {
     h.output = "";
@@ -266,13 +222,12 @@ test("repeated sink recovery, context replacement and panic during speech and li
 
     h.output = "";
     assert.equal(h.mc.unlock().ready, true);
-    await h.mc.live(cue);
-    assert.equal(h.reports.at(-1).event, "live-started");
+    await h.mc.play(cue);
+    assert.equal(h.reports.at(-1).event, "started");
     assert.equal((await h.mc.playSfx("bell")).ok, true);
     const pending = h.mc.playSfx("delayed", { delayMs: 500 });
     assert.equal(h.timers.size, 1);
     assert.equal(h.frames.size, 1);
-    assert.equal(h.inputs.size, 1);
     h.mc.panicCut();
     assert.equal((await pending).skipped, true);
     assertClean(h);

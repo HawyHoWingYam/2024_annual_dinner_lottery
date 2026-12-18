@@ -4,7 +4,7 @@ const { mcShortcut, cueAllowed, MODES, ACTIONS, SPEECH_KEYS, REACTIONS } = requi
 
 const press = (code, overrides) => mcShortcut({ code, shiftKey:true, ...overrides });
 const stage = { avatar:{enabled:true}, director:{mode:"manual"} };
-const admin = { avatar:{enabled:true}, director:{mode:"auto", stage:{connected:true}, live:"off"} };
+const admin = { avatar:{enabled:true}, director:{mode:"auto", stage:{connected:true}} };
 
 test("each mode, reaction and card gets one non-overlapping shortcut", () => {
   const keys = [...Object.keys(ACTIONS), ...Object.values(SPEECH_KEYS).map(k=>"Key"+k),
@@ -42,7 +42,7 @@ test("composition, typing, other modifiers and key repeats cannot send an MC com
   for (const code of ["Space","ArrowRight","ArrowLeft","Escape","Enter","Digit0"]) assert.equal(press(code),null);
 });
 
-test("silent modes, panic, film and live conversion keep shortcuts within the current route", () => {
+test("silent modes, panic and film keep shortcuts within the current route", () => {
   const card = press("KeyW"), pose = press("KeyI");
   for (const s of [stage,admin]) {
     assert.ok(cueAllowed(s,card));
@@ -55,8 +55,6 @@ test("silent modes, panic, film and live conversion keep shortcuts within the cu
     assert.equal(cueAllowed(s,pose),false);
     assert.ok(cueAllowed(s,press("KeyX")));
   }
-  const mic = {...admin,director:{mode:"live",live:"on"}};
-  assert.ok(!cueAllowed(mic,card) && cueAllowed(mic,pose));
   for (const s of [{...admin, director:{active:{kind:"name"}}}, {...stage, director:{readingName:true}}]) {
     assert.ok(cueAllowed(s,card)); // Queue it at the sentence boundary.
     assert.ok(!cueAllowed(s,pose));

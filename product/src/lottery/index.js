@@ -2028,11 +2028,8 @@ function bindEvents() {
         shortcut.expectedPosition = view?.director?.position ?? null;
         shortcut.expectedFailure = view?.director?.failureId ?? null;
       }
-      if (["return", "set-mode", "takeover", "resume"].includes(shortcut.action)) {
+      if (["set-mode", "resume"].includes(shortcut.action)) {
         shortcut.expectedPlaybackRevision = view?.director?.playbackRevision ?? null;
-      }
-      if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
-        shortcut.expectedLive = view?.director?.live;
       }
       void postJson("/api/admin/avatar/control", shortcut, {
         headers: stageAvatarHeaders(projection.stageId)

@@ -644,7 +644,7 @@ function mountShell() {
               <div class="panel-kicker">ONIGIRI MC　 /　 LIVE CONTROL</div>
               <h2 class="panel-title">飯糰導播台</h2>
               <p class="panel-subtitle">
-                按住 Shift 配合下列鍵位。接手會等當句讀完，見到「可以講嘢」先開口。急停只會停止主持聲畫。
+                按住 Shift 配合下列鍵位。急停只會停止主持聲畫。
               </p>
             </div>
             <div class="panel-head-actions">
@@ -666,7 +666,7 @@ function mountShell() {
           <form id="aimc-adhoc-form" class="aimc-adhoc-bar">
             <div class="aimc-adhoc-label">
               <strong id="aimc-adhoc-title">本機短句插播</strong>
-              <span id="aimc-adhoc-desc">輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。</span>
+              <span id="aimc-adhoc-desc">輸入已備妥音檔的台詞。未有對應音檔時留在本機。</span>
             </div>
             <div class="aimc-adhoc-controls">
               <input
@@ -3424,7 +3424,7 @@ function applyAdminState(data, forceRender = false) {
     renderAll({ force: forceRender });
     return true;
   }
-  // Name highlights, live readiness and frame samples arrive on both consoles.
+  // Name highlights, audio readiness and frame samples arrive on both consoles.
   // Patch only their own controls so a held key or focused field stays put.
   updateSyncPill();
   renderMirrorStatus();
@@ -3435,7 +3435,7 @@ function applyAdminState(data, forceRender = false) {
     delete ui.sectionKeys.records;
   }
   // Acknowledgements can change the reveal phase without editing a prize or
-  // playlist. Do not rebuild controls on routine frame or microphone reports.
+  // playlist. Do not rebuild controls on routine frame or audio reports.
   const prevVid = prev.videos?.active || {};
   const nextVid = data.videos?.active || {};
   const videoChanged = ["active", "status", "commandSeq", "muted", "filename", "mode", "corner",

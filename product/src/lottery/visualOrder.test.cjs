@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 // Exercise the production SSE handler, decode path and postMessage boundary.
-// Only browser I/O, the converted input and the clocks are synthetic.
+// Only browser I/O and the clocks are synthetic.
 const source = file => fs.readFileSync(path.join(__dirname, file), "utf8")
   .replace(/^import .*$/m, "").replace("export function", "function");
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -23,8 +23,8 @@ const wave = { expression:"amused", props:{prop_trophy:true}, replaceGesture:tru
   motionPreset:"greet_wave", keyframes:[{t:0},{t:1}], durationMs:1000 };
 
 async function projection(runs = [[120,660],[920,2060]], isVideoQuiet) {
-  const posts = [], reports = [], callbacks = {}, sources = [], liveCalls = [], presences = [];
-  let now = 0, seq = 0, uuid = 0, raf, release, opens = 0, panicEvents = 0;
+  const posts = [], reports = [], callbacks = {}, sources = [], presences = [];
+  let now = 0, seq = 0, uuid = 0, raf, release, panicEvents = 0;
   const gate = new Promise(done => { release = done; });
   const samples = new Float32Array((runs.at(-1)[1]+340)*16);
   for (const [from,to] of runs) samples.fill(.08, from*16, to*16);
@@ -42,7 +42,6 @@ async function projection(runs = [[120,660],[920,2060]], isVideoQuiet) {
     createBufferSource() {
       return {...node(), start() { sources.push(this); }, stop(){}};
     }
-    audioWorklet = { async addModule(){} };
     async decodeAudioData() { return buffer; }
   }
   const listen = (name,fn) => { callbacks[name] = fn; };
@@ -56,7 +55,6 @@ async function projection(runs = [[120,660],[920,2060]], isVideoQuiet) {
     performance:{ now:()=>now, getEntriesByType:()=>[] },
     setInterval(){}, setTimeout:fn=>{ fn(); return 0; }, clearTimeout(){},
     requestAnimationFrame:cb=>{ raf=cb; }, cancelAnimationFrame:()=>{ raf=null; },
-    async openConvertedInput(opts) { opens++; liveCalls.push(opts); return {converted:node(), primed:gate, close(){}}; },
     async fetch(url, options) {
       if (url instanceof URL) {
         if (url.pathname.startsWith("/api/sfx/")) {
@@ -96,14 +94,13 @@ async function projection(runs = [[120,660],[920,2060]], isVideoQuiet) {
     type, ...fields, stageId:stage.stageId, instanceId:"server", seq:++seq
   })});
   return {
-    stage, posts, reports, sources, liveCalls, presences,
-    opens:()=>opens, panicEvents:()=>panicEvents, send, restore,
+    stage, posts, reports, sources, presences,
+    panicEvents:()=>panicEvents, send, restore,
     rig,
     lose:()=>rig("AVATAR_STAGE_NOT_READY","context-lost"),
     step(ms) { now+=ms; raf?.(); },
     config: fields=>send("config",{config:{...role,...fields}}),
     play: fields=>send("play",{cueId:"call",...opening,...fields}),
-    live: ()=>send("live-start",{...role,cueId:"mic",props:outfit}),
     async release() { release(true); await settle(); },
     starts:()=>posts.filter(m=>m.type==="AVATAR_AUDIO_FRAME" && m.status==="started"),
     configs:()=>posts.filter(m=>m.type==="AVATAR_STAGE_CONFIG")
@@ -138,29 +135,27 @@ test("changing the face while loading a redraw also suppresses its temporary swe
   assert.ok(start.keyframes.length > 3);
 });
 
-for (const route of ["play","live"]) {
-  test("a newer manual gesture runs once while "+route+" prepares, then only its mouth joins", async () => {
-    const h = await projection();
-    h[route]();
-    await settle();
-    h.config(wave);
-    h.config({emotion:"touched",expression:"cry"});
-    await h.release();
-    const [start] = h.starts();
-    assert.equal(start.rejoin,true);
-    assert.ok(!("props" in start) && !("emotion" in start) && !("keyframes" in start));
-    assert.equal(h.configs().filter(m=>m.motionPreset==="greet_wave").length,1);
-    assert.equal(h.configs().at(-1).emotion,"touched");
-    if (route==="play") assert.ok(start.segments[0].visemes.length > 3);
-    h.step(240);
-    assert.equal(h.posts.at(-1).status,"playing");
-    assert.ok(h.posts.at(-1).level > 0);
-    assert.deepEqual(h.reports.map(r=>r.event),[route==="play"?"started":"live-started"]);
-    assert.equal(h.opens()+h.sources.length,1);
-  });
-}
+test("a newer manual gesture runs once while speech prepares, then only its mouth joins", async () => {
+  const h = await projection();
+  h.play();
+  await settle();
+  h.config(wave);
+  h.config({emotion:"touched",expression:"cry"});
+  await h.release();
+  const [start] = h.starts();
+  assert.equal(start.rejoin,true);
+  assert.ok(!("props" in start) && !("emotion" in start) && !("keyframes" in start));
+  assert.equal(h.configs().filter(m=>m.motionPreset==="greet_wave").length,1);
+  assert.equal(h.configs().at(-1).emotion,"touched");
+  assert.ok(start.segments[0].visemes.length > 3);
+  h.step(240);
+  assert.equal(h.posts.at(-1).status,"playing");
+  assert.ok(h.posts.at(-1).level > 0);
+  assert.deepEqual(h.reports.map(r=>r.event),["started"]);
+  assert.equal(h.sources.length,1);
+});
 
-test("a lost renderer never queues a nod, wink, wave or temporary prop for the live host", async () => {
+test("a lost renderer never queues a nod, wink, wave or temporary prop for the next name", async () => {
   const h = await projection();
   h.play({nameReading:true,expression:"focused",phrase:null,motionPreset:"name_read",
     props:{arm_L:true},segments:[{lang:"yue",text:"",startMs:0,endMs:2400}]});
@@ -173,7 +168,7 @@ test("a lost renderer never queues a nod, wink, wave or temporary prop for the l
   h.sources[0].onended();
   await settle();
   h.config({expression:"happy",motionPreset:"name_nod",keyframes:[{t:.43}],durationMs:430});
-  h.live();
+  h.play({cueId:"next", nameReading:true, phrase:null, props:outfit});
   await settle();
   h.step(1400);
   h.restore();
@@ -193,15 +188,14 @@ test("a lost renderer never queues a nod, wink, wave or temporary prop for the l
   assert.ok(!retry.expression && !retry.props?.prop_trophy && !retry.startCamera);
   h.step(90);
   assert.deepEqual(h.starts().map(m=>[m.cueId,!!m.rejoin,m.timeMs]),
-    [["call",false,0],["mic",true,1490],["mic",true,3180]]);
-  assert.deepEqual(h.reports.map(r=>r.event),["started","ended","live-started"]);
-  assert.equal(h.opens(),1);
-  assert.equal(h.sources.length,1);
+    [["call",false,0],["next",true,1490],["next",true,3180]]);
+  assert.deepEqual(h.reports.map(r=>r.event),["started","ended","started"]);
+  assert.equal(h.sources.length,2);
 });
 
 test("a static choice survives recovery and a stop cancels pending visual and sound", async () => {
   const h = await projection();
-  h.live();
+  h.play();
   await settle();
   h.lose();
   h.config({replaceGesture:true,props:{prop_trophy:true},expression:"happy"});
@@ -246,30 +240,24 @@ test("panic stop kills active SFX via panicCut and reports muted, while routine 
   assert.equal(h.stage.sfxState().activeCount, 1);
 
   // Routine non-panic stop keeps SFX playing
-  h.send("stop", { panic: false, keepLive: false });
+  h.send("stop", { panic: false });
   assert.equal(h.stage.sfxState().activeCount, 1);
   assert.equal(h.panicEvents(), 0);
 
   // Panic stop cuts SFX unconditionally and confirms muted
-  h.send("stop", { panic: true, keepLive: false });
+  h.send("stop", { panic: true });
   await settle();
   assert.equal(h.stage.sfxState().activeCount, 0);
   assert.equal(h.panicEvents(), 1);
   assert.equal(h.reports.at(-1).event, "muted");
 });
 
-test("operator set-aec-ns, set-sfx, and Studio delegate telemetry propagate through projection", async () => {
+test("operator set-sfx, and Studio delegate telemetry propagate through projection", async () => {
   const h = await projection();
   h.send("operator", { action: "set-sfx", sfxMuted: true, sfxVolume: 0.4 });
   await settle();
   assert.equal(h.stage.sfxState().muted, true);
   assert.equal(h.stage.sfxState().volume, 0.4);
-
-  h.send("operator", { action: "set-aec-ns", aecNs: false });
-  await settle();
-  h.live();
-  await settle();
-  assert.equal(h.liveCalls.at(-1).aecNs, false);
 
   h.rig("AVATAR_STAGE_STATUS", "tracking");
   // Emit a tracking payload carrying per-detector GPU/CPU delegates
@@ -299,9 +287,7 @@ test("local panic rejects playing snapshots during the POST and after a failed P
   await pending;
   assert.equal(h.stage.sync({ ...playing, showSeq: 14 }), false);
   h.play();
-  h.live();
   await h.release();
-  assert.equal(h.opens(), 0);
   assert.equal(h.sources.length, 0);
   assert.equal((await h.stage.playSfx("roof_open")).ok, false);
   h.stage.sync({ showSeq: 15, avatar: { enabled: false } });

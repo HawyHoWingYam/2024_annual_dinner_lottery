@@ -74,7 +74,7 @@ function attachLotteryRounds(router, {
   }
 
   function rejectHandoff(res) {
-    return fail(res, 409, "HANDOFF_PENDING", "正在等候接手或切換模式，請待交接完成或取消後再操作。");
+    return fail(res, 409, "HANDOFF_PENDING", "正在切換演出模式，請待切換完成或取消後再操作。");
   }
 
   function announce(event, round) {

@@ -124,7 +124,7 @@ async function mountedProjection({ realMeter = false, ready = true, route = noop
       ? { frameMeter: () => () => cleanup.push("meter") } : require(id),
     createMcAudio: () => ({
       route,
-      active: () => null, quiet: () => true, hide: noop, cut: noop, invalidateCheck: noop,
+      active: () => null, quiet: () => true, hide: noop, cut: noop,
       panicCut: () => events.push("panicCut")
     }),
     window, document, navigator: { mediaDevices }, location: { search: "" },
@@ -172,6 +172,27 @@ async function mountedProjection({ realMeter = false, ready = true, route = noop
   }
   return { projection, events, send, iframe, window, document, mediaDevices, stream, timers, cleanup, channel, studioMessage, drainPresence };
 }
+
+test("device refresh pairs local outputs with Studio camera IDs and retains both selections", async () => {
+  const stage = await mountedProjection();
+  const camera = { kind: "videoinput", id: "studio", label: "Camera" };
+  stage.studioMessage("AVATAR_STAGE_STATUS", "camera-devices", { devices: [camera] });
+  stage.mediaDevices.enumerateDevices = async () => [
+    { kind: "audiooutput", deviceId: "pa", label: "PA" },
+    { kind: "videoinput", deviceId: "different-origin", label: "Camera" },
+    { kind: "unknown", deviceId: "other" }
+  ];
+  stage.send({ type: "operator", action: "refresh-devices" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await stage.drainPresence()).devices, [
+    { kind: "audiooutput", id: "pa", label: "PA" }, camera
+  ]);
+  stage.send({ type: "operator", action: "set-devices", output: "pa", camera: "studio" });
+  await new Promise(resolve => setImmediate(resolve));
+  const stats = await stage.drainPresence();
+  assert.deepEqual(stats.selected, { output: "pa", camera: "studio" });
+  assert.equal(stats.output, "PA");
+});
 
 async function setDevicesWarning(stage) {
   stage.send({ type: "operator", action: "set-devices", output: "pa" });

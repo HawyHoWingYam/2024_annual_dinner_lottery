@@ -122,7 +122,7 @@ test('Admin dialogs reference headings and icon buttons have accessible names', 
 test('Critical Admin feedback is exposed to assistive technology', () => {
   for (const id of [
     'show-context', 'sync-live-status', 'alert-stack', 'stage-audio-unlock-banner', 'toast-stack',
-    'mc-callout', 'mc-notice', 'mc-key-lock-status', 'mc-live-guide-summary',
+    'mc-callout', 'mc-notice', 'mc-key-lock-status',
   ]) {
     const tag = byId(id);
     assert.ok(['status', 'alert'].includes(attr(tag, 'role')) || attr(tag, 'aria-live') === 'polite', id);
@@ -183,13 +183,14 @@ function checkContrast(label, style, tokens) {
   assert.ok(ratio >= 4.5, label + ' has contrast ' + ratio.toFixed(2) + ':1');
 }
 
-test('Live guide steps meet WCAG AA for every tone', () => {
+test('Director styles have balanced braces and telemetry meets WCAG AA', () => {
+  assert.equal(director.split('{').length, director.split('}').length);
   const tokens = rule(admin, ':root');
-  const step = rule(director, '#mc-live-guide-step');
-  for (const tone of ['blocked', 'setup', 'ready', 'pending', 'live']) {
-    const guide = rule(director, '#mc-live-guide[data-tone=' + tone + ']');
-    checkContrast(tone, step, { ...tokens, ...guide });
+  for (const selector of ['.mc-bus', '.mc-summary', '.mc-notice', '.mc-mode', '.mc-mode[aria-pressed=true]',
+    '#mc-sfx-mute[aria-pressed=true]', '#mc-key-lock-status', '.mc-telemetry > div']) {
+    checkContrast(selector, rule(director, selector), tokens);
   }
+  checkContrast('panic', { ...rule(director, '.mc-bus'), ...rule(director, '.mc-bus[data-state=panic]') }, tokens);
 });
 
 test('Camera region pills meet WCAG AA in every state', () => {

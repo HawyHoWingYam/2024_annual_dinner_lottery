@@ -9,7 +9,6 @@ const { mcShortcut } = require("./mcKeys.cjs");
 
 const read = file => fs.readFileSync(path.join(__dirname, file), "utf8");
 const audio = read("mcAudio.js")
-  .replace(/^import \{ openConvertedInput \} from "\.\/voiceInput";\r?\n/, "")
   .replace("export function createMcAudio", "function createMcAudio");
 const stage = read("index.js");
 const handlers = ["setButtonHidden", "videoAudioAllowed", "setAutoplayMuted", "handleAudioUnlockGesture", "unlockStageAudio"]

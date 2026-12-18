@@ -35,7 +35,7 @@ function cueAllowed(state, cmd) {
   if (!d || ["video", "human"].includes(d.mode) || !state.avatar?.enabled || state.avatar.suppressedByVideo || state.video?.active ||
       state.videos?.active?.active || d.stage?.connected === false) return false;
   if (cmd.action === "set-expression") return !d.noRig && !d.studioDisabled && !d.readingName && d.active?.kind !== "name";
-  return (!d.live || d.live === "off") && !d.pendingLive;
+  return true;
 }
 
 const TEXT_INPUT_TYPES = new Set([

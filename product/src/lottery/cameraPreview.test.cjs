@@ -261,7 +261,7 @@ test("only the private relay handles preview bytes and no host opens a video dev
   for (const file of ["../admin/cameraPreview.js", "../admin/director.js"]) {
     assert.doesNotMatch(source(file), /getUserMedia/);
   }
-  assert.doesNotMatch(projection, /getUserMedia\([^)]*video:\s*true/);
+  assert.doesNotMatch(projection, /getUserMedia/);
 });
 
 // Run the real ownership, message and shutdown handlers with local browser doubles.
@@ -284,7 +284,7 @@ async function stageRelay() {
     },
     require: id => id === "./frameMeter.cjs" ? { frameMeter() {} } : require(id),
     createMcAudio: () => ({
-      active: () => null, quiet: () => true, invalidateCheck() {}, hide() {}, panicCut() {}
+      active: () => null, quiet: () => true, hide() {}, panicCut() {}
     }),
     async fetch(url, options) {
       requests.push(options.body);
