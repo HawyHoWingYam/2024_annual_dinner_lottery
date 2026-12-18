@@ -440,6 +440,30 @@ test('fallback forwards explicit round expectations and preserves legacy calls',
   }
 });
 
+test('favicon returns no content and local CSP allows inline styles only for printable cards', async t => {
+  const { url } = await http(t);
+  for (const [method, path, status] of [
+    ['GET', '/favicon.ico', 204],
+    ['HEAD', '/favicon.ico', 204],
+    ['GET', '/', 200],
+    ['GET', '/projection.html', 200],
+    ['GET', '/api/interaction/cards/spares?count=1', 200],
+  ]) {
+    const response = await fetch(url + path, { method });
+    const label = method + ' ' + path;
+    assert.equal(response.status, status, label);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff', label);
+    assert.equal(response.headers.get('cache-control'), 'no-store', label);
+    const directives = response.headers.get('content-security-policy').split(';').map(s => s.trim());
+    assert.ok(directives.includes("form-action 'self'"), label);
+    assert.ok(directives.includes("object-src 'none'"), label);
+    assert.deepEqual(directives.filter(s => s.includes("'unsafe-inline'")),
+      path.startsWith('/api/interaction/cards/') ? ["style-src 'self' 'unsafe-inline'"] : [], label);
+    const body = await response.text();
+    if (status === 204) assert.equal(body, '', label);
+  }
+});
+
 test('HTTP controls validate options and credentials, GSAP serves locally, projection and SSE share a safe view', async t => {
   const { request, url, base, store, app } = await http(t);
   const gsap = await fetch(url + '/vendor/gsap.min.js');

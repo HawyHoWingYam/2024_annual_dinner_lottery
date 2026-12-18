@@ -113,7 +113,8 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     const printStyles = req.path.startsWith('/api/interaction/cards/') ? "style-src 'self' 'unsafe-inline'; " : '';
     res.set({
       'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'self'; " + printStyles + "frame-ancestors 'none'; base-uri 'none'",
+      'Content-Security-Policy': "default-src 'self'; " + printStyles +
+        "form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
     });
     const host = req.get('host');
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
@@ -121,6 +122,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     await Promise.all([race.ready, audio.ready]);
     next();
   });
+  app.get('/favicon.ico', (req, res) => res.status(204).end());
   app.use('/api/interaction', api);
   api.use('/quiz/import', express.json({ limit: '15mb' }));
   api.use(express.json({ limit: '5mb' }));
