@@ -8,7 +8,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
@@ -198,6 +198,54 @@ class GateTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.TestCase):
+    def _assert_sessions(self, provider, threads, expected_encoder, expected_threads, **options):
+        root = Path("models")
+
+        def fake_session(folder, name, threads, provider):
+            return SimpleNamespace(get_providers=lambda: [vc.PROVIDERS[provider]])
+
+        with patch.object(vc, "session", side_effect=fake_session) as create:
+            models = vc.Models(root, threads=threads, provider=provider, **options)
+        self.assertEqual(create.call_args_list, [
+            call(root, vc.ENCODER, expected_threads, provider=expected_encoder),
+            call(root, vc.FLOW, threads, provider=provider),
+            call(root, vc.SYNTH, threads, provider=provider),
+        ])
+        self.assertEqual(models.provider, provider)
+        self.assertEqual(models.encoder_provider, expected_encoder)
+        self.assertEqual(models.encoder_threads, expected_threads)
+        self.assertEqual(models.active_providers, {
+            "encoder": [vc.PROVIDERS[expected_encoder]],
+            "flow": [vc.PROVIDERS[provider]],
+            "synth": [vc.PROVIDERS[provider]],
+        })
+
+    def test_cuda_defaults_to_cpu_encoder(self):
+        for count, expected in ((16, 4), (2, 2), (None, 4)):
+            with self.subTest(count=count), patch.object(os, "cpu_count", return_value=count):
+                self._assert_sessions("cuda", 1, "cpu", expected)
+
+    def test_encoder_overrides(self):
+        self._assert_sessions("cuda", 1, "cuda", 1, encoder_provider="cuda")
+        self._assert_sessions("cuda", 1, "cpu", 2, encoder_provider="cpu", encoder_threads=2)
+        self._assert_sessions("cpu", 3, "cuda", 3, encoder_provider="cuda")
+
+    def test_cpu_encoder_inherits_threads(self):
+        self._assert_sessions("cpu", 3, "cpu", 3)
+
+    def test_invalid_options_before_session_creation(self):
+        for key, values in (("provider", ("rocm",)), ("encoder_provider", ("rocm",)),
+                            ("threads", (0, 9, True, 1.5)), ("encoder_threads", (0, 9, True, 1.5))):
+            for value in values:
+                with self.subTest(key=key, value=value), patch.object(vc, "session") as create:
+                    with self.assertRaises(ValueError):
+                        vc.Models(**{key: value})
+                    create.assert_not_called()
+
+    def test_session_rejects_boolean_threads(self):
+        with self.assertRaisesRegex(ValueError, "Choose 1 to 8 CPU threads"):
+            vc.session(Path("models"), vc.ENCODER, True)
+
     def test_session_uses_verified_bytes_after_replacement(self):
         data = b"model"
         pin = len(data), hashlib.sha256(data).hexdigest()
