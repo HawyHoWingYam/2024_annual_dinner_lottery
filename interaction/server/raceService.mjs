@@ -52,6 +52,12 @@ function sanitize(raw, config = {}) {
   const startAt = count(raw.startAt, null);
   const endAt = count(raw.endAt, null);
   const sealAt = count(raw.sealAt, null);
+  const durationMs = endAt === null ? count(config.durationMs, defaults.durationMs) : endAt - startAt;
+  const fallbackBatchIntervalMs = Math.max(1, Math.floor(durationMs / defaults.batchCount));
+  const rawBatchIntervalMs = count(raw.batchIntervalMs, 0);
+  const configBatchIntervalMs = count(config.batchIntervalMs, 0);
+  const batchIntervalMs = rawBatchIntervalMs >= 1 ? rawBatchIntervalMs :
+    configBatchIntervalMs >= 1 ? configBatchIntervalMs : fallbackBatchIntervalMs;
   const teams = TEAM_IDS.map(teamId => {
     const t = raw.teams[teamId];
     if (!isRecord(t)) throw problem('INVALID_SNAPSHOT', 502);
@@ -78,7 +84,7 @@ function sanitize(raw, config = {}) {
   return { roundId, state, mode, startAt, endAt, sealAt, serverNow: count(raw.serverNow),
     abortReason: readAbortReason(state, raw.abortReason),
     countdownMs: startAt === null ? count(config.countdownMs, defaults.countdownMs) : startAt - count(raw.countdownStartAt),
-    durationMs: endAt === null ? count(config.durationMs, defaults.durationMs) : endAt - startAt,
+    durationMs, batchIntervalMs,
     graceMs: sealAt === null ? count(config.graceMs, defaults.graceMs) : sealAt - endAt,
     chargeTarget: count(raw.chargeTarget, defaults.chargeTarget), teams, ...stats, sealedResult };
 }
@@ -132,7 +138,9 @@ function simulateRoundTraffic(core, now, autoTap) {
   }
 }
 
-export function createRaceService({ store, onProjection = () => {}, now = Date.now, fetchImpl = fetch, cloudTimeoutMs = 4000 }) {
+export function createRaceService({ store, onProjection = () => {}, now = Date.now, monotonicNow, fetchImpl = fetch, cloudTimeoutMs = 4000 }) {
+  const readMonotonic = typeof monotonicNow === 'function' ? monotonicNow :
+    (now === Date.now ? () => performance.now() : now);
   let data, credentials, config = {}, core = new RaceCore(), autoTap = true;
   let view, telemetry, timer, immediate, bgAbort, closed = false;
   let abortReason = null;
@@ -196,7 +204,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     return reply;
   }
 
-  function detect(previous, next) {
+  function detect(previous, next, { attach = false, alreadyPublished = false } = {}) {
     const cues = [];
     const { state, serverNow: at } = next;
     const emit = (id, teamId) => cues.push({ seq: ++seq, id, ...(teamId && { teamId }), at });
@@ -209,12 +217,17 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
         sprint = false;
         emit('start');
       }
+      const monoNow = readMonotonic();
       const first = leader(next);
-      if (first && lastLeader && first !== lastLeader && at - lastChange >= 4000) {
+      if (!first) {
+        lastLeader = null;
+      } else if (!lastLeader) {
+        lastLeader = first;
+      } else if (first !== lastLeader && monoNow - lastChange >= 4000) {
         emit('leader_change', first);
-        lastChange = at;
+        lastChange = monoNow;
+        lastLeader = first;
       }
-      if (first) lastLeader = first;
       if (!sprint && next.endAt - at <= 5000) {
         emit('final_sprint');
         sprint = true;
@@ -222,9 +235,14 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     }
     if (entered && state === 'SETTLING') emit('settling');
     if (entered && state === 'PUBLISHED') {
-      const [winner] = summary(next).winners;
-      if (winner) emit('winner', winner);
-      if (next.coopUnlocked) emit('coop_unlock');
+      const livePublish = !attach && previous?.sourceMode === next.sourceMode &&
+        previous?.roundId === next.roundId && unfinished(previous.state) && !alreadyPublished;
+      if (livePublish) {
+        const winners = summary(next).winners;
+        if (winners.length === 1) cues.push({ seq: ++seq, id: 'winner', teamId: winners[0], winners, at });
+        else if (winners.length > 1) cues.push({ seq: ++seq, id: 'winner', winners, at });
+        if (next.coopUnlocked) emit('coop_unlock');
+      }
     }
     return cues;
   }
@@ -250,7 +268,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     timer = null;
   }
 
-  async function accept(raw, actor, { persist = true, silent = false, clearFallback = false,
+  async function accept(raw, actor, { persist = true, silent = false, attach = false, clearFallback = false,
     nextData = clearFallback ? { ...data, fallbackMode: 'none' } : data,
     nextConfig = config, nextCore = core, nextTap = autoTap } = {}) {
     if (closed) return;
@@ -265,10 +283,11 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     const fallbackMode = matchedPendingCreate ? 'none' : nextData.fallbackMode;
     const next = { sourceMode: nextData.sourceMode, fallbackMode, connected: true, ...publicSnapshot,
       lastCue: previous?.roundId === snapshot.roundId && unfinished(snapshot.state) ? previous.lastCue : null };
-    const record = terminal(next.state) && !data.history.some(h =>
-      h.sourceMode === next.sourceMode && h.roundId === next.roundId && h.state === next.state)
-      ? summary({ ...next, abortReason: nextAbortReason }) : null;
     await store.withLock(async () => {
+      const recorded = terminal(next.state) && data.history.some(h =>
+        h.sourceMode === next.sourceMode && h.roundId === next.roundId && h.state === next.state);
+      const alreadyPublished = next.state === 'PUBLISHED' && recorded;
+      const record = terminal(next.state) && !recorded ? summary({ ...next, abortReason: nextAbortReason }) : null;
       const switching = nextData.sourceMode !== data.sourceMode;
       if (persist || changed || nextData.pendingCloudRound || nextData !== data || next.fallbackMode !== data.fallbackMode) {
         // Persist only a whitelist, with team keys in the engine's format.
@@ -285,7 +304,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       core = nextCore;
       autoTap = nextTap;
       config = roundConfig;
-      const cues = silent ? [] : detect(previous, next);
+      const cues = silent ? [] : detect(previous, next, { attach, alreadyPublished });
       telemetry = Object.fromEntries(Object.keys(defaults.telemetry).map(k => [k, count(raw.telemetry?.[k])]));
       view = next;
       if (record) await store.audit('RACE_' + next.state, actor, record);
@@ -412,7 +431,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     if (data.sourceMode === 'cloud') {
       schedule(Boolean(data.pendingCloudAbortRoundId || pending));
       bgAbort = new AbortController();
-      await refresh(undefined, false, { signal: bgAbort.signal }).catch(() => {});
+      await refresh(undefined, false, { signal: bgAbort.signal, attach: true }).catch(() => {});
       bgAbort = null;
     } else if (saved && unfinished(saved.state)) {
       // An interrupted rehearsal has no surviving seat engine. Never invent a result.
@@ -474,7 +493,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       });
     });
     if (data.sourceMode === 'cloud') {
-      if (configured()) await refresh(body.actor, true);
+      if (configured()) await refresh(body.actor, true, { attach: true });
       else await disconnected(false);
     }
     return getAdminState();
@@ -512,7 +531,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     const abandonedRoundId = nextData.pendingCloudAbortRoundId;
     const nextCore = new RaceCore();
     const raw = sourceMode === 'cloud' ? await cloud('snapshot') : nextCore.getAdminSnapshot(now());
-    await accept(raw, actor, { nextData, nextCore, nextConfig: {} });
+    await accept(raw, actor, { nextData, nextCore, nextConfig: {}, attach: true });
     await store.audit('RACE_SOURCE', actor, { sourceMode, ...(forced && { forced: true, abandonedRoundId }) });
     return getAdminState();
   }

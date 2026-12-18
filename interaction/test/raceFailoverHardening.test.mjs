@@ -25,7 +25,7 @@ function checkPublic(view) {
   assert.deepEqual(Object.keys(view).sort(), [
     'sourceMode', 'fallbackMode', 'connected', 'roundId', 'mode', 'state', 'countdownMs', 'durationMs',
     'graceMs', 'startAt', 'endAt', 'sealAt', 'serverNow', 'teams', 'coopTotal', 'coopTarget',
-    'coopUnlocked', 'chargeTarget', 'sealedResult', 'lastCue',
+    'coopUnlocked', 'chargeTarget', 'sealedResult', 'lastCue', 'batchIntervalMs',
   ].sort());
 }
 
@@ -60,9 +60,9 @@ async function fixture(t, lobby = true, cloudTimeoutMs = 10000) {
     const result = path === 'round' ? core.createRound(body) : core.abort();
     return Response.json({ ...result, opId: body.opId }, { status: result.ok ? 200 : 409 });
   }
-  async function restart() {
+  async function restart(clocks = {}) {
     await f.race?.close();
-    f.race = createRaceService({ store, fetchImpl, cloudTimeoutMs, onProjection: view => views.push(view) });
+    f.race = createRaceService({ store, fetchImpl, cloudTimeoutMs, ...clocks, onProjection: view => views.push(view) });
     await f.race.ready;
   }
   t.after(async () => {
@@ -75,6 +75,133 @@ async function fixture(t, lobby = true, cloudTimeoutMs = 10000) {
   await f.race.setSourceMode('cloud');
   return f;
 }
+
+test('C-13: charge interval survives projection, persistence and offline restart', async t => {
+  const f = await fixture(t, false);
+  const created = await f.race.createRound({ ...round, mode: 'charge', durationMs: 12000 });
+  for (const view of [created, f.race.getPublicRaceView(), f.state(), f.views.at(-1), (await f.disk()).lastSnapshot]) {
+    assert.equal(view.batchIntervalMs, 2000);
+  }
+  f.respond = () => failure(503);
+  await f.restart();
+  assert.equal(f.state().connected, false);
+  assert.equal(f.race.getPublicRaceView().batchIntervalMs, 2000);
+  const raw = f.core.getAdminSnapshot(1000);
+  raw.batchIntervalMs = 0;
+  raw.startAt = 1000;
+  raw.endAt = 19000;
+  f.respond = () => Response.json(raw);
+  await f.race.refresh();
+  assert.equal(f.state().batchIntervalMs, 2000); // saved configuration takes priority
+  raw.batchIntervalMs = 2500;
+  await f.race.refresh();
+  assert.equal(f.state().batchIntervalMs, 2500);
+});
+
+test('C-13: missing and invalid intervals fall back to six batches with a 1ms minimum', async t => {
+  const f = await fixture(t);
+  const raw = { ...f.core.getAdminSnapshot(1000), mode: 'charge', startAt: 1000, endAt: 13005 };
+  f.respond = () => ({ ok: true, status: 200, json: async () => raw }); // preserve NaN
+  delete raw.batchIntervalMs;
+  for (const value of [undefined, 0, -1, 1.5, '1000', NaN]) {
+    if (value !== undefined) raw.batchIntervalMs = value;
+    await f.race.refresh();
+    assert.equal(f.state().batchIntervalMs, 2000);
+  }
+  raw.endAt = 1001;
+  await f.race.refresh();
+  assert.equal(f.state().batchIntervalMs, 1);
+});
+
+function publishedSnapshot(f, winners = ['blue']) {
+  return { ...f.core.getAdminSnapshot(1000), state: 'PUBLISHED', mode: winners.length ? 'race' : 'coop',
+    coopUnlocked: true, sealedResult: { ranking: winners.map(teamId => ({ teamId, rank: 1 })) } };
+}
+
+function checkSilentPublication(f, raw) {
+  assert.ok(f.views.length);
+  for (const view of [...f.views, f.race.getPublicRaceView()]) {
+    assert.equal(view.state, 'PUBLISHED');
+    assert.equal(view.roundId, raw.roundId);
+    assert.deepEqual(view.sealedResult.ranking, raw.sealedResult.ranking);
+    assert.equal(view.lastCue, null);
+  }
+}
+
+for (const winners of [['blue'], ['red', 'blue'], []]) {
+  test('C-11/C-17: live publication cues once for ' + (winners.join('+') || 'coop'), async t => {
+    const f = await fixture(t);
+    const raw = publishedSnapshot(f, winners);
+    f.respond = () => Response.json(raw);
+    raw.state = 'SEALED';
+    await f.race.refresh();
+    f.views.length = 0;
+    raw.state = 'PUBLISHED';
+    await f.race.refresh();
+    await f.race.refresh();
+    const cues = f.views.map(v => v.lastCue).filter(Boolean);
+    assert.deepEqual(cues.map(c => c.id), winners.length ? ['winner', 'coop_unlock'] : ['coop_unlock']);
+    if (winners.length) {
+      assert.deepEqual(cues[0].winners, winners);
+      if (winners.length === 1) assert.equal(cues[0].teamId, 'blue');
+      else assert.equal('teamId' in cues[0], false);
+    }
+    raw.state = 'SEALED';
+    await f.race.refresh();
+    f.views.length = 0;
+    raw.state = 'PUBLISHED';
+    await f.race.refresh();
+    checkSilentPublication(f, raw);
+    assert.equal(f.state().history.length, 1);
+  });
+}
+
+test('C-11: startup, source reattachment and cloud origin changes project results silently', async t => {
+  const f = await fixture(t);
+  const raw = publishedSnapshot(f);
+  f.respond = () => Response.json(raw);
+  f.views.length = 0;
+  await f.restart(); // saved lobby, same round published while offline
+  checkSilentPublication(f, raw);
+  assert.equal((await f.race.setSourceMode('local-sim')).state, 'IDLE');
+  f.views.length = 0;
+  await f.race.setSourceMode('cloud');
+  checkSilentPublication(f, raw);
+  raw.roundId = 'r2';
+  f.views.length = 0;
+  await f.race.updateCloudConfig({ cloudBaseUrl: B, adminBearerSecret: 'private-value' });
+  checkSilentPublication(f, raw);
+});
+
+test('C-18: monotonic cooldown retains a throttled leader and ties reset the baseline', async t => {
+  const f = await fixture(t);
+  let mono = 0, wall = 100000;
+  await f.restart({ now: () => wall, monotonicNow: () => mono });
+  async function sample(...leaders) {
+    const raw = { ...f.core.getAdminSnapshot(wall), state: 'RUNNING', startAt: 90000, endAt: 130000 };
+    for (const id of leaders) raw.teams[id].totalTaps = 10;
+    f.respond = () => Response.json(raw);
+    await f.race.refresh();
+    return f.state().lastCue;
+  }
+  assert.equal((await sample('red')).id, 'start');
+  const blue = await sample('blue');
+  assert.equal(blue.id, 'leader_change');
+  assert.equal(blue.teamId, 'blue');
+  wall += 10000;
+  mono = 500;
+  assert.deepEqual(await sample('green'), blue);
+  wall -= 60000;
+  mono = 4000;
+  const green = await sample('green');
+  assert.equal(green.id, 'leader_change');
+  assert.equal(green.teamId, 'green');
+  assert.equal(green.at, wall);
+  mono = 8000;
+  assert.deepEqual(await sample('green', 'red'), green);
+  assert.deepEqual(await sample('red'), green);
+  assert.equal((await sample('blue')).teamId, 'blue');
+});
 
 for (const mode of ['cloud', 'local-sim']) {
   test('SEC-03: origin change clears bearer before any request in ' + mode, async t => {
