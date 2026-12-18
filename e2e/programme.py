@@ -857,9 +857,13 @@ def assess_measurements(case, folder, standing_sha):
         elapsed = dress.get("elapsedSeconds")
         milestones = dress.get("milestones")
         rounds = dress.get("rounds")
+        loops = dress.get("loops")
+        has_rounds = isinstance(rounds, list) and bool(rounds)
+        legacy_loops = ("rounds" not in dress and isinstance(loops, int)
+                        and not isinstance(loops, bool) and loops > 0)
         if (dress.get("status") not in ("passed", "review") or dress.get("full30Minutes") is not True
                 or dress.get("errors") or type(elapsed) not in (int, float) or not 0 < elapsed < float("inf")
-                or not isinstance(rounds, list) or not rounds
+                or not (has_rounds or legacy_loops)
                 or not isinstance(milestones, list) or not milestones
                 or not all(isinstance(entry, dict) and isinstance(entry.get("scene"), str)
                            and entry["scene"].strip() and isinstance(entry.get("graph"), dict)

@@ -48,6 +48,36 @@ class QualificationTests(unittest.TestCase):
                 self.summary.write_text(json.dumps(dict(success=True, metrics=dict(dress=dress))), encoding="utf-8")
                 self.assertEqual(matrix.assess_measurements("dress", self.output, None)[0], "failed")
 
+    def assess_dress(self, dress):
+        self.summary.write_text(json.dumps(dict(success=True, metrics=dict(dress=dress))), encoding="utf-8")
+        return matrix.assess_measurements("dress", self.output, None)[0]
+
+    def test_legacy_dress_pass_and_review(self):
+        dress = dict(complete_dress(), loops=37)
+        del dress["rounds"]
+        self.assertEqual(self.assess_dress(dress), "passed")
+        self.assertEqual(self.assess_dress(dict(dress, status="review")), "review")
+        graph = dict(maxReportedGlitches=1, queueDrops=0, maxGapMs=0)
+        dress["milestones"][0].update(output=["live"], graph=graph)
+        self.assertEqual(self.assess_dress(dress), "review")
+
+    def test_invalid_legacy_dress(self):
+        dress = dict(complete_dress(), loops=37)
+        del dress["rounds"]
+        for field, values in (("loops", [0, -1, True, False, 1.5, "37", None]),
+                              ("rounds", [[], None, {}, "round"]),
+                              ("elapsedSeconds", [0, -1, True, "1800", float("inf"), float("nan")]),
+                              ("milestones", [[], {}, [None], [{}]]),
+                              ("full30Minutes", [False]), ("errors", [["error"]]), ("status", ["failed"])):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.assertEqual(self.assess_dress({**dress, field: value}), "failed")
+        for field in ("loops", "milestones"):
+            with self.subTest(missing=field):
+                partial = dress.copy()
+                del partial[field]
+                self.assertEqual(self.assess_dress(partial), "failed")
+
     def pending(self):
         handoffs = dict(captureSuccess=True, encodeSuccess=False)
         handoff_video.write_summary_atomic(self.output, dict(success=False, metrics=dict(handoffs=handoffs)))
