@@ -1,4 +1,4 @@
-const { randomUUID } = require("node:crypto");
+const { randomInt, randomUUID } = require("node:crypto");
 const express = require("express");
 const bodyParser = require("body-parser");
 const path = require("path");
@@ -51,31 +51,68 @@ function resolveBindHost(rawHost = process.env.HOST) {
   return trimmed || "127.0.0.1";
 }
 
-function isAllowedCorsOrigin(origin, hostHeader) {
-  if (typeof origin !== "string" || !origin.trim()) return false;
-  let parsed;
+const MAX_SPEAK_RAW_TEXT_LENGTH = 2000;
+
+function cryptoRandomFloat() {
+  return randomInt(0, 0x100000000) / 0x100000000;
+}
+
+function bareHostname(hostname) {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "");
+}
+
+function isLoopback(host) {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function parseHostHeader(hostHeader) {
+  if (typeof hostHeader !== "string" || !hostHeader || /[\s@/?#\\]/.test(hostHeader)) return null;
   try {
-    parsed = new URL(origin);
-  } catch (_) {
+    const parsed = new URL("http://" + hostHeader);
+    return parsed.host === hostHeader.toLowerCase() ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedHostHeader(hostHeader, { bindHost } = {}) {
+  const parsed = parseHostHeader(hostHeader);
+  if (!parsed) return false;
+  const host = bareHostname(parsed.hostname);
+  if (isLoopback(host)) return true;
+  const bind = bareHostname(String(bindHost || "").trim());
+  return bind === "0.0.0.0" || bind === "::" ? net.isIP(host) !== 0 : host === bind;
+}
+
+function isAllowedCorsOrigin(origin, hostHeader, {
+  studioUrl = avatarBridgeModule.DEFAULT_STUDIO_URL,
+  extraLoopbackPorts = [8888]
+} = {}) {
+  const target = parseHostHeader(hostHeader);
+  if (!target || typeof origin !== "string") return false;
+  const host = bareHostname(target.hostname);
+  if (!isLoopback(host) && !net.isIP(host)) return false;
+
+  try {
+    const parsed = new URL(origin);
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.origin !== origin.toLowerCase()) return false;
+    const local = isLoopback(bareHostname(parsed.hostname));
+    if (parsed.host === target.host || (local && isLoopback(host) && parsed.port === target.port)) return true;
+    if (local && parsed.protocol === "http:" && extraLoopbackPorts.includes(Number(parsed.port || 80))) return true;
+
+    const studio = new URL(studioUrl);
+    return parsed.origin === studio.origin ||
+      (local && isLoopback(bareHostname(studio.hostname)) &&
+        parsed.protocol === studio.protocol && parsed.port === studio.port);
+  } catch {
     return false;
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  const hostname = parsed.hostname.toLowerCase();
-  if (
-    hostname === "127.0.0.1" ||
-    hostname === "localhost" ||
-    hostname === "[::1]" ||
-    hostname === "::1"
-  ) {
-    return true;
-  }
-  const normalizedHost = String(hostHeader || "").trim().toLowerCase();
-  const bareHost = hostname.replace(/^\[|\]$/g, "");
-  return Boolean(
-    normalizedHost &&
-    net.isIP(bareHost) !== 0 &&
-    parsed.host.toLowerCase() === normalizedHost
-  );
+}
+
+function setHtmlHeaders(res, filePath) {
+  if (!/\.html?$/i.test(filePath)) return;
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
 }
 
 function sortRecordsNewestFirst(records = []) {
@@ -409,12 +446,15 @@ function createApp({
   watchFiles = false,
   rehearsal = null,
   offline = false,
-  random = Math.random,
+  bindHost = resolveBindHost(),
+  random = cryptoRandomFloat,
   ttsService,
   avatarBridge,
   live2dStudioUrl = avatarBridgeModule.DEFAULT_STUDIO_URL,
   awardInterWinnerPauseMs = 420
 } = {}) {
+  const resolvedBindHost = resolveBindHost(bindHost);
+  let prebakeInFlight = false;
   const resolvedDataDir = resolveCanonicalDir(dataDir);
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedMirrorDir =
@@ -1033,24 +1073,14 @@ function createApp({
     });
   }
 
-  // Body parsers (5MB limit for CSV uploads)
-  app.use(bodyParser.json({ limit: "5mb" }));
-  app.use(bodyParser.urlencoded({ extended: true, limit: "5mb" }));
-
-  // Handle malformed JSON cleanly under /api
-  app.use((err, req, res, next) => {
-    if (err && err.type === "entity.parse.failed" && req.path.startsWith("/api")) {
-      return res.status(400).json({ ok: false, error: "無效的 JSON 請求內容" });
-    }
-    return next(err);
-  });
-
-  // Scoped CORS & cross-origin guard for /api routes ONLY (loopback & same-origin only)
   app.use("/api", (req, res, next) => {
+    if (!isAllowedHostHeader(req.headers.host, { bindHost: resolvedBindHost })) {
+      return res.status(403).json({ ok: false, error: "不允許的主機位址" });
+    }
     const origin = req.headers.origin;
     res.setHeader("Vary", "Origin");
     if (origin !== undefined) {
-      if (!isAllowedCorsOrigin(origin, req.headers.host)) {
+      if (!isAllowedCorsOrigin(origin, req.headers.host, { studioUrl: live2dStudioUrl })) {
         return res.status(403).json({ ok: false, error: "不允許的跨來源請求" });
       }
       res.setHeader("Access-Control-Allow-Origin", origin);
@@ -1061,6 +1091,18 @@ function createApp({
       return res.sendStatus(204);
     }
     return next();
+  });
+
+  // Body parsers (5MB limit for CSV uploads)
+  app.use(bodyParser.json({ limit: "5mb" }));
+  app.use(bodyParser.urlencoded({ extended: true, limit: "5mb" }));
+
+  // Handle malformed JSON cleanly under /api
+  app.use((err, req, res, next) => {
+    if (err && err.type === "entity.parse.failed" && req.path.startsWith("/api")) {
+      return res.status(400).json({ ok: false, error: "無效的 JSON 請求內容" });
+    }
+    return next(err);
   });
 
   const apiRouter = express.Router();
@@ -1868,7 +1910,11 @@ function createApp({
         motionPreset = "roof_open_hype";
       }
     } else {
-      text = ttsModule.sanitizeNonTieredText(String(body.text || "").trim());
+      const rawText = String(body.text || "");
+      if (rawText.length > MAX_SPEAK_RAW_TEXT_LENGTH) {
+        return res.status(400).json({ ok: false, error: "單次臨時播報台詞內容過長，請縮減至 2000 字以內" });
+      }
+      text = ttsModule.sanitizeNonTieredText(rawText.trim());
       if (!text) {
         return res.status(400).json({ ok: false, error: "請輸入要由 AI MC 播報的台詞" });
       }
@@ -1898,23 +1944,35 @@ function createApp({
 
   apiRouter.post("/admin/avatar/prebake", async (req, res) => {
     if (offlinePlayback) return res.status(409).json({ok:false, error:"離線播放中。請用「重新核對音庫」檢查本機檔案。"});
-    const body = req.body || {};
-    const targetVoices = body.allVoices
-      ? Object.keys(ttsModule.VOICE_PROFILES)
-      : [showState.avatar.voiceId];
-    const summary = await activeTtsService.prebakeDataset({
-      voiceIds: targetVoices,
-      awardsSections: awardsDataset.sections,
-      prizes: dataset.prizes,
-      concurrency: 3,
-      force: Boolean(body.force),
-      timeoutMs: 10000
-    });
-    return res.json({
-      ok: summary.ok,
-      summary,
-      state: buildAdminState()
-    });
+    if (prebakeInFlight) {
+      return res.status(409).json({
+        ok: false, code: "PREBAKE_IN_PROGRESS", error: "語音預熱正在進行中，請稍候完成後再操作。"
+      });
+    }
+    prebakeInFlight = true;
+    try {
+      const body = req.body || {};
+      const targetVoices = body.allVoices
+        ? Object.keys(ttsModule.VOICE_PROFILES)
+        : [showState.avatar.voiceId];
+      const summary = await activeTtsService.prebakeDataset({
+        voiceIds: targetVoices,
+        awardsSections: awardsDataset.sections,
+        prizes: dataset.prizes,
+        concurrency: 3,
+        force: Boolean(body.force),
+        timeoutMs: 10000
+      });
+      return res.json({
+        ok: summary.ok,
+        summary,
+        state: buildAdminState()
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: `語音預熱失敗：${err.message}` });
+    } finally {
+      prebakeInFlight = false;
+    }
   });
 
   apiRouter.get("/avatar/audio/*", (req, res) => {
@@ -1980,11 +2038,13 @@ function createApp({
   app.get("/", (req, res, next) => {
     const primaryIndex = path.join(resolvedStaticDir, "index.html");
     if (fs.existsSync(primaryIndex)) {
+      setHtmlHeaders(res, primaryIndex);
       return res.sendFile(primaryIndex);
     }
     if (!hasExplicitStaticDir) {
       const fallbackIndex = path.join(fallbackDistDir, "index.html");
       if (fs.existsSync(fallbackIndex)) {
+        setHtmlHeaders(res, fallbackIndex);
         return res.sendFile(fallbackIndex);
       }
     }
@@ -1992,9 +2052,9 @@ function createApp({
   });
 
   // Static files
-  app.use(express.static(resolvedStaticDir));
+  app.use(express.static(resolvedStaticDir, { setHeaders: setHtmlHeaders }));
   if (!hasExplicitStaticDir && fallbackDistDir !== resolvedStaticDir && fs.existsSync(fallbackDistDir)) {
-    app.use(express.static(fallbackDistDir));
+    app.use(express.static(fallbackDistDir, { setHeaders: setHtmlHeaders }));
   }
 
   // Optional file watcher for external edits on disk
@@ -2183,7 +2243,7 @@ function run(...args) {
   }
 
   const host = resolveBindHost(parsed.hostOverride);
-  const app = createApp({ watchFiles: true, mirrorDir: parsed.mirrorDir || null });
+  const app = createApp({ bindHost: host, watchFiles: true, mirrorDir: parsed.mirrorDir || null });
   const server = app.listen(port, host, () => {
     const address = server.address();
     const listeningPort = typeof address === "object" && address ? address.port : port;
@@ -2216,6 +2276,9 @@ module.exports = {
   createApp,
   run,
   parseRunArgs,
+  MAX_SPEAK_RAW_TEXT_LENGTH,
+  cryptoRandomFloat,
+  isAllowedHostHeader,
   isAllowedCorsOrigin,
   resolveBindHost
 };

@@ -45,6 +45,35 @@ async function fixture(t, options = {}) {
   return { post, state, presence, draw, cacheDir, admin: async () => (await fetch(api + "/admin/state")).json() };
 }
 
+test("SEC-19 default winner selection avoids Math.random", async t => {
+  const help = require("./help");
+  const save = help.saveStateAtomic;
+  const mathRandom = t.mock.method(Math, "random", () => { throw new Error("Math.random must not be used"); });
+  // Selection is complete at this boundary. Atomic writes use Math.random for temp filenames.
+  t.mock.method(help, "saveStateAtomic", (...args) => {
+    assert.ok(args[1].records.length);
+    mathRandom.mock.restore();
+    return save(...args);
+  });
+  const f = await fixture(t);
+  await f.post("/draw", await f.draw());
+  assert.equal(mathRandom.mock.callCount(), 0);
+  assert.ok((await f.admin()).records.length);
+});
+
+test("SEC-19 injected RNG reproduces the same winners", async t => {
+  async function drawIds() {
+    const random = t.mock.fn(() => 0);
+    const f = await fixture(t, { random });
+    await f.post("/draw", await f.draw());
+    assert.ok(random.mock.callCount() > 0);
+    const ids = (await f.admin()).records.map(record => record.participantId);
+    assert.ok(ids.length && ids.every(Boolean));
+    return ids;
+  }
+  assert.deepEqual(await drawIds(), await drawIds());
+});
+
 const privateKeys = new Set([
   "records", "stats", "health", "ticketNo", "participantId", "pool", "tier", "mirror",
   "auditPending", "currentRoundPrizeId", "datasetSummary", "cacheCoverage"

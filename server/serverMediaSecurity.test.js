@@ -6,7 +6,11 @@ const path = require("node:path");
 const { EventEmitter, once } = require("node:events");
 const http = require("node:http");
 const { Writable } = require("node:stream");
-const { createApp, createSseHub, isWindowsReservedFilename, validateExactVideoFilename, unlinkFileWithRetry } = require("./server");
+const ttsModule = require("./ttsService");
+const {
+  createApp, createSseHub, isWindowsReservedFilename, validateExactVideoFilename, unlinkFileWithRetry,
+  isAllowedHostHeader, isAllowedCorsOrigin, cryptoRandomFloat
+} = require("./server");
 
 async function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-guard-"));
@@ -45,8 +49,126 @@ async function fixture(t, options = {}) {
     assert.equal(response.status, status, filename);
     return result;
   }
-  return { app, api, videos, dataDir, cacheDir, upload, uploadUrl, remove };
+  return { app, api, videos, dataDir, cacheDir, staticDir, upload, uploadUrl, remove };
 }
+
+test("SEC-01 Host requires a canonical loopback or bound address", () => {
+  for (const host of ["127.0.0.1:8090", "localhost:8090", "[::1]:8090"]) {
+    assert.equal(isAllowedHostHeader(host), true);
+  }
+  for (const host of [undefined, null, 123, "", " localhost", "localhost\r\n", "user@localhost",
+    "localhost/path", "localhost?x", "localhost#x", "localhost:65536", "127.1", "localhost:08090",
+    "evil.example:8090", "127.0.0.1.evil.example:8090", "192.168.1.50:8090"]) {
+    assert.equal(isAllowedHostHeader(host, { bindHost: "127.0.0.1" }), false, String(host));
+  }
+  for (const bindHost of ["192.168.1.50", "0.0.0.0", "::"]) {
+    assert.equal(isAllowedHostHeader("192.168.1.50:8090", { bindHost }), true);
+    assert.equal(isAllowedHostHeader("evil.example:8090", { bindHost }), false);
+  }
+  assert.equal(isAllowedHostHeader("[fd00::1]:8090", { bindHost: "[FD00::1]" }), true);
+});
+
+test("SEC-01 API rejects forged Host even without Origin and before OPTIONS", async t => {
+  const { api } = await fixture(t);
+  for (const method of ["GET", "OPTIONS"]) {
+    const req = http.request(api + "/state", { method, headers: { Host: "evil.example:18888" } });
+    req.end();
+    const [response] = await once(req, "response");
+    let body = "";
+    response.setEncoding("utf8");
+    for await (const chunk of response) body += chunk;
+    assert.equal(response.statusCode, 403);
+    assert.deepEqual(JSON.parse(body), { ok: false, error: "不允許的主機位址" });
+  }
+});
+
+test("SEC-01 CORS allows only matching hosts, configured Studio and dev origins", async t => {
+  const studioUrl = "http://127.0.0.1:5199";
+  const { api } = await fixture(t, { live2dStudioUrl: studioUrl });
+  const { host, origin: base } = new URL(api);
+  for (const origin of [base, base.replace("127.0.0.1", "localhost"), studioUrl,
+    "http://[::1]:5199", "http://localhost:8888"]) {
+    assert.equal(isAllowedCorsOrigin(origin, host, { studioUrl }), true, origin);
+    const res = await fetch(api + "/state", { headers: { Origin: origin } });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("access-control-allow-origin"), origin);
+  }
+  for (const origin of ["http://127.0.0.1:3000", "http://localhost:9999", "http://[::1]:4000",
+    "http://127.0.0.1:8080", "https://127.0.0.1:5173", "http://localhost:5173",
+    "https://localhost:5199", "https://localhost:8888", "http://localhost:8888/path",
+    "http://user@localhost:8888", "null", "http://evil.example"]) {
+    assert.equal(isAllowedCorsOrigin(origin, host, { studioUrl }), false, origin);
+    const res = await fetch(api + "/state", { headers: { Origin: origin } });
+    assert.equal(res.status, 403, origin);
+    assert.equal(res.headers.get("access-control-allow-origin"), null);
+  }
+});
+
+test("SEC-16 prebake rejects overlap and releases on success and failure", { timeout: 10000 }, async t => {
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  let calls = 0;
+  const { api } = await fixture(t, { ttsService: {
+    inspectCacheCoverage: () => ({}),
+    async prebakeDataset() {
+      calls++;
+      if (calls === 1) {
+        started.resolve();
+        return pending.promise;
+      }
+      if (calls === 2) throw new Error("failed");
+      return { ok: true };
+    }
+  } });
+  const post = () => fetch(api + "/admin/avatar/prebake", { method: "POST", signal: AbortSignal.timeout(5000) });
+  const first = post();
+  await started.promise;
+  try {
+    const conflict = await post();
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).code, "PREBAKE_IN_PROGRESS");
+    assert.equal(calls, 1);
+  } finally {
+    pending.resolve({ ok: true });
+  }
+  assert.equal((await first).status, 200);
+  const failure = await post();
+  assert.equal(failure.status, 500);
+  assert.deepEqual(await failure.json(), { ok: false, error: "語音預熱失敗：failed" });
+  assert.equal((await post()).status, 200);
+  assert.equal(calls, 3);
+});
+
+test("SEC-17 Stage and Admin HTML retain iframe support", async t => {
+  const { api, staticDir } = await fixture(t);
+  for (const name of ["index.html", "admin.html"]) {
+    fs.writeFileSync(path.join(staticDir, name), "<!doctype html>");
+    const res = await fetch(new URL(name === "index.html" ? "/" : "/admin.html", api));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(res.headers.get("x-frame-options"), null);
+    assert.equal(res.headers.get("content-security-policy"), null);
+  }
+});
+
+test("SEC-18 raw speech length is capped before trimming and sanitizing", async t => {
+  const { api } = await fixture(t);
+  const sanitize = t.mock.method(ttsModule, "sanitizeNonTieredText");
+  const res = await fetch(api + "/admin/avatar/speak", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: " ".repeat(2001) })
+  });
+  assert.equal(res.status, 400);
+  assert.equal(sanitize.mock.callCount(), 0);
+  assert.equal((await res.json()).error, "單次臨時播報台詞內容過長，請縮減至 2000 字以內");
+});
+
+test("SEC-19 cryptoRandomFloat returns varying finite samples in [0, 1)", () => {
+  const samples = Array.from({ length: 64 }, cryptoRandomFloat);
+  assert.ok(samples.every(x => Number.isFinite(x) && x >= 0 && x < 1));
+  assert.ok(new Set(samples).size > 1);
+});
 
 test("playlist writes support legacy clients and reject stale or invalid preconditions", async t => {
   const { api, videos, cacheDir } = await fixture(t);
