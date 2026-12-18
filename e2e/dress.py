@@ -1,6 +1,8 @@
 """A18. Run one continuous show against the disposable rehearsal server only."""
 
 import json
+import os
+import sys
 from pathlib import Path
 import tempfile
 import time
@@ -11,13 +13,57 @@ from demo import AUDIO, VERSION, load_demo, select_role
 PROBE = Path(__file__).with_name("soak_metrics.js").read_text(encoding="utf-8")
 
 
+def configure_utf8_streams(streams=None):
+    if streams is None:
+        streams = (sys.stdout, sys.stderr)
+    for stream in streams:
+        try:
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def write_json_atomic(target, payload, *, exclusive=False, indent=2):
+    target = Path(target)
+    data = json.dumps(payload, indent=indent, ensure_ascii=False, allow_nan=False) + "\n"
+    if exclusive and (target.exists() or target.is_symlink()):
+        raise FileExistsError(str(target))
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=target.parent,
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as draft:
+            tmp_path = Path(draft.name)
+            draft.write(data)
+            draft.flush()
+            os.fsync(draft.fileno())
+        if exclusive:
+            try:
+                os.link(tmp_path, target)
+                return
+            except FileExistsError:
+                raise
+            except OSError:
+                # Filesystems without hard links only allow a best-effort existence check.
+                if target.exists() or target.is_symlink():
+                    raise FileExistsError(str(target))
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def check_fixture(show):
     root = Path(show.temp).resolve(strict=True)
     if (not __debug__ or show.args.suite != "dress" or show.args.seconds <= 0
             or root.parent != Path(tempfile.gettempdir()).resolve() or not root.name.startswith("mc-e2e-")
             or urlsplit(show.url).hostname != "127.0.0.1"
-            or (root / "synthetic.only").read_text() != "isolated"
-            or (root / "demo-voices").read_text() != VERSION):
+            or (root / "synthetic.only").read_text(encoding="utf-8") != "isolated"
+            or (root / "demo-voices").read_text(encoding="utf-8") != VERSION):
         raise RuntimeError("Use only the isolated dress rehearsal with assertions enabled.")
     state = show.api()
     d = state["director"]
@@ -48,7 +94,7 @@ def check_output(events, levels, expected, voice):
         action = event.get("event")
         kind = event.get("type")
         cue = event.get("cueId")
-        assert action not in ("failed", "live-error"), event
+        assert action not in ("failed", "live-error", "mute-failed"), event
         if kind in ("play", "live-start"):
             assert not active and cue and cue not in seen_ids, (active, event)
             assert event["voiceId"] == voice
@@ -175,10 +221,7 @@ class Dress:
 
     def save(self):
         self.summary.update(elapsedSeconds=round(self.elapsed(), 2), current=self.current)
-        target = self.show.out / "dress.json"
-        draft = target.with_suffix(".tmp")
-        draft.write_text(json.dumps(self.summary, ensure_ascii=False, indent=2), encoding="utf-8")
-        draft.replace(target)
+        write_json_atomic(self.show.out / "dress.json", self.summary)
 
     def begin(self, scene):
         self.current = scene
@@ -489,6 +532,7 @@ class Dress:
 
 
 def run_dress(show):
+    configure_utf8_streams()
     dress = Dress(show)
     try:
         dress.run()

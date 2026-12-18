@@ -2,8 +2,11 @@
 import argparse
 import base64
 import bisect
+from contextlib import suppress
 from hashlib import sha256
 import json
+import math
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -14,9 +17,56 @@ from types import SimpleNamespace
 from urllib.parse import urlsplit
 import wave
 
-from playwright.sync_api import sync_playwright
 from demo import AUDIO, load_demo, select_role
-from rehearsal import ROOT, Show
+
+ROOT = Path(__file__).resolve().parents[1]
+MAX_FRAME_GAP_MS = 1000.0
+MAX_END_GAP_MS = 1000.0
+
+
+def configure_utf8_streams(streams=None):
+    if streams is None:
+        streams = (sys.stdout, sys.stderr)
+    for stream in streams:
+        try:
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def write_json_atomic(target, payload, *, exclusive=False, indent=2):
+    target = Path(target)
+    data = json.dumps(payload, indent=indent, ensure_ascii=False, allow_nan=False) + "\n"
+    if exclusive and (target.exists() or target.is_symlink()):
+        raise FileExistsError(str(target))
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=target.parent,
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as draft:
+            tmp_path = Path(draft.name)
+            draft.write(data)
+            draft.flush()
+            os.fsync(draft.fileno())
+        if exclusive:
+            try:
+                os.link(tmp_path, target)
+                return
+            except FileExistsError:
+                raise
+            except OSError:
+                # Filesystems without hard links only allow a best-effort existence check.
+                if target.exists() or target.is_symlink():
+                    raise FileExistsError(str(target))
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
 
 # Read the same post-gain MC bus that the lip-sync test measures. The tap
 # has zero outputs and no microphone inputs. The browser itself stays muted.
@@ -166,7 +216,8 @@ def record_projection(show, output, perform):
         client.send("Page.stopScreencast")
         client.remove_listener("Page.screencastFrame", receive)
         tap = page.evaluate("stopCapture()")
-        (output/"timing.json").write_text(json.dumps(dict(capture=tap, timestamps=frames, sizes=sorted(sizes))),encoding="utf-8")
+        write_json_atomic(output / "timing.json", dict(capture=tap, timestamps=frames, sizes=sorted(sizes)),
+                          exclusive=False, indent=None)
         with wave.open(str(output/"host.wav"),"wb") as wav:
             wav.setparams((1,2,tap["rate"],0,"NONE","NONE"))
             for offset in range(0,tap["count"]*2,131072):
@@ -222,11 +273,17 @@ def wall_time(seconds, anchors):
     return x + (seconds-a)*(y-x)/(b-a)
 
 
-def encode(folder, ffmpeg):
+def encode(folder, ffmpeg, *, max_gap_ms=MAX_FRAME_GAP_MS, max_end_gap_ms=MAX_END_GAP_MS):
     timing = json.loads((folder/"timing.json").read_text(encoding="utf-8"))
     # JPEG compression can finish out of order. Retain the original image
     # number, sorted by paint timestamp instead of transport arrival.
-    frames, indices = zip(*sorted((t,i) for i,t in enumerate(timing["timestamps"])))
+    timestamps = timing.get("timestamps")
+    if not isinstance(timestamps, list) or len(timestamps) < 2:
+        raise RuntimeError("Incomplete speech capture: insufficient frames")
+    if any(isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t)
+           for t in timestamps):
+        raise RuntimeError("Incomplete speech capture: invalid frame timestamps")
+    frames, indices = zip(*sorted((t, i) for i, t in enumerate(timestamps)))
     tap = timing["capture"]
     anchors=tap["anchors"]
     if timing["sizes"] != [[1440,810]] or tap["missing"] or tap["overflow"] or tap["peak"]<=.01 or len(anchors)<2:
@@ -240,11 +297,23 @@ def encode(folder, ffmpeg):
     rate = 30
     frame_count = round(duration*rate)
     final = folder / "onigiri-rehearsal.mp4"
-    gaps = sorted((b-a)*1000 for a,b in zip(frames,frames[1:]))
+    end = wall_time(first + duration, anchors)
+    gaps = sorted((b - a) * 1000.0 for a, b in zip(frames, frames[1:]))
+    max_gap = gaps[-1]
+    head_gap_ms = max(0.0, (frames[0] - start) * 1000.0)
+    tail_gap_ms = max(0.0, (end - frames[-1]) * 1000.0)
+    if head_gap_ms > max_gap_ms:
+        raise RuntimeError(f"Incomplete frame coverage: first frame trails audio start by "
+                           f"{head_gap_ms:.1f}ms (limit {max_gap_ms:.1f}ms)")
+    if max_gap > max_gap_ms:
+        raise RuntimeError(f"Frozen frame gap {max_gap:.1f}ms exceeds {max_gap_ms:.1f}ms limit")
+    if tail_gap_ms > max_end_gap_ms:
+        raise RuntimeError(f"Incomplete frame coverage: last frame precedes audio end by "
+                           f"{tail_gap_ms:.1f}ms (limit {max_end_gap_ms:.1f}ms)")
     stats = dict(seconds=round(duration,3), originalFrames=len(frames), encodedFrames=frame_count,
                  width=1440, height=810,
                  sourceFps=round(len(frames)/duration,2), sourceP95Ms=round(gaps[int(.95*len(gaps))],2),
-                 maxGapMs=round(gaps[-1],2), clockDriftMs=round(clock_range*1000,2),
+                 maxGapMs=round(max_gap, 2), tailGapMs=round(tail_gap_ms, 2), clockDriftMs=round(clock_range*1000,2),
                  channels=1, rate=tap["rate"], peak=round(tap["peak"],5),
                  silentGaps=len(tap["gaps"]), audibleGaps=tap["missing"])
     print(json.dumps(stats), flush=True)
@@ -258,15 +327,18 @@ def encode(folder, ffmpeg):
             n=max(0, bisect.bisect_right(frames,wall_time(first+(i+.5)/rate, anchors))-1)
             proc.stdin.write((folder/"frames"/f"{indices[n]:05}.jpg").read_bytes())
     finally:
-        proc.stdin.close()
-        if proc.wait(): raise RuntimeError("Failed to encode preview")
+        with suppress(OSError):
+            proc.stdin.close()
+        returncode = proc.wait()
+    if returncode:
+        raise RuntimeError("Failed to encode preview")
     subprocess.run([ffmpeg,"-v","error","-xerror","-i",str(final),"-map","0:v","-map","0:a","-f","null","-"],check=True)
     stats.update(sha256=sha256(final.read_bytes()).hexdigest(), synthetic=True)
-    with (folder/"recording.json").open("x", encoding="utf-8") as target:
-        json.dump(stats, target, indent=2, allow_nan=False)
+    write_json_atomic(folder / "recording.json", stats, exclusive=True, indent=2)
 
 
 def main():
+    configure_utf8_streams()
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
@@ -283,6 +355,9 @@ def main():
         import imageio_ffmpeg
         ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
     if not args.encode_only:
+        from playwright.sync_api import sync_playwright
+        from rehearsal import Show
+
         output.mkdir(exist_ok=False)
         options=SimpleNamespace(suite="showcase-extra" if args.extra else "demo",
             studio=ROOT.parent/"langcore-live2d-studio",out=output,
