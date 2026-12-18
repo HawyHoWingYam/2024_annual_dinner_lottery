@@ -24,7 +24,7 @@
 
 ## 本機版本與初聽筆記
 
-**AI 全句示範繼續用 [VoxCPM2](https://huggingface.co/openbmb/VoxCPM2)。** 倒數、祝賀、加碼採用[六句固定批次](demo-whole.md)的原檔，連合照和補抽，兩把聲一共有十段全句。只有示範聲庫的「元氣 × 興奮」會使用這批演繹。現場即時變聲另用 LLVC。本頁沒有換掉任何已啟用的聲卡。
+**AI 全句示範繼續用 [VoxCPM2](https://huggingface.co/openbmb/VoxCPM2)。** 倒數、祝賀、加碼採用[六句固定批次](demo-whole.md)的原檔，連合照和補抽，兩把聲一共有十段全句。只有示範聲庫的「元氣 × 興奮」會使用這批演繹。本頁沒有換掉任何已啟用的聲卡。
 
 比較用的 [CosyVoice 3](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) 用同角色另一句合成音作參考。各做三輪六句，分別用逐句語氣指令、跟隨參考、廣東話指令配合模型用讀法。指定指令時參照[官方範例](https://github.com/QwenAudio/CosyVoice/blob/main/example.py)及 [frontend_instruct2](https://github.com/QwenAudio/CosyVoice/blob/main/cosyvoice/cli/frontend.py)，保留聲音給聲學模型，語言模型只收指令與目標稿。這是社群 INT8 版本的本機對照，結果受模型轉換、取樣、文本和合成參考影響。
 
@@ -36,16 +36,16 @@
 
 ## 重製方式
 
-每次另選新的輸出目錄。只使用受控本機原件，保留授權說明及檔案來源。工具不會自動取得模型、連到活動服務或觸碰正式音庫。CPU 合成較耗時，請與現場變聲、效能測試及綵排分開。
+每次另選新的輸出目錄。只使用受控本機原件，保留授權說明及檔案來源。工具不會自動取得模型、連到活動服務或觸碰正式音庫。CPU 合成較耗時，請與效能測試及綵排分開。
 
 ### 比較兩個合成器
 
 這 22 組歷史試音中，倒數、祝賀和加碼共六組比較 CPU VoxCPM2 與 ONNX CosyVoice 3。其餘十六組比較原版和全句演繹。RTX 5060 Ti 離線製作另見[GPU 離線批量製作](voice-production.md#gpu-離線批量製作)，可用 `voice_pack.js` 配合 `render_voice_gpu.py` 製作 CC0 香港粵語 `hk-qwen3-tts` 聲庫。
 
-現用 Python 3.12。即場變聲和本節 `cosy_pilot.py` 使用 `artifacts\mc-onnx` 的 ONNX Runtime，試製另需 NumPy、SoundFile 和 `tokenizers==0.21.4`。音訊工具和 PyTorch GPU 合成另用 `artifacts\voice-gpu-py312`，Qwen 後端獨立用 `artifacts\qwen-tts-py312`。切勿把 PyTorch 裝進 `mc-onnx`。另備 `artifacts/demo-whole-v1/` 及[指定的社群 ONNX 版本](https://huggingface.co/moonbox-dev/Fun-CosyVoice3-0.5B-2512-ONNX/tree/a5117fc99f951945b756191b7400727a48ba8392/int8)。模型和對應推理程式不隨專案或試演 ZIP 提供。請先核對來源、程式碼和演出使用條件。
+在獨立 Python 3.12 環境執行 `cosy_pilot.py`，備妥 ONNX Runtime、NumPy、SoundFile、`tokenizers==0.21.4` 和 [離線音訊工具](../server/scripts/offline_audio_utils.py)所需依賴。GPU 合成及 Qwen 後端另設環境。
 
 ~~~powershell
-$mc = "artifacts/mc-onnx/Scripts/python.exe"
+$mc = "python"
 $repo = "moonbox-dev/Fun-CosyVoice3-0.5B-2512-ONNX"
 $rev = "a5117fc99f951945b756191b7400727a48ba8392"
 hf download $repo --revision $rev --include "int8/*" --local-dir artifacts/cosy3-source
@@ -119,4 +119,4 @@ python -B -X utf8 -u server/scripts/delivery_lab.py --out artifacts/delivery-lab
 python -B -X utf8 -u e2e/delivery_lab_browser.py --source artifacts/delivery-lab-02 --out artifacts/delivery-lab-check-02
 ~~~
 
-`index.html` 可單獨使用。`metrics.json` 保留來源批次、配對、響度、時長、音檔及頁面摘要。瀏覽器測試核對三種畫面寬度、44 段正常速度播放、五次中斷、連播空檔取消、睇稿和揭曉門檻及重開清空。毋須開咪、評分或匯出。完整素材留在本機。
+`index.html` 可單獨使用。`metrics.json` 保留來源批次、配對、響度、時長、音檔及頁面摘要。瀏覽器測試核對三種畫面寬度、44 段正常速度播放、五次中斷、連播空檔取消、睇稿和揭曉門檻及重開清空。毋須評分或匯出。完整素材留在本機。

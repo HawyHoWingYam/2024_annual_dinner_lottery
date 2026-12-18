@@ -19,25 +19,22 @@ npm.cmd --prefix interaction/cloud ci --no-audit --no-fund
 
 Leave installation scripts enabled in `interaction/cloud/`. Wrangler requires the `workerd` and `esbuild` postinstall scripts.
 
-### Four isolated Python 3.12 environments
+### Isolated Python 3.12 environments
 
-Keep all four environments under the Git-ignored `artifacts\` directory. Never install PyTorch in `mc-onnx`. For Blackwell `sm_120`, create fresh PyTorch 2.7+ environments with CUDA 12.8 (`cu128`). Never copy an older CUDA 12.4 environment onto that hardware.
+Keep production and browser environments separate under the Git-ignored `artifacts/` directory. Stage plays prepared audio without Python.
 
 | Environment | Purpose | Packages or lockfile |
 | --- | --- | --- |
-| `artifacts\mc-onnx` | Live voice conversion (VC) via `live_voice.py` with `llvc`, `meanvc2-cuda` or `rvc-cuda` (`rvc-onnx-v1`). Use `live_voice.py --install` only for the LLVC reference. | Choose either `server\scripts\requirements-voice.txt` (CPU, `onnxruntime==1.23.2`) or `server\scripts\requirements-voice-gpu.txt` (GPU, `onnxruntime-gpu==1.23.2` with CUDA 12 and cuDNN 9 DLLs). |
-| `artifacts\voice-gpu-py312` | Non-Qwen offline GPU TTS (`render_voice_gpu.py`), Cantonese viseme alignment (`align_visemes.py --backend ctc`), Python unit suites and PyTorch `rvc-pth-v2`. | PyTorch 2.7+ (`cu128` for Blackwell), `transformers`, `pycantonese`, `pyloudnorm`, `soundfile`, `Pillow`. |
+| `artifacts\voice-gpu-py312` | Offline GPU synthesis, Cantonese CTC alignment and tests for `offline_audio_utils.py` | Follow `server/scripts/requirements-offline-tts-gpu.txt` for Blackwell (`cu128`). |
 | `artifacts\qwen-tts-py312` | Offline CC0 Cantonese voice pack and B3 cue synthesis with `hk-qwen3-tts` / `qwen3-tts`. | PyTorch (`cu128`) and `qwen-tts`. Isolation keeps its pinned `transformers` version from conflicting with `voice-gpu-py312`. |
 | `artifacts\e2e-pw` | Browser tests with installed Windows Edge or Chrome. No Chromium download needed. | `playwright==1.58.0` and `server\scripts\requirements-audition.txt`. |
 
-This example creates all four environments and installs the CPU ONNX and local browser dependencies. For GPU ONNX, substitute the GPU lockfile before installing.
+Create the environments you need. This example installs the browser dependencies.
 
 ```powershell
-py -3.12 -m venv artifacts\mc-onnx
 py -3.12 -m venv artifacts\voice-gpu-py312
 py -3.12 -m venv artifacts\qwen-tts-py312
 py -3.12 -m venv artifacts\e2e-pw
-.\artifacts\mc-onnx\Scripts\python.exe -m pip install -r server\scripts\requirements-voice.txt
 .\artifacts\e2e-pw\Scripts\python.exe -m pip install playwright==1.58.0 -r server\scripts\requirements-audition.txt
 ```
 
@@ -59,7 +56,7 @@ node --test e2e/xiaomi_bridge.test.cjs
 
 ### Python unit tests
 
-Use Python 3.12 with the suite's dependencies installed. For live VC or GPU tests, replace `python` with `.\artifacts\mc-onnx\Scripts\python.exe` for ONNX or `.\artifacts\voice-gpu-py312\Scripts\python.exe` for PyTorch.
+Use Python 3.12 with the suite’s dependencies installed. For PyTorch tests, run the interpreter in `artifacts/voice-gpu-py312`.
 
 ```powershell
 python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
@@ -87,7 +84,7 @@ $pw = '.\artifacts\e2e-pw\Scripts\python.exe'
 Run the offline preflight on a configured show machine. The Compose check validates the [rehearsal configuration](docs/container-rehearsal.md) without starting containers.
 
 ```powershell
-.\start-show.ps1 -Rehearsal -NoStudio -NoVoice -CheckOnly
+.\start-show.ps1 -Rehearsal -NoStudio -CheckOnly
 .\start-show.ps1 -Offline -CheckOnly
 node server/scripts/eventBackup.cjs status --data server/data --cache server/cache
 node server/scripts/recover-lottery.js --status
@@ -101,7 +98,7 @@ Every PR author and reviewer must verify all four decisions.
 
 - [ ] **[ADR-0001](docs/adr/0001-separate-display-label-from-eligibility-tier.md) · Non-tiered public presentation.** Inspect the Stage UI, `buildStageState()`, AI MC lines in `server/speechPlan.js` and printed cards in `interaction/server/cardSafety.mjs`. Exclude `tier` (`Small`, `Medium`, `Large`, `Grand`), `pool`, `FT/PT/Guest`, `ticketNo` and ranking terms such as 頭獎, 特等獎, 一二三等獎, 大獎 and 小獎.
 - [ ] **[ADR-0002](docs/adr/0002-uniform-ticket-draw-with-quota-caps-and-void-redraw.md) · Uniform draw and atomic state.** Sample eligible tickets uniformly at 1:1 odds after quota checks. The FT Safeguard must reserve enough quota in Large/Grand-eligible FT groups for all remaining Large and Grand slots. Preserve append-only `VALID`/`VOIDED` history. Return the voided winner's quota to the original group and redraw without that winner. Preserve atomic `state.json` and `.bak` writes and USB `-MirrorDir` divergence protection. Never delete or overwrite `server/cache/state.json` during tests.
-- [ ] **[ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md) · Offline operation and panic safety.** Verify Stage, Lottery, Awards and Video Deck remain fully functional without Studio (`:5173`), live VC, camera or internet. Even offline, Stage `Shift+X` must immediately silence audio, hide Live2D and the speech pill, and mute and pause `<video>`. Bare `Shift` must never unmute autoplay-muted video. Keep `HF_HUB_OFFLINE=1` and `local_files_only=True` in offline voice loaders.
+- [ ] **[ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md) · Offline operation and panic safety.** Verify Stage, Lottery, Awards and Video Deck remain fully functional without Studio (`:5173`), camera or internet. Even offline, Stage `Shift+X` must immediately silence audio, hide Live2D and the speech pill, and mute and pause `<video>`. Bare `Shift` must never unmute autoplay-muted video. Keep `HF_HUB_OFFLINE=1` and `local_files_only=True` in offline voice loaders.
 - [ ] **[ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) · Interaction isolation and cloud privacy.** Keep `interaction/` on `127.0.0.1:18890` with data under `%LOCALAPPDATA%` outside the repository. Never read or write `server/cache/state.json` from interaction. Send no employee names, departments, tickets or lottery state to Cloudflare Workers or `RaceRoom`. Keep network I/O outside `store.withLock`. Preserve offline fallbacks and abort settlement with `RECOVERY_SCORE_SWING_UNSAFE` if missing scores could change the winner, ranking or cooperative outcome.
 
 ## Windows PowerShell 5.1 coding rules

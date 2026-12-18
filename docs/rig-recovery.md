@@ -19,7 +19,7 @@ python -B -X utf8 e2e/rehearsal.py --suite rig --gpu software --out artifacts/ri
 python -B -X utf8 e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifacts/rig-check-d3d11
 ~~~
 
-測試使用臨時目錄內帶有 synthetic.only 標記的虛構活動、測試音及即場產生的短 WebM。所有服務均在本機回環位址，瀏覽器使用獨立設定、假媒體及靜音輸出。這輪不啟動即時變聲服務，也不呼叫相機或咪高峰。測試結束會清理臨時活動。報告及截圖保留在指定輸出目錄。
+測試使用臨時目錄內帶有 synthetic.only 標記的虛構活動、測試音及即場產生的短 WebM。所有服務均在本機回環位址，瀏覽器使用獨立設定、假媒體及靜音輸出。這輪不呼叫實體鏡頭。測試結束會清理臨時活動。報告及截圖保留在指定輸出目錄。
 
 ## 驗收項目
 
@@ -44,22 +44,16 @@ python -B -X utf8 e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifa
 
 部件清單是角色渲染器回報的可見設定，不能單靠清單判定遮擋、手持位置或流暢度。音路計數涵蓋瀏覽器內的主持輸出，影片聲音由獨立影片元素處理。仍須在演出機用實際投影及音響核對畫面、喇叭輸出及聲畫同步。
 
-## 正在變聲時重接嘴形
+## 播放中重接口型
 
-要驗證比倒數更長的持續音路，另用一條有實際發音與停頓的公開合成 WAV，經虛擬咪送到本機 LLVC。準備電腦須另裝[本機變聲服務](live-voice-blocks.md)。`resync`、`continuity` 和 `races` 仍由 Playwright 環境執行，`--voice-python` 預設另用 `artifacts\mc-onnx` 的 Python 3.12 跑 `live_voice.py`，與 PyTorch 製作環境 `artifacts\voice-gpu-py312` 分開。範例用本地先前產生的匿名試聽片段。
+在同一套隔離環境執行。每次選用新的輸出目錄。
 
-~~~powershell
-$sample = Get-ChildItem artifacts/voice-pilot-v1/matched -File -Filter '*.wav' | Sort-Object Name | Select-Object -First 1
-python -B -X utf8 e2e/rehearsal.py --suite resync --normal --mic-wav $sample.FullName --out artifacts/rig-resync
-python -B -X utf8 e2e/rehearsal.py --suite continuity --normal --mic-wav $sample.FullName --out artifacts/console-continuity
-python -B -X utf8 e2e/rehearsal.py --suite races --normal --mic-wav $sample.FullName --out artifacts/console-races
-python -B -X utf8 e2e/rehearsal.py --suite introduce --normal --out artifacts/rig-direction
-~~~
+```powershell
+python -B -X utf8 e2e/programme.py --case resync races continuity --dist artifacts/e2e-static --out artifacts/rig-continuity-01
+```
 
-`resync` 先在變聲中中斷 WebGL，再單獨攔截送往角色的聲畫同步資料，直至 Studio 回報遺失資料超時。兩次都以新視覺序號重接同一音路，傳入當前時間和振幅。測試核對實際送往 WebGL 的開口透明度有升有降、語音只啟動一次、沒有取用新裝置。訊息中斷期間手動換扇，口型重接時要保留扇和新表情，不能重演舊動作。最後一次中斷期間交回控制，恢復畫面後須保持靜音。
+`resync` 在長句播放期間中斷並恢復 WebGL，另模擬視覺訊號中斷。核對口型重新同步、聲音沒有重播，播完後恢復畫面也不會重啟舊句。
 
-`races` 用兩個後台及主投影送出真正的操作，延遲傳送「繼續」，直至下一頁只顯示或已交還咪，檢查舊要求被拒。首個名字排隊接手，第二個名字選即時變聲。每次均由兩端試翻頁，須先完成或取消待接手。交還時重送舊要求不可改變交還流程。交還期間按新接手，會提示待停聲後重試。
-
-`continuity` 暫緩第二個後台的 HTTP 要求，檢查舊「略過插播」不能跳過下一人，舊「恢復」不能清除新急停。另驗只顯示名單後接手、交回、播聲卡、從第八人開始及重讀的完成數。請保留預期的測試音檔 503 記錄。
+`races` 核對待切模式及過期操作。`continuity` 核對只顯示名單、從第八位讀起、失敗重試及較新的急停不被過期恢復指令解除。
 
 `introduce` 比較名牌中心、角色的實際位置和眼睛在渲染後的方向。包括左右站位、單人、十人、4:3、封面、待機與抽獎。動作開始時取樣，期間不會鏡像人物或左右互換咪高峰。正式讀名期間鎖住手動道具及姿勢。

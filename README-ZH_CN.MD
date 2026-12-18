@@ -12,18 +12,18 @@
 node --version
 npm.cmd --prefix server ci --ignore-scripts --no-audit --no-fund
 npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
-.\start-show.ps1 -Rehearsal -NoStudio -NoVoice -CheckOnly
+.\start-show.ps1 -Rehearsal -NoStudio -CheckOnly
 ```
 
 检查终端是否报错。`-CheckOnly` 只做准备检查，显示 `needed` 代表启动时仍需构建网页。确认无误后运行以下命令。
 
 ```powershell
-.\start-show.ps1 -Rehearsal -NoStudio -NoVoice
+.\start-show.ps1 -Rehearsal -NoStudio
 ```
 
 1. 等待终端出现 `"event":"ready"`，保持 PowerShell 窗口开启。启动器按需在 `artifacts/show-dist` 下独立构建网页。
 2. 只打开一个[主投影](http://127.0.0.1:18888/)，点击空白角落解锁声音。在另一个窗口打开[控制台](http://127.0.0.1:18888/admin.html#aimc)。自定义端口时使用终端显示的网址。
-3. 核对画面上的「隔離綵排」「主投影 · 就緒」「音訊 · 就緒」。让键盘焦点离开输入框，按 `Shift+W` 应听到测试音。这套配置只需 Node.js 和网页依赖，Studio、Python、变声模型和实体设备均可省略。
+3. 核对画面上的「隔離綵排」「主投影 · 就緒」「音訊 · 就緒」。让键盘焦点离开输入框，按 `Shift+W` 应听到测试音。这套配置只需 Node.js 和网页依赖，Studio、Python和实体设备均可省略。
 4. 确认选中的测试奖品，按一次 `Shift+D`。等中奖卡片出现并停稳，按 `Shift+G` 退场，再到控制台核对已保存的轮次。可另开[静音预览](http://127.0.0.1:18888/?preview=1)查看舞台。
 5. 在 PowerShell 输入 `stop` 并回车，等候 `stopped` 后再换配置启动。每次彩排默认新建临时场次。要继续上一场，请把之前输出的 `rehearsalDir` 路径传给 `-RehearsalDir`，并使用同一种彩排音库。
 
@@ -35,9 +35,8 @@ npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
 | --- | --- |
 | Studio 角色 | 需有与本版本兼容的本地 Studio、依赖及角色素材。默认检查同层 `..\langcore-live2d-studio`，也可用 `-StudioDir` 指定其他位置。`-NoStudio` 会停用角色及镜头追踪。 |
 | 示范音库 | 按[示范音库说明](docs/demo-speech.md)准备本机 `artifacts/demo-speech-v1`。重制需要公开对白录音和时间数据、固定虚构姓名片段及混音工具。Git 不包含成品，生成虚构读名时需要联网。 |
-| 即时变声 | 按下一节安装。只试听已有对白时可用 `-NoVoice` 关闭即时变声及麦克风。 |
 
-三项都备妥后，先检查再启动。仅使用角色和录制对白时，在两行命令末尾都加 `-NoVoice`。
+角色和示范音库备妥后，先检查再启动。
 
 ```powershell
 .\start-show.ps1 -Rehearsal -DemoVoices -CheckOnly
@@ -46,50 +45,30 @@ npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
 
 示范音库有两把声音、五种性格、七种情绪。在后方加 `-DemoWhole` 可试六句 [AI 粤语整句演绎](docs/demo-whole.md)，加 `-DemoWhole -DemoExtra` 可试含合照和补抽提示的十句版。用 `-DemoAuto` 可试[二十句全句版](docs/automatic-host.md)，包括自动开奖、单人和多人祝贺、补抽及颁奖开场。在控制台选「元氣」「興奮」。亦可直接打开[本机彩排室](docs/rehearsal-room.md)比较预制音色、听语气和看投影示范。彩排中的 3A 备用音库默认使用测试音。准备好[独立的彩排 MP3](docs/demo-speech.md#示範備播)后，在以上两条命令同时加入 `-DemoBackup` 就可以听到备用人声。[离线试音室](docs/voice-preview.md)可以配合饭团动作试听 70 种组合。省略 `-DemoVoices` 后，彩排里的固定对白都会使用测试音。所有彩排均停用在线合成，默认锁定镜头及麦克风。请只使用虚构数据，并将示范音库、临时结果与正式活动目录分开存放。
 
-### 可选的本机即时变声
+### 可选的离线制作和浏览器测试
 
-安装 64 位 Python 3.12 和 Windows Python 启动器，先确认模型使用权限。以下四个 Python 3.12 虚拟环境相互隔离，均放在 Git 忽略的 `artifacts\` 目录下，按需创建即可。
+安装 64 位 Python 3.12 和 Windows Python 启动器，先确认模型使用权限。以下三个 Python 3.12 虚拟环境相互隔离，均放在 Git 忽略的 `artifacts\` 目录下，按需创建即可。
 
 | 环境 | 用途和依赖 |
 | --- | --- |
-| `artifacts\mc-onnx` | ONNX 即时变声。运行时**二选一**：`requirements-voice.txt`（CPU，`onnxruntime==1.23.2`）或 `requirements-voice-gpu.txt`（GPU，`onnxruntime-gpu==1.23.2` 及 CUDA 12 / cuDNN 9 DLL）。切勿在此安装 PyTorch。 |
-| `artifacts\voice-gpu-py312` | 非 Qwen 的离线 GPU 语音合成（`render_voice_gpu.py`）、粤语口型对齐（`align_visemes.py --backend ctc`）、Python 单元测试及 PyTorch `rvc-pth-v2`。Blackwell（`sm_120`）须全新安装 PyTorch 2.7+（`cu128`），切勿复制 CUDA 12.4 环境。 |
+| `artifacts\voice-gpu-py312` | 非 Qwen 的离线 GPU 语音合成（`render_voice_gpu.py`）、粤语口型对齐（`align_visemes.py --backend ctc`）、Python 单元测试。Blackwell（`sm_120`）须全新安装 PyTorch 2.7+（`cu128`），切勿复制 CUDA 12.4 环境。 |
 | `artifacts\qwen-tts-py312` | 使用 PyTorch `cu128` 和 `qwen-tts` 离线制作 CC0 粤语主持音包和 13 条 B3 PA 提示音。将 `qwen-tts` 固定的 `transformers` 版本与 `artifacts\voice-gpu-py312` 隔离。 |
-| `artifacts\e2e-pw` | 安装 `playwright==1.58.0` 和 `server\scripts\requirements-audition.txt` 中的依赖，用 Windows 已安装的 Edge 或 Chrome 运行本机 `e2e/` 浏览器测试。无需下载 Chromium 或修改 `artifacts\mc-onnx`。 |
+| `artifacts\e2e-pw` | 安装 `playwright==1.58.0` 和 `server\scripts\requirements-audition.txt` 中的依赖，用 Windows 已安装的 Edge 或 Chrome 运行本机 `e2e/` 浏览器测试。无需下载 Chromium。 |
 
-以下命令配置 ONNX 即时变声并创建独立的 PyTorch 环境。`live_voice.py --install` 仅用于下载、校验和准备 LLVC 参考模型。
+Blackwell 环境按 [GPU 依赖清单](server/scripts/requirements-offline-tts-gpu.txt)安装。离线音频处理共用 `server/scripts/offline_audio_utils.py`，后端配置见[语音制作指南](docs/voice-production.md)。
 
-```powershell
-py -3.12 -m venv .\artifacts\mc-onnx
-$py = '.\artifacts\mc-onnx\Scripts\python.exe'
-& $py -m pip install -r .\server\scripts\requirements-voice.txt
-# GPU 方案，替换上一行
-# & $py -m pip install -r .\server\scripts\requirements-voice-gpu.txt
-& $py .\server\scripts\live_voice.py --install
+### 八种主持模式
 
-py -3.12 -m venv .\artifacts\voice-gpu-py312
-$gpu = (Resolve-Path .\artifacts\voice-gpu-py312\Scripts\python.exe).Path
-```
+`Shift+1` 面捕、`Shift+2` 上半身、`Shift+3` 全身、`Shift+4` 手动、`Shift+5` 自动、`Shift+6` 3A Edge 备用语音、`Shift+7` 3B 影片、`Shift+8` 3C 真人主持。
 
-在 `artifacts\voice-gpu-py312` 中另行安装 PyTorch 和所需的后端依赖。用 PyTorch RVC 即时变声时，还须在此环境安装 GPU 清单中的依赖和 RVC 运行程序，并在 RVC 命令后加 `-VoicePython $gpu`。详见[语音制作指南](docs/voice-production.md)。
-
-**RTX 5060 Ti 16GB（`sm_120` / `cu128`）资格检验**
-
-- **预检**：`-Inference auto` 和 `-Inference cpu` 均通过 `-Offline -CheckOnly`。Blackwell 冷启动时为 PTX JIT 探测预留 90 秒，命中 NVIDIA ComputeCache 后不到 1 秒。LLVC 始终使用 `CPUExecutionProvider`。
-- **即时变声**：`-VoiceEngine meanvc2-cuda` 默认的[混合推理](server/scripts/meanvc_engine.py)已通过实时资格检验。CPU 最多用 4 个线程运行 `content_80ms.onnx`，CUDA 运行 `dit_40ms.onnx` 和 `vocoder.onnx`。RMS 静音门抑制底噪。每个模型仅读取一次，校验 SHA-256 后加载同一份字节。
-- **延迟**：每个 40 ms 帧平均耗时约 14 ms，P95 约 16 ms（约 0.36× RTF，显存约 281 MiB）。PA 端到端延迟估计仍有约 230 ms，**MeanVC2 仅限后台无返听操作**，须在[场地实测延迟](docs/pa-latency.md)。
-
-默认变声配置共用一个参考音色。如有独立模型，请参阅[启动说明](docs/start-show.md)中的 `-Profiles`。要试用本机镜头或麦克风，先停止上一场，再运行 `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices`。没有示范包时省略 `-DemoVoices`。操作员仍需手动启用设备。
-
-接好耳机，在投影解锁声音后到控制台选择并应用输入和输出，按「變聲自檢」。用 `Shift+M` 接手，看到「可以講嘢」才开始讲话。用 `Shift+B` 交回。固定环节可用 `Shift+6` 自动主持。其他模式、双人分工和镜头故障处理见[现场操作卡](docs/operator-card.md)。
+`Shift+P` 暂停，`Shift+R` 继续。声卡、手势和故障处理见[现场操作卡](docs/operator-card.md)。
 
 ### Xiaomi 13 Ultra 桌面彩排
 
-**正式演出必须使用近讲式有线耳麦，严禁手机桥接或蓝牙 HFP。**
+桥接仅传送镜头画面。用 `.\start-show.ps1 -Rehearsal -EnableDevices` 新开彩排后，手动启用镜头。
 
 1. 在 Windows PowerShell 5.1 运行[桥接脚本](scripts/start-xiaomi-bridge.ps1)的只读预检 `.\scripts\start-xiaomi-bridge.ps1 -CheckOnly`。去掉 `-CheckOnly` 即可启动。用 OBS 捕获 `scrcpy 5.0.1` 窗口（`--window-title=Xiaomi-13U-Cam`），再启动 OBS Virtual Camera。
-2. 如需手机麦克风，将 `CABLE Input` 和 `CABLE Output` 均设为 **48000 Hz, 24-bit**。先将 PA 静音，戴好封闭式耳机，再加 `-WithMic` 启动。
-3. **必须按应用设置一次输出。** 此版本的 `SDL3.dll` 会忽略 `SDL_AUDIODEVICE`，且不报错。在 Windows 设置 → 系统 → 声音 → 音量合成器（Volume mixer）→ 应用 → `scrcpy.exe` 中选择 `CABLE Input (VB-Audio Virtual Cable)`。麦克风选 `CABLE Output`，再[核对音频路由](docs/audio-recovery.md)。
+2. 在控制台选 OBS Virtual Camera，打开后台预览[核对取景](docs/audio-recovery.md)。
 
 ### 离线制作 CC0 粤语音包
 
@@ -106,7 +85,7 @@ $gpu = (Resolve-Path .\artifacts\voice-gpu-py312\Scripts\python.exe).Path
 
 - 按控制台的 UTF-8 CSV 模板准备参加者、配额、奖品和可选的颁奖名单。修改时先上传检查，通过后再应用。同一颁奖部分内，公开部门及姓名相同的每个人都要填写不同的 `winner_id`。
 - 默认输入及媒体目录为 `server/data`，抽奖结果放在 `server/cache`。自定义时必须成对提供 `-DataDir` 和 `-CacheDir`，两次命令使用相同的独立本机目录。名单、音视频、备份和导出文件只限授权人员查阅。
-- `-Offline` 停用在线语音合成和预生成。开场前逐项检查本地音库覆盖、备用录音、影片、投影及实际音响。启动器仍会检查未明确关闭的 Studio 和变声服务。
+- `-Offline` 停用在线语音合成和预生成。开场前逐项检查本地音库覆盖、备用录音、影片、投影及实际音响。启动器仍会检查未明确关闭的 Studio。
 
 ```powershell
 .\start-show.ps1 -Offline -CheckOnly
@@ -114,13 +93,11 @@ $gpu = (Resolve-Path .\artifacts\voice-gpu-py312\Scripts\python.exe).Path
 
 核对路径、参加人数、已保存结果笔数和版本。确认属于本次活动后，用相同的组件及目录选项启动。
 
-以下启动命令**只选一条**，先在末尾加 `-CheckOnly` 预检所选配置。CUDA 引擎需先备好模型等文件。请把 RVC 示例路径换成本机已固定 SHA-256 的配置文件。
+以下启动命令只选一条，先在末尾加 `-CheckOnly` 预检所选配置。
 
 ```powershell
 .\start-show.ps1 -Offline -Inference auto
 .\start-show.ps1 -Offline -Inference cpu
-.\start-show.ps1 -Offline -Inference auto -VoiceEngine meanvc2-cuda
-.\start-show.ps1 -Offline -Inference auto -VoiceEngine rvc-cuda -Profiles .\artifacts\rvc\profiles.json
 ```
 
 进入控制台后确认「語音 · 限本機」及活动信息，画面应没有「隔離綵排」标记。此时 `Shift+D` 会写入正式抽奖记录。`Shift+V` 只播重抽提示，作废必须在控制台单独确认。
@@ -157,7 +134,7 @@ node interaction/scripts/interactionBackup.mjs verify --from "$env:LOCALAPPDATA\
 
 ## 第一至三轮安全与运行加固
 
-- **本机访问。** 抽奖（`:18888`）、Studio（`:5173`）、即时变声（`:19982`）和互动（`:18890`）均绑定 `127.0.0.1`。互动服务拒绝非回环地址的 `Host` 或 `Origin`（`403 LOCAL_ONLY`），发送 CSP、`nosniff` 和 `no-referrer`，并用 `outsideRepo()` 检查规范化路径。`mediaStore.js` 拒绝 `CON`、`PRN`、`NUL` 等 Windows 保留设备名。
+- **本机访问。** 抽奖（`:18888`）、Studio（`:5173`）和互动（`:18890`）均绑定 `127.0.0.1`。互动服务拒绝非回环地址的 `Host` 或 `Origin`（`403 LOCAL_ONLY`），发送 CSP、`nosniff` 和 `no-referrer`，并用 `outsideRepo()` 检查规范化路径。`mediaStore.js` 拒绝 `CON`、`PRN`、`NUL` 等 Windows 保留设备名。
 - **舞台与抽奖。** 即使断线，`Shift+X` 也会在本机立即停声、隐藏 Live2D 和对白气泡，将 `<video>` 静音并暂停。急停前单按 `Shift` 不会解除自动播放静音。视频控制命令检查急停状态和版本号。休息时启用「鎖定舞台鍵盤」。FT Safeguard 只计入有资格抽 Large 或 Grand 的 FT 池。
 - **恢复。** USB `-MirrorDir` 检查状态分歧，拒绝静默覆盖较新记录。`recover-lottery.js` 检查活动缓存锁和 64 位十六进制 SHA-256 摘要。`eventBackup.cjs` 在 Windows 上匹配允许列表时忽略大小写。
 - **卡片与竞赛。** `cardSafety.mjs` 按 ADR-0001 检查印刷卡。`reissueCard()` 在 `store.withLock` 外撤销旧卡，核对回执的 `opId` 和 `minVer >= targetVer`，记录已完成的 `reissueOpIds`。`cloudBaseUrl` 的源改变时，`raceService` 清除保留的持有者令牌，并支持原子切换数据源。`RaceRoom` 用 `BigInt` 精确结算恢复分数，拒绝不安全的分差（`RECOVERY_SCORE_SWING_UNSAFE`）。
@@ -169,7 +146,7 @@ node interaction/scripts/interactionBackup.mjs verify --from "$env:LOCALAPPDATA\
 
 [互动操作手册](interaction/docs/operator-interaction-runbook.md) · [P0A 核对表](interaction/docs/p0a-test-checklist.md) · [P0B 云端竞赛验收](interaction/docs/p0b-runbook.md)
 
-[完整测试矩阵](docs/e2e-matrix.md) · [演出电脑对比](docs/machine-report.md) · [两种变声模型试听](docs/meanvc-trial.md) · [快捷键测试](docs/shortcut-tests.md) · [角色恢复](docs/rig-recovery.md) · [完整彩排](docs/dress.md) · [隔离 CI 检查](docs/ci.md) · [容器彩排](docs/container-rehearsal.md)
+[完整测试矩阵](docs/e2e-matrix.md) · [演出电脑对比](docs/machine-report.md) · [离线盲听](docs/listening.md) · [快捷键测试](docs/shortcut-tests.md) · [角色恢复](docs/rig-recovery.md) · [完整彩排](docs/dress.md) · [隔离 CI 检查](docs/ci.md) · [容器彩排](docs/container-rehearsal.md)
 
 [文档索引](docs/INDEX.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [GLOSSARY](GLOSSARY.md)
 

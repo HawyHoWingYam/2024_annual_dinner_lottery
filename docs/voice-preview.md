@@ -14,7 +14,7 @@
 
 在主庫根目錄執行。需備有[示範人聲](demo-speech.md)及配對 Studio 的依賴。建置器來自 Studio，並使用該庫的角色貼圖、WebGL 渲染器、物理與演出引擎。主庫提供固定聲卡、實際關鍵幀和道具。角色沿用 `schema: 2`、`id: "onigiri_mc"`。建置器留在獨立 Studio，勿將 AGPL 原始碼複製到主庫。所有生成品均留在私人目錄。
 
-`e2e/offline_preview.py` 用 Python 3.12 Playwright 環境（例如 `artifacts\e2e-pw`）核對現成試音頁，毋須 `mc-onnx` 或 TTS 權重。
+`e2e/offline_preview.py` 用 Python 3.12 Playwright 環境（例如 `artifacts\e2e-pw`）核對現成試音頁，毋須 TTS 權重。
 
 ```powershell
 $build = "..\langcore-live2d-studio\scripts\build-stage-rehearsal.mjs"

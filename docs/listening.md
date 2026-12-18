@@ -2,18 +2,11 @@
 
 這是一場供五位熟悉香港粵語的聽眾分開完成的本機盲聽。主持人只派發聽眾頁，收齊五份獨立紀錄才查看結果。初次建立的頁面沒有任何評分。
 
-要比較真正主持人接咪後的角色聲線，請用[私人試咪及五席交接盲聽](host-audition.md)。該輪的八段錄音、席位及答案另行保管，不與這裏的合成測試混用。
-
 ## 主持人快速開始
 
-先選一批試音。要評估最新六句 AI 全句，請用**整句版**。若未見頁面，先按下文「製作和重算」建立該批。兩批各有獨立輪次及席位，請分開保存紀錄。
+用 Edge 或 Chrome 開啟 `artifacts/listening-panel/index.html`。若未有頁面，先按下文「製作和重算」建立。第一輪比較原版和節奏版，第二輪比較角色聲線。
 
-| 批次 | 主持人開啟的頁面 | 第一輪對照 | 第二輪對照 |
-| --- | --- | --- | --- |
-| 整句版 | `artifacts/listening-whole/index.html` | 原版與 VoxCPM2 全句 | 全句預製與同聲輸入的 LLVC 416 變聲 |
-| 節奏版 | `artifacts/listening-panel/index.html` | 原版與分段節奏版 | 早期 AI 試音與對應的離線變聲 |
-
-頁頂的八個字元是輪次識別碼。用 Edge 或 Chrome 直接打開本機頁面，毋須啟動伺服器、變聲服務、鏡頭或咪高峰。同一輪只使用該目錄內的以下檔案。
+頁頂的八個字元是輪次識別碼。用 Edge 或 Chrome 直接打開本機頁面，毋須啟動伺服器或裝置。同一輪只使用該目錄內的以下檔案。
 
 | 檔案 | 用途 |
 | --- | --- |
@@ -52,33 +45,17 @@
 
 感情和咬字中位數、尾音、停頓與文字記錄供覆聽。它們沒有額外的分數門檻。即使一組達標，若有錯讀或截尾，也要逐處核對再決定怎樣修正。評分不會啟用或核准正式音庫。
 
-**A07 只作離線參考。** 第二輪比較 AI 預製原句與把同一段 AI 錄音送入本機變聲模型所得的結果，兩種次序皆有可能。六對都是相同來源，沒有不同真人的對照組。結果只列「同一角色」、「兩個角色」及「不確定」票數。尚未驗證真人主持、場地收音、現場延遲或觀眾對即場聲線的接受程度。
+**A07 只作離線參考。** 第二輪比較同一來源的兩份合成錄音，次序隨機。結果只列「同一角色」、「兩個角色」及「不確定」票數。這項結果不能用來判斷場地聲音或延遲。
 
 ## 製作和重算
 
 比較後要換入選定錄音，見[獨立待核版本](voice-candidate.md)。按[GPU 離線批量製作](voice-production.md#gpu-離線批量製作)製作的聲庫（包括 CC0 香港粵語 `hk-qwen3-tts`）請用 `voice_pack.js review` 逐段核音，另安排真人盲聽。盲聽票不會自動核准聲庫。
 
-以下命令在專案根目錄的 PowerShell 執行。準備 Node.js 22+ 和 Python 3.12，按[Blackwell 雙環境與離線準備](voice-production.md#blackwell-雙環境與離線準備)把製作環境 `artifacts\voice-gpu-py312` 與即場變聲的 `artifacts\mc-onnx` 分開。請用已備有 NumPy、SciPy、SoundFile 和 pyloudnorm 的製作環境。本機如已備有 `artifacts/voice-tools` 會直接使用。每段輸出都會重新量度，要求約 −23 LUFS（容差 0.1 LU）及四倍取樣估算真峰值低於 −1 dB。試聽不含演出名單或私人錄音。每組命令首次建立只跑第一行，另開輪次才用第二行。現有輪次不會被覆寫。
+在專案根目錄準備 Node.js 22+ 及 Python 3.12，安裝 `server/scripts/requirements-audition.txt` 所列依賴。若有 `artifacts/voice-tools`，建立工具會將該目錄設為 `PYTHONPATH`。
 
-### 整句版
+[離線取樣程式](../e2e/listening_audio.py)只讀取 `artifacts/voice-pilot-v1/` 的六組固定公開試音及 `artifacts/vc-audition-02/` 的六份既存對照錄音。保留原始 WAV、兩份 `metrics.json` 及前者的 `jobs.json`。工具檢查來源與 SHA-256，第一輪沿用 24 kHz，第二輪配平至 16 kHz。各段須在 −23 LUFS 的 0.1 LU 範圍內，四倍取樣估算峰值低於 −1 dB。
 
-~~~powershell
-node server/scripts/listening.cjs build --whole --out artifacts/listening-whole
-node server/scripts/listening.cjs build --whole --out artifacts/listening-whole/round-02
-~~~
-
-`--whole` 預設輸出到 `artifacts/listening-whole/`。主持人可在該輪 `panel.json` 查到 `source` 為 `whole-handoff-02`。聽眾頁不含來源標籤。製作只用已核對的固定批次，本機須保留以下資料。
-
-- `artifacts/voice-pilot-v1/matched/` 的六段原版 WAV。
-- [接咪對照](whole-handoff.md)的 `artifacts/whole-handoff-02/metrics.json`、`stage48/` 六段全句及 `wet16/` 六段同聲輸入轉同一角色的 WAV。
-
-工具會核對合成批次、原稿、聲線、模型、六句原始全句的來源摘要及上述十八個 WAV 的 SHA-256。稿件、檔案或批次不符時會停止。請保留該批原件，勿把其他輪次改名放入。
-
-第一輪將全句轉至 24 kHz，與同稿原版比較。第二輪把同一全句依舞台收音流程每三個樣本取平均至 16 kHz，與對應的 16 kHz 變聲直出比較。各段只按整段響度配平，不套用角色補償或舞台壓縮。要評估接手的實際音量落差，請另用接咪對照頁。這批也不能代替真人收音驗證。
-
-### 節奏版
-
-保留原有製作方法。只讀取 `artifacts/voice-pilot-v1/` 的六組固定公開試音和 `artifacts/vc-audition-02/` 的六段變聲輸出，先核對輸入與輸出的 SHA-256。第一輪沿用原有 24 kHz 配平檔，角色對照採用 16 kHz 配平。
+首次建立用第一行。另開輪次才用第二行，輸出限 `listening-panel` 或其直接子目錄。既有輪次不會被覆寫。
 
 ```powershell
 node server/scripts/listening.cjs build
@@ -87,10 +64,10 @@ node server/scripts/listening.cjs build --out artifacts/listening-panel/round-02
 
 ### 重算指定輪次
 
-如已收齊五份 JSON，也可不用主持人頁，直接以命令列重算。同一輪的五份紀錄放在該輪的 `received/` 目錄，另選新的輸出檔。下例使用整句版，節奏版請改用 `artifacts/listening-panel`。其他輪次請指定實際含有 `panel.json` 的目錄。若有缺席、衝突或格式錯誤，程式不會寫出正式匯總。
+如已收齊五份 JSON，也可不用主持人頁，直接以命令列重算。同一輪的五份紀錄放在該輪的 `received/` 目錄，另選新的輸出檔。其他輪次請指定實際含有 `panel.json` 的目錄。若有缺席、衝突或格式錯誤，程式不會寫出正式匯總。
 
 ```powershell
-$panel = "artifacts/listening-whole"
+$panel = "artifacts/listening-panel"
 $files = @(Get-ChildItem -LiteralPath "$panel/received" -File -Filter "listening-*.json" | Select-Object -ExpandProperty FullName)
 node server/scripts/listening.cjs report --panel $panel --out "$panel/results-01.json" @files
 ```
@@ -101,8 +78,7 @@ node server/scripts/listening.cjs report --panel $panel --out "$panel/results-01
 
 ```powershell
 node --test --test-concurrency=1 server/listening.test.js
-python -B -X utf8 e2e/listening_whole_test.py
 python -B -X utf8 e2e/listening_test.py
 ```
 
-第一行以記憶體內的測試資料檢查計分、分批及拒絕條件，毋須 Python。第二行只用 Python 標準庫及虛構資料，檢查整句來源、題目及聲線配對。第三行需要現有 Playwright 環境，以靜音瀏覽器測試播放、匯出及五席匯入。所有自動測試票都有 `testOnly: true` 標記，瀏覽器測試只在臨時目錄建立合成音、測試頁和測試紀錄，結束後清除。正式頁面拒絕所有測試票。
+第一行以記憶體內的測試資料檢查計分、分批及拒絕條件，毋須 Python。第二行需要現有 Playwright 環境，以靜音瀏覽器測試播放、匯出及五席匯入。所有自動測試票都有 `testOnly: true` 標記，瀏覽器測試只在臨時目錄建立合成音、測試頁和測試紀錄，結束後清除。正式頁面拒絕所有測試票。

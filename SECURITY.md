@@ -2,7 +2,7 @@
 
 ## Supported scope and versions
 
-Run the show on one trusted Windows workstation. The Lottery, Stage and Admin core (`server/` and `product/`) can run without the optional sibling Live2D Studio, local Python voice conversion (VC) or isolated Interaction service (`interaction/`). Only the optional Cloudflare Workers race portal (`interaction/cloud/`) is designed for public access.
+Run the show on one trusted Windows workstation. The Lottery, Stage and Admin core (`server/` and `product/`) can run without the optional sibling Live2D Studio or isolated Interaction service (`interaction/`). Only the optional Cloudflare Workers race portal (`interaction/cloud/`) is designed for public access.
 
 | Version | Security support |
 | --- | --- |
@@ -10,7 +10,7 @@ Run the show on one trusted Windows workstation. The Lottery, Stage and Admin co
 | Active pre-rehearsal hardening branch | Fixes during active preparation |
 | Older snapshots | Unsupported. Upgrade before rehearsal. |
 
-**Never expose ports `:18888`, `:5173`, `:19982` or `:18890` to an untrusted LAN or the public internet.** Shared-host deployments, tunnels and reverse proxies to these services are outside the supported model.
+**Never expose ports `:18888`, `:5173` or `:18890` to an untrusted LAN or the public internet.** Shared-host deployments, tunnels and reverse proxies to these services are outside the supported model.
 
 ## Loopback trust and HTTP security
 
@@ -20,7 +20,6 @@ Bind every local show process exclusively to `127.0.0.1`. Check the listeners be
 | --- | --- | --- |
 | `:18888` | Lottery Stage and Admin | **Admin has no password login or per-user authentication.** Anyone with local access may control the draw. |
 | `:5173` | Sibling Studio | Keep avatar controls on the workstation. |
-| `:19982` | Live VC WebSocket | Restrict browser connections to loopback Stage origins. |
 | `:18890` | Interaction | Keep roster, cards and operator controls local. |
 
 Restrict physical access and OS sign-in to the operator. Lock unattended sessions, close unrelated browser tabs and keep untrusted software off the host. Loopback cannot distinguish trusted operators from other local processes.
@@ -61,7 +60,7 @@ Interaction quiz draws use `crypto.randomInt`. Production lottery deployments re
 
 ### Offline operation, failover and licensing
 
-Follow [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md). Preload approved models and audio, rehearse disconnected and launch with `-Offline`. Keep `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` and `local_files_only=True` for local model loading. For live VC (`llvc`, `meanvc2-cuda`, `rvc-cuda`), verify the selected `-Profiles` and require single-read SHA-256 verification of weights. Load only the bytes checked against trusted pins.
+Follow [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md). Preload approved audio, rehearse disconnected and launch with `-Offline`. During offline production, load trusted local models with `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` and `local_files_only=True`. Keep microphone access disabled on Stage and Studio. `-EnableDevices` permits manual camera activation in rehearsal. The Xiaomi bridge carries video only.
 
 Pressing bare `Shift` on Stage never unmutes autoplay-muted `<video>` before `Shift+X`. **Press `Shift+X`** to cut Stage audio immediately, hide Live2D and the speech pill, and mute and pause `<video>` even if the server is unreachable. Check the mixed output. If sound continues, mute the physical PA. Restore explicitly, confirm the fallback and show position, then resume manually.
 
@@ -91,7 +90,7 @@ The local receipt covers only the files it lists. Verify all other copies and ve
 
 ## Supply chain, containers and input safety
 
-Use the pinned Node lockfiles. Run `npm ci --ignore-scripts --no-audit --no-fund` separately in `server/`, `product/` and `interaction/`. In `interaction/cloud/`, review dependencies and allow the required `workerd` and `esbuild` postinstall scripts. Use the appropriate pinned Python voice environment from `server/scripts/requirements-voice.txt` or `server/scripts/requirements-voice-gpu.txt`.
+Use the pinned Node lockfiles. Run `npm ci --ignore-scripts --no-audit --no-fund` separately in `server/`, `product/` and `interaction/`. In `interaction/cloud/`, review dependencies and allow the required `workerd` and `esbuild` postinstall scripts. Use `server/scripts/requirements-audition.txt` for offline listening and `server/scripts/requirements-offline-tts-gpu.txt` for GPU synthesis and alignment. Keep those environments separate.
 
 For [container rehearsal](docs/container-rehearsal.md), preserve the default-deny `.dockerignore` allowlist and non-root `USER node` in `Dockerfile`. Keep `docker-compose.yml` settings `read_only: true`, `init: true`, `security_opt: [no-new-privileges:true]` and loopback-only port publishing. Use isolated rehearsal mounts because data and cache remain writable.
 

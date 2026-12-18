@@ -12,7 +12,6 @@ const scorePanel = require("./listeningScores.cjs");
 const root = path.resolve(__dirname,"../..");
 const artifacts = path.join(root,"artifacts");
 const directory = path.join(artifacts,"listening-panel");
-const wholeDirectory = path.join(artifacts,"listening-whole");
 const targets = {soundboard_countdown:"anticipation",soundboard_congrats:"joy",soundboard_bonus_hype:"surprise"};
 const token = ()=>crypto.randomBytes(16).toString("hex");
 function shuffle(values) {
@@ -24,7 +23,7 @@ function shuffle(values) {
   return x;
 }
 
-function createPanel(audio, testOnly, whole=false) {
+function createPanel(audio, testOnly) {
   if (typeof testOnly!=="boolean") throw Error("請明確指定測試或正式試聽。");
   const expected = new Set(["delivery","character"].flatMap(kind=>
     ["female_lively","male_host"].flatMap(v=>Object.keys(targets).map(c=>[kind,v,c].join("/")))));
@@ -41,9 +40,6 @@ function createPanel(audio, testOnly, whole=false) {
   });
   if (expected.size) throw Error("試音檔案未齊。");
   const panel={id:token(),testOnly,seats:Array.from({length:5},token),pairs};
-  // Only the operator's key identifies the trial. Never copy a source label
-  // or the expected order into a listener's document.
-  if (whole) panel.source="whole-handoff-02";
   function seat(i) {
     // Do not embed the answer key, cue names, score cutoffs or fellow listeners'
     // tickets. Independently randomise the serialised order and actual playback.
@@ -69,20 +65,19 @@ function read(file) {
   return JSON.parse(fs.readFileSync(file,"utf8"));
 }
 
-function buildPlan(whole, output) {
-  const base=whole ? wholeDirectory : directory;
-  const out=path.resolve(output || base);
-  if (out!==base && path.dirname(out)!==base) {
-    throw Error("輸出需位於 artifacts/"+path.basename(base)+"。");
+function buildPlan(output) {
+  const out=path.resolve(output || directory);
+  if (out!==directory && path.dirname(out)!==directory) {
+    throw Error("輸出需位於 artifacts/"+path.basename(directory)+"。");
   }
-  return {out,script:whole?"e2e/listening_whole.py":"e2e/listening_audio.py"};
+  return {out,script:"e2e/listening_audio.py"};
 }
 
 function main(argv) {
   const {values,positionals:[command,...files]}=parseArgs({args:argv,allowPositionals:true,
-    options:{panel:{type:"string"},out:{type:"string"},whole:{type:"boolean",default:false}}});
+    options:{panel:{type:"string"},out:{type:"string"}}});
   if (command==="build" && !files.length && !values.panel) {
-    const {out,script}=buildPlan(values.whole,values.out);
+    const {out,script}=buildPlan(values.out);
     if (fs.existsSync(out)) throw Error("已備有本機試聽，請打開 index.html 或指定新的輪次目錄。");
     if (fs.realpathSync(path.dirname(out))!==path.dirname(out)) throw Error("試聽輸出不可經過目錄連結。");
     const env={...process.env,OMP_NUM_THREADS:"1",OPENBLAS_NUM_THREADS:"1",MKL_NUM_THREADS:"1"};
@@ -91,9 +86,9 @@ function main(argv) {
     const data=execFileSync("python",["-B",script],{
       cwd:root,env,windowsHide:true,encoding:"utf8",maxBuffer:16*1024*1024
     });
-    return writePages(out,createPanel(JSON.parse(data),false,values.whole));
+    return writePages(out,createPanel(JSON.parse(data),false));
   }
-  if (command==="report" && files.length && !values.whole) {
+  if (command==="report" && files.length) {
     const folder=path.resolve(values.panel || directory);
     const panel=read(path.join(folder,"panel.json"));
     if (panel.testOnly!==false) throw Error("這個指令只彙整本輪正式試聽。");
@@ -105,7 +100,7 @@ function main(argv) {
     if (!result.complete) process.exitCode=1;
     return {...result,evidence:undefined,delivery:undefined,character:undefined};
   }
-  throw Error("用法　node server/scripts/listening.cjs build [--whole] 或 report --panel 輪次目錄 --out result.json [五份紀錄]。");
+  throw Error("用法　node server/scripts/listening.cjs build [--out 輪次目錄] 或 report --panel 輪次目錄 --out result.json [五份紀錄]。");
 }
 
 if (require.main===module) {

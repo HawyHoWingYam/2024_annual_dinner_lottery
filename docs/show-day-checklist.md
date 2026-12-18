@@ -2,27 +2,26 @@
 
 > **任何階段遇異常先於實體 PA 混音台靜音並執行 `Shift+X`（B1）＋ A3「立即靜音」（B3），任一必過閘未達標即切換對應降級方案，不抱僥倖上台。**
 
-[現場操作卡](operator-card.md) · [Windows 啟動指引](start-show.md) · [場次備份與還原](event-backup.md) · [音庫與收音復原](audio-recovery.md) · [互動操作卡](../interaction/docs/operator-interaction-runbook.md) · [P0B 壓測手冊](../interaction/docs/p0b-runbook.md) · [ADR-0004 互動隔離架構](adr/0004-isolated-interaction-and-cloud-race.md)
+[現場操作卡](operator-card.md) · [Windows 啟動指引](start-show.md) · [場次備份與還原](event-backup.md) · [音庫復原與鏡頭橋接](audio-recovery.md) · [互動操作卡](../interaction/docs/operator-interaction-runbook.md) · [P0B 壓測手冊](../interaction/docs/p0b-runbook.md) · [ADR-0004 互動隔離架構](adr/0004-isolated-interaction-and-cloud-race.md)
 
-場次＿＿＿＿　主控＿＿＿＿　聲畫＿＿＿＿　覆核＿＿＿＿　版本 `fix/pre-rehearsal-hardening@19d4f76`
+場次＿＿＿＿　主控＿＿＿＿　聲畫＿＿＿＿　覆核＿＿＿＿　版本＿＿＿＿
 於專案根目錄用 Windows PowerShell 5.1 逐行執行，先替換 `<…>`。每步成功才繼續。
 
-## T−24h｜封版、離線音庫、Blackwell 預熱與雲端核對
+## T−24h｜封版、離線音庫、啟動預檢與雲端核對
 
 - [ ] **正式資料**　核對 `server/data` 的 `participants.csv`、`prizes.csv`、`pool_quotas.csv`、`awards.csv`。同名同事各有獨立 `winner_id`。資料及 `server/cache` 均無綵排標記。
 - [ ] **USB**　備妥已格式化的本機主碟及備用碟。`-MirrorDir` 用 `<MirrorDrive>:\ShowMirror`，與活動及專案目錄分離，整條路徑無符號連結或 junction。
 
-**RTX 5060 Ti｜三套 Python 3.12 環境互相隔離**　見 [voice-production.md](voice-production.md)
+**離線製作及演出預檢**　製作環境見[音庫製作](voice-production.md)。在演出機核對封裝好的音檔。
 
-- [ ] 現場 `artifacts\mc-onnx` 用 `requirements-voice-gpu.txt`，不裝 PyTorch。首行跑兩次，啟用 GPU 變聲才另測第二行。
+- [ ] 以演出設定核對啟動器及本機音庫。
 
 ```powershell
 .\start-show.ps1 -Offline -Inference auto -CheckOnly
-.\start-show.ps1 -Offline -Inference auto -VoiceEngine meanvc2-cuda -CheckOnly
+.\scripts\show-day-preflight.ps1 -CheckOnly -CheckVoicePacks
 ```
 
-- [ ] 確認實際使用 CUDA。冷啟 PTX JIT 約 30 秒寫入 `%APPDATA%\NVIDIA\ComputeCache`，勿設 `CUDA_CACHE_DISABLE=1`。GPU 探針上限 **90 秒**、CPU 15 秒，暖機探針 `< 1 秒`。MeanVC2 預設 CPU 編碼器＋CUDA 流／聲碼器，約 230 ms，限後台無返聽。
-- [ ] 離線驗收 `artifacts\voice-gpu-py312`（PyTorch 2.7+、`cu128`、`sm_120`）批量合成、CTC 對齊及 `rvc-pth-v2`。
+- [ ] 離線驗收 `artifacts\voice-gpu-py312`（PyTorch 2.7+、`cu128`、`sm_120`）批量合成、CTC 對齊（見 `server/scripts/requirements-offline-tts-gpu.txt`）。
 - [ ] 如選用 `artifacts\qwen-tts-py312`，離線驗收 CC0 香港粵語 `hk-qwen3-tts` 內置 `hk_voice_343`／`hk_voice_777`，`HF_HUB_OFFLINE=1`，`-16.0 LUFS / -1.0 dBTP`。
 
 **主庫及 Plan 3A｜必過閘**
@@ -34,7 +33,7 @@ node server/scripts/voice_pack.js verify --data server/data --cache $cache
 node server/scripts/voice_pack.js verify --edge --data server/data --cache $cache
 ```
 
-- [ ] `activeVersion`、`edgeVersion` 均已安裝，兩庫缺檔均為 0，試聽響度一致。**欠已核音備援時 `Shift+7` 會拒播。** 缺包才於停機時執行下列安裝，今日內重驗並重查版本。
+- [ ] `activeVersion`、`edgeVersion` 均已安裝，兩庫缺檔均為 0，試聽響度一致。**欠已核音備援時 `Shift+6` 會拒播。** 缺包才於停機時執行下列安裝，今日內重驗並重查版本。
 
 ```powershell
 node server/scripts/voice_pack.js install --edge --pack '<已核音備援包目錄>' --data server/data --cache $cache
@@ -55,11 +54,11 @@ npm --prefix interaction/cloud test
 - [ ] Cloudflare Workers Free 單一 `RaceRoom` SQLite DO 的 P0B 壓測報告及 `_headers` 安全標頭通過。每日 **08:00 HKT（00:00 UTC）** 重設後核餘額。每場三回合 Worker 請求、DO 計費請求、SQLite 寫入各 `< 5,000`，寫入 `< 1,500` 行。未達標停用雲端連點。
 - [ ] 隔離綵排拔網線、關 Wi-Fi 冷啟，實試抽獎、頒獎、影片及離線互動。
 
-## T−2h｜現場接線、單機三道閘、鏡頭橋接與收音核對
+## T−2h｜現場接線、單機三道閘、鏡頭橋接與輸出核對
 
 - [ ] **防止鎖檔**　暫停 OneDrive 及其他雲端硬碟同步。將 `server/cache/`、USB 鏡像目錄 `<MirrorDrive>:\ShowMirror` 及 `%LOCALAPPDATA%\HanaMusubiInteractionData` 加入 Windows Defender 即時掃描排除清單，避免抽獎、備份或稽核時鎖檔（`EPERM`／`EBUSY`）。
 - [ ] **離線前校時**　斷網或以 `-Offline` 啟動前，核對 Windows 系統時間為香港時間（HKT），執行 `w32tm /query /status` 核對 NTP 來源及上次成功同步時間。
-- [ ] Windows 延伸顯示，關通知及螢幕保護。A 屏只供操作員，B 屏每次只顯示一個獨立投影視窗，禁止鏡像或同窗分頁。主碟已接，預檢通過才啟動。選用 MeanVC2 時兩行均加 `-VoiceEngine meanvc2-cuda`。
+- [ ] Windows 延伸顯示，關通知及螢幕保護。A 屏只供操作員，B 屏每次只顯示一個獨立投影視窗，禁止鏡像或同窗分頁。主碟已接，預檢通過才啟動。
 
 ```powershell
 .\start-show.ps1 -Offline -Inference auto -MirrorDir '<MirrorDrive>:\ShowMirror' -CheckOnly
@@ -77,9 +76,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-xiaomi-bri
 ```
 
 - [ ] OBS 新增視窗擷取 `Xiaomi-13U-Cam` → 啟動「虛擬攝影機」→ 後台「Studio 鏡頭」選 `OBS Virtual Camera` →「預載追蹤模型」→ 開追蹤 →「鏡頭監察 · 只限後台」按「開啟鏡頭預覽」→ 核取景、方向及 FPS →「校正姿勢」。
-- [ ] **收音 No-Go｜正式場嚴禁 `start-xiaomi-bridge.ps1 -WithMic`、筆電內置咪及藍牙 HFP 耳麥。** 手機收音只供桌面綵排（`scrcpy 5.x` ＋ `VB-Audio Virtual Cable`，Windows 音量混音程式單獨指定 `scrcpy.exe` → `CABLE Input`，兩端 `48000 Hz, 24-bit`）。
-- [ ] **只用近講式有線 USB／3.5 mm 頭戴式耳麥**或獨立有線 USB 聲卡＋有線近講咪。固定嘴角旁 2–3 cm，關硬件原咪直通，保持 WebRTC `AEC/NS` 開啟。
-- [ ] 「現場變聲引導」三步「授權並列出耳麥」→「套用並自檢」→ 0 dB 實測 `Shift+M`，見「可以講嘢」才講，`Shift+B` 交回。核實體 PA 增益、舞台音效預設 75%、播音自動壓低 −8 dB，僅語音驅動嘴形。
 
 **互動及 B3 PA**
 
@@ -106,8 +102,7 @@ npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-inte
 | □ 抽獎／投影／Studio | `ready`、獨立窗、音訊解鎖、角色就緒、無綵排標記。依 [ADR-0001](adr/0001-separate-display-label-from-eligibility-tier.md) 核對舞台及主持只用中性標籤、主題與細項描述獎品 | 角色故障轉已驗證 3A／3C。抽獎、投影或內容有誤先停抽修正 |
 | □ USB／停機備份 | 零延遲、備用 USB 在手、封版 SHA-256 已封存 | 換碟補同步，欠備份先停機補驗 |
 | □ 主庫／Plan 3A | `activeVersion`、`edgeVersion` 均通過 `verify` | 標記 3A 不可用，備 3B 影片／3C 真人 |
-| □ 變聲／收音 | 近講式有線耳麥自檢及實測通過，MeanVC2 已確認無返聽 | `Shift+5`／`Shift+6` 預製聲卡或 3C |
-| □ 鏡頭／追蹤 | 預載就緒，後台監察正常 | 手動 `Shift+4`／`Shift+5`／`Shift+6` 無鏡頭 |
+| □ 鏡頭／追蹤 | 預載就緒，後台監察正常 | 手動 `Shift+4`／`Shift+5` 無鏡頭 |
 | □ 互動 `:18890`／P0B | 08:00 HKT 重設後餘額足、B3「PA 試聲」通過、聲帶 13/13 | 雲端異常轉卡背 Menti 100 Points／離線飯糰彩蛋。聲帶異常關 B3 語音，改真人 |
 | □ 單機三道閘 | 鍵盤、十次切換、遮擋全過 | 雙機＋AV Switcher，一機 A1／B1，另一機 A2／B2 及 A3／B3 |
 
@@ -116,9 +111,9 @@ npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-inte
 ## Live Show｜現場操作紀律與即時異常處置
 
 - [ ] **只開一路聲源。** 離場或切 B2／B3 前等當句播畢、結果退場，A1「鎖定舞台鍵盤」，按十次切換流程交接。回 B1 核連線、獎項、紀錄與下一句，才手動「解除舞台鍵盤鎖」。
-- [ ] **兩人報輪次再操作。** 一人控抽獎／頒獎／影片（`admin.html#mc-round`），一人控聲卡／變聲接手／鏡頭監察（`admin.html#aimc`）。待接手時勿開抽或重顯，揭曉退場前勿切全屏影片。
+- [ ] **兩人報輪次再操作。** 一人控抽獎／頒獎／影片（`admin.html#mc-round`），一人控聲卡／鏡頭監察（`admin.html#aimc`）。等待切換模式時勿開抽或重顯，揭曉退場前勿切全屏影片。
 - [ ] **作廢補抽**　`Shift+V` 只播提示音。到「得獎與作廢稽核」確認作廢，聽完補抽提示、核剩餘名額才按 `Shift+D`。
-- [ ] **離鏡超過 1.5 秒鎖定**　站回取景 →「重連鏡頭」→ 穩定後「校正姿勢」。仍不穩手動轉 `Shift+4`／`Shift+5`／`Shift+6`。
+- [ ] **離鏡超過 1.5 秒鎖定**　站回取景 →「重連鏡頭」→ 穩定後「校正姿勢」。仍不穩手動轉 `Shift+4`／`Shift+5`。
 - [ ] **USB 離線／壞碟**　本機抽獎不阻斷、不回滾。看落後筆數，系統每 5 秒重試。插回原碟或同代號備用碟（`<MirrorDrive>:\ShowMirror`），毋須重啟，自動補至「零延遲」。系統拒覆蓋較新 USB 狀態，分歧警示即停手人工比對。
 - [ ] **稽核被佔用**　關試算表後按「重建稽核檔」。**主檔損毀立即停抽、停機、保留原目錄**，按 [lottery-recovery.md](lottery-recovery.md) 執行首行。核對輪次、筆數、稽核及副本，僅 `canRestore=true` 才以該副本摘要執行第二行。
 
@@ -131,7 +126,7 @@ node server/scripts/recover-lottery.js --restore '<backupHash>' --data '<資料�
 
 **Step 0 — 即時截聲（0–2 秒）**
 
-- [ ] **實體 PA 混音台全靜**，B1 主投影按 **`Shift+X`**。同步清零語音、即時變聲、舞台音效三路 Web Audio，自動靜音並暫停 `<video>`，停止後台鏡頭預覽。即使伺服器延遲或斷線亦立即隱藏本地 Live2D 飯糰及對白氣泡。已存抽獎紀錄不撤銷。
+- [ ] **實體 PA 混音台全靜**，B1 主投影按 **`Shift+X`**。同步清零語音及舞台音效的 Web Audio 增益，自動靜音並暫停 `<video>`，停止後台鏡頭預覽。即使伺服器延遲或斷線亦立即隱藏本地 Live2D 飯糰及對白氣泡。已存抽獎紀錄不撤銷。
 - [ ] `Shift+X` 只管 B1。另停 B2，A3 按 **「立即靜音」**。查「投影已確認靜音」並聽實體 PA，未確認即在混音台再截聲，保持全靜。
 
 **Step 1 — 確認安全並恢復待命**
@@ -140,10 +135,10 @@ node server/scripts/recover-lottery.js --restore '<backupHash>' --data '<資料�
 
 **Step 2 — 操作員手動選擇降級模式**
 
-- [ ] **Plan 2｜無鏡頭保角色**　`Shift+4` 即時變聲／`Shift+5` 手動聲卡／`Shift+6` 自動主持。
-- [ ] **Plan 3A｜無角色備播**　T−24h 已通過 `voice_pack.js verify --edge` 才按 **`Shift+7`** 使用已核音語音。無角色期間 `Shift+M` 無效。
-- [ ] **Plan 3B｜無角色應急影片**　**`Shift+8`** 進「影片待選」，不自動播放。影片台手選全屏／角落播放。停片後維持 3B，確認進度再手動切回。
-- [ ] **Plan 3C｜真人獨立主持**　**`Shift+9`** 停用系統語音與變聲，保留抽獎大螢幕揭曉，真人接棒。
+- [ ] **Plan 2｜無鏡頭保角色**　`Shift+4` 手動聲卡／`Shift+5` 自動主持。
+- [ ] **Plan 3A｜無角色備播**　T−24h 已通過 `voice_pack.js verify --edge` 才按 **`Shift+6`** 使用已核音語音。
+- [ ] **Plan 3B｜無角色應急影片**　**`Shift+7`** 進「影片待選」，不自動播放。影片台手選全屏／角落播放。停片後維持 3B，確認進度再手動切回。
+- [ ] **Plan 3C｜真人獨立主持**　**`Shift+8`** 停用系統語音，保留抽獎大螢幕揭曉，真人接棒。
 - [ ] **B3**　雲端斷網、超額或未封盤異常即中止回合，不宣布臨時勝方。用卡背直達 Menti 改玩 100 Points 打氣，或轉 A3 本機離線模擬／飯糰彩蛋。聲帶異常關 B3 語音，改真人主持。
 
 **Step 3 — 核對位置後手動恢復**

@@ -4,7 +4,7 @@
 
 ## 最快開始
 
-在專案根目錄開啟 PowerShell。沿用 [pilot_mix.py](../server/scripts/pilot_mix.py) 的 Python 3.12、NumPy、SciPy、SoundFile、pyloudnorm 環境。本機已有 `artifacts/voice-tools/` 時工具會自動使用。製作需要 Node.js 讀取選定的公開稿，不用開伺服器、咪高峰、攝影機或 AI 模型。所有檔案都留在本機，不會安裝套件或下載素材。
+在專案根目錄開啟 PowerShell。沿用 [offline_audio_utils.py](../server/scripts/offline_audio_utils.py) 的 Python 3.12、NumPy、SciPy、SoundFile、pyloudnorm 環境。本機已有 `artifacts/voice-tools/` 時工具會自動使用。製作需要 Node.js 讀取選定的公開稿，不用開伺服器、咪高峰、攝影機或 AI 模型。所有檔案都留在本機，不會安裝套件或下載素材。
 
 先從[全句試音成功紀錄](expressive-pilot.md)取得一個或多個 `take` 目錄名，以真正名稱取代例中的 `TAKE_ID`。一條全句試音已可建立三版本對照。
 

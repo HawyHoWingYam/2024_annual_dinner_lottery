@@ -13,7 +13,7 @@
 | 資料 | 備份方式 |
 | --- | --- |
 | `server/data` | 必須有 `participants.csv`、`prizes.csv` 和 `pool_quotas.csv`。若有 `awards.csv` 也原樣保存，包括內部讀音和識別碼。 |
-| `server/cache` | 保存存在的 `state.json`、`state.json.bak`、`lottery_results.csv`、`mc_settings.json` 及 `media_config.json`。主持設定只含已套用的模式、聲線、表演、站位和急停狀態。重啟後不會自行開咪、啟動鏡頭或接續播報。沒有主檔時，只有確認是全新場次且沒有舊副本或稽核才可加 `--initial`。 |
+| `server/cache` | 保存存在的 `state.json`、`state.json.bak`、`lottery_results.csv`、`mc_settings.json` 及 `media_config.json`。主持設定只含已套用的模式、聲線、表演、站位和急停狀態。重啟後不會自行啟動鏡頭或接續播報。沒有主檔時，只有確認是全新場次且沒有舊副本或稽核才可加 `--initial`。 |
 | `data/audio_cache` | 加 `--audio` 才複製整個目錄，包含已安裝音庫、版本指標、舊快取及子目錄。 |
 | `data/videos` | 加 `--videos` 才複製整個目錄。影片會按塊讀取。請預留完整備份和還原副本的空間。 |
 
@@ -21,7 +21,7 @@
 
 Windows（`win32`）比對 `DATA`／`CACHE` 檔名清單時不分大小寫，`Awards.csv` 也會按 `awards.csv` 收錄。執行 `eventBackup.cjs` 的 `status`、`create`、`verify`、`restore` 後，核對 `awardsPresent`、`awardsCount` 與頒獎名單是否相符。即使 `ok: true`，仍要看 `recoveryReady`。除全新場次外，本機副本和稽核都要 `matched` 才算就緒。若見 `mirror: "stale"` 或 `audit: "mismatch"`，先按第 4 節核對，切勿直接開場。
 
-外部音庫、製作用原錄音、變聲模型、Studio、角色原圖、程式及前端建置須另行保存。外部角色及 Edge 音庫分開按[音庫匯出與核對](voice-production.md)保存。角色重建另見[離線重製與還原](rig-rehearsal.md)。本工具只核對檔案和抽獎資料，不能證明影片能播放、語音正確或 Studio 已啟動。
+外部音庫、製作用原錄音、Studio、角色原圖、程式及前端建置須另行保存。外部角色及 Edge 音庫分開按[音庫匯出與核對](voice-production.md)保存。角色重建另見[離線重製與還原](rig-rehearsal.md)。本工具只核對檔案和抽獎資料，不能證明影片能播放、語音正確或 Studio 已啟動。
 
 ## 2. 建立備份
 
@@ -65,7 +65,7 @@ node $tool status --data "$restored\data" --cache "$restored\cache"
 
 先用虛構資料執行 `node --test server/eventBackup.test.js`。測試會模擬主投影已開始揭曉但稽核被佔用，在新目錄啟動服務，取回原輪次及重建稽核。測試不會讀取正式名單。
 
-需要人工驗證已還原的副本時，在同一個 PowerShell 設定還原路徑，使用專用本機埠。保留預設的正式啟動方式供現場使用。以下核對程序只啟動隔離服務，不啟動 Studio 或咪高峰。
+需要人工驗證已還原的副本時，在同一個 PowerShell 設定還原路徑，使用專用本機埠。保留預設的正式啟動方式供現場使用。以下核對程序只啟動隔離服務，不啟動 Studio。
 
 ```powershell
 $env:RESTORED_EVENT = $restored

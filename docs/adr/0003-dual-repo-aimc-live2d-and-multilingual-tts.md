@@ -21,8 +21,8 @@ status: accepted
 
 ## 實作補充與強化（2026 綵排前加固）
 
-- **執行環境。** Blackwell（RTX 5060 Ti，`sm_120`）以獨立 Python 3.12 環境分隔即時與離線工作。`artifacts\mc-onnx` 的 CUDA 探測預留 90 秒供首次 PTX JIT 編譯。`artifacts\voice-gpu-py312` 用於 CosyVoice3 及本機粵語 wav2vec2 CTC 口型對齊。以 CC0 粵語素材製作離線音包時，`hk-qwen3-tts` 或 `qwen3-tts`（`Qwen3-TTS-12Hz-1.7B-Base`）另用專屬 `qwen-tts` 環境，隔離固定版本的 `transformers`，並設定 `HF_HUB_OFFLINE=1`。
-- **即時變聲。** `meanvc2-cuda` 預設混合推理。CPU 最多用四條執行緒運行動態 INT8 編碼器 `content_80ms.onnx`，CUDA 運行 `dit_40ms.onnx` 及 `vocoder.onnx`。內置 RMS 靜音閘。每個模型只讀取一次，直接載入通過 SHA-256 驗證的同一份資料。
-- **舞台急停。** 即使斷線，`Shift+X` 仍會在舞台本機截斷混音、隱藏 Live2D 及對白氣泡，並將 `<video>` 靜音及暫停。急停前單按 `Shift` 不會解除自動播放靜音。影片控制指令須通過急停狀態及版本檢查。
-- **桌面綵排。** Xiaomi 13 Ultra [橋接腳本](../../scripts/start-xiaomi-bridge.ps1)以 `scrcpy 5.0.1` 配合 OBS Virtual Camera。`SDL_AUDIODEVICE` 無效，須在 Windows Volume Mixer 為 `scrcpy.exe` 單獨指定 48 kHz 的 `VB-Audio Virtual Cable`。正式演出必須使用近講式有線耳咪，嚴禁手機橋接及藍牙 HFP。
-- **雙庫邊界。** 抽獎、Studio 及即時變聲服務只綁定 `127.0.0.1`。Studio 只經本機 HTTP 及 iframe `postMessage` 整合，沒有從 `../langcore-live2d-studio` 複製任何 AGPL 原始碼。
+- **Phase 3A 更新。** 原決策的雙庫隔離及預烘焙語音維持不變。現場使用本機音檔，八種主持模式見[操作卡](../operator-card.md)。即使 Studio、鏡頭或網上語音合成不可用，舞台、抽獎、頒獎及 Video Deck 仍須正常運作。
+- **離線製作。** Blackwell 工作站用獨立 Python 3.12 環境，依 [GPU 依賴清單](../../server/scripts/requirements-offline-tts-gpu.txt)準備合成及粵語 CTC 口型對齊。共用音訊處理見 `offline_audio_utils.py`。
+- **舞台急停。** 即使斷線，`Shift+X` 仍會在舞台本機截斷混音、隱藏 Live2D 及對白氣泡，並將 `<video>` 靜音及暫停。急停前單按 `Shift` 不會解除自動播放靜音。影片控制指令須通過急停狀態及 `playbackRevision` 版本檢查。
+- **桌面綵排。** Xiaomi 13 Ultra [橋接腳本](../../scripts/start-xiaomi-bridge.ps1)以 `scrcpy --no-audio` 配合 OBS Virtual Camera，只傳鏡頭影像。
+- **雙庫邊界。** 抽獎及 Studio 服務只綁定 `127.0.0.1`。Studio 只經本機 HTTP 及 iframe `postMessage` 整合，沒有從 `../langcore-live2d-studio` 複製任何 AGPL 原始碼。
