@@ -18,19 +18,24 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
   let stats = {};
   let revision = 0;
   let connected = false;
+  let closed = false;
   const LEASE_FIELDS = ["audioReady", "rigReady", "cameraActive", "liveReady", "silent"];
   const TEXT_FIELDS = ["warning", "cameraWarning", "output", "voiceDevice", "engine", "cameraState", "cameraMode", "phase", "trackerPreload", "requestedDelegate"];
   const NUMBER_FIELDS = ["fps", "cameraFps", "frameAgeMs", "dropped", "audioLatencyMs", "p95", "maxFrame", "stalls", "p99",
     "glitches", "vcMs", "vcPeakMs", "maxGapMs", "queueDrops", "reserveMs", "faceAgeMs", "leftHandAgeMs", "rightHandAgeMs",
     "leftFootAgeMs", "rightFootAgeMs", "poseAgeMs", "stageFps", "stageP95", "stageP99", "stageMax", "stageStalls", "poseFps", "handFps", "faceFps"];
-  function release(reason) {
-    if (!owner) return;
-    const prev = owner;
+  function resetOwner() {
     owner = null;
     leaseId = null;
     connected = false;
     stats = {};
     lastSeen = 0;
+  }
+
+  function release(reason) {
+    if (!owner) return;
+    const prev = owner;
+    resetOwner();
     revision++;
     emit("mc", { instanceId, stageId: prev, type: "revoke", seq: ++seq });
     onLost(reason);
@@ -38,17 +43,20 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
   }
 
   function expire() {
+    if (closed) return;
     if (owner && now() - lastSeen >= leaseMs) release("主投影心跳逾時，請核對最後播放位置");
   }
 
   const timer = setInterval(expire, 500);
   timer.unref();
   function owns(stageId) {
+    if (closed) return false;
     expire();
     return Boolean(owner && owner === stageId);
   }
 
   function presence(input) {
+    if (closed || !input || typeof input !== "object") return { ok: false, primary: false };
     expire();
     const receivedAt = now();
     const { stageId } = input;
@@ -117,6 +125,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
   }
 
   function send(type, payload = {}) {
+    if (closed) return seq;
     expire();
     const message = { ...payload, type, instanceId, seq: ++seq, stageId: owner };
     if (owner) emit("mc", message);
@@ -128,7 +137,14 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
     return { ...stats, connected, revision, lastSeen: lastSeen || null };
   }
 
-  return { presence, owns, send, view, close: () => clearInterval(timer) };
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearInterval(timer);
+    resetOwner();
+  }
+
+  return { presence, owns, send, view, close };
 }
 
 module.exports = { createStageChannel, validTrim };

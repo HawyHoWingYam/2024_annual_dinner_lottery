@@ -138,6 +138,7 @@ function createDirector({
       || roles[0];
   }
   function reconcilePackRoles({ notifyChange = true, sendConfig = true } = {}) {
+    if (closed) return false;
     const edge = mode === "audio" ? activeEdgeVoices() : null;
     if (mode === "audio" && !edge) return false;
     const roles = edge ? Array.from(edge, voiceId => ({ voiceId, personality, emotion })) : activePackRoles();
@@ -236,6 +237,7 @@ function createDirector({
   }
   reconcilePackRoles({ notifyChange: false, sendConfig: false });
   function deadline(fn, ms) {
+    if (closed) return null;
     const timer = setTimeout(fn, ms);
     timer.unref?.();
     return timer;
@@ -246,10 +248,12 @@ function createDirector({
     lastFailed = { id: randomUUID(), item, held: Boolean(sequence && (sequence.hold || paused || !automatic())) };
   }
   function stop(reason, { hold = true, panic = false, keepLive = false, remember = false } = {}) {
+    if (closed) return;
     generation++;
     clearTimeout(guard);
+    guard = null;
     clearTimeout(gap);
-    guard = gap = null;
+    gap = null;
     if (remember && active) rememberFailure(active.item);
     else if (!remember) lastFailed = null;
     active = null;
@@ -264,16 +268,19 @@ function createDirector({
       retryAfterReturn = false;
       live = "off";
       clearTimeout(stopLease);
+      stopLease = null;
     }
     paused = hold;
     if (sequence && hold) sequence.hold = true;
     message = reason;
     highlight();
     const seq = channel.send("stop", { panic, keepLive, ...(panic && { showSeq: getShow().showSeq }) });
+    clearTimeout(muteDeadline);
+    muteDeadline = null;
     if (panic) {
       mute = { status: "pending", seq };
-      clearTimeout(muteDeadline);
       muteDeadline = deadline(() => {
+        muteDeadline = null;
         if (mute.seq === seq && mute.status === "pending") {
           mute.status = "unknown";
           notify("mc-mute-timeout");
@@ -288,6 +295,7 @@ function createDirector({
     notify("mc-stop");
   }
   function lost(reason) {
+    if (closed) return;
     stop(reason, { remember: true });
     if (!av().enabled) mute.status = "unknown";
     notify("mc-offline");
@@ -358,7 +366,10 @@ function createDirector({
     message = "";
     notify("mc-loading");
     const current = () => !closed && active?.id === id && token === generation && !blocked();
-    guard = deadline(() => playbackFailure(id, "準備語音逾時"), synthesisTimeout);
+    guard = deadline(() => {
+      guard = null;
+      playbackFailure(id, "準備語音逾時");
+    }, synthesisTimeout);
     try {
       const opts = { ...role(), text: item.text, clipKey: item.clipKey, winner: item.winner,
         edgeOnly: mode === "audio", nameReading: item.kind === "name" };
@@ -376,6 +387,7 @@ function createDirector({
       if (!item.silent && !audioUrl) throw new Error("本地音訊不可用");
       if (!current()) return fail("播報已取消");
       clearTimeout(guard);
+      guard = null;
       active.status = "sent";
       active.durationMs = durationMs;
       const isName = item.kind === "name";
@@ -390,7 +402,10 @@ function createDirector({
       });
       if (!current()) return fail("主投影已離線，請核對播報");
       active.seq = sentSeq;
-      guard = deadline(() => playbackFailure(id, "主投影未確認開始播放"), startTimeout);
+      guard = deadline(() => {
+        guard = null;
+        playbackFailure(id, "主投影未確認開始播放");
+      }, startTimeout);
       notify("mc-sent");
       return ok({ cueId: id, durationMs, status: "sent" });
     } catch (err) {
@@ -432,8 +447,9 @@ function createDirector({
   }
 
   function advance(id) {
-    if (active?.id !== id || active.status !== "playing") return false;
+    if (closed || active?.id !== id || active.status !== "playing") return false;
     clearTimeout(guard);
+    guard = null;
     const item = active.item;
     active = null;
     lastEnded = item.text;
@@ -458,12 +474,14 @@ function createDirector({
     else {
       applyRole();
       clearTimeout(gap);
+      gap = null;
       gap = deadline(() => { gap = null; continueFlow(); }, item.kind === "name" ? pauseMs : 100);
     }
     notify("mc-ended");
     return true;
   }
   function page({ edited = false, displayOnly } = {}) {
+    if (closed) return;
     const state = getShow();
     const sections = getAwards();
     const current = state.stageMode === "award" && show.buildAwardStageView(sections, state.award);
@@ -507,6 +525,7 @@ function createDirector({
     if (!wasLive) nextName();
   }
   function exitAward() {
+    if (closed) return;
     stop("", { hold: false, keepLive: live !== "off" });
     sequence = null;
     segment = null;
@@ -514,6 +533,7 @@ function createDirector({
     notify();
   }
   function round(event, data) {
+    if (closed) return;
     const roundId = data.roundId || data.round?.roundId;
     if (event === "saved") {
       stop("", { hold: false, keepLive: live !== "off" });
@@ -565,6 +585,7 @@ function createDirector({
   }
 
   function startLive(afterCue = false) {
+    if (closed) return fail("主持服務已關閉");
     const continuingRequest = afterCue || awaitingMic();
     pendingLive = false;
     if (blocked() || NO_RIG.has(mode) || !channel.view().connected) {
@@ -585,6 +606,7 @@ function createDirector({
       return ok({ waiting: true });
     }
     clearTimeout(gap);
+    gap = null;
     returnHold = Boolean(sequence?.hold || sequence?.needsReview || lastFailed ||
       (paused && mode !== "live" && sequence && sequence.next < sequence.items.length));
     if (!returnHold) message = "";
@@ -598,7 +620,9 @@ function createDirector({
       cueId: liveToken, ...role(), props: bridge.buildAvatarPartsPatch(av().props)
     });
     clearTimeout(stopLease);
+    stopLease = null;
     stopLease = deadline(() => {
+      stopLease = null;
       if (live === "starting") liveError("變聲器未就緒，請先設定及測試音訊");
     }, 9000);
     notify("mc-live");
@@ -608,6 +632,7 @@ function createDirector({
     stop(cleanError(reason));
   }
   function returnLive() {
+    if (closed) return fail("主持服務已關閉");
     if (awaitingMic() && live === "off") {
       // Cancelling before the current line ends leaves the live phase "off".
       // Invalidate delayed duplicates even though the phase did not change.
@@ -622,7 +647,11 @@ function createDirector({
       live = "returning";
       liveSeq = channel.send("live-end", { cueId: liveToken });
       clearTimeout(stopLease);
-      stopLease = deadline(() => liveError("未確認變聲器停聲，請核對音訊"), 3000);
+      stopLease = null;
+      stopLease = deadline(() => {
+        stopLease = null;
+        liveError("未確認變聲器停聲，請核對音訊");
+      }, 3000);
       notify("mc-return");
     }
     return ok();
@@ -683,15 +712,18 @@ function createDirector({
 
   // A lost failure report must not leave the console permanently inviting a
   // host to speak. Ignore heartbeats sent before the current live command.
-  function observeOutput({ receivedSeq, activeLive }) {
+  function observeOutput({ receivedSeq, activeLive } = {}) {
+    if (closed) return;
     if (live !== "on" || !Number.isSafeInteger(receivedSeq) || receivedSeq < liveSeq) return;
     if (activeLive !== liveToken) liveError("投影變聲已中斷，請核對咪高峰再手動接手");
   }
   function report(body) {
+    if (closed) return false;
     const { event, cueId } = body;
     if (event === "muted" || event === "mute-failed") {
       if (mute.seq !== body.seq || mute.status !== "pending") return false;
       clearTimeout(muteDeadline);
+      muteDeadline = null;
       mute.status = event === "muted" ? "confirmed" : "unknown";
       notify("mc-muted");
       return true;
@@ -700,6 +732,7 @@ function createDirector({
       if (event === "live-started" && live === "on") return body.retry === true;
       if (event === "live-started" && live === "starting") {
         clearTimeout(stopLease);
+        stopLease = null;
         live = "on";
         notify();
         return true;
@@ -710,6 +743,7 @@ function createDirector({
       }
       if (event === "live-ended" && live === "returning") {
         clearTimeout(stopLease);
+        stopLease = null;
         live = "off";
         liveRevision = randomUUID();
         liveToken = "";
@@ -734,8 +768,12 @@ function createDirector({
     if (event === "started" && active.status === "sent") {
       active.status = "playing";
       clearTimeout(guard);
+      guard = null;
       const duration = Number.isFinite(body.durationMs) ? body.durationMs : active.durationMs;
-      guard = deadline(() => playbackFailure(cueId, "未能確認播放完成"), Math.max(4000, Math.min(180000, duration + 3500)));
+      guard = deadline(() => {
+        guard = null;
+        playbackFailure(cueId, "未能確認播放完成");
+      }, Math.max(4000, Math.min(180000, duration + 3500)));
       const item = active.item;
       if (item.kind === "name") highlight(item.index, item.text);
       notify("mc-started");
@@ -750,6 +788,7 @@ function createDirector({
   }
 
   function onVoid(item) {
+    if (closed) return;
     if (!automatic() || !enabled() || paused || live !== "off") return;
     // A manual redraw card may already own the spoken line, including
     // during the gap before it starts. Do not append a second copy.
@@ -765,6 +804,7 @@ function createDirector({
   }
 
   function speak(item) {
+    if (closed) return fail("主持服務已關閉");
     if (!enabled() || live !== "off" || pendingLive) return fail("請確認主持已啟用、冇播放影片及真人已交回");
     if (pendingMode) return fail("演出模式即將切換，請稍後再插播");
     // The reserved slot also belongs to the first operator during the
@@ -777,9 +817,11 @@ function createDirector({
       return ok({ waiting: true });
     }
     clearTimeout(gap);
+    gap = null;
     return dispatch(item);
   }
   function control(cmd) {
+    if (closed) return fail("主持服務已關閉");
     const action = String(cmd.action || "").trim().toLowerCase();
     if (action === "panic-hide") {
       panicRevision = randomUUID();
@@ -789,7 +831,11 @@ function createDirector({
       if (sequence) sequence.revision = randomUUID();
       updateAvatar({ action });
       stop("緊急停止。核對輸出後先恢復。", { panic: true });
-      if (!channel.view().connected) mute.status = "unknown";
+      if (!channel.view().connected) {
+        clearTimeout(muteDeadline);
+        muteDeadline = null;
+        mute.status = "unknown";
+      }
       return ok();
     }
     if (action === "restore") {
@@ -797,6 +843,7 @@ function createDirector({
         return fail("急停狀態已更新，請核對最新狀態後再恢復");
       }
       clearTimeout(muteDeadline);
+      muteDeadline = null;
       panicRevision = null;
       liveRevision = randomUUID();
       if (sequence) sequence.revision = randomUUID();
@@ -997,13 +1044,24 @@ function createDirector({
     return ok();
   }
   function close() {
+    if (closed) return;
     closed = true;
     clearTimeout(guard);
+    guard = null;
     clearTimeout(gap);
+    gap = null;
     clearTimeout(stopLease);
+    stopLease = null;
     clearTimeout(muteDeadline);
+    muteDeadline = null;
     generation++;
     active = null;
+    pendingInsert = null;
+    pendingLive = false;
+    pendingMode = null;
+    live = "off";
+    liveToken = "";
+    liveSeq = 0;
   }
   // A new draw or redisplay would call stop() and discard a queued handoff.
   // Once a human is already on air, draw controls remain available.
