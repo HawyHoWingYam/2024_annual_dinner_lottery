@@ -18,26 +18,53 @@ try {
 }
 const selectConfig = obj => Object.fromEntries(configFields.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
 
-export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions, quizOptions } = {}) {
+export function createInteractionApp({
+  dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions, quizOptions,
+  maxSseClients = 32, maxSseBufferedBytes = 256 * 1024,
+} = {}) {
   const app = express();
   const api = express.Router();
   const service = createRosterService({ store, cloudAdminClient });
   app.locals.store = store;
   app.locals.rosterService = service;
+  const sseClientLimit = Number.isSafeInteger(maxSseClients) && maxSseClients > 0 ? maxSseClients : 32;
+  const sseBufferLimit = Number.isSafeInteger(maxSseBufferedBytes) && maxSseBufferedBytes > 0 ? maxSseBufferedBytes : 256 * 1024;
   const clients = new Set();
-  function send(client, message) {
-    if (client.writableEnded || client.destroyed || client.closed) {
-      clients.delete(client);
-      return;
+  const backpressured = new WeakSet();
+  const cleanups = new WeakMap();
+  const bufferedBytes = client => Math.max(client.writableLength || 0, client.socket?.writableLength || 0);
+  const isDead = client => Boolean(client.writableEnded || client.destroyed || client.closed);
+  function onDrain() {
+    backpressured.delete(this);
+  }
+  function evict(client, { destroy = true } = {}) {
+    cleanups.get(client)?.();
+    cleanups.delete(client);
+    clients.delete(client);
+    backpressured.delete(client);
+    if (destroy && !client.destroyed) client.destroy();
+  }
+  function pruneDeadClients() {
+    for (const client of [...clients]) {
+      if (isDead(client)) evict(client, { destroy: false });
     }
-    try { client.write(message); }
-    catch {
-      clients.delete(client);
-      client.destroy();
+  }
+  function send(client, message) {
+    if (isDead(client)) return evict(client, { destroy: false });
+    const bytes = Buffer.byteLength(message);
+    if (backpressured.has(client) || bufferedBytes(client) + bytes > sseBufferLimit) return evict(client);
+    try {
+      if (client.write(message) === false) {
+        if (bufferedBytes(client) > sseBufferLimit) return evict(client);
+        backpressured.add(client);
+        client.once('drain', onDrain);
+      }
+    } catch {
+      evict(client);
     }
   }
   function broadcast(message) {
-    for (const client of clients) send(client, message);
+    for (const client of [...clients]) send(client, message);
   }
   const event = snapshot => 'event: projection\ndata: ' + JSON.stringify(snapshot) + '\n\n';
   function snapshotWithLiveState(snapshot, { raceView, audioView } = {}) {
@@ -85,15 +112,19 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   app.locals.quizService = quiz;
   app.locals.downloadsWatcher = watcher;
   let closing;
+  let isClosing = false;
   const heartbeat = setInterval(() => {
     broadcast(': keepalive\n\n');
   }, 15000);
   heartbeat.unref();
   app.locals.close = () => {
+    isClosing = true;
     if (closing) return closing;
     clearInterval(heartbeat);
-    for (const client of clients) client.end();
-    clients.clear();
+    for (const client of [...clients]) {
+      evict(client, { destroy: false });
+      client.end();
+    }
     closing = Promise.all([watcher.stop(), race.close()]);
     return closing;
   };
@@ -176,7 +207,8 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   });
   api.get('/cards/reissue/:gameCode', async (req, res) => {
     const p = findParticipant(await store.read('roster'), req.params);
-    if (!p.lastReissueOpId && !p.walkIn && !p.pendingReissue) throw problem('REISSUE_NOT_ACKED', 409);
+    if (p.pendingReissue) throw problem('PENDING_CLOUD_REVOKE', 409);
+    if (!p.lastReissueOpId && !p.walkIn) throw problem('REISSUE_NOT_ACKED', 409);
     res.send(await renderSingleCardHtml(p, await store.read('config'), (await store.read('secrets')).playerHmacSecret));
   });
 
@@ -202,7 +234,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.get('/quiz/watcher/status', (req, res) => res.json(watcher.status()));
   api.post('/quiz/watcher/start', async (req, res) => {
     const state = await store.read('quiz');
-    if (closing || state.rankingLocked) throw problem('QUIZ_RANKING_LOCKED', 409);
+    if (isClosing || closing || state.rankingLocked) throw problem('QUIZ_RANKING_LOCKED', 409);
     res.json(await watcher.start(req.body.dirPath ?? req.body.downloadsDir ?? state.settings.downloadsDir));
   });
   api.post('/quiz/watcher/stop', async (req, res) => res.json(await watcher.stop()));
@@ -251,14 +283,29 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.get('/public/projection', async (req, res) => res.json(await projection()));
   api.get('/events', async (req, res) => {
     // Serialize registration with writes so an older initial snapshot cannot replace a live update.
+    if (isDead(res)) return;
+    if (isClosing) return res.end();
     await store.withLock(async () => {
+      if (isDead(res)) return;
+      if (isClosing) return res.end();
+      pruneDeadClients();
+      if (clients.size >= sseClientLimit) {
+        res.set('Retry-After', '5');
+        return res.status(503).json({ ok: false, error: 'TOO_MANY_CLIENTS', code: 'TOO_MANY_CLIENTS' });
+      }
       const snapshot = await projection();
-      if (res.closed || res.destroyed || res.writableEnded) return;
-      if (closing) return res.end();
+      if (isDead(res)) return;
+      if (isClosing) return res.end();
       res.set({ 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
+      const disconnect = () => evict(res, { destroy: false });
+      res.once('close', disconnect);
+      res.once('error', disconnect);
+      cleanups.set(res, () => {
+        res.off('close', disconnect);
+        res.off('error', disconnect);
+        res.off('drain', onDrain);
+      });
       clients.add(res);
-      res.once('close', () => clients.delete(res));
-      res.once('error', () => clients.delete(res));
       send(res, event(snapshot));
     });
   });

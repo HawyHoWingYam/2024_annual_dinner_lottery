@@ -142,9 +142,9 @@ test('guarded fallback abort, no simulated taps when disabled, restart, backup v
   assert.deepEqual(await readdir(store.dir), ['purge-receipt.json']);
 });
 
-async function http(t, quizOptions) {
+async function http(t, quizOptions, appOptions) {
   const f = await fixture(t);
-  const app = createInteractionApp({ store: f.store, raceOptions: f.options, quizOptions });
+  const app = createInteractionApp({ ...appOptions, store: f.store, raceOptions: f.options, quizOptions });
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   f.services.push({ async close() {
@@ -163,8 +163,159 @@ async function http(t, quizOptions) {
     assert.equal(response.status, status, JSON.stringify(json));
     return json;
   }
-  return { ...f, url, base, app, request };
+  return { ...f, url, base, app, server, request };
 }
+
+async function sseFixture(t, maxSseBufferedBytes) {
+  const { app, server, base } = await http(t, undefined, { maxSseClients: 2, maxSseBufferedBytes });
+  const responses = [];
+  server.prependListener('request', (req, res) => {
+    if (req.url.endsWith('/events')) responses.push(res);
+  });
+  const open = () => fetch(base + 'events', { signal: AbortSignal.timeout(5000) });
+  async function connect() {
+    const response = await open();
+    assert.equal(response.status, 200);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value, /event: projection/);
+    return { reader, res: responses.at(-1) };
+  }
+  return { app, open, connect };
+}
+
+async function withQueuedEvents({ app, store, server, base }, whileQueued) {
+  await Promise.all([app.locals.raceService.ready, app.locals.audioService.ready]);
+  const { withLock } = store;
+  const queued = Promise.withResolvers();
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+  let response, registration;
+  await withLock(async () => {
+    // Observe the actual enqueue, before the registration callback can run.
+    store.withLock = fn => {
+      store.withLock = withLock;
+      registration = withLock(fn);
+      queued.resolve();
+      return registration;
+    };
+    try {
+      let res;
+      server.prependOnceListener('request', (req, response) => { res = response; });
+      response = fetch(base + 'events', { signal });
+      await Promise.race([
+        queued.promise,
+        response.then(() => assert.fail('events responded before the lock was released')),
+      ]);
+      await whileQueued(controller, res);
+    } finally {
+      store.withLock = withLock;
+    }
+  });
+  await registration;
+  return response;
+}
+
+test('SSE skips projection when a queued client disconnects before the store unlocks', async t => {
+  const fixture = await http(t);
+  const projection = t.mock.method(fixture.app.locals.quizService, 'getPublicProjectionState');
+  await assert.rejects(withQueuedEvents(fixture, async (controller, res) => {
+    const closed = once(res, 'close', { signal: AbortSignal.timeout(5000) });
+    controller.abort();
+    await closed;
+  }), { name: 'AbortError' });
+  assert.equal(projection.mock.callCount(), 0);
+});
+
+test('SSE ends a queued request without a projection when shutdown starts under the lock', async t => {
+  const fixture = await http(t);
+  const { app, server } = fixture;
+  let closing;
+  const response = await withQueuedEvents(fixture, () => {
+    closing = app.locals.close();
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), '');
+  await closing;
+  const closed = once(server, 'close', { signal: AbortSignal.timeout(5000) });
+  server.close();
+  await closed;
+});
+
+test('SSE rejects excess clients with a retry delay and releases the slot on disconnect', async t => {
+  const { open, connect } = await sseFixture(t);
+  const first = await connect();
+  await connect();
+  const rejected = await open();
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.headers.get('retry-after'), '5');
+  assert.deepEqual(await rejected.json(), { ok: false, error: 'TOO_MANY_CLIENTS', code: 'TOO_MANY_CLIENTS' });
+  const closed = once(first.res, 'close', { signal: AbortSignal.timeout(5000) });
+  await first.reader.cancel();
+  await closed;
+  await connect();
+});
+
+test('SSE keeps drained clients and evicts stalled or over-budget clients', async t => {
+  const { app, connect } = await sseFixture(t, 512);
+  // Keep the quiz events small enough to exercise the 512-byte budget.
+  app.locals.raceService.getPublicRaceView = () => ({});
+  app.locals.audioService.getPublicAudioView = () => ({});
+  const healthy = await connect();
+  const stalled = await connect();
+  const broadcast = view => app.locals.quizService.setStageView(view, 'staff');
+  const write = healthy.res.write;
+  healthy.res.write = function (message) {
+    this.write = write;
+    write.call(this, message);
+    return false;
+  };
+  let attempts = 0;
+  stalled.res.write = () => { attempts++; return false; };
+  await broadcast('leaderboard');
+  assert.equal(stalled.res.destroyed, false);
+  assert.equal(attempts, 1);
+  healthy.res.emit('drain');
+  assert.match((await healthy.reader.read()).value, /"stageView":"leaderboard"/);
+  await broadcast('standby');
+  assert.equal(stalled.res.destroyed, true);
+  assert.equal(attempts, 1);
+  assert.match((await healthy.reader.read()).value, /"stageView":"standby"/);
+
+  const replacement = await connect();
+  Object.defineProperty(replacement.res, 'writableLength', { value: 513 });
+  await broadcast('leaderboard');
+  assert.equal(replacement.res.destroyed, true);
+  assert.match((await healthy.reader.read()).value, /"stageView":"leaderboard"/);
+
+  const overflow = await connect();
+  overflow.res.write = () => {
+    Object.defineProperty(overflow.res, 'writableLength', { value: 513 });
+    return false;
+  };
+  await broadcast('standby');
+  assert.equal(overflow.res.destroyed, true);
+  assert.match((await healthy.reader.read()).value, /"stageView":"standby"/);
+});
+
+test('card reissue rejects pending and unacknowledged cards before reading config or secrets', async t => {
+  const { app, store, request } = await http(t);
+  await Promise.all([app.locals.raceService.ready, app.locals.audioService.ready]);
+  const gameCode = '10000' + computeDammDigit('10000');
+  const { read } = store;
+  const reads = [];
+  store.read = key => {
+    if (key === 'secrets' || key === 'config') reads.push(key);
+    return read(key);
+  };
+  for (const [fields, code] of [
+    [{ pendingReissue: { opId: 'op-1', targetVer: 2 } }, 'PENDING_CLOUD_REVOKE'],
+    [{}, 'REISSUE_NOT_ACKED'],
+  ]) {
+    await store.write('roster', { participants: [{ gameCode, ...fields }] });
+    assert.deepEqual(await request('cards/reissue/' + gameCode, undefined, 409), { ok: false, error: code, code });
+    assert.deepEqual(reads, []);
+  }
+});
 
 async function quizWorkbook(score = 4000) {
   const participants = ['10000', '10001'].map(prefix => ({
