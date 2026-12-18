@@ -136,6 +136,8 @@ const ackErrors = {
   CONFLICT_BATCH: '批次同步衝突，保留已確認次數。',
   RATE_LIMITED: '傳送過密，請稍候再試。',
   ROUND_MISMATCH: '回合已更新，請重新連線。',
+  ROUND_CLOSED: '本回合已結束，請留意大屏幕。',
+  INVALID_STATE: '回合狀態已更新，請稍候再試。',
   NOT_RUNNING: '現非作答時段。',
 };
 let socket, ticker, reconnect, round;
@@ -369,7 +371,9 @@ function connect(preserveActive = false) {
           renderTap('暫停', '—', ackErrors[msg.code]);
           $('retry').hidden = blocked || msg.code === 'LATE_JOIN_SPECTATE';
         } else {
-          const text = ackErrors[msg.code] || ('同步失敗（' + (msg.code || 'ERROR') + '）');
+          const text = Object.hasOwn(ackErrors, msg.code)
+            ? ackErrors[msg.code]
+            : '同步暫時異常，系統會自動重試。';
           lastAckNotice = { text, until: monoNow() + 4000 };
           if ($('status')) $('status').textContent = text;
         }

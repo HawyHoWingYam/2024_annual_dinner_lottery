@@ -193,6 +193,35 @@ test('C-05 early batch retry waits exactly 550 ms across clock corrections', () 
   assert.deepEqual(ws.frames, [first, first]);
 });
 
+test('P2-2 mapped ack notices use HK Traditional Chinese', () => {
+  for (const [code, expected] of Object.entries({
+    ROUND_CLOSED: '本回合已結束，請留意大屏幕。',
+    INVALID_STATE: '回合狀態已更新，請稍候再試。',
+    CUTOFF_PASSED: '已截數，最後批次未能計入。',
+    CONFLICT_BATCH: '批次同步衝突，保留已確認次數。',
+    RATE_LIMITED: '傳送過密，請稍候再試。',
+    ROUND_MISMATCH: '回合已更新，請重新連線。',
+    NOT_RUNNING: '現非作答時段。',
+  })) {
+    const { ws, status } = raceClock();
+    ws.receive({ type: 'ack', ok: false, code });
+    assert.equal(status.textContent, expected, code);
+    assert.doesNotMatch(status.textContent, /[A-Za-z]/);
+  }
+});
+
+test('P2-2 unknown, missing and inherited ack codes use the generic notice', () => {
+  for (const code of [
+    'INVALID_MESSAGE', 'INVALID_SEQ', 'INVALID_DELTA', 'INVALID_BATCH',
+    'UNEXPECTED_SERVER_CODE', '', undefined, null, 'toString', 'constructor',
+  ]) {
+    const { ws, status } = raceClock();
+    ws.receive({ type: 'ack', ok: false, code });
+    assert.equal(status.textContent, '同步暫時異常，系統會自動重試。', JSON.stringify({ code }));
+    assert.doesNotMatch(status.textContent, /[A-Za-z]/);
+  }
+});
+
 test('C-05 ack notice expires after exactly four seconds across clock corrections', () => {
   const { clock, ws, status, tick } = raceClock();
   const normal = status.textContent;
@@ -201,7 +230,8 @@ test('C-05 ack notice expires after exactly four seconds across clock correction
   ws.receive({ ...running, type: 'state', serverNow: 11000 });
   clock.perfNow += 3999;
   tick();
-  assert.match(status.textContent, /TEST_ERROR/);
+  assert.equal(status.textContent, '同步暫時異常，系統會自動重試。');
+  assert.doesNotMatch(status.textContent, /TEST_ERROR/);
   clock.perfNow++;
   tick();
   assert.equal(status.textContent, normal);
