@@ -67,12 +67,18 @@ jobs:
             /server/testing/
             /server/scripts/eventPaths.cjs
             /server/scripts/eventBackup.cjs
+            /server/scripts/recover-lottery.js
             /server/scripts/startShow.cjs
+            /server/scripts/requirements-voice.txt
+            /server/scripts/requirements-voice-gpu.txt
+            /start-show.ps1
+            /start-with-aimc.ps1
             /server/scripts/listening*.cjs
             /scripts/build_onigiri_mc_rig.py
             /scripts/test_onigiri_mc_rig.py
             /scripts/onigiri_mc_manifest.json
             /scripts/onigiri_mc_v21_manifest.json
+            /scripts/requirements-rig.txt
             /scripts/pa_latency.py
             /scripts/test_pa_latency.py
             /scripts/pose_panel.py
@@ -184,10 +190,15 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /interaction/
+            /server/testing/prepareCiData.cjs
+            /server/data/prizes.csv
+            /server/data/pool_quotas.csv
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Prepare synthetic participants and awards
+        run: node server/testing/prepareCiData.cjs
       - name: Install locked dependencies
         run: npm --prefix interaction ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix interaction test
