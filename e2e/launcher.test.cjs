@@ -91,6 +91,7 @@ async function launch(ports, dir, args, action) {
         const policy = args.includes("--enable-devices") ? (args.includes("--no-voice") ? "microphone=()" : null) :
           "camera=(), microphone=()";
         assert.equal(res.headers.get("permissions-policy"), policy);
+        assert.equal(res.headers.get("x-content-type-options"), "nosniff");
         return res.json();
       };
       return await action(info, api);
@@ -546,6 +547,41 @@ for (const [version, switchName, extended, automatic] of [
     });
 }
 
+test("local Studio Vite script sets exact headers and filters development plugins", t => {
+  const { VITE } = require(ENTRY);
+  const dir = fixture(t);
+  const vite = path.join(dir, "node_modules", "vite");
+  fs.mkdirSync(vite, { recursive: true });
+  fs.writeFileSync(path.join(vite, "package.json"), JSON.stringify({ type: "module", exports: "./index.js" }));
+  fs.writeFileSync(path.join(vite, "index.js"), `
+    export const version = "stub";
+    export function loadConfigFromFile() {
+      return { config: { plugins: [
+        { name: "vts-iphone-bridge" }, { name: "favicon-no-content" }, [{ name: "react" }],
+        { name: "presence-dev" }, { name: "langcore-agent-driver-bridge" }, { name: "other" }
+      ] } };
+    }
+    export function createServer({ server, plugins }) {
+      console.log(JSON.stringify({ headers: server.headers, plugins }));
+      return { listen() {}, close() {}, httpServer: { address: () => ({ port: server.port }) } };
+    }
+  `);
+  for (const policy of ["camera=(), microphone=()", "microphone=()", ""]) {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", VITE, "5173", policy, dir],
+      { cwd: dir, windowsHide: true, encoding: "utf8", timeout: 5000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const [config, ready] = result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.equal(ready.ready, true);
+    const headers = { "X-Content-Type-Options": "nosniff" };
+    if (policy) headers["Permissions-Policy"] = policy;
+    assert.deepEqual(config.headers, headers);
+    assert.deepEqual(config.plugins, [
+      { name: "favicon-no-content" }, [{ name: "react" }], { name: "langcore-agent-driver-bridge" }
+    ]);
+  }
+});
+
 const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
 test("real local Studio and LLVC combinations, no browser or device", { skip: !integration }, async t => {
   let dist;
@@ -572,6 +608,7 @@ test("real local Studio and LLVC combinations, no browser or device", { skip: !i
         const res = await fetch(local(ports[1]) + "/", { signal: AbortSignal.timeout(3000) });
         assert.equal(res.status, 200);
         assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=()");
+        assert.equal(res.headers.get("x-content-type-options"), "nosniff");
       } else await available([ports[1]]);
       if (voice) {
         assert.equal(info.voice.protocol, "onigiri.llvc.1");
@@ -768,6 +805,17 @@ test("PowerShell preserves spaced event paths and drive roots in native argv", w
     for (const [i, name] of ["data", "cache", "mirror", "dist"].entries()) {
       assert.equal(argv[argv.indexOf("--" + name + "-dir") + 1], [...dirs, root][i]);
     }
+  }
+});
+
+test("PowerShell rejects embedded quotes in voice arguments", windowsOnly, () => {
+  for (const param of ["VoiceEngine", "MeanvcSteps"]) {
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      "& ./start-show.ps1 -Offline -CheckOnly -" + param + " ('a' + [char]34 + 'b')"],
+      { ...cwd, encoding: "utf8", timeout: 10000 });
+    assert.ifError(result.error);
+    assert.notEqual(result.status, 0);
+    assert.ok(result.stderr.includes("Invalid " + param + " (embedded quote)"), result.stderr);
   }
 });
 

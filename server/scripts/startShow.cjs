@@ -995,7 +995,7 @@ const VITE = [
   // Editing an unrelated Studio page during a show must never reload
   // the live iframe. A performance uses one version until restart.
   "  server:{host:'127.0.0.1',strictPort:true,port:Number(port),open:false,hmr:false,watch:null,",
-  "  fs:{allow:[process.cwd(),cacheDir]},headers:policy?{'Permissions-Policy':policy}:{}}});",
+  "  fs:{allow:[process.cwd(),cacheDir]},headers:{'X-Content-Type-Options':'nosniff',...(policy?{'Permissions-Policy':policy}:{})}}});",
   "await server.listen();",
   "console.log(JSON.stringify({ready:true,engine:'Vite',port:server.httpServer.address().port,version}));"
 ].join("\n");
@@ -1343,6 +1343,7 @@ async function main(argv) {
       live2dStudioUrl: url(c.studioPort)
     });
     server = http.createServer((req, res) => {
+      res.setHeader("X-Content-Type-Options", "nosniff");
       if (c.rehearsal && !c.enableDevices) res.setHeader("Permissions-Policy", POLICY);
       else if (!c.voice) res.setHeader("Permissions-Policy", "microphone=()");
       app(req, res);
@@ -1409,7 +1410,7 @@ function formatErrorReason(err) {
   return err?.code || "Invalid local configuration or missing dependency";
 }
 
-module.exports = { leaseBuild, pruneShowDist, BUILD_OWNER_MARKER, BUILDS, gpuProfiles, voiceInfo,
+module.exports = { VITE, leaseBuild, pruneShowDist, BUILD_OWNER_MARKER, BUILDS, gpuProfiles, voiceInfo,
   probeInference, verifyData, service, voiceStartupTimeoutMs, SERVICE_STARTUP_TIMEOUT_MS,
   verifyMirror, buildChildEnv, buildStudioEnv, closeChildren, startDependencies, classifyCudaProbeFailure,
   GPU_VOICE_STARTUP_TIMEOUT_MS, formatErrorReason };

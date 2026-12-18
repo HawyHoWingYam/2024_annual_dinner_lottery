@@ -55,10 +55,12 @@ if ($PSBoundParameters.ContainsKey('Inference')) {
 }
 if ($PSBoundParameters.ContainsKey('VoiceEngine')) {
     if ([string]::IsNullOrWhiteSpace($VoiceEngine)) { throw "Empty VoiceEngine" }
+    if ($VoiceEngine.Contains('"')) { throw "Invalid VoiceEngine (embedded quote)" }
     $cli += @('--voice-engine', $VoiceEngine)
 }
 if ($PSBoundParameters.ContainsKey('MeanvcSteps')) {
     if ([string]::IsNullOrWhiteSpace($MeanvcSteps)) { throw "Empty MeanvcSteps" }
+    if ($MeanvcSteps.Contains('"')) { throw "Invalid MeanvcSteps (embedded quote)" }
     $cli += @('--meanvc-steps', $MeanvcSteps)
 }
 $paths = @{
