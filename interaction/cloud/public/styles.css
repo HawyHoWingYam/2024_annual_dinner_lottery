@@ -60,10 +60,11 @@ header span { margin-left: auto; color: var(--muted); font-size: .84rem; }
   font-variant-numeric: tabular-nums;
   letter-spacing: .025em;
 }
+.stub #code { user-select: text; -webkit-user-select: text; }
 .rice { position: absolute; right: 3%; bottom: 9px; width: 34%; transform: rotate(5deg); }
 h1 { margin: 28px 0 5px; font-size: 1.55rem; letter-spacing: .03em; }
 p { color: var(--muted); margin: 0 0 18px; }
-a { color: inherit; text-underline-offset: .25em; }
+a { color: inherit; text-underline-offset: .25em; touch-action: manipulation; }
 button, .action {
   font: inherit;
   text-decoration: none;
@@ -71,6 +72,9 @@ button, .action {
   border: 0;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 .action {
   min-height: 61px;
@@ -91,11 +95,22 @@ button, .action {
 .action:disabled, [aria-disabled="true"] { opacity: .5; cursor: default; }
 .fallback, .next { text-align: center; font-size: .9rem; }
 .fallback { margin: 18px 0; color: var(--muted); }
-.fallback a { color: var(--cream); font-weight: 650; }
+.fallback a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 6px 4px;
+  color: var(--cream);
+  font-weight: 650;
+}
 .next { border-top: 1px solid #ffffff36; padding-top: 20px; margin-top: 26px; }
 .next p { margin-bottom: 10px; }
-#invalid { color: #ffe0a8; margin: 20px 0 0; }
+#invalid { color: #fff0d4; background: #3a1612; border: 1px solid #ff9980; border-left: 4px solid #ff9980; border-radius: 12px; padding: 10px 12px; margin: 20px 0 0; font-size: .95rem; }
 #browserHint { color: #ffe0a8; background: #0c2c26; border: 1px solid #ffe0a866; border-radius: 12px; padding: 10px 12px; margin: 16px 0 0; font-size: .9rem; }
+noscript { display: block; color: #fff0d4; background: #3a1612; border: 1px solid #ff9980; border-radius: 12px; padding: 10px 12px; margin: 16px 0 0; font-size: .95rem; }
+@media (scripting: enabled) {
+  noscript { display: none; }
+}
 .clip { position: fixed; left: -1000px; top: 0; opacity: 0; font-size: 16px; pointer-events: none; }
 
 body.playing { overscroll-behavior-y: contain; touch-action: manipulation; }
@@ -106,15 +121,33 @@ body.playing { overscroll-behavior-y: contain; touch-action: manipulation; }
 .playing .rice { width: 85px; bottom: 3px; }
 .row { justify-content: space-between; }
 .row h1 { margin: 0; }
+#race {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
 #race .row:first-child { margin-top: 20px; }
-#mode, #status { color: var(--lime); font-weight: 700; }
+#mode { color: var(--lime); font-weight: 700; }
 #goal { font-size: .92rem; margin: 3px 0; }
-#status { text-align: center; margin: 12px 0; }
+#status {
+  color: var(--lime);
+  font-weight: 700;
+  text-align: center;
+  margin: 12px 0;
+  background: #0c2c26;
+  border: 1px solid #81aa9755;
+  border-radius: 10px;
+  padding: 6px 10px;
+  min-height: 2.35rem;
+}
 #tap {
   display: grid;
   place-content: center;
   margin: 12px auto 20px;
   width: min(69vw, 34svh, 282px);
+  min-width: 148px;
+  touch-action: manipulation;
   aspect-ratio: 1;
   background: var(--lime);
   color: var(--ink);
@@ -127,6 +160,7 @@ body.playing { overscroll-behavior-y: contain; touch-action: manipulation; }
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
+#tap * { pointer-events: none; }
 #tap:disabled { background: #d6e6ce; box-shadow: 0 7px 0 #87a995; cursor: default; }
 #tap:focus-visible {
   outline: 3px solid #ffa351;
@@ -152,4 +186,13 @@ body.playing { overscroll-behavior-y: contain; touch-action: manipulation; }
   #race .row:first-child, h1 { margin-top: 15px; }
   .next { margin-top: 16px; padding-top: 12px; }
   .action { min-height: 52px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .action:active, #tap:enabled:active { transform: none; }
 }

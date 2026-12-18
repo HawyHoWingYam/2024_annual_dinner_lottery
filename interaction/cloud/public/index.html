@@ -53,16 +53,16 @@
       </svg>
     </section>
 
-    <p id="invalid" role="alert" hidden>未能讀取遊戲卡，請重新掃描卡面 QR 碼。你亦可用卡背 QR 碼進入 Menti。</p>
-    <p id="browserHint" role="status" hidden>偵測到微信內置瀏覽器：請按右上角「⋯」選擇「在瀏覽器 / Safari 開啟」，以保留遊戲卡及穩定連線。</p>
+    <p id="invalid" role="alert" aria-live="assertive" aria-atomic="true" hidden>未能讀取遊戲卡，請重新掃描卡面 QR 碼。你亦可用卡背 QR 碼進入 Menti。</p>
+    <p id="browserHint" role="status" aria-live="polite" aria-atomic="true" hidden>偵測到微信內置瀏覽器：請按右上角「⋯」選擇「在瀏覽器 / Safari 開啟」，以保留遊戲卡及穩定連線。</p>
     <noscript>請開啟 JavaScript 或掃描卡背 QR 碼。</noscript>
 
-    <section id="menti">
+    <section id="menti" aria-label="Menti 互動卡">
       <h1>Menti 互動卡</h1>
       <p>首次參加問答時，請在「暱稱」欄貼上六位數代號。手動輸入時毋須留空格。</p>
       <a class="action" id="copy" target="_blank" rel="noopener noreferrer">一鍵複製代號 → 打開 Menti</a>
       <div class="fallback">
-        <span id="toast" role="status" aria-atomic="true">未能開啟？</span>
+        <span id="toast" role="status" aria-live="polite" aria-atomic="true">未能開啟？</span>
         <a id="direct" target="_blank" rel="noopener noreferrer" href="https://www.menti.com/">直接前往 Menti ↗</a>
       </div>
       <div class="next">
@@ -71,15 +71,15 @@
       </div>
     </section>
 
-    <section id="race" hidden>
+    <section id="race" aria-label="飯糰大暴走" hidden>
       <div class="row"><h1>飯糰大暴走</h1><strong id="mode"></strong></div>
       <p id="goal"></p>
-      <p id="status" role="status">正在連線…</p>
-      <button type="button" id="tap" disabled>
+      <p id="status" role="status" aria-live="polite" aria-atomic="true">正在連線…</p>
+      <button type="button" id="tap" aria-describedby="status" disabled>
         <span id="time">準備</span>
         <strong id="tapLabel">等候入隊</strong>
       </button>
-      <div class="row scores">
+      <div class="row scores" aria-live="off">
         <div>我的點擊 <b id="local">0</b></div>
         <div>已同步 <b id="confirmed">0</b></div>
       </div>
