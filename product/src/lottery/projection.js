@@ -424,7 +424,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (m.type === "AVATAR_STAGE_READY") ready();
     if (m.type === "AVATAR_STAGE_NOT_READY") {
       loseRenderer(m.status === "context-lost" ? "角色畫面中斷，等候首幀" :
-        m.status === "unloading" ? "角色重新載入，等候首幀" : "角色載入失敗");
+        m.status === "unloading" ? "角色重新載入，等候首幀" :
+        m.status === "registration-reconnecting" ? "角色連線中斷，正在自動重連" :
+        m.status === "error" && typeof m.detail === "string" && /^[a-z-]{1,40}$/.test(m.detail)
+          ? "角色載入失敗（" + m.detail + "）" : "角色載入失敗");
     }
     if (m.type !== "AVATAR_STAGE_STATUS") return;
     if (m.status === "tracker-preload" && preloadRequest && m.request === preloadRequest) {

@@ -79,6 +79,7 @@ async function mountedProjection({ realMeter = false, ready = true } = {}) {
   const window = eventTarget();
   const document = eventTarget();
   const mediaDevices = eventTarget();
+  mediaDevices.enumerateDevices = async () => [];
   const stream = eventTarget();
   const timers = new Set();
   function schedule(kind) {
@@ -108,6 +109,16 @@ async function mountedProjection({ realMeter = false, ready = true } = {}) {
     }
   };
   const lease = { primary: true, instanceId: "server", seq: 0, leaseMs: 5000 };
+  let presenceStats;
+  async function drainPresence() {
+    const timer = [...timers].find(t => t.kind === "timeout" && t.delay === 36);
+    assert.ok(timer, "expected a pending announce timer");
+    timers.delete(timer);
+    presenceStats = undefined;
+    await timer.callback();
+    assert.ok(presenceStats, "expected fresh presence stats");
+    return presenceStats;
+  }
   const createProjection = vm.runInNewContext(source + "\ncreateProjection", {
     require: id => id === "./frameMeter.cjs" && !realMeter
       ? { frameMeter: () => () => cleanup.push("meter") } : require(id),
@@ -119,7 +130,10 @@ async function mountedProjection({ realMeter = false, ready = true } = {}) {
     crypto: { randomUUID: () => "stage" }, performance: { now: () => 100, getEntriesByType: () => [] },
     URL, URLSearchParams, AbortController, AbortSignal: { timeout: noop },
     BroadcastChannel: class { constructor() { return channel; } },
-    fetch: async () => ({ ok: true, json: async () => lease }),
+    fetch: async (url, options) => {
+      if (url === "/api/stage/presence") presenceStats = JSON.parse(options.body).stats;
+      return { ok: true, json: async () => lease };
+    },
     // Drive events directly without scheduling heartbeats or renderer retries.
     setInterval: schedule("interval"), clearInterval: clear("interval"),
     setTimeout: schedule("timeout"), clearTimeout: clear("timeout"),
@@ -139,11 +153,11 @@ async function mountedProjection({ realMeter = false, ready = true } = {}) {
   projection.sync({ avatar: { enabled: true }, showSeq: 1 });
   projection.embed(defaultUrl);
   iframe.emit("load");
-  function studioMessage(type, status) {
+  function studioMessage(type, status, extra = {}) {
     window.emit("message", {
       source: iframe.contentWindow, origin: new URL(defaultUrl).origin,
       data: {
-        type, status, protocol: 2, role: "stage_primary",
+        ...extra, type, status, protocol: 2, role: "stage_primary",
         characterId: "onigiri_mc", externalAudio: true, stageInstance: "studio"
       }
     });
@@ -155,8 +169,51 @@ async function mountedProjection({ realMeter = false, ready = true } = {}) {
       stageId: projection.stageId, instanceId: lease.instanceId, seq: ++seq, showSeq: 2, ...message
     }) });
   }
-  return { projection, events, send, iframe, window, document, mediaDevices, stream, timers, cleanup, channel, studioMessage };
+  return { projection, events, send, iframe, window, document, mediaDevices, stream, timers, cleanup, channel, studioMessage, drainPresence };
 }
+
+async function checkNotReady(status, detail, warning) {
+  const stage = await mountedProjection();
+  stage.studioMessage("AVATAR_STAGE_NOT_READY", status, { detail });
+  const stats = await stage.drainPresence();
+  assert.equal(stats.rigReady, false);
+  assert.equal(stats.warning, warning, status + " / " + String(detail));
+}
+
+test("presence distinguishes renderer interruption, reload and registration reconnect", async () => {
+  await checkNotReady("context-lost", undefined, "角色畫面中斷，等候首幀");
+  await checkNotReady("unloading", undefined, "角色重新載入，等候首幀");
+  await checkNotReady("registration-reconnecting", undefined, "角色連線中斷，正在自動重連");
+});
+
+test("presence preserves Studio error codes through the 40-character limit", async () => {
+  for (const detail of ["duplicate-primary", "registration-lost", "registration-failed",
+    "rig-timeout", "render-failed", "rig-load-failed", "unknown-character", "a".repeat(40)]) {
+    await checkNotReady("error", detail, "角色載入失敗（" + detail + "）");
+  }
+});
+
+test("presence omits invalid error details and details on unknown statuses", async () => {
+  for (const detail of ["", "a".repeat(41), "<script>x</script>", "UPPER-CASE", "under_score",
+    "bad · sep", "bad space", "code1", null, undefined, 123, {}]) {
+    await checkNotReady("error", detail, "角色載入失敗");
+  }
+  await checkNotReady("unknown", "duplicate-primary", "角色載入失敗");
+});
+
+test("presence combines hidden tab and rig warnings, then clears on visible READY", async () => {
+  const stage = await mountedProjection();
+  stage.document.hidden = true;
+  stage.studioMessage("AVATAR_STAGE_NOT_READY", "error", { detail: "duplicate-primary" });
+  const failed = await stage.drainPresence();
+  assert.equal(failed.rigReady, false);
+  assert.equal(failed.warning, "主投影分頁已隱藏，請切回舞台畫面 · 角色載入失敗（duplicate-primary）");
+  stage.document.hidden = false;
+  stage.studioMessage("AVATAR_STAGE_READY");
+  const recovered = await stage.drainPresence();
+  assert.equal(recovered.rigReady, true);
+  assert.equal(recovered.warning, "");
+});
 
 for (const reason of ["pagehide", "manual"]) {
   test(reason + " releases projection resources exactly once", async () => {
