@@ -1,4 +1,4 @@
-const DEFAULT_STUDIO_URL = process.env.LIVE2D_STUDIO_URL || "http://127.0.0.1:5173";
+const DEFAULT_STUDIO_URL = resolveStudioUrl(process.env.LIVE2D_STUDIO_URL);
 const TARGET_CHARACTER_ID = "onigiri_mc";
 
 const ALL_AVATAR_PROPS = Object.freeze([
@@ -266,6 +266,14 @@ function parseLoopbackUrl(raw) {
     const url = new URL(raw);
     return url.port === "0" || url.username || url.password ? null : url;
   } catch { return null; }
+}
+
+function resolveStudioUrl(raw = process.env.LIVE2D_STUDIO_URL) {
+  const fallback = "http://127.0.0.1:5173";
+  if (raw === undefined || raw === null) return fallback;
+  if (typeof raw !== "string" || /[\x00-\x1f\x7f]/.test(raw)) return null;
+  const trimmed = raw.trim();
+  return trimmed ? parseStudioOrigin(trimmed) : fallback;
 }
 
 function parseStudioOrigin(raw) {
@@ -559,6 +567,9 @@ function createAvatarBridge({
 }
 
 module.exports = {
+  parseStudioOrigin,
+  resolveStudioUrl,
+  boundedMs,
   DEFAULT_STUDIO_URL,
   TARGET_CHARACTER_ID,
   ALL_AVATAR_PROPS,
