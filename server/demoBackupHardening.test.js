@@ -23,7 +23,10 @@ const drive = (file, upper) => process.platform === "win32"
 
 function temp(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mc-e2e-hardening-"));
-  t.after(() => fs.rmSync(root, {recursive:true, force:true, maxRetries:5, retryDelay:25}));
+  t.after(() => {
+    t.mock.reset();
+    fs.rmSync(root, {recursive:true, force:true, maxRetries:5, retryDelay:25});
+  });
   return root;
 }
 
@@ -85,20 +88,24 @@ test("ancestor and cache junctions cannot redirect either writer to a live-like 
   fs.writeFileSync(state, bytes);
   const mtime = fs.statSync(state, {bigint:true}).mtimeNs;
   const trusted = temp(t);
-  t.mock.method(os, "tmpdir", () => trusted);
-  const box = sandbox(t);
-  populate(box);
-  fs.unlinkSync(box.marker);
-  fs.rmdirSync(box.cache);
-  link(decoy, box.cache);
-  assert.throws(() => physical(box.cache), /實體/);
-  await assert.rejects(installDemoBackup(box.cache, exampleShow(), box.source), /實體/);
-  for (const cacheDir of [box.cache, path.join(box.cache, "nested", "cache")]) {
-    await assert.rejects(fixture({cacheDir}), /restricted/);
+  const mock = t.mock.method(os, "tmpdir", () => trusted);
+  try {
+    const box = sandbox(t);
+    populate(box);
+    fs.unlinkSync(box.marker);
+    fs.rmdirSync(box.cache);
+    link(decoy, box.cache);
+    assert.throws(() => physical(box.cache), /實體/);
+    await assert.rejects(installDemoBackup(box.cache, exampleShow(), box.source), /實體/);
+    for (const cacheDir of [box.cache, path.join(box.cache, "nested", "cache")]) {
+      await assert.rejects(fixture({cacheDir}), /restricted/);
+    }
+    assert.deepEqual(fs.readdirSync(decoy), ["state.json"]);
+    assert.deepEqual(fs.readFileSync(state), bytes);
+    assert.equal(fs.statSync(state, {bigint:true}).mtimeNs, mtime);
+  } finally {
+    mock.mock.restore();
   }
-  assert.deepEqual(fs.readdirSync(decoy), ["state.json"]);
-  assert.deepEqual(fs.readFileSync(state), bytes);
-  assert.equal(fs.statSync(state, {bigint:true}).mtimeNs, mtime);
 });
 
 test("reject dangling packs, ordinary files and redirected source directories", async t => {
@@ -168,19 +175,23 @@ test("failed imports remove only newly created empty packs and clean tone stagin
   const box = sandbox(t);
   populate(box);
   const mkdir = fs.promises.mkdir;
-  t.mock.method(fs.promises, "mkdir", async (dir, options) => {
+  const mock = t.mock.method(fs.promises, "mkdir", async (dir, options) => {
     const result = await mkdir(dir, options);
     if (dir === box.packs) throw new Error("forced import failure");
     return result;
   });
-  for (const run of [() => installDemoBackup(box.cache, exampleShow(), box.source),
-    () => fixture({cacheDir:box.cache, ...exampleShow()})]) {
-    await assert.rejects(run(), /forced import failure/);
-    assert.deepEqual(fs.readdirSync(box.cache), [".synthetic-testing"]);
-    fs.mkdirSync(box.packs);
-    await assert.rejects(run(), /forced import failure/);
-    assert.deepEqual(fs.readdirSync(box.packs), []);
-    fs.rmdirSync(box.packs);
+  try {
+    for (const run of [() => installDemoBackup(box.cache, exampleShow(), box.source),
+      () => fixture({cacheDir:box.cache, ...exampleShow()})]) {
+      await assert.rejects(run(), /forced import failure/);
+      assert.deepEqual(fs.readdirSync(box.cache), [".synthetic-testing"]);
+      fs.mkdirSync(box.packs);
+      await assert.rejects(run(), /forced import failure/);
+      assert.deepEqual(fs.readdirSync(box.packs), []);
+      fs.rmdirSync(box.packs);
+    }
+  } finally {
+    mock.mock.restore();
   }
 });
 
@@ -190,21 +201,25 @@ test("trusted TEMP alias works in both directions with mixed drive case and veri
   const alias = path.join(parent, "TEMP~1");
   fs.mkdirSync(expanded);
   link(expanded, alias);
-  t.mock.method(os, "tmpdir", () => alias);
-  for (const reverse of [false, true]) {
-    const box = sandbox(t);
-    populate(box);
-    const longRoot = fs.realpathSync.native(box.root);
-    const cache = drive(reverse ? box.cache : path.join(longRoot, "data", "audio_cache"), false);
-    const source = drive(reverse ? path.join(longRoot, VERSION) : box.source, true);
-    const data = exampleShow();
-    assert.equal(preflightDemoBackup(source).assets, 72);
-    assert.equal((await installDemoBackup(cache, data, source)).edgeVersion, VERSION);
-    const verified = await createPackStore(cache).verifyPack({...data, synthetic:true, edgeOnly:true});
-    assert.equal(verified.assets, 72);
-    const cacheDir = drive(path.join(reverse ? longRoot : box.root, "nested", "fixture"), reverse);
-    await fixture({cacheDir, ...data});
-    assert.equal(fs.readdirSync(cacheDir).some(name => name.startsWith(".tone-")), false);
+  const mock = t.mock.method(os, "tmpdir", () => alias);
+  try {
+    for (const reverse of [false, true]) {
+      const box = sandbox(t);
+      populate(box);
+      const longRoot = fs.realpathSync.native(box.root);
+      const cache = drive(reverse ? box.cache : path.join(longRoot, "data", "audio_cache"), false);
+      const source = drive(reverse ? path.join(longRoot, VERSION) : box.source, true);
+      const data = exampleShow();
+      assert.equal(preflightDemoBackup(source).assets, 72);
+      assert.equal((await installDemoBackup(cache, data, source)).edgeVersion, VERSION);
+      const verified = await createPackStore(cache).verifyPack({...data, synthetic:true, edgeOnly:true});
+      assert.equal(verified.assets, 72);
+      const cacheDir = drive(path.join(reverse ? longRoot : box.root, "nested", "fixture"), reverse);
+      await fixture({cacheDir, ...data});
+      assert.equal(fs.readdirSync(cacheDir).some(name => name.startsWith(".tone-")), false);
+    }
+  } finally {
+    mock.mock.restore();
   }
 });
 
