@@ -65,6 +65,204 @@ function portal({ fragment = hash, userAgent = '', storage = new Map(), session 
   return { ...elements, paths, location, storage, opened, actions, field };
 }
 
+const running = {
+  roundId: 'clock', state: 'RUNNING', mode: 'race', coopTarget: 100,
+  startAt: 10000, endAt: 40000, sealAt: 45000, batchIntervalMs: 5000, batchCount: 6,
+};
+
+function raceClock(source = 'performance', autoHello = true) {
+  const clock = { wallNow: 10000, perfNow: 1000 };
+  const elements = {};
+  for (const [, id] of html.matchAll(/\bid="(\w+)"/g)) {
+    elements[id] = {
+      addEventListener(name, fn) { this[name] = fn; },
+      setAttribute(name, value) { this[name] = value; },
+    };
+  }
+  let ws, ticker;
+  const timers = new Set();
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    frames = [];
+    constructor() { ws = this; }
+    send(data) { this.frames.push(JSON.parse(data)); }
+    receive(msg) { this.onmessage({ data: JSON.stringify(msg) }); }
+  }
+  const probe = runInNewContext(app + '\n;({ sendPing, get offset() { return offset; } })', {
+    URL, URLSearchParams, WebSocket: Socket, location: new URL('https://example.test/' + hash),
+    Date: { now: () => clock.wallNow },
+    ...(source === 'absent' ? {} : { performance: { now: () => source === 'NaN' ? NaN : clock.perfNow } }),
+    Math: Object.assign(Object.create(Math), { random: () => 0.8 }),
+    setInterval(fn) { ticker = fn; return 1; }, clearInterval() { ticker = null; },
+    setTimeout(fn) { timers.add(fn); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+    history: { replaceState() {} }, navigator: { userAgent: '' },
+    sessionStorage: { getItem() {}, setItem() {}, removeItem() {} },
+    window: { addEventListener() {} },
+    document: {
+      getElementById: id => elements[id], visibilityState: 'visible', addEventListener() {},
+      documentElement: { style: { setProperty() {} } }, body: { classList: { toggle() {} } },
+    },
+  });
+  elements.join.click();
+  const hello = (state = 'RUNNING') => ws.receive({
+    ...running, state, type: 'hello', serverNow: 10000, confirmedTaps: 0, ackedSeqs: [],
+  });
+  if (autoHello) hello();
+  return { clock, ws, hello, probe, status: elements.status, tick: () => ticker(), tap: elements.tap, local: elements.local,
+    click: () => elements.tap.click({ isTrusted: true }) };
+}
+
+test('C-05 midpoint calibration survives delayed state and sends batch six before seal', () => {
+  const { clock, ws, hello, probe, tick, click } = raceClock('performance', false);
+  ws.onopen();
+  assert.deepEqual(ws.frames, [{ type: 'ping', seq: 1 }]);
+  clock.perfNow = 4100;
+  hello();
+  assert.equal(probe.offset, 5900);
+  clock.perfNow = 7200;
+  ws.receive({ type: 'pong', seq: 1, serverNow: 13100 });
+  assert.equal(probe.offset, 9000);
+  clock.perfNow = 10500;
+  ws.receive({ ...running, type: 'state', serverNow: 17000 });
+  assert.equal(probe.offset, 9000);
+  clock.perfNow = 27000;
+  tick();
+  click();
+  const last = () => ws.frames.filter(f => f.type === 'batch' && f.seq === 6);
+  clock.perfNow = 32599;
+  tick();
+  assert.equal(last().length, 0);
+  clock.perfNow = 32600;
+  tick();
+  assert.equal(last().length, 1);
+  assert.equal(last()[0].delta, 1);
+  assert.ok(clock.perfNow + probe.offset < running.sealAt);
+  ws.receive({ ...running, type: 'state', serverNow: 42000 });
+  clock.perfNow += 549;
+  tick();
+  assert.equal(last().length, 1);
+  clock.perfNow++;
+  tick();
+  assert.equal(last().length, 2);
+});
+
+test('C-05 smooths a faster midpoint sample and rejects a slow outlier', () => {
+  const { clock, ws, probe } = raceClock();
+  ws.onopen();
+  clock.perfNow = 1200;
+  ws.receive({ type: 'pong', seq: 1, serverNow: 10100 });
+  assert.equal(probe.offset, 9000);
+  probe.sendPing();
+  clock.perfNow = 1300;
+  ws.receive({ type: 'pong', seq: 2, serverNow: 10350 });
+  assert.equal(probe.offset, 9070);
+  probe.sendPing();
+  clock.perfNow = 2300;
+  ws.receive({ type: 'pong', seq: 3, serverNow: 15000 });
+  assert.equal(probe.offset, 9070);
+});
+
+test('C-05 lobby heartbeat follows elapsed time across clock corrections', () => {
+  const { clock, ws, hello, tick } = raceClock('performance', false);
+  hello('LOBBY');
+  clock.wallNow -= 60000;
+  clock.perfNow = 8999;
+  ws.receive({ ...running, state: 'LOBBY', type: 'state', serverNow: 16000 });
+  assert.equal(ws.frames.length, 0);
+  clock.perfNow++;
+  tick();
+  assert.deepEqual(ws.frames, [{ type: 'heartbeat' }]);
+});
+
+test('C-05 early batch retry waits exactly 550 ms across clock corrections', () => {
+  const { clock, ws, click, tick } = raceClock();
+  click();
+  clock.perfNow = 8000;
+  tick();
+  const first = ws.frames[0];
+  assert.equal(first.seq, 1);
+  ws.receive({ type: 'ack', ok: false, code: 'EARLY_BATCH', seq: 1 });
+  clock.wallNow -= 60000;
+  ws.receive({ ...running, type: 'state', serverNow: 15500 });
+  clock.perfNow += 549;
+  tick();
+  assert.equal(ws.frames.length, 1);
+  clock.perfNow++;
+  tick();
+  assert.deepEqual(ws.frames, [first, first]);
+});
+
+test('C-05 ack notice expires after exactly four seconds across clock corrections', () => {
+  const { clock, ws, status, tick } = raceClock();
+  const normal = status.textContent;
+  ws.receive({ type: 'ack', ok: false, code: 'TEST_ERROR' });
+  clock.wallNow -= 60000;
+  ws.receive({ ...running, type: 'state', serverNow: 11000 });
+  clock.perfNow += 3999;
+  tick();
+  assert.match(status.textContent, /TEST_ERROR/);
+  clock.perfNow++;
+  tick();
+  assert.equal(status.textContent, normal);
+});
+
+test('A-F13 keeps tap buckets on schedule across forward and backward wall clock jumps', () => {
+  const { clock, ws, tick, tap, local, click } = raceClock();
+  clock.wallNow = 11000;
+  clock.perfNow = 2000;
+  click();
+  click();
+  assert.equal(local.textContent, 2);
+  clock.wallNow += 60000;
+  clock.perfNow = 3000;
+  tick();
+  assert.equal(tap.disabled, false);
+  assert.equal(ws.frames.length, 0);
+  clock.perfNow = 3500;
+  click();
+  assert.equal(local.textContent, 3);
+  clock.perfNow = 4000;
+  ws.receive({ ...running, type: 'state', serverNow: 13000 });
+  clock.perfNow = 4500;
+  click();
+  assert.equal(local.textContent, 4);
+  clock.perfNow = 8000;
+  tick();
+  assert.deepEqual(ws.frames, [
+    { type: 'batch', roundId: running.roundId, seq: 1, delta: 4, missedBatches: [] },
+  ]);
+  ws.receive({ type: 'ack', roundId: running.roundId, ok: true, ackedSeqs: [1], confirmedTaps: 4 });
+  clock.perfNow = 9000;
+  clock.wallNow -= 60000;
+  tick();
+  click();
+  assert.equal(local.textContent, 5);
+  clock.perfNow = 13000;
+  tick();
+  assert.deepEqual(ws.frames.filter(frame => frame.type === 'batch').slice(1), [
+    { type: 'batch', roundId: running.roundId, seq: 2, delta: 1, missedBatches: [] },
+  ]);
+});
+
+for (const source of ['absent', 'NaN']) {
+  test(`A-F13 uses wall time when performance clock is ${source}`, () => {
+    const { clock, ws, tick, local, click } = raceClock(source);
+    clock.wallNow = 11000;
+    click();
+    click();
+    assert.equal(local.textContent, 2);
+    clock.wallNow = 16999;
+    tick();
+    assert.equal(ws.frames.length, 0);
+    clock.wallNow = 17000;
+    tick();
+    assert.deepEqual(ws.frames, [
+      { type: 'batch', roundId: running.roundId, seq: 1, delta: 2, missedBatches: [] },
+    ]);
+  });
+}
+
 function event(props) {
   return { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...props };
 }

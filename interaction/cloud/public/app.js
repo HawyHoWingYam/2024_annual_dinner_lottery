@@ -143,13 +143,24 @@ let resumeOnShow = false;
 let blocked = false;
 let lastAckNotice = null;
 let offset = 0;
+let pingSeq = 0;
+let pendingPing = null;
+let bestRtt = Infinity;
+let hasRttOffset = false;
 let retries = 0;
 let nextHeartbeat = 0;
 let local = 0;
 let acked = new Set();
 const deltas = new Map();
 const frozen = new Map();
-const now = () => Date.now() + offset;
+const monoNow = () => {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    const t = performance.now();
+    if (Number.isFinite(t)) return t;
+  }
+  return Date.now();
+};
+const now = () => monoNow() + offset;
 const connected = () => socket?.readyState === WebSocket.OPEN;
 const send = frame => socket.send(JSON.stringify(frame));
 const inActiveRound = () => Boolean(
@@ -165,7 +176,9 @@ function syncReceipt(msg) {
 }
 
 function syncRound(msg) {
-  offset = msg.serverNow - Date.now();
+  const oneWay = msg.serverNow - monoNow();
+  // Delayed broadcasts must not pull a midpoint estimate backwards.
+  if (!hasRttOffset || oneWay > offset) offset = oneWay;
   if (round?.roundId !== msg.roundId) {
     frozen.clear();
     deltas.clear();
@@ -177,7 +190,7 @@ function syncRound(msg) {
   round = msg;
   if (msg.type === 'hello') {
     retries = 0;
-    nextHeartbeat = now() + 8000;
+    nextHeartbeat = monoNow() + 8000;
     syncReceipt(msg);
   }
   const [title, goal] = {
@@ -194,7 +207,7 @@ function syncRound(msg) {
   }
 }
 
-function flushBatches(t) {
+function flushBatches(t, m) {
   const { startAt, endAt, sealAt, batchIntervalMs, batchCount, roundId } = round;
   const complete = Math.min(batchCount, Math.floor((t - startAt) / batchIntervalMs));
   for (let seq = 1; seq <= complete; seq++) {
@@ -205,17 +218,18 @@ function flushBatches(t) {
         ? Math.min(2000, Math.max(0, (sealAt - endAt) * 0.5))
         : Math.min(2500, batchIntervalMs / 2);
       const jitter = Math.random() * maxJitter;
-      frozen.set(seq, { delta: deltas.get(seq) ?? 0, due: startAt + seq * batchIntervalMs + jitter });
+      frozen.set(seq, { delta: deltas.get(seq) ?? 0, due: startAt + seq * batchIntervalMs + jitter, retryAt: 0 });
     }
     const batch = frozen.get(seq);
-    if (!connected() || t < batch.due || t >= sealAt) continue;
+    if (!connected() || t < batch.due || m < batch.retryAt || t >= sealAt) continue;
     const missedBatches = [];
     for (const [n, prior] of frozen) {
       if (n < seq && !acked.has(n)) missedBatches.push({ seq: n, delta: prior.delta });
     }
     send({ type: 'batch', roundId, seq, delta: batch.delta, missedBatches });
     // The next batch carries prior losses. The last one gets its own retry.
-    batch.due = last ? t + 550 : Infinity;
+    batch.due = last ? 0 : Infinity;
+    batch.retryAt = last ? m + 550 : Infinity;
   }
 }
 
@@ -228,23 +242,24 @@ function renderTap(label, time, status, enabled = false) {
 
 function tick() {
   if (!round) return;
-  const t = now();
+  const m = monoNow();
+  const t = m + offset;
   const { state, startAt, endAt, sealAt } = round;
-  const notice = lastAckNotice && t < lastAckNotice.until ? lastAckNotice.text : null;
+  const notice = lastAckNotice && m < lastAckNotice.until ? lastAckNotice.text : null;
   if (finished.has(state)) {
     const status = state === 'ABORTED' ? '回合已中止，請留意主持人指示。'
       : state === 'PUBLISHED' ? '成績已公布，請看大屏幕！' : '已封盤，請留意大屏幕。';
     renderTap('多謝參與', '完場', status);
   } else if (state === 'LOBBY') {
-    if (connected() && t >= nextHeartbeat) {
+    if (connected() && m >= nextHeartbeat) {
       send({ type: 'heartbeat' });
-      nextHeartbeat = t + 8000;
+      nextHeartbeat = m + 8000;
     }
     renderTap('等候倒數', '就緒', notice ?? (connected() ? '已入隊，請保持畫面開啟。' : '正在重新連線…'));
   } else if (t < startAt) {
     renderTap('準備好！', Math.ceil((startAt - t) / 1000), notice ?? '倒數後，盡快連按大按鈕。');
   } else {
-    flushBatches(t);
+    flushBatches(t, m);
     if (t < endAt) {
       const status = notice ?? (connected() ? '不停連按，為隊伍打氣！' : '正在重新連線，可繼續點擊。');
       renderTap('按我！', Math.ceil((endAt - t) / 1000) + ' 秒', status, true);
@@ -269,7 +284,17 @@ $('tap').addEventListener('click', ev => {
   $('local').textContent = ++local;
 });
 
+function sendPing() {
+  if (!connected() || pendingPing) return;
+  pingSeq++;
+  pendingPing = { seq: pingSeq, sentAt: monoNow() };
+  send({ type: 'ping', seq: pingSeq });
+}
+
 function closeSocket() {
+  pendingPing = null;
+  bestRtt = Infinity;
+  hasRttOffset = false;
   clearTimeout(reconnect);
   reconnect = null;
   const previous = socket;
@@ -299,10 +324,30 @@ function connect(preserveActive = false) {
   url.searchParams.set('token', card.token);
   const live = socket = new WebSocket(url);
   let joined = false;
+  live.onopen = () => {
+    if (socket !== live) return;
+    sendPing();
+  };
   live.onmessage = event => {
     if (socket !== live) return;
     const msg = JSON.parse(event.data);
-    if (msg.type === 'hello' || msg.type === 'state') {
+    if (msg.type === 'pong') {
+      if (!pendingPing || msg.seq !== pendingPing.seq || !Number.isFinite(msg.serverNow)) return;
+      const t1 = monoNow();
+      const rtt = Math.max(0, t1 - pendingPing.sentAt);
+      const sample = msg.serverNow - (pendingPing.sentAt + t1) / 2;
+      pendingPing = null;
+      if (!hasRttOffset) {
+        offset = sample;
+        bestRtt = rtt;
+        hasRttOffset = true;
+      } else if (rtt <= bestRtt + 80) {
+        const alpha = rtt <= bestRtt ? 0.7 : 0.3;
+        offset = offset * (1 - alpha) + sample * alpha;
+        bestRtt = Math.min(bestRtt, rtt);
+      }
+      if (round) tick();
+    } else if (msg.type === 'hello' || msg.type === 'state') {
       if (msg.type === 'hello') {
         joined = true;
         if (!ticker) ticker = setInterval(tick, 80);
@@ -312,7 +357,11 @@ function connect(preserveActive = false) {
       if (msg.ackedSeqs && msg.roundId === round?.roundId) syncReceipt(msg);
       if (msg.ok === false) {
         if (msg.code === 'EARLY_BATCH') {
-          if (frozen.has(msg.seq)) frozen.get(msg.seq).due = now() + 550;
+          if (frozen.has(msg.seq)) {
+            const b = frozen.get(msg.seq);
+            b.due = round.startAt + msg.seq * round.batchIntervalMs;
+            b.retryAt = monoNow() + 550;
+          }
         } else if (msg.code === 'TOKEN_REVOKED' || msg.code === 'STALE_CONN' || msg.code === 'LATE_JOIN_SPECTATE') {
           blocked = msg.code === 'TOKEN_REVOKED' || msg.code === 'STALE_CONN';
           if (msg.code === 'TOKEN_REVOKED') $('join').disabled = true;
@@ -321,7 +370,7 @@ function connect(preserveActive = false) {
           $('retry').hidden = blocked || msg.code === 'LATE_JOIN_SPECTATE';
         } else {
           const text = ackErrors[msg.code] || ('同步失敗（' + (msg.code || 'ERROR') + '）');
-          lastAckNotice = { text, until: now() + 4000 };
+          lastAckNotice = { text, until: monoNow() + 4000 };
           if ($('status')) $('status').textContent = text;
         }
       }
