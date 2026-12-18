@@ -41,6 +41,53 @@ function reload(core) {
   return copy;
 }
 
+test('C-01: checkpoint timestamps round-trip without appearing in clocks or snapshots', () => {
+  const core = new RaceCore();
+  success(core.createRound({ roundId: 'round' }));
+  for (const value of [0, 1700000000000, MAX]) {
+    core.lastCheckpointAt = value;
+    const copy = reload(core);
+    assert.equal(copy.lastCheckpointAt, value);
+    for (const race of [core, copy]) {
+      for (const view of [race.clock(0), race.getPublicSnapshot(0), race.getAdminSnapshot(0)]) {
+        assert.equal(Object.hasOwn(view, 'lastCheckpointAt'), false);
+      }
+    }
+  }
+});
+
+test('C-01: missing and invalid checkpoint timestamps normalize to null', () => {
+  const core = new RaceCore();
+  const legacy = JSON.parse(core.toCheckpointJson());
+  delete legacy.lastCheckpointAt;
+  assert.equal(RaceCore.fromCheckpointJson(JSON.stringify(legacy)).lastCheckpointAt, null);
+
+  // Keep the unsafe integer literal intact until the checkpoint parser reads it.
+  const template = JSON.stringify({ ...legacy, lastCheckpointAt: 'VALUE' });
+  for (const literal of ['null', '1.5', '"1700000000000"', 'true', '{}', '9007199254740993']) {
+    const json = template.replace('"VALUE"', literal);
+    assert.equal(RaceCore.fromCheckpointJson(json).lastCheckpointAt, null, literal);
+  }
+  for (const value of [undefined, NaN, Infinity, 1.5, '123', true, {}, MAX + 2]) {
+    core.lastCheckpointAt = value;
+    assert.equal(JSON.parse(core.toCheckpointJson()).lastCheckpointAt, null);
+  }
+});
+
+test('C-01: fresh, reset and newly created rounds have no checkpoint timestamp', () => {
+  const core = new RaceCore();
+  assert.equal(core.lastCheckpointAt, null);
+  success(core.createRound({ roundId: 'first' }));
+  success(core.abort());
+  core.lastCheckpointAt = 1700000000000;
+  success(core.createRound({ roundId: 'second' }));
+  assert.equal(core.lastCheckpointAt, null);
+  success(core.abort());
+  core.lastCheckpointAt = 1700000000001;
+  success(core.reset());
+  assert.equal(core.lastCheckpointAt, null);
+});
+
 test('C-16: team settings stay admin-only across round transitions, reload and reset', () => {
   let core = new RaceCore();
   const publicKeys = [

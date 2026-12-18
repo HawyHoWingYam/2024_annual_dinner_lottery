@@ -81,6 +81,7 @@ export class RaceCore {
     this.abortReason = null;
     this.lastConflict = null;
     this.recoveryThrough = 0;
+    this.lastCheckpointAt = null;
     return { ok: true };
   }
 
@@ -440,7 +441,9 @@ export class RaceCore {
   toCheckpointJson() {
     const { seats, lockedSeats, revokedMinVer, revocationOps, ...round } = this;
     return JSON.stringify({
-      ...round, revokedMinVer: [...revokedMinVer], revocationOps: [...revocationOps],
+      ...round,
+      lastCheckpointAt: Number.isSafeInteger(this.lastCheckpointAt) ? this.lastCheckpointAt : null,
+      revokedMinVer: [...revokedMinVer], revocationOps: [...revocationOps],
       seats: Array.from(seats, ([nonce, seat]) => [
         nonce, seat.teamId, seat.ver, seat.connEpoch, seat.lastHeartbeatAt, seat.revoked,
         lockedSeats.has(nonce), [...seat.acceptedBatches], [...seat.rawBatches],
@@ -451,6 +454,7 @@ export class RaceCore {
   static fromCheckpointJson(json) {
     const { seats, revokedMinVer, revocationOps, ...round } = JSON.parse(json);
     const core = Object.assign(new RaceCore(), round);
+    if (!Number.isSafeInteger(core.lastCheckpointAt)) core.lastCheckpointAt = null;
     core.revokedMinVer = new Map(revokedMinVer);
     core.revocationOps = new Map(revocationOps);
     for (const [nonce, teamId, ver, connEpoch, lastHeartbeatAt, revoked, locked, batches, raw] of seats) {
