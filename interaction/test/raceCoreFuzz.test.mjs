@@ -41,6 +41,43 @@ function reload(core) {
   return copy;
 }
 
+test('C-16: team settings stay admin-only across round transitions, reload and reset', () => {
+  let core = new RaceCore();
+  const publicKeys = [
+    'roundId', 'mode', 'state', 'countdownStartAt', 'startAt', 'endAt', 'sealAt',
+    'batchIntervalMs', 'batchCount', 'chargeTarget', 'coopTarget', 'serverNow',
+    'teams', 'coopTotal', 'coopUnlocked', 'abortReason', 'sealedResult',
+  ].sort();
+
+  function check(state, allowEmptyTeams, minTeamDenom) {
+    const admin = core.getAdminSnapshot(0);
+    assert.equal(admin.state, state);
+    assert.equal(admin.allowEmptyTeams, allowEmptyTeams);
+    assert.equal(admin.minTeamDenom, minTeamDenom);
+    const pub = core.getPublicSnapshot(0);
+    assert.equal(Object.hasOwn(pub, 'allowEmptyTeams'), false);
+    assert.equal(Object.hasOwn(pub, 'minTeamDenom'), false);
+    assert.equal(Object.hasOwn(pub, 'telemetry'), false);
+    assert.deepEqual(Object.keys(pub).sort(), publicKeys);
+  }
+
+  check('IDLE', false, 1);
+  success(core.createRound({ roundId: 'round', allowEmptyTeams: true, minTeamDenom: 10 }));
+  check('LOBBY', true, 10);
+  success(core.startCountdown(0));
+  check('COUNTDOWN', true, 10);
+  core.advanceClock(core.startAt);
+  check('RUNNING', true, 10);
+  core.advanceClock(core.sealAt);
+  check('SEALED', true, 10);
+  success(core.publish());
+  check('PUBLISHED', true, 10);
+  core = reload(core);
+  check('PUBLISHED', true, 10);
+  core.reset();
+  check('IDLE', false, 1);
+});
+
 function frozen(value) {
   if (!value || typeof value !== 'object') return;
   assert.ok(Object.isFrozen(value));

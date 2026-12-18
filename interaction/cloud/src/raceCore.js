@@ -429,6 +429,8 @@ export class RaceCore {
     return {
       ...this.clock(nowMs),
       ...this.stats(nowMs),
+      allowEmptyTeams: Boolean(this.allowEmptyTeams),
+      minTeamDenom: this.minTeamDenom,
       abortReason: this.abortReason,
       sealedResult: this.sealedResult,
       telemetry: { ...this.telemetry },
