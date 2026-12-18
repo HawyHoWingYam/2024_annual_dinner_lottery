@@ -81,6 +81,7 @@ function sample(t) {
   const temp = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(temp, "event-backup-test-"));
   t.after(() => {
+    t.mock.reset();
     const real = fs.realpathSync.native(root);
     assert.equal(path.dirname(real), temp);
     assert.match(path.basename(real), /^event-backup-test-\w+$/);
@@ -147,20 +148,24 @@ async function isolatedApp(dirs, visit) {
 
 test("A26 restore an interrupted draw, retrieve the same round after restart and rebuild only its audit", async t => {
   const f = sample(t);
+  let draw;
   const failure = t.mock.method(help, "writeAuditCsv", () => { throw new Error("synthetic audit lock"); });
-  const draw = await isolatedApp(f, async api => {
-    const before = await api("/state");
-    const body = {
-      roundId: before.nextRoundId, prizeId: before.selectedPrizeId, expectedVersion: before.version,
-      expectedShowSeq: before.showSeq, requestId: "retry-original"
-    };
-    const result = await api("/draw", body);
-    assert.equal(result.auditPending, true);
-    await api("/stage/presence", { stageId: "main" });
-    await api("/rounds/" + result.roundId + "/ack", { stageId: "main", status: "started", attempt: 1 });
-    return { body, result };
-  });
-  failure.mock.restore();
+  try {
+    draw = await isolatedApp(f, async api => {
+      const before = await api("/state");
+      const body = {
+        roundId: before.nextRoundId, prizeId: before.selectedPrizeId, expectedVersion: before.version,
+        expectedShowSeq: before.showSeq, requestId: "retry-original"
+      };
+      const result = await api("/draw", body);
+      assert.equal(result.auditPending, true);
+      await api("/stage/presence", { stageId: "main" });
+      await api("/rounds/" + result.roundId + "/ack", { stageId: "main", status: "started", attempt: 1 });
+      return { body, result };
+    });
+  } finally {
+    failure.mock.restore();
+  }
   const saved = backup.create({ ...f.options, initial: false });
   assert.equal(saved.event.roundId, draw.result.roundId);
   assert.equal(saved.event.attempt, 1);
@@ -421,10 +426,14 @@ test("mirror containment covers dot-prefixed children, deep backups, repo and re
   fs.symlinkSync(data, alias, "junction");
   assert.throws(() => validate(path.join(alias, "usb")), invalid);
   const realpath = fs.realpathSync.native;
-  t.mock.method(fs.realpathSync, "native", dir => {
+  const realpathMock = t.mock.method(fs.realpathSync, "native", dir => {
     if (dir === cache) throw Object.assign(new Error("denied"), { code: "EACCES" });
     return realpath(dir);
   });
-  assert.throws(() => validate(path.join(path.dirname(cache), "usb")),
-    err => err.code === "INVALID_MIRROR_PATH" && /EACCES/.test(err.reason));
+  try {
+    assert.throws(() => validate(path.join(path.dirname(cache), "usb")),
+      err => err.code === "INVALID_MIRROR_PATH" && /EACCES/.test(err.reason));
+  } finally {
+    realpathMock.mock.restore();
+  }
 });

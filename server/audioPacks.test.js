@@ -17,7 +17,10 @@ const cli = require("./scripts/voice_pack");
 
 function temporary(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "voice-pack-"));
-  t.after(() => fs.rmSync(root, {force:true, recursive:true}));
+  t.after(() => {
+    t.mock.reset();
+    fs.rmSync(root, {force:true, recursive:true});
+  });
   return name => path.join(root, name);
 }
 
@@ -150,9 +153,12 @@ test("repeat admin polling has no audio reads, lstat or readdir", t => {
   const original = svc.inspectCacheCoverage(data);
   for (const name of ["lstatSync", "readFileSync", "readdirSync"]) {
     const method = t.mock.method(fs, name);
-    for (let n=0;n<30;n++) assert.strictEqual(svc.inspectCacheCoverage(data), original);
-    assert.equal(method.mock.callCount(),0);
-    method.mock.restore();
+    try {
+      for (let n=0;n<30;n++) assert.strictEqual(svc.inspectCacheCoverage(data), original);
+      assert.equal(method.mock.callCount(),0);
+    } finally {
+      method.mock.restore();
+    }
   }
   svc.invalidateIndex();
   assert.notStrictEqual(svc.inspectCacheCoverage(data),original);
@@ -899,15 +905,19 @@ test("read-only Edge verification hashes shared takes once and detects missing o
   const file = path.join(audio, name);
   const bytes = fs.readFileSync(file);
   const spy = t.mock.method(fs, "readFileSync");
-  const {counts} = store.inspectAudio(true);
-  assert.ok(job.jobs.entries.length > counts.uniqueFiles);
-  assert.equal(counts.verifiedFiles, counts.uniqueFiles);
-  assert.equal(spy.mock.calls.filter(call => call.arguments[0] === file).length, 1);
-  bytes[100] ^= 1;
-  fs.writeFileSync(file, bytes);
-  assert.equal(store.inspectAudio(true).counts.corruptFiles, 1);
-  fs.unlinkSync(file);
-  assert.equal(store.inspectAudio(true).counts.missingFiles, 1);
-  fs.mkdirSync(file);
-  assert.equal(store.inspectAudio(true).counts.corruptFiles, 1);
+  try {
+    const {counts} = store.inspectAudio(true);
+    assert.ok(job.jobs.entries.length > counts.uniqueFiles);
+    assert.equal(counts.verifiedFiles, counts.uniqueFiles);
+    assert.equal(spy.mock.calls.filter(call => call.arguments[0] === file).length, 1);
+    bytes[100] ^= 1;
+    fs.writeFileSync(file, bytes);
+    assert.equal(store.inspectAudio(true).counts.corruptFiles, 1);
+    fs.unlinkSync(file);
+    assert.equal(store.inspectAudio(true).counts.missingFiles, 1);
+    fs.mkdirSync(file);
+    assert.equal(store.inspectAudio(true).counts.corruptFiles, 1);
+  } finally {
+    spy.mock.restore();
+  }
 });

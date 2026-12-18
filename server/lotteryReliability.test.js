@@ -60,13 +60,17 @@ test("recovery rechecks the audit before saving damaged bytes", t => {
   const audit = path.join(f.cacheDir, help.AUDIT_CSV_FILENAME);
   const read = help.readOptional;
   let reads = 0;
-  t.mock.method(help, "readOptional", file => {
+  const readMock = t.mock.method(help, "readOptional", file => {
     if (file === audit && ++reads === 2) fs.writeFileSync(file, "changed");
     return read(file);
   });
-  assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), /Audit changed/);
-  assert.equal(fs.readFileSync(f.stateFile, "utf8"), "damaged");
-  assert.equal(fs.readdirSync(f.cacheDir).some(name => name.startsWith("state.damaged-")), false);
+  try {
+    assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), /Audit changed/);
+    assert.equal(fs.readFileSync(f.stateFile, "utf8"), "damaged");
+    assert.equal(fs.readdirSync(f.cacheDir).some(name => name.startsWith("state.damaged-")), false);
+  } finally {
+    readMock.mock.restore();
+  }
 });
 
 for (const phase of ["after inspection", "during damaged copy", "changed corrupt bytes"]) {
@@ -76,14 +80,18 @@ for (const phase of ["after inspection", "during damaged copy", "changed corrupt
       lottery.encode({ ...lottery.decode(f.original), datasetDigest: "b".repeat(64) });
     const read = help.readOptional;
     let reads = 0;
-    t.mock.method(help, "readOptional", file => {
+    const readMock = t.mock.method(help, "readOptional", file => {
       if (file === f.stateFile && ++reads === (phase === "during damaged copy" ? 4 : 3)) {
         fs.writeFileSync(file, replacement);
       }
       return read(file);
     });
-    assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), { code: "PRIMARY_CHANGED" });
-    assert.equal(fs.readFileSync(f.stateFile, "utf8"), replacement);
+    try {
+      assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), { code: "PRIMARY_CHANGED" });
+      assert.equal(fs.readFileSync(f.stateFile, "utf8"), replacement);
+    } finally {
+      readMock.mock.restore();
+    }
   });
 }
 
@@ -110,19 +118,23 @@ test("startup preserves newer USB and warns once on unsynced shutdown", async t 
   const bytes = lottery.encode({ ...f.state, version: 5 });
   fs.writeFileSync(f.dest, bytes);
   const warn = t.mock.method(console, "warn", () => {});
-  const store = f.open();
-  const result = await store.flushMirror();
-  assert.equal(result.flushed, false);
-  assert.equal(result.status.status, "error");
-  assert.match(result.status.error, /divergent.*newer/i);
-  assert.ok(result.status.lagCommits > 0);
-  assert.equal((await store.closeMirror()).flushed, false);
-  assert.equal((await store.closeMirror()).flushed, false);
-  assert.equal(warn.mock.callCount(), 1);
-  const warning = JSON.stringify(warn.mock.calls[0].arguments);
-  assert.match(warning, /unsynced USB mirror/);
-  assert.doesNotMatch(warning, /PERSON-|T-\d|示例|Small/);
-  assert.equal(fs.readFileSync(f.dest, "utf8"), bytes);
+  try {
+    const store = f.open();
+    const result = await store.flushMirror();
+    assert.equal(result.flushed, false);
+    assert.equal(result.status.status, "error");
+    assert.match(result.status.error, /divergent.*newer/i);
+    assert.ok(result.status.lagCommits > 0);
+    assert.equal((await store.closeMirror()).flushed, false);
+    assert.equal((await store.closeMirror()).flushed, false);
+    assert.equal(warn.mock.callCount(), 1);
+    const warning = JSON.stringify(warn.mock.calls[0].arguments);
+    assert.match(warning, /unsynced USB mirror/);
+    assert.doesNotMatch(warning, /PERSON-|T-\d|示例|Small/);
+    assert.equal(fs.readFileSync(f.dest, "utf8"), bytes);
+  } finally {
+    warn.mock.restore();
+  }
 });
 
 test("empty failover cache reports USB winners immediately and protects them on commit", async t => {
@@ -177,18 +189,22 @@ test("USB swap rejects newer, different dataset and split winner history until r
 test("older USB subset catches up and an in-session reset syncs without shutdown warning", async t => {
   const f = mirrorFixture(t);
   const warn = t.mock.method(console, "warn", () => {});
-  const older = { ...f.state, version: 1, records: f.state.records.slice(0, 1), rounds: [], legacyRecords: 1 };
-  fs.writeFileSync(f.dest, lottery.encode(older));
-  const store = f.open();
-  assert.equal((await store.flushMirror()).status.status, "synced");
-  assert.deepEqual(fs.readFileSync(f.dest), fs.readFileSync(f.stateFile));
-  store.commit({ records: [], rounds: [], legacyRecords: 0 }, f.data);
-  const result = await store.closeMirror();
-  assert.equal(result.flushed, true);
-  assert.equal(result.status.status, "synced");
-  assert.equal(result.status.lagCommits, 0);
-  assert.deepEqual(lottery.decode(fs.readFileSync(f.dest)).records, []);
-  assert.equal(warn.mock.callCount(), 0);
+  try {
+    const older = { ...f.state, version: 1, records: f.state.records.slice(0, 1), rounds: [], legacyRecords: 1 };
+    fs.writeFileSync(f.dest, lottery.encode(older));
+    const store = f.open();
+    assert.equal((await store.flushMirror()).status.status, "synced");
+    assert.deepEqual(fs.readFileSync(f.dest), fs.readFileSync(f.stateFile));
+    store.commit({ records: [], rounds: [], legacyRecords: 0 }, f.data);
+    const result = await store.closeMirror();
+    assert.equal(result.flushed, true);
+    assert.equal(result.status.status, "synced");
+    assert.equal(result.status.lagCommits, 0);
+    assert.deepEqual(lottery.decode(fs.readFileSync(f.dest)).records, []);
+    assert.equal(warn.mock.callCount(), 0);
+  } finally {
+    warn.mock.restore();
+  }
 });
 
 
@@ -228,6 +244,7 @@ function fixture(t) {
     server = null;
   }
   t.after(async () => {
+    t.mock.reset();
     await close();
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -669,17 +686,21 @@ test("sharing locks on the backup never turn a committed draw into a retry or lo
   const body = await f.drawRequest();
   const rename = fs.renameSync;
   const mirror = path.join(f.cacheDir, help.BACKUP_FILENAME);
+  let saved;
   const failures = t.mock.method(fs, "renameSync", (src, dest) => {
     // Windows can canonicalize an 8.3 temporary directory to its longer path.
     if (path.basename(dest) === help.BACKUP_FILENAME) throw Object.assign(new Error("locked"), { code: "EPERM" });
     rename(src, dest);
   });
-  const saved = await f.request("/draw", body);
-  assert.equal((await f.admin()).backupAvailable, false);
-  assert.equal((await f.request("/draw", body)).replayed, true);
-  assert.equal(f.samples(), 10);
-  assert.equal(fs.readdirSync(f.cacheDir).some(file => file.endsWith(".tmp")), false);
-  failures.mock.restore();
+  try {
+    saved = await f.request("/draw", body);
+    assert.equal((await f.admin()).backupAvailable, false);
+    assert.equal((await f.request("/draw", body)).replayed, true);
+    assert.equal(f.samples(), 10);
+    assert.equal(fs.readdirSync(f.cacheDir).some(file => file.endsWith(".tmp")), false);
+  } finally {
+    failures.mock.restore();
+  }
   await f.complete(saved.round);
   assert.equal((await f.admin()).backupAvailable, true);
   assert.deepEqual(fs.readFileSync(f.stateFile), fs.readFileSync(mirror));
@@ -731,42 +752,54 @@ test("failed primary, locked audit, repair and failed edits never publish uncomm
   const body = await f.drawRequest();
   const fail = () => { throw Object.assign(new Error("private test error"), { code: "EBUSY" }); };
   const mainFailure = t.mock.method(help, "saveStateAtomic", fail);
-  const failed = await f.request("/draw", body, 503);
-  assert.equal(failed.state.version, 1);
-  assert.equal(failed.state.round, null);
-  assert.doesNotMatch(JSON.stringify(failed), /private test error|EBUSY/);
-  assert.equal(fs.existsSync(f.stateFile), false);
-  assert.equal((await f.admin()).records.length, 0);
-  mainFailure.mock.restore();
+  try {
+    const failed = await f.request("/draw", body, 503);
+    assert.equal(failed.state.version, 1);
+    assert.equal(failed.state.round, null);
+    assert.doesNotMatch(JSON.stringify(failed), /private test error|EBUSY/);
+    assert.equal(fs.existsSync(f.stateFile), false);
+    assert.equal((await f.admin()).records.length, 0);
+  } finally {
+    mainFailure.mock.restore();
+  }
 
+  let stateBytes;
+  let saved;
   const auditFailure = t.mock.method(help, "writeAuditCsv", fail);
-  const saved = await f.request("/draw", body);
-  assert.equal(saved.auditPending, true);
-  assert.equal((await f.request("/draw", body)).replayed, true);
-  await f.complete(saved.round);
-  const stateBytes = fs.readFileSync(f.stateFile);
-  assert.equal(help.loadState(f.cacheDir).records.length, 10);
-  await f.start();
-  await f.primary();
-  assert.equal((await f.admin()).auditPending, true);
-  auditFailure.mock.restore();
+  try {
+    saved = await f.request("/draw", body);
+    assert.equal(saved.auditPending, true);
+    assert.equal((await f.request("/draw", body)).replayed, true);
+    await f.complete(saved.round);
+    stateBytes = fs.readFileSync(f.stateFile);
+    assert.equal(help.loadState(f.cacheDir).records.length, 10);
+    await f.start();
+    await f.primary();
+    assert.equal((await f.admin()).auditPending, true);
+  } finally {
+    auditFailure.mock.restore();
+  }
   assert.equal((await f.request("/admin/audit/repair", {})).state.auditPending, false);
   assert.equal(fs.readFileSync(path.join(f.cacheDir, help.AUDIT_CSV_FILENAME), "utf8"),
     help.buildAuditCsv(help.loadState(f.cacheDir).records));
 
+  let edit;
   const failEdits = t.mock.method(help, "saveStateAtomic", fail);
-  const edit = await f.edit();
-  await f.request("/admin/void", { recordId: saved.winners[0].recordId, ...edit }, 503);
-  await f.request("/admin/reset", edit, 503);
-  await f.request("/stage/select-prize", { prizeId: "P01", stageId: "main" }, 503);
-  const csvText = prizes.replace("Medium Roast", "Updated");
-  await f.request("/admin/csv/apply", await f.preview("prizes", csvText), 503);
-  assert.equal(fs.readFileSync(path.join(f.dataDir, "prizes.csv"), "utf8"), prizes);
-  assert.deepEqual(fs.readFileSync(f.stateFile), stateBytes);
-  const admin = await f.admin();
-  assert.equal(admin.version, 2);
-  assert.equal(admin.stats.totals.totalValidWinners, 10);
-  failEdits.mock.restore();
+  try {
+    edit = await f.edit();
+    await f.request("/admin/void", { recordId: saved.winners[0].recordId, ...edit }, 503);
+    await f.request("/admin/reset", edit, 503);
+    await f.request("/stage/select-prize", { prizeId: "P01", stageId: "main" }, 503);
+    const csvText = prizes.replace("Medium Roast", "Updated");
+    await f.request("/admin/csv/apply", await f.preview("prizes", csvText), 503);
+    assert.equal(fs.readFileSync(path.join(f.dataDir, "prizes.csv"), "utf8"), prizes);
+    assert.deepEqual(fs.readFileSync(f.stateFile), stateBytes);
+    const admin = await f.admin();
+    assert.equal(admin.version, 2);
+    assert.equal(admin.stats.totals.totalValidWinners, 10);
+  } finally {
+    failEdits.mock.restore();
+  }
   await f.request("/admin/reset", edit);
   await f.start();
   assert.equal((await f.request("/draw", body, 409)).code, "REQUEST_RETIRED");

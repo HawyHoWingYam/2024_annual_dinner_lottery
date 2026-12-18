@@ -31,7 +31,10 @@ const input = { participantsCsvText: fixture.participantsCsv, seatingCsvText: fi
 
 async function setup(t, cloudAdminClient) {
   const dir = await mkdtemp(path.join(tmpdir(), 'interaction-u5-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(() => {
+    t.mock.reset();
+    return rm(dir, { recursive: true, force: true });
+  });
   const store = createStore(path.join(dir, 'data'));
   await store.ready;
   return { dir, store, service: createRosterService({ store, cloudAdminClient }) };
@@ -239,37 +242,41 @@ test('a stalled cloud revoke leaves the store available and duplicate reissues s
   t.after(() => race.close());
   await race.ready;
   let fetchCalls = 0;
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (url, options) => {
     fetchCalls++;
     assert.equal(url, cloudBaseUrl + '/api/admin/revoke');
     assert.equal(options.method, 'POST');
     return Response.json(await gate.revokeSeat());
   });
 
-  const first = gate.start(service, 'hang-op');
-  await bounded(gate.revokeStarted);
-  assert.equal((await store.read('roster')).participants[0].pendingReissue.opId, 'hang-op');
-  await bounded(race.setFallbackMode('menti-100-points', 'operator'));
-  const checked = await bounded(service.checkIn({ participantId: 'FFT-0' }));
-  assert.ok(checked.checkedInAt);
-  await assert.rejects(bounded(service.reissueCard({ participantId: 'FFT-0', opId: 'other-op' })),
-    { code: 'REISSUE_CONFLICT', status: 409 });
-  const duplicate = gate.start(service, 'hang-op');
-  // This queue barrier must pass even while the duplicate waits for the original ACK.
-  await bounded(store.withLock(() => {}));
-  assert.equal(fetchCalls, 1);
-  gate.releaseRevoke({ ok: true, opId: 'hang-op', minVer: 2 });
-  const [a, b] = await bounded(Promise.all([first, duplicate]));
-  assert.equal(fetchCalls, 1);
-  for (const result of [a, b]) {
-    assert.equal(result.status, 'ACKED');
-    assert.equal(result.tokenVersion, 2);
+  try {
+    const first = gate.start(service, 'hang-op');
+    await bounded(gate.revokeStarted);
+    assert.equal((await store.read('roster')).participants[0].pendingReissue.opId, 'hang-op');
+    await bounded(race.setFallbackMode('menti-100-points', 'operator'));
+    const checked = await bounded(service.checkIn({ participantId: 'FFT-0' }));
+    assert.ok(checked.checkedInAt);
+    await assert.rejects(bounded(service.reissueCard({ participantId: 'FFT-0', opId: 'other-op' })),
+      { code: 'REISSUE_CONFLICT', status: 409 });
+    const duplicate = gate.start(service, 'hang-op');
+    // This queue barrier must pass even while the duplicate waits for the original ACK.
+    await bounded(store.withLock(() => {}));
+    assert.equal(fetchCalls, 1);
+    gate.releaseRevoke({ ok: true, opId: 'hang-op', minVer: 2 });
+    const [a, b] = await bounded(Promise.all([first, duplicate]));
+    assert.equal(fetchCalls, 1);
+    for (const result of [a, b]) {
+      assert.equal(result.status, 'ACKED');
+      assert.equal(result.tokenVersion, 2);
+    }
+    assert.notEqual(a, b);
+    assert.notEqual(a.participant, b.participant);
+    assert.equal(a.portalUrl, b.portalUrl);
+    assert.equal((await store.read('roster')).participants[0].checkedInAt, checked.checkedInAt);
+    assert.equal(race.getAdminState().fallbackMode, 'menti-100-points');
+  } finally {
+    fetchMock.mock.restore();
   }
-  assert.notEqual(a, b);
-  assert.notEqual(a.participant, b.participant);
-  assert.equal(a.portalUrl, b.portalUrl);
-  assert.equal((await store.read('roster')).participants[0].checkedInAt, checked.checkedInAt);
-  assert.equal(race.getAdminState().fallbackMode, 'menti-100-points');
 });
 
 test('a late revoke ACK cannot overwrite a replacement pending reissue', async t => {
@@ -366,27 +373,31 @@ test('incomplete or invalid HTTP revoke ACKs leave the same intent pending until
   const opId = 'strict-ack';
   const issue = () => service.reissueCard({ participantId: 'FFT-0', opId });
   let reply;
-  t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
-  for (const invalid of [
-    { ok: true }, { ok: true, opId }, { ok: true, minVer: 2 },
-    { ok: true, opId, minVer: 1 }, { ok: true, opId, minVer: '2' },
-    { ok: true, opId: 'wrong', minVer: 2 },
-  ]) {
-    reply = invalid;
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
+  try {
+    for (const invalid of [
+      { ok: true }, { ok: true, opId }, { ok: true, minVer: 2 },
+      { ok: true, opId, minVer: 1 }, { ok: true, opId, minVer: '2' },
+      { ok: true, opId: 'wrong', minVer: 2 },
+    ]) {
+      reply = invalid;
+      const result = await issue();
+      assert.equal(result.status, 'PENDING_CLOUD_REVOKE', JSON.stringify(invalid));
+      assert.equal(result.error, 'CLOUD_REVOKE_FAILED');
+      const p = (await store.read('roster')).participants[0];
+      assert.equal(p.tokenVersion, 1);
+      assert.equal(p.pendingReissue.opId, opId);
+      assert.equal(p.pendingReissue.targetVer, 2);
+      assert.deepEqual(p.reissueOpIds, []);
+    }
+    reply = { ok: true, opId, minVer: 2 };
     const result = await issue();
-    assert.equal(result.status, 'PENDING_CLOUD_REVOKE', JSON.stringify(invalid));
-    assert.equal(result.error, 'CLOUD_REVOKE_FAILED');
-    const p = (await store.read('roster')).participants[0];
-    assert.equal(p.tokenVersion, 1);
-    assert.equal(p.pendingReissue.opId, opId);
-    assert.equal(p.pendingReissue.targetVer, 2);
-    assert.deepEqual(p.reissueOpIds, []);
+    assert.equal(result.status, 'ACKED');
+    assert.equal(result.tokenVersion, 2);
+    assert.equal((await store.read('roster')).participants[0].pendingReissue, null);
+  } finally {
+    fetchMock.mock.restore();
   }
-  reply = { ok: true, opId, minVer: 2 };
-  const result = await issue();
-  assert.equal(result.status, 'ACKED');
-  assert.equal(result.tokenVersion, 2);
-  assert.equal((await store.read('roster')).participants[0].pendingReissue, null);
 });
 
 test('lost ACK persists intent, blocks QR handoff, replays on restart and validates the new signed token', async t => {
@@ -440,25 +451,29 @@ test('default revoke fails fast when unconfigured, allows loopback, checks beare
   await store.write('secrets', { ...await store.read('secrets'), cloudBaseUrl: 'https://cloud.test/', adminBearerSecret: 'test' });
   let request;
   let reply = { ok: true, opId: 'wrong' };
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (url, options) => {
     request = { url, ...options };
     return Response.json(typeof reply === 'function' ? reply(JSON.parse(options.body)) : reply);
   });
-  const pending = await service.reissueCard(inputId);
-  assert.equal(pending.ok, false);
-  assert.equal(pending.status, 'PENDING_CLOUD_REVOKE');
-  assert.equal(request.url, 'https://cloud.test/api/admin/revoke');
-  assert.equal(request.headers.Authorization, 'Bearer test');
-  assert.equal(request.method, 'POST');
-  assert.ok(request.signal instanceof AbortSignal);
-  const body = JSON.parse(request.body);
-  assert.deepEqual(Object.keys(body).sort(), ['minVer', 'opId', 'seatNonce']);
-  assert.equal(body.opId, pending.opId);
-  reply = reqBody => ({ ok: true, opId: reqBody.opId, minVer: reqBody.minVer + 3 });
-  const acked = await service.reissueCard(inputId);
-  assert.equal(acked.status, 'ACKED');
-  assert.equal(acked.tokenVersion, 5);
-  assert.equal((await service.summary()).pendingCount, 0);
+  try {
+    const pending = await service.reissueCard(inputId);
+    assert.equal(pending.ok, false);
+    assert.equal(pending.status, 'PENDING_CLOUD_REVOKE');
+    assert.equal(request.url, 'https://cloud.test/api/admin/revoke');
+    assert.equal(request.headers.Authorization, 'Bearer test');
+    assert.equal(request.method, 'POST');
+    assert.ok(request.signal instanceof AbortSignal);
+    const body = JSON.parse(request.body);
+    assert.deepEqual(Object.keys(body).sort(), ['minVer', 'opId', 'seatNonce']);
+    assert.equal(body.opId, pending.opId);
+    reply = reqBody => ({ ok: true, opId: reqBody.opId, minVer: reqBody.minVer + 3 });
+    const acked = await service.reissueCard(inputId);
+    assert.equal(acked.status, 'ACKED');
+    assert.equal(acked.tokenVersion, 5);
+    assert.equal((await service.summary()).pendingCount, 0);
+  } finally {
+    fetchMock.mock.restore();
+  }
 });
 
 test('pre-lock card safety blocks unsafe roster/walkin strings and allows numeric participantId rendering', async t => {

@@ -21,6 +21,7 @@ function fixture(t) {
   const parent = fs.realpathSync.native(os.tmpdir());
   const dir = fs.mkdtempSync(path.join(parent, "mc-e2e-"));
   t.after(() => {
+    t.mock.reset();
     assert.equal(fs.realpathSync.native(dir), dir);
     assert.equal(path.dirname(dir), parent);
     assert.match(path.basename(dir), /^mc-e2e-\w+$/);
@@ -1114,6 +1115,7 @@ test("verifyData separates media/pack I/O failures from lottery dataset mismatch
   let stateMismatch = false;
   let videoIoError = false;
   const origLoad = Module._load;
+  t.after(() => { Module._load = origLoad; });
   Module._load = function (request, parent, isMain) {
     if (parent?.filename === ENTRY) {
       if (request === "../csvData") {
@@ -1156,22 +1158,25 @@ test("verifyData separates media/pack I/O failures from lottery dataset mismatch
     }
     return origLoad.apply(this, arguments);
   };
-  t.after(() => { Module._load = origLoad; });
-  const { verifyData } = require(ENTRY);
+  try {
+    const { verifyData } = require(ENTRY);
 
-  const ok = verifyData({ dataDir, cacheDir }, true);
-  assert.equal(ok.participants, 2);
-  assert.equal(ok.missingAwardVideoCount, 0);
+    const ok = verifyData({ dataDir, cacheDir }, true);
+    assert.equal(ok.participants, 2);
+    assert.equal(ok.missingAwardVideoCount, 0);
 
-  stateMismatch = true;
-  assert.throws(() => verifyData({ dataDir, cacheDir }, true), /Event results do not match the dataset/);
-  stateMismatch = false;
+    stateMismatch = true;
+    assert.throws(() => verifyData({ dataDir, cacheDir }, true), /Event results do not match the dataset/);
+    stateMismatch = false;
 
-  videoIoError = true;
-  assert.throws(
-    () => verifyData({ dataDir, cacheDir }, true),
-    err => /Cannot inspect event audio packs or videos: EIO/.test(err.reason) && !/do not match the dataset/.test(err.reason)
-  );
+    videoIoError = true;
+    assert.throws(
+      () => verifyData({ dataDir, cacheDir }, true),
+      err => /Cannot inspect event audio packs or videos: EIO/.test(err.reason) && !/do not match the dataset/.test(err.reason)
+    );
+  } finally {
+    Module._load = origLoad;
+  }
 });
 
 test("PowerShell rejects empty and whitespace MeanvcSteps", { skip: process.platform !== "win32" }, () => {
