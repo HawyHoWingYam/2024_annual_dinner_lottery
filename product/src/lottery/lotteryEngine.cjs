@@ -1,4 +1,5 @@
 const TIERS = ["Small", "Medium", "Large", "Grand"];
+const MAX_PRIZE_COUNT = 10000;
 const TIER_SET = new Set(TIERS);
 const LARGE_GRAND_TIERS = new Set(["Large", "Grand"]);
 const SMALL_MEDIUM_TIERS = new Set(["Small", "Medium"]);
@@ -53,6 +54,7 @@ function resolvePool(participant, poolQuotas = []) {
 function expandPrizeSubItems(prize) {
   const count = Number.isInteger(prize?.count) && prize.count > 0 ? prize.count : 0;
   if (count === 0) return [];
+  if (count > MAX_PRIZE_COUNT) throw new RangeError(`count 不可超過 ${MAX_PRIZE_COUNT}`);
 
   const subItems = Array.isArray(prize?.subItems) ? prize.subItems : [];
   if (subItems.length === 0) {
@@ -63,16 +65,14 @@ function expandPrizeSubItems(prize) {
   for (const item of subItems) {
     const name = String(item?.name ?? "").trim();
     const qty = Number.isInteger(item?.quantity) && item.quantity > 0 ? item.quantity : 0;
-    for (let i = 0; i < qty; i += 1) {
+    const take = Math.min(qty, count - expanded.length);
+    for (let i = 0; i < take; i += 1) {
       expanded.push(name);
     }
+    if (expanded.length === count) break;
   }
 
-  if (expanded.length < count) {
-    while (expanded.length < count) expanded.push("");
-  } else if (expanded.length > count) {
-    return expanded.slice(0, count);
-  }
+  while (expanded.length < count) expanded.push("");
   return expanded;
 }
 
@@ -181,9 +181,13 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
     }
     if (!Number.isInteger(prize?.count) || prize.count <= 0) {
       invalidPrizeIssues.push(`獎項 ${prizeId || "(未命名)"} count 必須為正整數`);
+    } else if (prize.count > MAX_PRIZE_COUNT) {
+      invalidPrizeIssues.push(`獎項 ${prizeId} count 不可超過 ${MAX_PRIZE_COUNT}`);
     }
     if (!Number.isInteger(prize?.drawCount) || prize.drawCount <= 0) {
       invalidPrizeIssues.push(`獎項 ${prizeId || "(未命名)"} draw_count 必須為正整數`);
+    } else if (prize.drawCount > MAX_PRIZE_COUNT) {
+      invalidPrizeIssues.push(`獎項 ${prizeId} draw_count 不可超過 ${MAX_PRIZE_COUNT}`);
     }
   }
 
@@ -222,6 +226,11 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
       if (!name || !Number.isInteger(qty) || qty <= 0) {
         hasInvalidEntry = true;
         subItemIssues.push(`獎項 ${prizeId} 包含無效的 sub_items 項目`);
+        break;
+      }
+      if (qty > MAX_PRIZE_COUNT - qtySum) {
+        hasInvalidEntry = true;
+        subItemIssues.push(`獎項 ${prizeId} sub_items 總數量不可超過 ${MAX_PRIZE_COUNT}`);
         break;
       }
       qtySum += qty;
@@ -495,6 +504,10 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
         );
       }
 
+      if (!Number.isInteger(targetPrize.count) || targetPrize.count <= 0 || targetPrize.count > MAX_PRIZE_COUNT) {
+        recordConflicts.push(`已開獎獎項 ${entry.prizeId} count 必須為 1 至 ${MAX_PRIZE_COUNT} 的整數`);
+        continue;
+      }
       const newSlots = expandPrizeSubItems(targetPrize);
       let subItemConflict = null;
       const legacyRecords = [];
@@ -572,6 +585,89 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
       poolBreakdown
     }
   };
+}
+
+function hasSlot(record, count) {
+  return Number.isInteger(record.slotIndex) && record.slotIndex >= 0 && record.slotIndex < count;
+}
+
+function getOccupiedSlots(prize, records) {
+  const occupiedSlots = new Set();
+  const legacy = [];
+  for (const rec of records) {
+    if (rec?.prizeId !== prize.prizeId || rec?.status !== "VALID") continue;
+    if (hasSlot(rec, prize.count)) occupiedSlots.add(rec.slotIndex);
+    else legacy.push(rec);
+  }
+
+  // Each index visited accounts for an explicit or inferred winner.
+  const inferred = new Map();
+  let index = 0;
+  for (const rec of legacy) {
+    while (occupiedSlots.has(index)) index++;
+    if (index >= prize.count) break;
+    inferred.set(rec, index);
+    occupiedSlots.add(index++);
+  }
+  return { occupiedSlots, inferred };
+}
+
+// Date.parse returns signed integer milliseconds. Seven stable byte passes
+// keep even unordered legacy imports linear. Flip the high byte's sign bit.
+function chronological(times) {
+  if (times.length < 2) return times;
+  let buffer = new Array(times.length);
+  const offsets = new Uint32Array(256);
+  for (let shift = 0; shift <= 48; shift += 8) {
+    const divisor = 2 ** shift;
+    const sign = shift === 48 ? 128 : 0;
+    const digit = time => (Math.floor(time / divisor) & 255) ^ sign;
+    offsets.fill(0);
+    for (const time of times) offsets[digit(time)]++;
+    let start = 0;
+    for (let i = 0; i < offsets.length; i++) {
+      const size = offsets[i];
+      offsets[i] = start;
+      start += size;
+    }
+    for (const time of times) buffer[offsets[digit(time)]++] = time;
+    [times, buffer] = [buffer, times];
+  }
+  return times;
+}
+
+function hasUnfilledVoid(prize, records) {
+  const voidedSlots = new Set();
+  const voidTimes = [];
+  for (const rec of records) {
+    if (rec?.status !== "VOIDED" || rec.prizeId !== prize.prizeId) continue;
+    if (hasSlot(rec, prize.count)) {
+      voidedSlots.add(rec.slotIndex);
+    } else {
+      const time = Date.parse(rec.voidedAt);
+      if (!Number.isFinite(time)) return true;
+      voidTimes.push(time);
+    }
+  }
+  const { occupiedSlots, inferred } = getOccupiedSlots(prize, records);
+  for (const slot of voidedSlots) {
+    if (!occupiedSlots.has(slot)) return true;
+  }
+  if (!voidTimes.length) return false;
+
+  const draws = [];
+  for (const rec of records) {
+    if (rec?.status !== "VALID" || rec.prizeId !== prize.prizeId) continue;
+    if (voidedSlots.has(inferred.get(rec) ?? rec.slotIndex)) continue;
+    const time = Date.parse(rec.drawnAt);
+    if (Number.isFinite(time)) draws.push(time);
+  }
+  const pending = chronological(voidTimes);
+  let matched = 0;
+  for (const time of chronological(draws)) {
+    if (time > pending[matched] && ++matched === pending.length) return false;
+  }
+  return true;
 }
 
 function computeQuotaStats({ participants = [], prizes = [], poolQuotas = [], records = [] } = {}) {
@@ -694,7 +790,7 @@ function computeQuotaStats({ participants = [], prizes = [], poolQuotas = [], re
     const voidedCount = voidedByPrize.get(prize.prizeId) || 0;
     const remaining = Math.max(0, prize.count - validWinners);
     const nextDrawCount = Math.min(prize.drawCount, remaining);
-    const isRedraw = voidedCount > 0 && remaining > 0;
+    const isRedraw = remaining > 0 && voidedCount > 0 && hasUnfilledVoid(prize, records);
     const orderNumber = prizes.length - idx;
     const subItems = Array.isArray(prize.subItems) ? prize.subItems : [];
     const subItemsRaw = typeof prize.subItemsRaw === "string" ? prize.subItemsRaw : "";
@@ -868,24 +964,7 @@ function drawForPrize({
   }
 
   const slots = expandPrizeSubItems(prize);
-  const occupiedSlots = new Set();
-  let legacyValidCount = 0;
-
-  for (const rec of records) {
-    if (!rec || rec.prizeId !== prize.prizeId || rec.status !== "VALID") continue;
-    if (Number.isInteger(rec.slotIndex) && rec.slotIndex >= 0 && rec.slotIndex < prize.count) {
-      occupiedSlots.add(rec.slotIndex);
-    } else {
-      legacyValidCount += 1;
-    }
-  }
-
-  for (let idx = 0; idx < prize.count && legacyValidCount > 0; idx += 1) {
-    if (!occupiedSlots.has(idx)) {
-      occupiedSlots.add(idx);
-      legacyValidCount -= 1;
-    }
-  }
+  const { occupiedSlots } = getOccupiedSlots(prize, records);
 
   const openSlotIndices = [];
   for (let idx = 0; idx < prize.count; idx += 1) {
@@ -1051,6 +1130,7 @@ function voidWinnerRecord({ records = [], recordId, nowIso = () => new Date().to
 }
 
 module.exports = {
+  MAX_PRIZE_COUNT,
   TIERS,
   LARGE_GRAND_TIERS,
   SMALL_MEDIUM_TIERS,
