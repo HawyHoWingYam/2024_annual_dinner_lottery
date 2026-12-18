@@ -95,14 +95,31 @@ function isAllowedHostHeader(hostHeader, { bindHost } = {}) {
   return bind === "0.0.0.0" || bind === "::" ? net.isIP(host) !== 0 : host === bind;
 }
 
+function parseLoopbackStudioOrigin(raw) {
+  if (typeof raw !== "string" || /[\\\x00-\x1f\x7f]/.test(raw) ||
+      !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/i.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password || url.port === "0" || url.pathname !== "/") return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 function isAllowedCorsOrigin(origin, hostHeader, {
+  bindHost,
   studioUrl = avatarBridgeModule.DEFAULT_STUDIO_URL,
   extraLoopbackPorts = [8888]
 } = {}) {
   const target = parseHostHeader(hostHeader);
   if (!target || typeof origin !== "string") return false;
   const host = bareHostname(target.hostname);
-  if (!isLoopback(host) && !net.isIP(host)) return false;
+  const bind = bareHostname(String(bindHost || "").trim());
+  const allowedTarget = bind
+    ? isAllowedHostHeader(hostHeader, { bindHost: bind })
+    : isLoopback(host) || net.isIP(host) !== 0;
+  if (!allowedTarget) return false;
 
   try {
     const parsed = new URL(origin);
@@ -111,10 +128,9 @@ function isAllowedCorsOrigin(origin, hostHeader, {
     if (parsed.host === target.host || (local && isLoopback(host) && parsed.port === target.port)) return true;
     if (local && parsed.protocol === "http:" && extraLoopbackPorts.includes(Number(parsed.port || 80))) return true;
 
-    const studio = new URL(studioUrl);
-    return parsed.origin === studio.origin ||
-      (local && isLoopback(bareHostname(studio.hostname)) &&
-        parsed.protocol === studio.protocol && parsed.port === studio.port);
+    const studio = parseLoopbackStudioOrigin(studioUrl);
+    if (!studio) return false;
+    return local && parsed.protocol === studio.protocol && parsed.port === studio.port;
   } catch {
     return false;
   }
@@ -327,8 +343,10 @@ function computePlaylistRevision(playlist) {
 function createSseHub({
   maxBufferedBytes = 256 * 1024,
   maxBackpressureWrites = 3,
-  heartbeatMs = 20000
+  heartbeatMs = 20000,
+  maxClients = 32
 } = {}) {
+  const clientLimit = Number.isInteger(maxClients) && maxClients > 0 ? maxClients : 32;
   const clients = new Map();
 
   function remove(res, { destroy = false } = {}) {
@@ -352,7 +370,8 @@ function createSseHub({
   }
 
   function add(res, req) {
-    if (clients.has(res)) return;
+    if (clients.has(res)) return true;
+    if (clients.size >= clientLimit) return false;
     const meta = {
       req, backpressured: false, stalledWrites: 0, drainAttached: false,
       onClose: () => remove(res),
@@ -366,6 +385,7 @@ function createSseHub({
     res.once("close", meta.onClose);
     res.once("error", meta.onClose);
     req?.once("close", meta.onClose);
+    return true;
   }
 
   function bufferedBytes(res) {
@@ -437,7 +457,14 @@ function createSseHub({
   }
   return {
     add, remove, broadcast, heartbeat, close, size: () => clients.size,
+    canAccept: () => clients.size < clientLimit, maxClients: clientLimit,
     sendInitial: (res, name, data) => writeClient(res, format(name, data))
+  };
+}
+
+function asyncHandler(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
   };
 }
 
@@ -445,6 +472,7 @@ function createApp({
   sseMaxBufferedBytes = 256 * 1024,
   sseMaxBackpressureWrites = 3,
   sseHeartbeatMs = 20000,
+  sseMaxClients = 32,
   maxVideoUploadBytes = mediaStore.MAX_VIDEO_UPLOAD_BYTES,
   videoFs = fs,
   videoRenameRetryMs = 20,
@@ -516,6 +544,7 @@ function createApp({
   const resolvedStaticDir = hasExplicitStaticDir ? path.resolve(staticDir) : fallbackDistDir;
 
   const app = express();
+  app.disable("x-powered-by");
 
   let dataset = csvData.loadDataFiles(resolvedDataDir);
   let awardsDataset = csvData.loadAwardsFile(resolvedDataDir);
@@ -537,6 +566,7 @@ function createApp({
   Object.assign(showState.avatar, settings.initial?.avatar);
 
   const sseHub = createSseHub({
+    maxClients: sseMaxClients,
     maxBufferedBytes: sseMaxBufferedBytes,
     maxBackpressureWrites: sseMaxBackpressureWrites,
     heartbeatMs: sseHeartbeatMs
@@ -1091,7 +1121,10 @@ function createApp({
     const origin = req.headers.origin;
     res.setHeader("Vary", "Origin");
     if (origin !== undefined) {
-      if (!isAllowedCorsOrigin(origin, req.headers.host, { studioUrl: live2dStudioUrl })) {
+      if (!isAllowedCorsOrigin(origin, req.headers.host, {
+        studioUrl: activeAvatarBridge.studioUrl ?? null,
+        bindHost: resolvedBindHost
+      })) {
         return res.status(403).json({ ok: false, error: "不允許的跨來源請求" });
       }
       res.setHeader("Access-Control-Allow-Origin", origin);
@@ -1108,18 +1141,17 @@ function createApp({
   app.use(bodyParser.json({ limit: "5mb" }));
   app.use(bodyParser.urlencoded({ extended: true, limit: "5mb" }));
 
-  // Handle malformed JSON cleanly under /api
-  app.use((err, req, res, next) => {
-    if (err && err.type === "entity.parse.failed" && req.path.startsWith("/api")) {
-      return res.status(400).json({ ok: false, error: "無效的 JSON 請求內容" });
-    }
-    return next(err);
-  });
-
   const apiRouter = express.Router();
 
   // 0. GET /api/events — real-time SSE stream for instant Stage <-> Admin sync
   apiRouter.get("/events", (req, res) => {
+    if (!sseHub.canAccept() || !sseHub.add(res, req)) {
+      res.setHeader("Retry-After", "5");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(503).json({
+        ok: false, code: "SSE_CAPACITY_EXCEEDED", error: "即時連線數已達上限，請稍候重試"
+      });
+    }
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
@@ -1127,7 +1159,6 @@ function createApp({
     if (typeof res.flushHeaders === "function") {
       res.flushHeaders();
     }
-    sseHub.add(res, req);
     sseHub.sendInitial(res, "connected", { version: state.version, showSeq: showState.showSeq });
   });
 
@@ -1193,7 +1224,7 @@ function createApp({
   apiRouter.post("/stage/select-prize", (req, res) => {
     if (!canEditLottery(req, res)) return;
     const body = req.body || {};
-    if ((body.stageId || req.headers?.["x-stage-id"] !== undefined || channel.view().connected) && !isPrimaryStage(req)) {
+    if (!isPrimaryStage(req)) {
       return res.status(409).json({ ok: false, code: "NOT_PRIMARY", error: "只接受主投影切換獎項。" });
     }
     if (lotteryRounds.blockedByShow(showState)) {
@@ -1489,7 +1520,7 @@ function createApp({
     const stale = body.expectedAwardRevision != null
       ? !revision || revision !== body.expectedAwardRevision
       : body.expectedShowSeq != null && body.expectedShowSeq !== showState.showSeq;
-    if (fromStage && (body.stageId || req.headers?.["x-stage-id"] !== undefined || channel.view().connected) && !isPrimaryStage(req)) {
+    if (fromStage && !isPrimaryStage(req)) {
       res.status(409).json({ ok: false, error: "只接受正式主投影翻頁" });
       return false;
     }
@@ -1659,7 +1690,7 @@ function createApp({
     let streamClosed = false;
     let ownsTmpFile = true;
 
-    const failUpload = (statusCode, errorMsg) => {
+    const failUpload = (statusCode, errorMsg, code) => {
       if (failed) return;
       failed = true;
       req.unpipe(writeStream);
@@ -1672,7 +1703,7 @@ function createApp({
         }
         if (!res.headersSent && !res.writableEnded) {
           if (statusCode === 413) res.setHeader("Connection", "close");
-          res.status(statusCode).json({ ok: false, error: errorMsg });
+          res.status(statusCode).json({ ok: false, error: errorMsg, ...(code ? { code } : {}) });
         }
       };
       if (streamClosed || writeStream.closed) return cleanup();
@@ -1689,10 +1720,14 @@ function createApp({
     req.on("close", () => {
       if (!req.complete && !finished && !failed) failUpload(499, "影片上傳已中斷");
     });
-    req.on("error", err => failUpload(400, `讀取上傳串流失敗：${err.message}`));
+    req.on("error", err => {
+      console.error("[video] 讀取上傳串流失敗", err);
+      failUpload(400, "讀取上傳串流失敗", "VIDEO_UPLOAD_STREAM_ERROR");
+    });
     writeStream.on("error", err => {
       if (err.code === "EEXIST") ownsTmpFile = false;
-      failUpload(500, `寫入影片檔案失敗：${err.message}`);
+      console.error("[video] 寫入影片檔案失敗", err);
+      failUpload(500, "寫入影片檔案失敗", "VIDEO_WRITE_FAILED");
     });
 
     writeStream.once("finish", () => { finished = true; });
@@ -1703,7 +1738,8 @@ function createApp({
       try {
         await renameFileWithWindowsRetry(tmpPath, targetPath, videoRetry);
       } catch (err) {
-        return failUpload(500, `儲存影片檔案失敗：${err.message}`);
+        console.error("[video] 儲存影片檔案失敗", err);
+        return failUpload(500, "儲存影片檔案失敗", "VIDEO_SAVE_FAILED");
       }
 
       invalidateVideoCache();
@@ -1778,7 +1814,8 @@ function createApp({
       if (!fileStat.isFile() || fileStat.isSymbolicLink()) return missing();
     } catch (err) {
       if (err.code === "ENOENT") return missing();
-      return res.status(500).json({ ok: false, error: `讀取影片資訊失敗：${err.message}` });
+      console.error("[video] 讀取影片資訊失敗", err);
+      return res.status(500).json({ ok: false, code: "VIDEO_STAT_FAILED", error: "讀取影片資訊失敗" });
     }
 
     const rawExpectedSize = req.query.expectedSizeBytes ?? req.body?.expectedSizeBytes;
@@ -1811,7 +1848,8 @@ function createApp({
     try {
       activeVideoFs.unlinkSync(targetPath);
     } catch (err) {
-      return res.status(500).json({ ok: false, error: `刪除影片失敗：${err.message}` });
+      console.error("[video] 刪除影片失敗", err);
+      return res.status(500).json({ ok: false, code: "VIDEO_DELETE_FAILED", error: "刪除影片失敗" });
     }
 
     invalidateVideoCache();
@@ -1825,10 +1863,13 @@ function createApp({
   });
 
   apiRouter.post("/stage/video-telemetry", (req, res) => {
-    if ((req.body?.stageId || req.headers?.["x-stage-id"] !== undefined || channel.view().connected) && !isPrimaryStage(req)) {
+    if (!isPrimaryStage(req)) {
       return res.status(409).json({ok:false, error:"只接受正式主投影回報"});
     }
     const result = showController.applyVideoTelemetry(showState, req.body || {});
+    if (result.ignored === true) {
+      return res.json({ ok: true, stateChanged: false, ignored: true });
+    }
     showState = result.showState;
     broadcastSse("telemetry", showState.telemetry);
     if (result.stateChanged) {
@@ -1838,16 +1879,17 @@ function createApp({
   });
 
   // 14. AI MC Director, TTS Pre-bake & Fallback Audio Endpoints
-  apiRouter.get("/admin/avatar/status", async (req, res) => {
+  apiRouter.get("/admin/avatar/status", asyncHandler(async (req, res) => {
+    res.set("Cache-Control", "no-store");
     const health = await activeAvatarBridge.checkStatus({ force: Boolean(req.query.force) });
     return res.json({
       ok: true,
       live2dHealth: health,
       cacheCoverage: cacheCoverage()
     });
-  });
+  }));
 
-  apiRouter.post("/admin/avatar/control", async (req, res) => {
+  apiRouter.post("/admin/avatar/control", asyncHandler(async (req, res) => {
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
     if (command === "set-draw-key-lock") {
@@ -1881,16 +1923,16 @@ function createApp({
     if (body.action === "refresh-pack") {
       const d = director.view();
       if (d.segment || d.active || d.live !== "off") return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
-      activeTtsService.refreshPacks?.();
+      await activeTtsService.refreshPacks?.();
       if (!activeTtsService.setPackChangeHandler) packChanged();
     } else {
       const result = director.control(body);
       if (!result.ok) return res.status(400).json(result);
     }
     return res.json({ ok: true, state: wantsStageView(req) ? buildStageState() : buildAdminState() });
-  });
+  }));
 
-  apiRouter.post("/admin/avatar/speak", async (req, res) => {
+  apiRouter.post("/admin/avatar/speak", asyncHandler(async (req, res) => {
     const body = req.body || {};
     if (showState.video.active) {
       return res.status(400).json({ ok: false, error: "目前正在播放影片，請先暫停或關閉影片後再使用 AI MC 播報" });
@@ -1964,9 +2006,9 @@ function createApp({
       ...cueRes, spokenText: text,
       state: wantsStageView(req) ? buildStageState() : buildAdminState()
     });
-  });
+  }));
 
-  apiRouter.post("/admin/avatar/prebake", async (req, res) => {
+  apiRouter.post("/admin/avatar/prebake", asyncHandler(async (req, res) => {
     if (offlinePlayback) return res.status(409).json({ok:false, error:"離線播放中。請用「重新核對音庫」檢查本機檔案。"});
     if (prebakeInFlight) {
       return res.status(409).json({
@@ -1993,11 +2035,12 @@ function createApp({
         state: buildAdminState()
       });
     } catch (err) {
-      return res.status(500).json({ ok: false, error: `語音預熱失敗：${err.message}` });
+      console.error("[tts] 語音預熱失敗", err);
+      return res.status(500).json({ ok: false, code: "PREBAKE_FAILED", error: "語音預熱失敗" });
     } finally {
       prebakeInFlight = false;
     }
-  });
+  }));
 
   apiRouter.get("/avatar/audio/*", (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -2039,7 +2082,7 @@ function createApp({
 
   // Unknown /api routes -> clean 404 JSON
   apiRouter.use((req, res) => {
-    res.status(404).json({ ok: false, error: `找不到 API 路徑：${req.originalUrl}` });
+    res.status(404).json({ ok: false, code: "NOT_FOUND", error: "找不到 API 路徑" });
   });
 
   app.use("/api", apiRouter);
@@ -2081,6 +2124,25 @@ function createApp({
     app.use(express.static(fallbackDistDir, { setHeaders: setHtmlHeaders }));
   }
 
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    res.set("X-Content-Type-Options", "nosniff");
+    if (err?.type === "entity.parse.failed") {
+      return res.status(400).json({ ok: false, code: "INVALID_JSON", error: "無效的 JSON 請求內容" });
+    }
+    if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
+      return res.status(413).json({ ok: false, code: "PAYLOAD_TOO_LARGE", error: "請求內容過大" });
+    }
+    const status = [err?.status, err?.statusCode].find(value =>
+      Number.isInteger(value) && value >= 400 && value < 500
+    );
+    if (status) {
+      return res.status(status).json({ ok: false, code: "BAD_REQUEST", error: "無效的請求內容" });
+    }
+    console.error("[server] 未處理請求錯誤", err);
+    return res.status(500).json({ ok: false, code: "INTERNAL_ERROR", error: "伺服器內部錯誤" });
+  });
+
   // Optional file watcher for external edits on disk
   let watcher = null;
   if (watchFiles) {
@@ -2101,6 +2163,10 @@ function createApp({
         stabilityThreshold: 300,
         pollInterval: 100
       }
+    });
+
+    watcher.on("error", err => {
+      console.warn("檔案監聽暫時異常:", err?.message || err);
     });
 
     const handleExternalChange = filePath => {
@@ -2207,17 +2273,26 @@ function createApp({
   }
 
   app.flushMirror = timeoutMs => lotteryStore.flushMirror(timeoutMs);
-  app.closeWatcher = async () => {
-    director.close();
-    channel.close();
-    activeTtsService.close?.();
-    sseHub.close();
-    if (watcher) {
-      const activeWatcher = watcher;
-      watcher = null;
-      await activeWatcher.close();
-    }
-    await lotteryStore.closeMirror(2500);
+  let closePromise = null;
+  app.closeWatcher = () => {
+    closePromise ??= Promise.resolve().then(async () => {
+      try {
+        director.close();
+        channel.close();
+        activeTtsService.close?.();
+        sseHub.close();
+        const activeWatcher = watcher;
+        watcher = null;
+        try {
+          await activeWatcher?.close();
+        } catch (err) {
+          console.error("[server] 關閉檔案監聽失敗", err);
+        }
+      } finally {
+        await lotteryStore.closeMirror(2500);
+      }
+    });
+    return closePromise;
   };
 
   return app;
@@ -2246,6 +2321,48 @@ function parseRunArgs(argv = []) {
     hostOverride: positional[2],
     mirrorDir: mirrorDir || (process.env.MIRROR_DIR ? String(process.env.MIRROR_DIR).trim() : null)
   };
+}
+
+function wireGracefulShutdown(server, app, {
+  processRef = process, exit = code => process.exit(code), timeoutMs = 4000
+} = {}) {
+  let shuttingDown = false;
+  function detach() {
+    processRef.off("SIGINT", onSignal);
+    processRef.off("SIGTERM", onSignal);
+  }
+
+  async function onSignal() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    detach();
+    const closeWatcherPromise = Promise.resolve(app.closeWatcher?.()).catch(err => {
+      console.error("[server] 關閉監聽與備份鏡像失敗", err);
+    });
+    const serverClosed = new Promise(resolve => {
+      if (!server.listening) return resolve();
+      server.close(() => resolve());
+      server.closeIdleConnections?.();
+    });
+    let timer;
+    try {
+      await Promise.race([
+        Promise.allSettled([closeWatcherPromise, serverClosed]),
+        new Promise(resolve => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    exit(0);
+  }
+
+  processRef.on("SIGINT", onSignal);
+  processRef.on("SIGTERM", onSignal);
+  server.once("close", detach);
+  return { shutdown: onSignal, detach };
 }
 
 function run(...args) {
@@ -2283,6 +2400,7 @@ function run(...args) {
   server.on("close", () => {
     app.closeWatcher().catch(() => {});
   });
+  wireGracefulShutdown(server, app);
 
   return server;
 }
@@ -2300,6 +2418,7 @@ module.exports = {
   renameFileWithWindowsRetry,
   unlinkFileWithRetry,
   createApp,
+  wireGracefulShutdown,
   run,
   parseRunArgs,
   MAX_SPEAK_RAW_TEXT_LENGTH,

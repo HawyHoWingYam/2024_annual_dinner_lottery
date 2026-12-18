@@ -225,7 +225,7 @@ test("SEC-16 prebake rejects overlap and releases on success and failure", { tim
   assert.equal((await first).status, 200);
   const failure = await post();
   assert.equal(failure.status, 500);
-  assert.deepEqual(await failure.json(), { ok: false, error: "語音預熱失敗：failed" });
+  assert.deepEqual(await failure.json(), { ok: false, code: "PREBAKE_FAILED", error: "語音預熱失敗" });
   assert.equal((await post()).status, 200);
   assert.equal(calls, 3);
 });

@@ -321,10 +321,16 @@ test("draw, prize selection, version bumps, and persistence reload across fresh 
     fixture.cleanup();
   });
 
+  const stageId = "test-projection";
+  const presence = await fetchJson(`${srv.baseUrl}/api/stage/presence`, {
+    method: "POST", body: JSON.stringify({ stageId })
+  });
+  assert.equal(presence.body.primary, true);
+
   // Stage select-prize with direction +1 -> P31
   const selNext = await fetchJson(`${srv.baseUrl}/api/stage/select-prize`, {
     method: "POST",
-    body: JSON.stringify({ direction: 1 })
+    body: JSON.stringify({ direction: 1, stageId })
   });
   assert.equal(selNext.status, 200);
   assert.equal(selNext.body.ok, true);
@@ -335,7 +341,7 @@ test("draw, prize selection, version bumps, and persistence reload across fresh 
   // Stage select-prize with direction -1 -> back to P32
   const selPrev = await fetchJson(`${srv.baseUrl}/api/stage/select-prize`, {
     method: "POST",
-    body: JSON.stringify({ direction: -1 })
+    body: JSON.stringify({ direction: -1, stageId })
   });
   assert.equal(selPrev.status, 200);
   assert.equal(selPrev.body.state.selectedPrizeId, "P32");
@@ -1192,10 +1198,17 @@ test("video streaming upload, HTTP Range 206 playback, transport controls, linke
   assert.equal(morphRes.body.state.videos.active.mode, "corner");
   assert.equal(morphRes.body.state.videos.active.corner, "bottom-left");
 
+  const stageId = "test-projection";
+  const presence = await fetchJson(`${srv.baseUrl}/api/stage/presence`, {
+    method: "POST", body: JSON.stringify({ stageId })
+  });
+  assert.equal(presence.body.primary, true);
+
   // Stage reports ended -> auto-hide transitions video to stopped
   const telRes = await fetchJson(`${srv.baseUrl}/api/stage/video-telemetry`, {
     method: "POST",
     body: JSON.stringify({
+      stageId,
       filename: "01_開場介紹.mp4",
       commandSeq: morphRes.body.state.videos.active.commandSeq,
       ended: true

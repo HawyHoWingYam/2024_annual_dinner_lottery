@@ -746,6 +746,7 @@ test("failed primary, locked audit, repair and failed edits never publish uncomm
   const stateBytes = fs.readFileSync(f.stateFile);
   assert.equal(help.loadState(f.cacheDir).records.length, 10);
   await f.start();
+  await f.primary();
   assert.equal((await f.admin()).auditPending, true);
   auditFailure.mock.restore();
   assert.equal((await f.request("/admin/audit/repair", {})).state.auditPending, false);
@@ -756,7 +757,7 @@ test("failed primary, locked audit, repair and failed edits never publish uncomm
   const edit = await f.edit();
   await f.request("/admin/void", { recordId: saved.winners[0].recordId, ...edit }, 503);
   await f.request("/admin/reset", edit, 503);
-  await f.request("/stage/select-prize", { prizeId: "P01" }, 503);
+  await f.request("/stage/select-prize", { prizeId: "P01", stageId: "main" }, 503);
   const csvText = prizes.replace("Medium Roast", "Updated");
   await f.request("/admin/csv/apply", await f.preview("prizes", csvText), 503);
   assert.equal(fs.readFileSync(path.join(f.dataDir, "prizes.csv"), "utf8"), prizes);
