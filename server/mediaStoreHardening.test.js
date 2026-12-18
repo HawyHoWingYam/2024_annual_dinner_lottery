@@ -62,15 +62,238 @@ test("config load, atomic save and directory scan apply identical filename rules
   assert.deepEqual(names(media.loadMediaConfig(dir).items), valid);
   assert.deepEqual(names(media.saveMediaConfigAtomic(dir, { items }).items), valid);
   // Simulate directory entries without ever opening a Windows device.
-  const readdir = t.mock.method(fs, "readdirSync", () => items.map(({ filename }) => ({ name: filename, isFile: () => true })));
-  const stat = t.mock.method(fs, "statSync", () => ({ size: 1, mtimeMs: 1 }));
   try {
+    t.mock.method(fs, "readdirSync", () => items.map(({ filename }) => ({ name: filename, isFile: () => true })));
+    const root = fs.lstatSync(dir);
+    const stat = t.mock.fn(() => ({ size: 1, mtimeMs: 1, isFile: () => true, isSymbolicLink: () => false }));
+    t.mock.method(fs, "lstatSync", file => file === dir ? root : stat(file));
+    t.mock.method(fs.realpathSync, "native", file => file);
     assert.deepEqual(names(media.scanVideoFiles(dir)).sort(), [...valid].sort());
     assert.equal(stat.mock.callCount(), valid.length);
+    assert.deepEqual(stat.mock.calls.map(call => path.basename(call.arguments[0])), valid);
   } finally {
-    readdir.mock.restore();
-    stat.mock.restore();
+    t.mock.reset();
   }
+});
+
+test("reject NUL before prefix stripping and validate requests before accessing roots", () => {
+  for (const name of ["bad\0.mp4", "bad%00.mp4", "bad%00/path.mp4"]) {
+    assert.deepEqual(media.sanitizeVideoFilename(name), { ok: false, error: "無效的影片檔名" });
+  }
+  assert.equal(media.resolveSafeVideoFile(null, "CON.mp4").status, 400);
+  for (const root of [null, " ", "//host/videos", "\\\\host\\videos"]) {
+    assert.deepEqual(media.scanVideoFiles(root), []);
+    assert.equal(media.resolveSafeVideoFile(root, "a.mp4").status, 404);
+  }
+});
+
+test("linked video root is rejected even when its target contains valid files", t => {
+  const dir = temporary(t);
+  const link = path.join(dir, "alias");
+  const target = path.join(dir, "real");
+  fs.mkdirSync(target);
+  fs.writeFileSync(path.join(target, "a.mp4"), "video");
+  fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(media.scanVideoFiles(link), []);
+  assert.equal(media.resolveSafeVideoFile(link, "a.mp4").status, 404);
+});
+
+test("linked files cannot supply video bytes or config", t => {
+  const dir = temporary(t);
+  const target = path.join(dir, "target");
+  const video = path.join(dir, "a.mp4");
+  const config = path.join(dir, media.MEDIA_CONFIG_FILENAME);
+  fs.writeFileSync(target, JSON.stringify({ items: [{ filename: "a.mp4" }] }));
+  try {
+    try {
+      fs.symlinkSync(target, video, "file");
+      fs.symlinkSync(target, config, "file");
+    } catch (err) {
+      // Windows without symlink privileges still exercises the lstat rejection.
+      if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+      if (!fs.existsSync(video)) fs.copyFileSync(target, video);
+      fs.copyFileSync(target, config);
+      const lstat = fs.lstatSync;
+      t.mock.method(fs, "lstatSync", file => [media.MEDIA_CONFIG_FILENAME, "a.mp4"].includes(path.basename(file))
+        ? { isSymbolicLink: () => true } : lstat(file));
+    }
+    assert.deepEqual(media.scanVideoFiles(dir), []);
+    assert.equal(media.resolveSafeVideoFile(dir, "a.mp4").status, 404);
+    const warn = t.mock.method(console, "warn", () => {});
+    assert.deepEqual(media.loadMediaConfig(dir), { items: [] });
+    assert.equal(warn.mock.callCount(), 1);
+  } finally {
+    t.mock.reset();
+  }
+});
+
+test("reject escaped and nested realpaths, oversized files and links after readdir", t => {
+  const dir = temporary(t);
+  fs.writeFileSync(path.join(dir, "a.mp4"), "video");
+  const root = fs.realpathSync.native(dir);
+  const lstat = fs.lstatSync;
+  let size = 1;
+  let linked = false;
+  let destination;
+  try {
+    t.mock.method(fs, "lstatSync", file => file === dir ? lstat(dir) :
+      { isFile: () => true, isSymbolicLink: () => linked, size, mtimeMs: 0 });
+    t.mock.method(fs.realpathSync, "native", file => file === dir ? root : destination);
+    function reject(status) {
+      assert.deepEqual(media.scanVideoFiles(dir), []);
+      assert.equal(media.resolveSafeVideoFile(dir, "a.mp4").status, status);
+    }
+    destination = path.join(root, "..", "a.mp4");
+    reject(404);
+    destination = path.join(root, "nested", "a.mp4");
+    reject(404);
+    destination = path.join(root, "a.mp4");
+    linked = true;
+    reject(404);
+    linked = false;
+    size = media.MAX_VIDEO_UPLOAD_BYTES + 1;
+    reject(413);
+    size--;
+    assert.equal(media.resolveSafeVideoFile(dir, "a.mp4").ok, true);
+  } finally {
+    t.mock.reset();
+  }
+});
+
+test("regular videos resolve to canonical paths with exact MIME and response headers", t => {
+  const dir = temporary(t);
+  assert.ok(Object.isFrozen(media.VIDEO_MIME_BY_EXT));
+  for (const [ext, contentType] of Object.entries({
+    MP4: "video/mp4", webm: "video/webm", mov: "video/quicktime", m4v: "video/x-m4v"
+  })) {
+    const filename = "開場." + ext;
+    const file = path.join(dir, filename);
+    fs.writeFileSync(file, "abc");
+    assert.equal(media.getVideoContentType(filename), contentType);
+    assert.deepEqual(media.resolveSafeVideoFile(dir, filename), {
+      ok: true, filename, filePath: fs.realpathSync.native(file), sizeBytes: 3,
+      mtimeMs: Math.round(fs.lstatSync(file).mtimeMs), contentType
+    });
+  }
+  assert.equal(media.getVideoContentType("x.exe"), null);
+  const base = { "Accept-Ranges": "bytes", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+  assert.deepEqual(media.buildVideoResponseHeaders({ contentLength: -1, contentRange: " " }), base);
+  assert.deepEqual(media.buildVideoResponseHeaders({
+    contentType: "video/mp4", contentLength: 2, contentRange: "bytes 1-2/3"
+  }), { ...base, "Content-Type": "video/mp4", "Content-Length": "2", "Content-Range": "bytes 1-2/3" });
+});
+
+test("single byte ranges clamp endpoints and reject malformed or unsatisfiable requests", () => {
+  const parse = media.parseVideoByteRange;
+  for (const header of [null, undefined, " "]) {
+    for (const size of [0, 100]) assert.deepEqual(parse(header, size), {
+      ok: true, partial: false, status: 200, start: 0, end: size - 1, length: size, contentRange: null
+    });
+  }
+  for (const [header, start, end] of [
+    ["bytes=0-9", 0, 9], ["bytes=5-999", 5, 99], ["bytes=10-", 10, 99],
+    ["bytes=-10", 90, 99], ["bytes=-9999", 0, 99], [" BYTES=99-99 ", 99, 99]
+  ]) assert.deepEqual(parse(header, 100), {
+    ok: true, partial: true, status: 206, start, end, length: end - start + 1,
+    contentRange: "bytes " + start + "-" + end + "/100"
+  });
+  for (const header of ["bytes=0-1,2-3", "bytes=10-5", "bytes=100-", "bytes=-0", "items=0-1",
+    "bytes=-" + "9".repeat(30), "bytes=0-" + "9".repeat(30), "bytes=" + "9".repeat(30) + "-",
+    "bytes=-", "bytes= 1-2", "bytes=1--2", "bytes=1.5-2", "bytes=abc-", 123, ["bytes=0-1"]]) {
+    assert.deepEqual(parse(header, 100), {
+      ok: false, status: 416, contentRange: "bytes */100", error: "無效的影片位元組範圍"
+    });
+  }
+  assert.equal(parse("bytes=0-", 0).status, 416);
+  for (const size of [-1, 2.5, NaN, 2 ** 53]) assert.deepEqual(parse(null, size), {
+    ok: false, status: 416, contentRange: "bytes */0", error: "無效的檔案大小"
+  });
+});
+
+test("invalidation during a scan prevents stale cache publication", () => {
+  let count = 0;
+  const cache = media.createVideoPlaylistCache({ now: () => 10, scan() {
+    if (++count === 1) cache.invalidate();
+    return [{ filename: count + ".mp4" }];
+  } });
+  assert.equal(cache.get()[0].filename, "1.mp4");
+  assert.deepEqual(cache.getStats(), { scanCount: 1, cached: false, scannedAt: 0, generation: 1, activeMutations: 0 });
+  assert.equal(cache.get()[0].filename, "2.mp4");
+  assert.equal(cache.getStats().scanCount, 2);
+});
+
+test("overlapping upload and delete bypass cache until both finish once", () => {
+  let count = 0;
+  const cache = media.createVideoPlaylistCache({ now: () => 5, scan: () => [{ filename: ++count + ".mov" }] });
+  cache.get();
+  const upload = cache.beginMutation();
+  const remove = cache.beginMutation();
+  assert.equal(cache.get()[0].filename, "2.mov");
+  assert.equal(cache.get()[0].filename, "3.mov");
+  remove();
+  remove();
+  assert.equal(cache.getStats().activeMutations, 1);
+  assert.equal(cache.get()[0].filename, "4.mov");
+  assert.equal(cache.getStats().cached, false);
+  upload();
+  upload();
+  const fresh = cache.get();
+  assert.equal(fresh[0].filename, "5.mov");
+  assert.strictEqual(cache.get(), fresh);
+  assert.deepEqual(cache.getStats(), { scanCount: 5, cached: true, scannedAt: 5, generation: 2, activeMutations: 0 });
+});
+
+test("immutable playlists track in-place edits and rescan on clock rollback", () => {
+  let time = 10;
+  const cfg = { items: [{ filename: "a.mp4", title: "開場" }] };
+  const cache = media.createVideoPlaylistCache({ now: () => time, scan: () => [{ filename: "a.mp4" }] });
+  const first = cache.get(cfg);
+  assert.strictEqual(cache.get(cfg), first);
+  assert.ok(Object.isFrozen(first) && Object.isFrozen(first[0]));
+  assert.throws(() => { first[0].title = "oops"; }, TypeError);
+  cfg.items[0].title = "結尾";
+  const edited = cache.get(cfg);
+  assert.notStrictEqual(edited, first);
+  assert.equal(edited[0].title, "結尾");
+  assert.equal(cache.getStats().scanCount, 1);
+  time--;
+  cache.get(cfg);
+  assert.equal(cache.getStats().scanCount, 2);
+});
+
+test("F05 sanitizes only display labels and preserves encoded video addresses", t => {
+  const titles = new Map([
+    ["Grand_FT_ticketNo_123.mp4", "活動影片"], ["FT_staff_opening.mp4", "staff_opening"],
+    ["PT_pool_A_intro.webm", "intro"], ["participant_id_777.mov", "活動影片"],
+    ["頭獎頒獎影片.mp4", "頒獎影片"], ["特等獎開場.mp4", "開場"],
+    ["Guest_table_1.mov", "table_1"], ["ticket_no_123_clip.m4v", "clip"],
+    ["Large-PT-pool_id-123-intro.mp4", "intro"]
+  ]);
+  const files = Array.from(titles.keys(), filename => ({ filename }));
+  const playlist = media.buildVideoPlaylistFromFiles(files);
+  assert.equal(playlist.length, files.length);
+  for (const [i, item] of playlist.entries()) {
+    const { filename } = files[i];
+    assert.equal(item.filename, filename);
+    assert.equal(item.url, "/server/data/videos/" + encodeURIComponent(filename));
+    assert.equal(item.title, titles.get(filename), filename);
+  }
+  for (const label of ["01_opening", "頒獎唸名影片", "年度聚餐開場", "Grand Hyatt 晚宴開場",
+    "Small World 片段", "Large_Bag", "Medium_Roast", "Grand_Hyatt_開場", "Small_World"]) {
+    assert.equal(media.sanitizeVideoLabel(label), label);
+  }
+  const cfg = { items: [{ filename: "開場.mp4", title: "Grand FT ticketNo 123" }] };
+  assert.equal(media.buildVideoPlaylistFromFiles(cfg.items, cfg)[0].title, "開場");
+  const dir = temporary(t);
+  cfg.items[0].title = "winner_quota_2_allowed_tiers_FT_晚宴";
+  assert.equal(media.saveMediaConfigAtomic(dir, cfg).items[0].title, "晚宴");
+  assert.equal(media.loadMediaConfig(dir).items[0].title, "晚宴");
+});
+
+test("F05 removes assigned codes without losing public text", () => {
+  assert.equal(media.sanitizeVideoLabel("FT pool:ABC tier=Grand intro"), "intro");
+  assert.equal(media.sanitizeVideoLabel("精選禮品開場"), "精選禮品開場");
+  assert.equal(media.sanitizeVideoLabel("精選禮品", "開場"), "開場");
 });
 
 const preset = SOUNDBOARD_PRESETS[0];
@@ -97,27 +320,27 @@ test("legacy I/O failures are transient and healthy coverage is memoized", t => 
   const svc = service(t, dir, mp3);
   const original = fs.lstatSync;
   for (const code of ["EACCES", "EPERM", "EIO"]) {
-    const mock = t.mock.method(fs, "lstatSync", (file, opts) => {
-      if (file.endsWith(cue.clipKey + ".wav")) throw Object.assign(new Error(code), { code });
-      return original(file, opts);
-    });
     try {
+      t.mock.method(fs, "lstatSync", (file, opts) => {
+        if (file.endsWith(cue.clipKey + ".wav")) throw Object.assign(new Error(code), { code });
+        return original(file, opts);
+      });
       const degraded = svc.inspectCacheCoverage();
       assert.ok(degraded.ioError && Object.isFrozen(degraded));
       assert.ok(degraded.missingKeys.includes(cue.clipKey));
     } finally {
-      mock.mock.restore();
+      t.mock.reset();
     }
   }
   const healthy = svc.inspectCacheCoverage();
   assert.equal(healthy.readyTotal, 1);
-  const stat = t.mock.method(fs, "lstatSync");
   try {
+    const stat = t.mock.method(fs, "lstatSync");
     assert.strictEqual(svc.inspectCacheCoverage({ edgeOnly: 0 }), healthy);
     assert.equal(stat.mock.callCount(), 0);
     assert.strictEqual(svc.inspectCacheCoverage({ edgeOnly: 1 }), svc.inspectCacheCoverage({ edgeOnly: true }));
   } finally {
-    stat.mock.restore();
+    t.mock.reset();
   }
 });
 
@@ -151,32 +374,30 @@ test("partial write is removed and cleanup cannot mask rename error", async t =>
   const dir = temporary(t);
   const svc = service(t, dir, mp3);
   const write = fs.writeFileSync;
-  const partial = t.mock.method(fs, "writeFileSync", file => {
-    write(file, "partial");
-    throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
-  });
   try {
+    t.mock.method(fs, "writeFileSync", file => {
+      write(file, "partial");
+      throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" });
+    });
     await assert.rejects(svc.synthesizeToCache(cue), /ENOSPC/);
   } finally {
-    partial.mock.restore();
+    t.mock.reset();
   }
   assert.deepEqual(fs.readdirSync(path.join(dir, cue.voiceId)), []);
-  const rename = t.mock.method(fs, "renameSync", () => { throw Object.assign(new Error("rename"), { code: "EPERM" }); });
-  const cleanup = t.mock.method(fs, "rmSync", () => { throw new Error("cleanup"); });
   try {
+    const rename = t.mock.method(fs, "renameSync", () => { throw Object.assign(new Error("rename"), { code: "EPERM" }); });
+    t.mock.method(fs, "rmSync", () => { throw new Error("cleanup"); });
     await assert.rejects(svc.synthesizeToCache(cue), /rename/);
     assert.equal(rename.mock.callCount(), 3);
   } finally {
-    cleanup.mock.restore();
-    rename.mock.restore();
+    t.mock.reset();
   }
 });
 
 test("watch callbacks contain exceptions and close prevents late synthesis from restarting watchers", async t => {
-  const watch = t.mock.method(fs, "watchFile", () => {});
-  const unwatch = t.mock.method(fs, "unwatchFile", () => {});
-  let streamMock = null;
   try {
+    const watch = t.mock.method(fs, "watchFile", () => {});
+    t.mock.method(fs, "unwatchFile", () => {});
     const svc = service(t, temporary(t));
     const listener = watch.mock.calls[0].arguments[2];
     const trigger = () => listener({ mtimeMs: 1 }, { mtimeMs: 0 });
@@ -188,7 +409,7 @@ test("watch callbacks contain exceptions and close prevents late synthesis from 
     svc.setPackChangeHandler(notify);
     trigger();
     const { EdgeTTS } = require("node-edge-tts");
-    streamMock = t.mock.method(EdgeTTS.prototype, "streamAudio", async function* () { yield mp3(); });
+    t.mock.method(EdgeTTS.prototype, "streamAudio", async function* () { yield mp3(); });
     const count = watch.mock.callCount();
     const pending = svc.synthesizeToCache(cue);
     svc.close();
@@ -199,9 +420,7 @@ test("watch callbacks contain exceptions and close prevents late synthesis from 
     assert.equal(notify.mock.callCount(), 1);
     assert.equal(svc.getPackStatus().pendingRefresh, false);
   } finally {
-    if (streamMock) streamMock.mock.restore();
-    unwatch.mock.restore();
-    watch.mock.restore();
+    t.mock.reset();
   }
 });
 
@@ -209,9 +428,9 @@ test("closing during pack import suppresses late notifications and watcher regis
   const cacheDir = temporary(t);
   await buildFixturePack({ cacheDir, edgeOnly: false });
   const source = service(t, cacheDir, mp3).resolveCachedClip(cue);
-  const watch = t.mock.method(fs, "watchFile", () => {});
-  const unwatch = t.mock.method(fs, "unwatchFile", () => {});
   try {
+    const watch = t.mock.method(fs, "watchFile", () => {});
+    t.mock.method(fs, "unwatchFile", () => {});
     const svc = service(t, temporary(t));
     const count = watch.mock.callCount();
     const notify = t.mock.fn();
@@ -224,8 +443,7 @@ test("closing during pack import suppresses late notifications and watcher regis
     assert.equal(watch.mock.callCount(), count);
     assert.equal(notify.mock.callCount(), 0);
   } finally {
-    unwatch.mock.restore();
-    watch.mock.restore();
+    t.mock.reset();
   }
 });
 
