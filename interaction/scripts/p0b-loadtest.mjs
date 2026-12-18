@@ -508,6 +508,8 @@ export class LoadRun {
     const frames = delta('wsMessagesIn');
     assert.equal(frames, this.frames, 'inbound WS telemetry');
     const alarmInvocations = delta('alarmInvocations');
+    const alarmSkips = (final.telemetry.alarmSkips ?? 0) - (baseline.telemetry.alarmSkips ?? 0);
+    assert(Number.isSafeInteger(alarmSkips) && alarmSkips >= 0, 'invalid alarmSkips telemetry');
     const sqliteWrites = delta('sqliteWrites');
     const alarmWrites = delta('alarmWrites');
     assert(alarmInvocations >= rounds && alarmWrites >= rounds, 'missing alarm telemetry');
@@ -515,7 +517,7 @@ export class LoadRun {
     const seconds = (Date.now() - started) / 1000;
     const counts = {
       workerRequests: this.dynamic,
-      doBillableRequests: this.roomRequests + Math.ceil(frames / 20) + alarmInvocations,
+      doBillableRequests: this.roomRequests + Math.ceil(frames / 20) + alarmInvocations + alarmSkips,
       rowsWritten: sqliteWrites + alarmWrites,
     };
     const { maxP95Ms, maxAckMs } = this.config;
@@ -525,7 +527,7 @@ export class LoadRun {
     return {
       pass: gates.overallPass, gates, mode, rounds, players, fast, seconds,
       results: this.results, batchAckMs: { p50: p50Ms, p95: p95Ms, max: maxMs },
-      telemetry: { wsAccepted: delta('wsAccepted'), wsMessagesIn: frames, alarmInvocations, sqliteWrites, alarmWrites },
+      telemetry: { wsAccepted: delta('wsAccepted'), wsMessagesIn: frames, alarmInvocations, alarmSkips, sqliteWrites, alarmWrites },
       quotaEstimate: { ...counts, dailyLimitEach, underFivePercent, underDailyCaps,
         activeDurationGBsUpperEstimate: seconds * 0.125, dashboardVerificationRequired: true },
     };
@@ -563,8 +565,8 @@ async function main() {
       latency.p95LimitMs, latency.maxLimitMs);
     const t = report.telemetry;
     console.log('Batch ACK ms', report.batchAckMs);
-    console.log('Free estimates: Worker %d, DO %d (%d inbound WS / 20, %d alarms), SQLite %d SQL + %d alarm writes',
-      q.workerRequests, q.doBillableRequests, t.wsMessagesIn, t.alarmInvocations, t.sqliteWrites, t.alarmWrites);
+    console.log('Free estimates: Worker %d, DO %d (%d inbound WS / 20, %d alarms + %d skipped), SQLite %d SQL + %d alarm writes',
+      q.workerRequests, q.doBillableRequests, t.wsMessagesIn, t.alarmInvocations, t.alarmSkips, t.sqliteWrites, t.alarmWrites);
     console.log('Below 5%% of 100K each: %s. Within daily caps: %s. Confirm account usage in Cloudflare.',
       q.underFivePercent ? 'PASS' : 'FAIL', q.underDailyCaps ? 'PASS' : 'FAIL');
   }

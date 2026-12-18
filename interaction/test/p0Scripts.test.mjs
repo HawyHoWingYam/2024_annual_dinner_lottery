@@ -218,6 +218,59 @@ test('P0B nearest-rank latency rounds up without mutation and requires both limi
   assert.equal(gates({ latencies, maxAckMs: 1500 }).overallPass, false);
 });
 
+function runWithAlarmSkips(baseline, final) {
+  const run = new LoadRun(parseB(['--rounds', '1'], secrets));
+  run.http = run.invalidToken = async () => {};
+  run.round = async () => {
+    run.roomRequests = 3;
+    run.frames = 21;
+    run.latency.push(1);
+  };
+  run.snapshot = async () => {
+    const n = run.latency.length;
+    const alarmSkips = n ? final : baseline;
+    const telemetry = { wsMessagesIn: run.frames, wsAccepted: n, alarmInvocations: n,
+      sqliteWrites: n, alarmWrites: n };
+    if (alarmSkips !== undefined) telemetry.alarmSkips = alarmSkips;
+    return { state: 'IDLE', telemetry };
+  };
+  return run.run();
+}
+
+const baseDoRequests = 3 + Math.ceil(21 / 20) + 1;
+
+test('LoadRun preserves DO estimates for omitted or zero alarmSkips', async () => {
+  for (const value of [undefined, 0]) {
+    const report = await runWithAlarmSkips(value, value);
+    assert.equal(report.telemetry.alarmSkips, 0);
+    assert.equal(report.quotaEstimate.doBillableRequests, baseDoRequests);
+  }
+});
+
+test('LoadRun counts skipped alarms as DO requests without requiring SQLite checkpoints', async () => {
+  const report = await runWithAlarmSkips(2, 9);
+  assert.equal(report.pass, true);
+  assert.equal(report.telemetry.alarmSkips, 7);
+  assert.equal(report.telemetry.sqliteWrites, 1);
+  assert.equal(report.quotaEstimate.rowsWritten, 2);
+  assert.equal(report.quotaEstimate.doBillableRequests, baseDoRequests + 7);
+  assert.equal(report.gates.cloudflareFreeQuota.doBillableRequests, baseDoRequests + 7);
+});
+
+test('LoadRun fails the DO quota gate when skipped alarms bring requests to 5000', async () => {
+  const report = await runWithAlarmSkips(0, 5000 - baseDoRequests);
+  const quota = report.gates.cloudflareFreeQuota;
+  assert.equal(report.gates.latency.pass, true);
+  assert.equal(quota.doBillableRequests, 5000);
+  assert.equal(quota.doUnderFivePercent, false);
+  assert.equal(quota.pass, false);
+  assert.equal(report.pass, false);
+});
+
+test('LoadRun rejects negative alarmSkips deltas', async () => {
+  await assert.rejects(runWithAlarmSkips(9, 2), /invalid alarmSkips telemetry/);
+});
+
 test('LoadRun keeps the legacy report and fails on latency alone', async () => {
   const run = new LoadRun(parseB(['--rounds', '1', '--max-ack-ms', '9'], secrets));
   run.http = run.invalidToken = async () => {};
