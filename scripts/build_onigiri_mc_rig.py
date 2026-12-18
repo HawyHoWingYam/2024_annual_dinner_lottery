@@ -1,15 +1,20 @@
 """Rebuild the private, numbered source layers into a *new* rehearsal directory."""
 import argparse
+import errno
 import hashlib
 import io
 import json
 import math
+import os
 import pathlib
 import platform
 import shutil
 import struct
 import sys
+import tempfile
+import time
 import zlib
+from collections.abc import Sequence
 from collections import deque
 import numpy as np
 import PIL
@@ -45,8 +50,96 @@ DST_CENTER_X = 432.0
 DST_HAT_TOP_Y = 264.0
 
 
+DRIVE_REMOTE = 4
+
+
+def _configure_utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+def _win_drive_type(root: str) -> int | None:
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _is_remote_path(path: pathlib.Path) -> bool:
+    drive = path.drive
+    if str(path).startswith(("\\\\", "//")) or drive.startswith("\\\\"):
+        return True
+    if not drive:
+        return False
+    root = drive if drive.endswith("\\") else drive + "\\"
+    return _win_drive_type(root) == DRIVE_REMOTE
+
+
+def _has_symlink_component(path: pathlib.Path) -> bool:
+    for candidate in (path, *path.parents):
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _require_local_path(path: pathlib.Path, label: str = "path") -> pathlib.Path:
+    raw = pathlib.Path(path)
+    if _is_remote_path(raw):
+        raise ValueError(f"Remote or UNC path not allowed for {label}")
+    abs_path = raw.absolute()
+    if _is_remote_path(abs_path):
+        raise ValueError(f"Remote or UNC path not allowed for {label}")
+    if _has_symlink_component(abs_path):
+        raise ValueError(f"Symlink path not allowed for {label}")
+    return abs_path
+
+
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _require_finite(value, label) -> float:
+    if not _is_finite_number(value):
+        raise ValueError(f"{label} must be finite")
+    return float(value)
+
+
+def _require_int(value, label, *, min_value=None, max_value=None) -> int:
+    if (not isinstance(value, int) or isinstance(value, bool)
+            or (min_value is not None and value < min_value)
+            or (max_value is not None and value > max_value)):
+        raise ValueError(f"Invalid integer for {label}: {value!r}")
+    return value
+
+
+def _require_point(pt, label) -> tuple[float, float]:
+    if not isinstance(pt, Sequence) or isinstance(pt, (str, bytes, bytearray)) or len(pt) != 2:
+        raise ValueError(f"{label} must be a pair of coordinates")
+    return _require_finite(pt[0], label), _require_finite(pt[1], label)
+
+
+def _require_opacity(value) -> None:
+    if not 0 <= _require_finite(value, "opacity") <= 1:
+        raise ValueError("opacity must be in [0, 1]")
+
+
 def resize_lanczos(im: Image.Image, size: tuple[int, int]) -> Image.Image:
     """Pin pass order across Pillow versions and premultiply only once."""
+    if not isinstance(size, (tuple, list)) or len(size) != 2:
+        raise ValueError("Expected width and height")
+    for dimension in size:
+        _require_int(dimension, "resize dimension", min_value=1)
     if im.size == size:
         return im.copy()
     tw, th = size
@@ -59,6 +152,7 @@ def resize_lanczos(im: Image.Image, size: tuple[int, int]) -> Image.Image:
 
 
 def read_layer(p: pathlib.Path) -> Image.Image:
+    p = _require_local_path(p, "source layer")
     with p.open("rb") as source:
         raw = source.read(8)
     if raw != b"\x89PNG\r\n\x1a\n":
@@ -76,9 +170,11 @@ def read_layer(p: pathlib.Path) -> Image.Image:
 
 
 def src_to_dst(sx: float, sy: float) -> tuple[float, float]:
+    _require_finite(sx, "sx")
+    _require_finite(sy, "sy")
     dx = DST_CENTER_X + (sx - SRC_CENTER_X) * STAGE_SCALE
     dy = DST_HAT_TOP_Y + (sy - SRC_HAT_TOP_Y) * STAGE_SCALE
-    return dx, dy
+    return _require_finite(dx, "dx"), _require_finite(dy, "dy")
 
 
 def tight_bbox(im: Image.Image, thresh: int = 12) -> tuple[int, int, int, int] | None:
@@ -97,6 +193,13 @@ def crop_and_scale_canvas_layer(
     alpha_thresh: int = 12,
 ) -> tuple[Image.Image, int, int]:
     """Crop tight alpha bbox from 2720x1530 canvas-locked layer and map to 864x1152 stage coords."""
+    if _require_finite(extra_scale, "extra_scale") <= 0:
+        raise ValueError("extra_scale must be positive")
+    _require_int(alpha_thresh, "alpha_thresh", min_value=0, max_value=254)
+    if anchor_src is not None:
+        _require_point(anchor_src, "anchor_src")
+    if target_src is not None:
+        _require_point(target_src, "target_src")
     bb = tight_bbox(im, alpha_thresh)
     if bb is None:
         raise ValueError("Empty alpha layer encountered")
@@ -199,6 +302,8 @@ def extract_face06_micro_parts(im06: Image.Image):
         # Dark glossy eye core
         dark = (a > 120) & (r < 145) & (g < 130) & (b < 120)
         ys, xs = np.where(dark)
+        if len(xs) == 0:
+            raise ValueError("06_face_eyes_brows_blush.png is missing expected dark eye core pixels")
         ex0, ex1 = int(xs.min()), int(xs.max())
         ey0, ey1 = int(ys.min()), int(ys.max())
         ecx = (ex0 + ex1) * 0.5
@@ -427,6 +532,15 @@ def save_padded_part(
     grip_anchor: tuple[float, float] | None = None,
     pad: int = PART_PAD,
 ):
+    _require_int(dest_x, "dest_x")
+    _require_int(dest_y, "dest_y")
+    _require_point(pivot, "pivot")
+    _require_int(pad, "pad", min_value=0)
+    _require_int(mesh_cols, "mesh_cols", min_value=1)
+    _require_int(mesh_rows, "mesh_rows", min_value=1)
+    _require_opacity(opacity)
+    if grip_anchor is not None:
+        _require_point(grip_anchor, "grip_anchor")
     w, h = part_img.size
     padded = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
     padded.paste(part_img, (pad, pad), part_img)
@@ -469,6 +583,9 @@ def expand_back_shoulder_cap(
     is_left: bool,
 ) -> tuple[Image.Image, int, int]:
     """Extend the tucked inner shoulder sleeve cap behind face_base so wide swings never expose a gap."""
+    _require_int(dest_x, "dest_x")
+    _require_int(dest_y, "dest_y")
+    _require_point(pivot, "pivot")
     w, h = part_img.size
     px, py = pivot
     # Keep the shoulder cap tucked strictly inward behind the tuxedo band (y in [562, 636])
@@ -493,6 +610,8 @@ def expand_back_shoulder_cap(
     new_y1 = max(dest_y + h, cap_y1)
     new_w = new_x1 - new_x0
     new_h = new_y1 - new_y0
+    _require_int(new_w, "new_w", min_value=1)
+    _require_int(new_h, "new_h", min_value=1)
 
     # Sample median dark sleeve tone near shoulder root for seamless tuxedo color match
     arr = np.array(part_img, dtype=np.uint8)
@@ -529,7 +648,11 @@ def expand_back_shoulder_cap(
 
 def fit_prop_to_max(im: Image.Image, max_w: int, max_h: int) -> Image.Image:
     w, h = im.size
-    scale = min(max_w / max(1, w), max_h / max(1, h))
+    _require_int(max_w, "max_w", min_value=1)
+    _require_int(max_h, "max_h", min_value=1)
+    _require_int(w, "width", min_value=1)
+    _require_int(h, "height", min_value=1)
+    scale = min(max_w / w, max_h / h)
     return resize_lanczos(im, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))))
 
 
@@ -1245,6 +1368,8 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
 def write_json(path: pathlib.Path, value: dict) -> None:
     with path.open("x", encoding="utf-8", newline="\n") as file:
         json.dump(value, file, ensure_ascii=False, indent=2, allow_nan=False)
+        file.flush()
+        os.fsync(file.fileno())
 
 
 def digest(path: pathlib.Path) -> str:
@@ -1253,7 +1378,8 @@ def digest(path: pathlib.Path) -> str:
 
 def input_files(root: pathlib.Path, expected: dict[str, str]) -> dict[str, pathlib.Path]:
     """Prefer a private layered master, but never silently substitute a changed file."""
-    root = root.resolve(strict=True)
+    root = _require_local_path(root, "input root").resolve(strict=True)
+    layers = _require_local_path(root / "layers", "layers")
     if len(expected) != 35:
         raise ValueError("Expected exactly 35 source hashes for v2")
     found = {}
@@ -1261,9 +1387,9 @@ def input_files(root: pathlib.Path, expected: dict[str, str]) -> dict[str, pathl
     for name, expected_hash in expected.items():
         if pathlib.Path(name).name != name or not name.endswith(".png"):
             raise ValueError("Invalid layer name in source profile")
-        src = root / "layers" / name
+        src = _require_local_path(layers / name, "source layer")
         if not src.exists():
-            src = root / name
+            src = _require_local_path(root / name, "source layer")
         if not src.resolve().is_relative_to(root) or not src.is_file():
             problems.append(f"missing {name}")
         elif digest(src) != expected_hash:
@@ -1299,6 +1425,7 @@ def validate_png_bytes(raw: bytes, label: str) -> None:
 
 def inspect_png_asset(path: pathlib.Path, label: str, expected_size: tuple[int, int] | None = None
                       ) -> tuple[bytes, tuple[int, int], bytes]:
+    path = _require_local_path(path, label)
     try:
         raw = path.read_bytes()
     except OSError as err:
@@ -1329,11 +1456,8 @@ def _dimensions(data: dict, width: str, height: str, label: str) -> tuple[int, i
     return data[width], data[height]
 
 
-def _product_metadata(root: pathlib.Path) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
-    folder = root / PACK_REL
-    rig = json.loads((folder / "rig.json").read_text(encoding="utf-8"))
-    pack = json.loads((root / DESCRIPTOR_REL).read_text(encoding="utf-8"))
-    if not isinstance(rig, dict) or rig.get("schema") != 2:
+def _validate_ids(rig: dict, pack: dict) -> set[str]:
+    if not isinstance(rig, dict) or type(rig.get("schema")) is not int or rig["schema"] != 2:
         raise ValueError("Expected rig.json schema 2")
     if not isinstance(pack, dict) or pack.get("id") != "onigiri_mc":
         raise ValueError("Expected pack.json id onigiri_mc")
@@ -1349,12 +1473,124 @@ def _product_metadata(root: pathlib.Path) -> tuple[dict[str, str], dict[str, tup
     parts = ids(rig.get("parts"), 65)
     if not ids(pack.get("props"), 15) <= parts:
         raise ValueError("Pack props missing from the rig")
+    return parts
+
+
+def _rects_overlap(a: dict, b: dict) -> bool:
+    return (a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
+            and a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"])
+
+
+def _canvas_point(point, label):
+    x, y = _require_point(point, label)
+    if not (0 <= x <= CANVAS_W and 0 <= y <= CANVAS_H):
+        raise ValueError(f"{label} outside canvas")
+    return x, y
+
+
+def validate_rig_invariants(rig_manifest: dict, pack_json: dict, *, profile: str = "v2") -> None:
+    ids = _validate_ids(rig_manifest, pack_json)
+    if _dimensions(rig_manifest, "canvasWidth", "canvasHeight", "canvas") != (CANVAS_W, CANVAS_H):
+        raise ValueError("Unexpected canvas size")
+    for key in ("headPivot", "neckPivot", "eyeLCenter", "eyeRCenter", "mouthCenter"):
+        _canvas_point(rig_manifest.get(key), key)
+
+    def require_id(name):
+        if not isinstance(name, str) or name not in ids:
+            raise ValueError(f"Unknown part {name!r}")
+        return name
+
+    parts = {part["id"]: part for part in rig_manifest["parts"]}
+    for name, part in parts.items():
+        bounds = part.get("bounds")
+        _dimensions(bounds, "w", "h", name)
+        for axis in ("x", "y"):
+            _require_int(bounds.get(axis), f"{name}.{axis}")
+        _require_point(part.get("pivot"), f"{name}.pivot")
+        _require_opacity(part.get("opacity"))
+        for key in ("meshCols", "meshRows"):
+            _require_int(part.get(key), f"{name}.{key}", min_value=1)
+        if "clipBy" in part:
+            require_id(part["clipBy"])
+        if "gripAnchor" in part:
+            _canvas_point(part["gripAnchor"], f"{name}.gripAnchor")
+
+    groups = rig_manifest.get("variantGroups")
+    if not isinstance(groups, dict):
+        raise ValueError("Invalid variantGroups")
+    seen = set()
+    for key, group in groups.items():
+        if not isinstance(group, dict) or not isinstance(group.get("partIds"), list):
+            raise ValueError(f"Invalid variant group {key}")
+        for name in group["partIds"]:
+            require_id(name)
+            if name in seen:
+                raise ValueError(f"Duplicate variant membership for {name}")
+            seen.add(name)
+        default = group.get("defaultPartId", "")
+        if default != "" and default not in group["partIds"]:
+            raise ValueError(f"Invalid default for {key}")
+
+    def box(name):
+        return parts[require_id(name)]["bounds"]
+
+    for right, left in (("eye_R_sclera", "eye_L_sclera"), ("brow_R", "brow_L"),
+                        ("shoe_R", "shoe_L"), ("blush_R", "blush_L"),
+                        ("arm_R_cheer", "arm_L_cheer"), ("arm_R_idle", "arm_L_idle")):
+        r, l = box(right), box(left)
+        if _rects_overlap(r, l) or r["x"] + r["w"] > l["x"]:
+            raise ValueError(f"Invalid horizontal separation of {right} and {left}")
+
+    for prop in pack_json["props"]:
+        name = prop["id"]
+        b = box(name)
+        if not (0 <= b["x"] <= CANVAS_W - b["w"] and 0 <= b["y"] <= CANVAS_H - b["h"]):
+            raise ValueError(f"{name} outside canvas")
+        for key in ("autoArmL", "autoArmR"):
+            if key in prop:
+                require_id(prop[key])
+        hidden = prop.get("hidesParts", [])
+        if not isinstance(hidden, list):
+            raise ValueError(f"Invalid hidesParts for {name}")
+        for other in hidden:
+            require_id(other)
+        if prop.get("attach") in ("hand_L", "hand_R"):
+            for face in ("eye_R_sclera", "eye_L_sclera", "mouth_cavity"):
+                if _rects_overlap(b, box(face)):
+                    raise ValueError(f"{name} overlaps {face}")
+
+    if profile == "v2.1":
+        if rig_manifest.get("version") != "2.1.0" or PART_PAD != 6:
+            raise ValueError("Unexpected v2.1 version or padding")
+        for name in ("arm_L", "arm_L_cheer", "arm_R_cheer"):
+            b = box(name)
+            gx, gy = _require_point(parts[name].get("gripAnchor"), f"{name}.gripAnchor")
+            if not (b["x"] <= gx <= b["x"] + b["w"] and b["y"] <= gy <= b["y"] + b["h"]):
+                raise ValueError(f"{name}.gripAnchor outside bounds")
+        if max(box("arm_L_idle")["h"], box("arm_R_idle")["h"]) >= 220:
+            raise ValueError("Idle arms are not normalized")
+        if abs(box("arm_L_cheer")["h"] - box("arm_R_cheer")["h"]) > 2:
+            raise ValueError("Cheer arms differ in height")
+
+
+def _product_metadata(root: pathlib.Path) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
+    folder = root / PACK_REL
+    rig = json.loads((folder / "rig.json").read_text(encoding="utf-8"))
+    pack = json.loads((root / DESCRIPTOR_REL).read_text(encoding="utf-8"))
+    parts = _validate_ids(rig, pack)
     if {p.stem for p in (folder / "parts").glob("*.png")} != parts:
         raise ValueError("Layer files do not correspond to the rig")
     sizes = {"avatar.png": _dimensions(rig, "canvasWidth", "canvasHeight", "avatar.png")}
     for part in sorted(rig["parts"], key=lambda p: p["id"]):
         rel = f"parts/{part['id']}.png"
-        sizes[rel] = _dimensions(part.get("bounds"), "w", "h", rel)
+        bounds = part.get("bounds")
+        sizes[rel] = _dimensions(bounds, "w", "h", rel)
+        for axis in ("x", "y"):
+            if axis in bounds:
+                _require_int(bounds[axis], f"{rel}.{axis}")
+        for key in ("pivot", "gripAnchor"):
+            if key in part:
+                _require_point(part[key], f"{rel}.{key}")
     result = {}
     for key, data in (("rig.json", rig), ("pack.json", pack)):
         normalized = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -1374,8 +1610,7 @@ def product_fingerprints(root: pathlib.Path, *, mode: str = PRODUCT_DIGEST_RAW) 
 
 def compare_png_rgba(expected_root: pathlib.Path, actual_root: pathlib.Path, what: str, *,
                      max_abs_diff: int = 0) -> dict[str, int]:
-    if not max_abs_diff >= 0:
-        raise ValueError("max_abs_diff must be nonnegative")
+    _require_int(max_abs_diff, "max_abs_diff", min_value=0, max_value=255)
     expected, sizes = _product_metadata(expected_root)
     actual, actual_sizes = _product_metadata(actual_root)
     compare(expected, actual, what)
@@ -1406,6 +1641,10 @@ def compare(expected: dict[str, str], actual: dict[str, str], what: str) -> None
 
 
 def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: pathlib.Path | None) -> None:
+    output = _require_local_path(output, "output")
+    source = _require_local_path(source, "source")
+    if reference is not None:
+        reference = _require_local_path(reference, "reference")
     out = output.resolve()
     if output.exists() or output.is_symlink():
         raise ValueError("Output must be a new directory. Existing directories are never reused.")
@@ -1416,6 +1655,31 @@ def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: 
         raise ValueError("Output must be outside the original artwork and reference Studio")
     if any((p / DESCRIPTOR_REL).exists() for p in out.parents):
         raise ValueError("Output must be isolated from the installed character pack")
+
+
+def _retry_locked(operation, source, target):
+    for attempt in range(5):
+        try:
+            return operation(source, target)
+        except OSError as exc:
+            locked = getattr(exc, "winerror", None) in (5, 32) or exc.errno in (errno.EACCES, errno.EBUSY)
+            if not locked or attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _publish_dir_exclusive(staging, out, exists_msg):
+    def publish(source, target):
+        if target.exists() or target.is_symlink():
+            raise ValueError(exists_msg)
+        try:
+            os.rename(source, target)
+        except OSError as exc:
+            if isinstance(exc, (FileExistsError, IsADirectoryError)) or exc.errno == errno.ENOTEMPTY:
+                raise ValueError(exists_msg) from exc
+            raise
+
+    _retry_locked(publish, staging, out)
 
 
 def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | None = None,
@@ -1431,56 +1695,78 @@ def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | 
     files = input_files(source, manifest_data["sources"])
     if reference:
         compare(manifest_data["products"], product_fingerprints(reference, mode=digest_mode), "Reference Studio")
-    output.mkdir(parents=True, exist_ok=False)
-    if backup_sources:
-        backup = output / "private-backup"
-        (backup / "aimc").mkdir(parents=True)
-        (backup / "scripts").mkdir()
-        for name, src in files.items():
-            shutil.copyfile(src, backup / "aimc" / name)
-        kit_files = {SOURCE_PROFILE, profile_path, pathlib.Path(__file__), SOURCE_PROFILE.with_name("requirements-rig.txt")}
-        for src in sorted(kit_files):
-            if src.exists():
-                shutil.copyfile(src, backup / "scripts" / src.name)
-        files = input_files(backup / "aimc", manifest_data["sources"])
-    geometry = json.loads(json.dumps(build_layers(files, output, qa, profile_name=profile), allow_nan=False))
-    if geometry != manifest_data["geometry"]:
-        raise ValueError("Source anchors or exported part pivots differ from the reference")
-    products = product_fingerprints(output, mode=digest_mode)
-    expected = manifest_data["products"]
-    png_verification = digest_mode
-    if digest_mode == PRODUCT_DIGEST_RAW and reference is not None and products != expected:
-        if products.keys() != expected.keys() or any(
-            products[k] != expected[k] for k in products if not k.endswith(".png")
-        ):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = None
+    published = False
+    try:
+        staging = pathlib.Path(tempfile.mkdtemp(prefix=f".{output.name}.staging-", dir=str(output.parent)))
+        if backup_sources:
+            backup = staging / "private-backup"
+            (backup / "aimc").mkdir(parents=True)
+            (backup / "scripts").mkdir()
+            for name, src in files.items():
+                shutil.copyfile(src, backup / "aimc" / name)
+            kit_files = {SOURCE_PROFILE, profile_path, pathlib.Path(__file__), SOURCE_PROFILE.with_name("requirements-rig.txt")}
+            for src in sorted(kit_files):
+                if src.exists():
+                    shutil.copyfile(src, backup / "scripts" / src.name)
+            files = input_files(backup / "aimc", manifest_data["sources"])
+        geometry = json.loads(json.dumps(build_layers(files, staging, qa, profile_name=profile), allow_nan=False))
+        if geometry != manifest_data["geometry"]:
+            raise ValueError("Source anchors or exported part pivots differ from the reference")
+        rig_doc = json.loads((staging / PACK_REL / "rig.json").read_text(encoding="utf-8"))
+        pack_doc = json.loads((staging / DESCRIPTOR_REL).read_text(encoding="utf-8"))
+        validate_rig_invariants(rig_doc, pack_doc, profile=profile)
+        products = product_fingerprints(staging, mode=digest_mode)
+        expected = manifest_data["products"]
+        png_verification = digest_mode
+        if digest_mode == PRODUCT_DIGEST_RAW and reference is not None and products != expected:
+            if products.keys() != expected.keys() or any(
+                products[k] != expected[k] for k in products if not k.endswith(".png")
+            ):
+                compare(expected, products, "Rebuilt character")
+            # Only the manifest-verified reference can stand in for platform-specific PNG bytes.
+            compare_png_rgba(reference, staging, "Rebuilt character", max_abs_diff=0)
+            png_verification = "rgba-exact-vs-reference"
+        else:
             compare(expected, products, "Rebuilt character")
-        # Only the manifest-verified reference can stand in for platform-specific PNG bytes.
-        compare_png_rgba(reference, output, "Rebuilt character", max_abs_diff=0)
-        png_verification = "rgba-exact-vs-reference"
-    else:
-        compare(expected, products, "Rebuilt character")
-    compare(manifest_data["sources"], {name: digest(src) for name, src in files.items()}, "Input after rebuild")
-    report = {
-        "schema": 1,
-        "profile": profile,
-        "verified": True,
-        "productDigestMode": digest_mode,
-        "pngVerification": png_verification,
-        "referenceStudio": manifest_data["referenceStudio"],
-        "referenceChecked": bool(reference),
-        "toolchain": {"python": platform.python_version(), "numpy": np.__version__, "Pillow": PIL.__version__},
-        "scriptSha256": digest(pathlib.Path(__file__)),
-        "sources": manifest_data["sources"],
-        "products": products,
-        "geometry": geometry,
-    }
-    if backup_sources:
-        write_json(output / "private-backup" / "source-pivots.json", geometry)
-    write_json(output / "verified-rig.json", report)
+        compare(manifest_data["sources"], {name: digest(src) for name, src in files.items()}, "Input after rebuild")
+        report = {
+            "schema": 1,
+            "profile": profile,
+            "verified": True,
+            "productDigestMode": digest_mode,
+            "pngVerification": png_verification,
+            "referenceStudio": manifest_data["referenceStudio"],
+            "referenceChecked": bool(reference),
+            "toolchain": {"python": platform.python_version(), "numpy": np.__version__, "Pillow": PIL.__version__},
+            "scriptSha256": digest(pathlib.Path(__file__)),
+            "sources": manifest_data["sources"],
+            "products": products,
+            "geometry": geometry,
+        }
+        if backup_sources:
+            write_json(staging / "private-backup" / "source-pivots.json", geometry)
+        write_json(staging / "verified-rig.json", report)
+        _publish_dir_exclusive(staging, output,
+                               "Output must be a new directory. Existing directories are never reused.")
+        published = True
+    except BaseException:
+        if staging is not None and not published:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     return report
 
 
 def main() -> int:
+    _configure_utf8_stdio()
+    try:
+        return _run_cli()
+    except KeyboardInterrupt:
+        return 130
+
+
+def _run_cli() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-root", type=pathlib.Path, default=REPO_ROOT / "aimc",
                         help="Directory containing numbered PNG layers, optionally inside layers/")
@@ -1503,4 +1789,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     raise SystemExit(main())
