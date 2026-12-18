@@ -1,0 +1,258 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { EventEmitter } = require("node:events");
+const { resolveAvatarStageViewModel, STAGE_PHASES, resolveKeyAction, shouldSwallowKey } = require("./stageStateMachine.cjs");
+
+test("interactive controls keep native keys unless the draw lock owns them", () => {
+  for (const phase of [STAGE_PHASES.STANDBY, STAGE_PHASES.HOLDING, STAGE_PHASES.DRAWING, STAGE_PHASES.ANIMATING]) {
+    for (const stageMode of ["lottery", "award"]) {
+      for (const videoFullscreen of [false, true]) {
+        const context = { stageMode, videoFullscreen };
+        const locked = { ...context, drawKeyLocked: true };
+        for (const code of ["Space", "Enter", "Escape", "ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"]) {
+          const key = { code, isInteractiveTarget: true };
+          assert.equal(resolveKeyAction(phase, key, context), "ignore");
+          assert.equal(shouldSwallowKey(phase, key, context), false);
+          assert.equal(shouldSwallowKey(phase, key, locked), true);
+        }
+        assert.equal(shouldSwallowKey(phase, { code: "KeyX", shiftKey: true, isInteractiveTarget: true }, locked), false);
+      }
+    }
+  }
+});
+
+const defaultUrl = "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary";
+
+function avatarView(avatar) {
+  return resolveAvatarStageViewModel({
+    stageState: { avatar: { enabled: true, online: true, ...avatar }, video: { active: false } }
+  });
+}
+
+test("missing and null Studio URLs default to Protocol 2 standby", () => {
+  for (const avatar of [{}, { embedUrl: undefined }, { embedUrl: null }]) {
+    const view = avatarView(avatar);
+    assert.equal(view.embedUrl, defaultUrl);
+    assert.equal(view.shouldMountIframe, true);
+    assert.equal(view.visible, true);
+    assert.equal(view.pauseRender, false);
+    assert.equal(view.slot, "standby");
+  }
+});
+
+test("S09 blank Studio URLs prevent mounting even with manual standby", () => {
+  for (const embedUrl of ["", "   "]) {
+    for (const override of [{}, { mode: "manual", slotOverride: "standby" }]) {
+      assert.deepEqual(avatarView({ embedUrl, ...override, speakingText: "hello", activeAwardHighlightIndex: 2 }), {
+        embedUrl: "", shouldMountIframe: false, visible: false, pauseRender: true,
+        slot: "hidden", speakingText: "", activeAwardHighlightIndex: -1
+      });
+    }
+  }
+});
+
+test("explicit Studio URL keeps its query after trimming", () => {
+  const url = defaultUrl + "&inference=cpu";
+  assert.equal(avatarView({ embedUrl: "  " + url + " " }).embedUrl, url);
+});
+
+const source = fs.readFileSync(require.resolve("./projection.js"), "utf8")
+  .replace(/^import .*createMcAudio.*$/m, "")
+  .replace("export function createProjection", "function createProjection");
+
+const noop = () => {};
+
+function eventTarget() {
+  const listeners = new EventEmitter();
+  return {
+    addEventListener: listeners.on.bind(listeners),
+    removeEventListener: listeners.off.bind(listeners),
+    emit: listeners.emit.bind(listeners),
+    remaining: () => listeners.eventNames().reduce((sum, name) => sum + listeners.listenerCount(name), 0)
+  };
+}
+
+async function mountedProjection({ realMeter = false, ready = true } = {}) {
+  const events = [];
+  const window = eventTarget();
+  const document = eventTarget();
+  const mediaDevices = eventTarget();
+  const stream = eventTarget();
+  const timers = new Set();
+  function schedule(kind) {
+    return (callback, delay) => {
+      const handle = { kind, callback, delay };
+      timers.add(handle);
+      return handle;
+    };
+  }
+  const clear = kind => handle => {
+    if (handle?.kind === kind) timers.delete(handle);
+  };
+  const cleanup = [];
+  const channel = {
+    postMessage: message => cleanup.push([message.type, message.token, message.reason]),
+    close() {
+      assert.equal(this.onmessage, null);
+      cleanup.push("close");
+    }
+  };
+  const iframe = {
+    ...eventTarget(),
+    contentWindow: {
+      postMessage(message) {
+        if (message.type === "AVATAR_STAGE_STOP") events.push(message);
+      }
+    }
+  };
+  const lease = { primary: true, instanceId: "server", seq: 0, leaseMs: 5000 };
+  const createProjection = vm.runInNewContext(source + "\ncreateProjection", {
+    require: id => id === "./frameMeter.cjs" && !realMeter
+      ? { frameMeter: () => () => cleanup.push("meter") } : require(id),
+    createMcAudio: () => ({
+      active: () => null, quiet: () => true, hide: noop, cut: noop, invalidateCheck: noop,
+      panicCut: () => events.push("panicCut")
+    }),
+    window, document, navigator: { mediaDevices }, location: { search: "" },
+    crypto: { randomUUID: () => "stage" }, performance: { now: () => 100, getEntriesByType: () => [] },
+    URL, URLSearchParams, AbortController, AbortSignal: { timeout: noop },
+    BroadcastChannel: class { constructor() { return channel; } },
+    fetch: async () => ({ ok: true, json: async () => lease }),
+    // Drive events directly without scheduling heartbeats or renderer retries.
+    setInterval: schedule("interval"), clearInterval: clear("interval"),
+    setTimeout: schedule("timeout"), clearTimeout: clear("timeout"),
+    requestAnimationFrame: schedule("frame"), cancelAnimationFrame: clear("frame")
+  });
+  const projection = createProjection({
+    iframe, phase: () => "standby", onOwner: noop, onRefresh: noop, onRig: noop,
+    onPanic() {
+      events.push("onPanic");
+      projection.embed("");
+    }
+  });
+  projection.connect(stream);
+  stream.emit("connected");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(projection.owns(), true);
+  projection.sync({ avatar: { enabled: true }, showSeq: 1 });
+  projection.embed(defaultUrl);
+  iframe.emit("load");
+  function studioMessage(type, status) {
+    window.emit("message", {
+      source: iframe.contentWindow, origin: new URL(defaultUrl).origin,
+      data: {
+        type, status, protocol: 2, role: "stage_primary",
+        characterId: "onigiri_mc", externalAudio: true, stageInstance: "studio"
+      }
+    });
+  }
+  if (ready) studioMessage("AVATAR_STAGE_READY");
+  let seq = 0;
+  function send(message) {
+    stream.emit("mc", { data: JSON.stringify({
+      stageId: projection.stageId, instanceId: lease.instanceId, seq: ++seq, showSeq: 2, ...message
+    }) });
+  }
+  return { projection, events, send, iframe, window, document, mediaDevices, stream, timers, cleanup, channel, studioMessage };
+}
+
+for (const reason of ["pagehide", "manual"]) {
+  test(reason + " releases projection resources exactly once", async () => {
+    const stage = await mountedProjection();
+    const { projection, window, document, iframe, mediaDevices, stream, timers, channel, cleanup } = stage;
+    const other = eventTarget();
+    projection.connect(other);
+    const targets = [window, document, iframe, mediaDevices, stream, other];
+    assert.deepEqual(targets.map(target => target.remaining()), [2, 1, 1, 1, 3, 3]);
+    const preview = reason === "pagehide";
+    if (preview) {
+      stage.studioMessage("AVATAR_STAGE_STATUS", "camera-started");
+      channel.onmessage({ data: { type: "preview-heartbeat", enabled: true, token: "preview1" } });
+    } else {
+      stage.send({ type: "operator", action: "preload-tracking" });
+    }
+    stage.send({ type: "play", page: 3 });
+    const delays = kind => [...timers].filter(t => t.kind === kind).map(t => t.delay).sort((a, b) => a - b);
+    assert.deepEqual(delays("interval"), [250]);
+    assert.deepEqual(delays("timeout"), preview ? [36, 2200, 2500, 4650] : [36, 2500, 4650, 20000]);
+    if (preview) window.emit("pagehide");
+    else projection.destroy(reason);
+    const expected = preview ? [["preview-stopped", "preview1", reason], "meter", "close"] : ["meter", "close"];
+    function assertReleased() {
+      assert.equal(projection.owns(), false);
+      assert.equal(timers.size, 0);
+      assert.deepEqual(cleanup, expected);
+      assert.equal(channel.onmessage, null);
+      for (const target of targets) assert.equal(target.remaining(), 0);
+    }
+    assertReleased();
+    projection.destroy();
+    projection.connect(other);
+    assertReleased();
+  });
+}
+
+test("destroy ends the local panic wait without aborting the server request", async () => {
+  const { projection, timers } = await mountedProjection();
+  let signal;
+  const pending = projection.panic(requestSignal => {
+    signal = requestSignal;
+    return new Promise(noop);
+  });
+  assert.ok([...timers].some(t => t.delay === 4500));
+  projection.destroy();
+  assert.equal(timers.size, 0);
+  await pending;
+  assert.equal(signal.aborted, false);
+});
+
+test("destroy cancels the pending iframe probe and the real meter without a disposer", async () => {
+  const { projection, timers, document } = await mountedProjection({ realMeter: true, ready: false });
+  assert.equal(document.remaining(), 2);
+  const frame = [...timers].find(t => t.kind === "frame");
+  assert.ok(frame);
+  assert.ok([...timers].some(t => t.delay === 3700));
+  projection.destroy();
+  assert.equal(document.remaining(), 0);
+  assert.equal(timers.size, 0);
+  frame.callback(100);
+  assert.equal(timers.size, 0);
+});
+
+for (const [name, trigger] of [
+  ["local panic", ({ projection }) => projection.panic()],
+  ["disabled snapshot", ({ projection }) => projection.sync({ avatar: { enabled: false }, showSeq: 2 })],
+  ["SSE panic", ({ send }) => send({ type: "stop", panic: true })]
+]) {
+  test(name + " posts panic stop before synchronous iframe teardown", async () => {
+    const stage = await mountedProjection();
+    const result = trigger(stage);
+    const [cut, stop, callback] = stage.events;
+    assert.equal(stage.events.length, 3);
+    assert.equal(cut, "panicCut");
+    assert.equal(stop.type, "AVATAR_STAGE_STOP");
+    assert.equal(stop.stopCamera, true);
+    assert.equal(stop.panic, true);
+    assert.equal(stop.stageInstance, "studio");
+    assert.equal(callback, "onPanic");
+    assert.equal(stage.iframe.src, "about:blank");
+    await result;
+  });
+}
+
+for (const [name, message, stopCamera] of [
+  ["ordinary SSE stop", { type: "stop", panic: false }, false],
+  ["noRig", { type: "config", config: { noRig: true } }, true],
+  ["lease revocation", { type: "revoke" }, true]
+]) {
+  test(name + " omits the panic flag", async () => {
+    const { events, send } = await mountedProjection();
+    send(message);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].type, "AVATAR_STAGE_STOP");
+    assert.equal(events[0].stopCamera, stopCamera);
+    assert.equal(Object.hasOwn(events[0], "panic"), false);
+  });
+}

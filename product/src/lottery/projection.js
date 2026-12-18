@@ -15,6 +15,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let primary = false;
   let epoch = "";
   let online = false;
+  let destroyed = false;
+  const sources = new Set();
+  let panicTimer, finishPanicWait;
   let lastSeq = 0;
   let localSeq = 0;
   let lastLease = 0;
@@ -81,6 +84,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     return primary && online;
   }
   function armLeaseTimer() {
+    if (destroyed) return;
     clearTimeout(leaseTimer);
     let armed = false;
     const armedAt = performance.now();
@@ -95,7 +99,21 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     selected: () => ({ ...selected, port: latest?.director?.vcPort, voiceTrim: stats.voiceTrim }),
     status: info => { Object.assign(stats, info); announce(); }
   });
-  frameMeter(stats, announce);
+  // The current meter schedules its own frames and returns no disposer.
+  let meterFrame, meterReset;
+  const stopMeter = frameMeter(stats, announce, {
+    get hidden() { return document.hidden; },
+    addEventListener(type, listener) {
+      meterReset = listener;
+      document.addEventListener(type, listener);
+    },
+    removeEventListener(type, listener) {
+      document.removeEventListener?.(type, listener);
+    }
+  }, callback => {
+    if (!destroyed) meterFrame = requestAnimationFrame(callback);
+    return meterFrame;
+  });
 
   async function send(url, data, timeout = 1800) {
     const response = await fetch(url, {
@@ -144,7 +162,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     const token = previewToken;
     previewToken = "";
     post({ type: "AVATAR_STAGE_PREVIEW", enabled: false, token: "" });
-    previewChannel.postMessage({ type: "preview-stopped", token, reason });
+    previewChannel?.postMessage({ type: "preview-stopped", token, reason });
   }
   function previewHeartbeat({ data }) {
     if (data?.type !== "preview-heartbeat") return;
@@ -236,14 +254,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });
     if (status !== "started" && status !== "playing") activeVisual = null;
   }
-  function stopVisual(stopCamera) {
+  function stopVisual(stopCamera, { panic = false } = {}) {
     if (stopCamera) stopPreview("stopped");
     activeVisual = null;
     rejoinCue = null;
     cameraConfig = null;
     faceSeq = poseSeq = 0;
     lastVisual = {};
-    post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera });
+    post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera, ...(panic ? { panic: true } : {}) });
     if (stopCamera) stats.cameraActive = false;
   }
   function config(data, seq) {
@@ -333,6 +351,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         Number.isFinite(item.start)) rejoinCue = item.cue;
   }
   function retry() {
+    if (destroyed) return;
     clearTimeout(probeTimer);
     if (rigReady || !mounted || !owns()) return;
     if (++attempts > 3) {
@@ -369,12 +388,13 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (url) retry();
     announce();
   }
-  iframe.addEventListener("load", () => {
+  function onIframeLoad() {
     if (!mounted) return;
     frameLoaded = true;
     post({ type: "AVATAR_STAGE_PING" });
-  });
-  window.addEventListener("message", event => {
+  }
+  iframe.addEventListener("load", onIframeLoad);
+  function onWindowMessage(event) {
     if (!mounted || event.source !== iframe.contentWindow || event.origin !== new URL(mounted).origin) return;
     const m = event.data;
     if (m?.type === "AVATAR_STAGE_CAMERA_PREVIEW") {
@@ -457,7 +477,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       });
       if (m.status !== "tracking" || changed || delegatesChanged) announce();
     }
-  });
+  }
+  window.addEventListener("message", onWindowMessage);
 
   async function devices(ask = false) {
     try {
@@ -488,8 +509,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     } catch { deviceWarning = "未能讀取裝置，請核對本機權限"; }
     announce();
   }
-  navigator.mediaDevices?.addEventListener("devicechange", () => { if (owns()) void devices(); });
+  const onDeviceChange = () => { if (owns()) void devices(); };
+  navigator.mediaDevices?.addEventListener("devicechange", onDeviceChange);
   function announce() {
+    if (destroyed) return;
     clearTimeout(recheckTimer);
     if (!online || !primary) return;
     recheckTimer = setTimeout(beat, 36);
@@ -522,7 +545,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     return !expireManualClaim();
   }
   function claimPrimary() {
-    if (preview || owns()) return false;
+    if (destroyed || preview || owns()) return false;
     const nowWall = Date.now();
     const nowPerf = performance.now();
     manualClaimStartedAtWall = nowWall;
@@ -557,6 +580,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     emitTakeoverState();
   }
   async function beat() {
+    if (destroyed) return;
     expireManualClaim();
     if (preview || !online || !mayClaim) return;
     if (posting) {
@@ -641,8 +665,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       }
     }
   }
-  document.addEventListener("visibilitychange", () => { lastRender = performance.now(); });
-  setInterval(() => {
+  const onVisibilityChange = () => { lastRender = performance.now(); };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  let tickTimer = setInterval(() => {
     expireManualClaim();
     if (owns()) checkPendingAwardPlay();
     // Studio sends a render interval every second. Missing four while
@@ -664,14 +689,49 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     revokeGen++;
     if (!primary) return;
     lose();
-    navigator.sendBeacon("/api/stage/presence", new Blob([JSON.stringify({ stageId, release: true })],
+    navigator?.sendBeacon?.("/api/stage/presence", new Blob([JSON.stringify({ stageId, release: true })],
       { type: "application/json" }));
   }
-  window.addEventListener("pagehide", () => {
-    stopPreview("pagehide");
+  function destroy(reason = "pagehide") {
+    if (destroyed) return;
+    destroyed = true;
+    stopPreview(reason);
     online = false;
+    mayClaim = false;
     release();
-  });
+    cancelPendingAwardPlay();
+    if (typeof clearInterval === "function") clearInterval(tickTimer);
+    tickTimer = null;
+    clearTimeout(leaseTimer);
+    clearTimeout(previewExpiry);
+    clearTimeout(probeTimer);
+    clearTimeout(recheckTimer);
+    clearTimeout(preloadTimer);
+    clearTimeout(panicTimer);
+    // Stop waiting locally without aborting a safety command already in flight.
+    finishPanicWait?.();
+    if (typeof stopMeter === "function") stopMeter();
+    if (meterFrame != null) cancelAnimationFrame(meterFrame);
+    if (meterReset) document.removeEventListener?.("visibilitychange", meterReset);
+    if (previewChannel) {
+      previewChannel.onmessage = null;
+      previewChannel.close?.();
+      previewChannel = null;
+    }
+    iframe.removeEventListener?.("load", onIframeLoad);
+    window.removeEventListener?.("message", onWindowMessage);
+    window.removeEventListener?.("pagehide", onPageHide);
+    document.removeEventListener?.("visibilitychange", onVisibilityChange);
+    navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
+    for (const source of sources) {
+      source.removeEventListener?.("connected", onConnected);
+      source.removeEventListener?.("mc", handle);
+      source.removeEventListener?.("error", onSourceError);
+    }
+    sources.clear();
+  }
+  const onPageHide = () => destroy("pagehide");
+  window.addEventListener("pagehide", onPageHide);
 
   async function operator(cue) {
     switch (cue.action) {
@@ -766,25 +826,26 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     isPanicked = true;
     confirmPanic(showSeq);
     audio.panicCut();
-    stopVisual(true);
+    stopVisual(true, { panic: true });
     onPanic?.();
   }
 
   async function panic(submit) {
     // Until the server confirms this stop, no enabled snapshot can prove a restore.
-    if (localPanicPending) return;
+    if (destroyed || localPanicPending) return;
     panicWatermark = null;
     enterPanic();
-    if (!submit) return;
+    if (destroyed || !submit) return;
     localPanicPending = true;
-    let timer;
     try {
       const controller = new AbortController();
       const submitPromise = Promise.resolve(submit(controller.signal));
       submitPromise.catch(() => {});
-      const timeout = new Promise((_, reject) => {
+      const timeout = new Promise((resolve, reject) => {
+        if (destroyed) return resolve();
+        finishPanicWait = resolve;
         let armed = false;
-        timer = setTimeout(() => {
+        panicTimer = setTimeout(() => {
           if (!armed) return;
           controller.abort();
           reject(new Error("Panic submission timed out"));
@@ -797,9 +858,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     } catch {
       // Stay silenced. Only an authoritative panic followed by restore can release it.
     } finally {
-      clearTimeout(timer);
+      clearTimeout(panicTimer);
+      finishPanicWait = null;
       localPanicPending = false;
-      onRefresh();
+      if (!destroyed) onRefresh();
     }
   }
 
@@ -895,18 +957,23 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       case "operator": void operator(m); break;
     }
   }
+  function onConnected() {
+    if (destroyed) return;
+    online = true;
+    expireManualClaim();
+    void beat();
+  }
+  function onSourceError() {
+    online = false;
+    expireManualClaim();
+    release();
+  }
   function connect(source) {
-    source.addEventListener("connected", () => {
-      online = true;
-      expireManualClaim();
-      void beat();
-    });
+    if (destroyed || sources.has(source)) return;
+    sources.add(source);
+    source.addEventListener("connected", onConnected);
     source.addEventListener("mc", handle);
-    source.addEventListener("error", () => {
-      online = false;
-      expireManualClaim();
-      release();
-    });
+    source.addEventListener("error", onSourceError);
   }
 
   function sync(view) {
@@ -944,7 +1011,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
 
   return {
-    stageId, preview, owns, post, connect, sync, embed, claimPrimary, unlock: audio.unlock,
+    stageId, preview, owns, post, connect, destroy, sync, embed, claimPrimary, unlock: audio.unlock,
     playSfx: audio.playSfx, stopSfx: audio.stopSfx, sfxState: audio.sfxState,
     panic, panicked: () => isPanicked
   };

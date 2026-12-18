@@ -1,3 +1,6 @@
+const DEFAULT_AVATAR_EMBED_URL =
+  "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary";
+
 const STAGE_PHASES = Object.freeze({
   STANDBY: "standby",
   DRAWING: "drawing",
@@ -204,7 +207,8 @@ function isControlledStageKey(event) {
 }
 
 function resolveKeyAction(phase, keyEvent = {}, context = {}) {
-  if (!keyEvent || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.repeat || keyEvent.isEditableTarget) {
+  if (!keyEvent || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.repeat ||
+      keyEvent.isEditableTarget || keyEvent.isInteractiveTarget) {
     return "ignore";
   }
   if (context?.drawKeyLocked || context?.videoFullscreen) {
@@ -232,7 +236,7 @@ function resolveKeyAction(phase, keyEvent = {}, context = {}) {
 function shouldSwallowKey(phase, keyEvent = {}, context = {}) {
   if (!keyEvent || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey) return false;
   if (context?.drawKeyLocked) return isControlledStageKey(keyEvent);
-  if (keyEvent.isEditableTarget) return false;
+  if (keyEvent.isEditableTarget || keyEvent.isInteractiveTarget) return false;
   if (context?.videoFullscreen) {
     return isControlledStageKey(keyEvent);
   }
@@ -341,15 +345,16 @@ function resolveAvatarStageViewModel({
 } = {}) {
   const av = stageState?.avatar;
   const isOffline = av?.online === false || stageState?.director?.noRig === true;
-  const shouldMountIframe = Boolean(av && av.enabled && !isOffline);
+  const hasExplicitEmbedUrl = typeof av?.embedUrl === "string";
+  const embedUrl = hasExplicitEmbedUrl ? av.embedUrl.trim() : DEFAULT_AVATAR_EMBED_URL;
+  const shouldMountIframe = Boolean(av && av.enabled && !isOffline && embedUrl);
   const videoActive = Boolean(stageState?.video?.active || av?.suppressedByVideo);
-  const embedUrl = av?.embedUrl || "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary";
   const highlightIdx = Number.isInteger(av?.activeAwardHighlightIndex)
     ? av.activeAwardHighlightIndex
     : -1;
   const speakingText = String(av?.speakingText || "").trim();
 
-  if (!av || !av.enabled || isOffline || videoActive) {
+  if (!av || !av.enabled || isOffline || !embedUrl || videoActive) {
     return {
       visible: false,
       shouldMountIframe,
