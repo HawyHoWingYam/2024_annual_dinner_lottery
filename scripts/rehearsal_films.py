@@ -2,6 +2,7 @@
 import argparse
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -17,6 +18,7 @@ AUTO = ("lottery_open_P3", "lottery_congrats_multi_P3", "soundboard_void_redraw"
 
 
 def load(folder, filename, ceiling):
+    room.check_local_path(folder)
     path = folder / filename
     if path.resolve() != path or not path.is_file() or not 0 < path.stat().st_size < ceiling:
         raise ValueError("試演檔案不完整 " + filename)
@@ -51,8 +53,16 @@ def movie(folder, first=None):
     return data
 
 
+def _write_synced(path, data):
+    with path.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def stage(root, handoff, automatic):
-    if (root.resolve() != root or not re.fullmatch("handoff-run-[0-9]+", handoff)
+    room.check_local_path(root)
+    if (not re.fullmatch("handoff-run-[0-9]+", handoff)
             or not re.fullmatch("automatic-[0-9]+", automatic)):
         raise ValueError("請指定兩個隔離試演資料夾名稱")
     destination = root / room.FILM_DIR
@@ -65,14 +75,17 @@ def stage(root, handoff, automatic):
         for name, voice in zip(room.FILMS, (None, *VOICES), strict=True):
             content = movie(root / automatic / voice, voice) if voice else movie(root / handoff)
             hashes[name] = sha256(content).hexdigest()
-            (work / name).write_bytes(content)
-        (work / room.FILM_INDEX).write_text(json.dumps(dict(synthetic=True, films=hashes)), encoding="utf-8")
+            _write_synced(work / name, content)
+        _write_synced(work / room.FILM_INDEX, json.dumps(dict(synthetic=True, films=hashes)).encode("utf-8"))
         room.film_hashes(work)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError("試演影片已存在，保留原檔。")
         (work / room.FILM_DIR).rename(destination)
     return hashes
 
 
 def main(argv=None):
+    room._configure_utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--handoff", required=True, help="e.g. handoff-run-01")
     p.add_argument("--automatic", required=True, help="e.g. automatic-01")

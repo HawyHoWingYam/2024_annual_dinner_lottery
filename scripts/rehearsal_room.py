@@ -1,10 +1,14 @@
 """Link existing local rehearsal assets without reading ballots, starting services or modifying inputs."""
 import argparse
+from contextlib import contextmanager
 from hashlib import sha256
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
+import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "artifacts"
@@ -20,6 +24,69 @@ FILM_DIR = "mc-films-01"
 FILMS = tuple(f"{FILM_DIR}/{title}.mp4" for title in ("handoff", "auto-first-female", "auto-first-male"))
 FILM_INDEX = f"{FILM_DIR}/films.json"
 EXTRA_NAME = "rehearsal-room-03.html"
+
+
+DRIVE_REMOTE = 4
+
+
+def _drive_type(root):
+    if os.name == "nt":
+        import ctypes
+        get_type = ctypes.WinDLL("kernel32", winmode=0x800).GetDriveTypeW
+        get_type.argtypes = [ctypes.c_wchar_p]
+        get_type.restype = ctypes.c_uint
+        return get_type(root)
+    return None
+
+
+def check_local_path(path):
+    if (path.drive.startswith("\\\\") or str(path).startswith(("//", "\\\\"))
+            or (path.drive and _drive_type(path.anchor) == DRIVE_REMOTE)):
+        raise ValueError("請使用本機磁碟。")
+    for item in (path, *path.parents):
+        if item.is_symlink() or getattr(item, "is_junction", lambda: False)():
+            raise ValueError("本機路徑不可包含連結。")
+    if path.resolve() != path:
+        raise ValueError("請指定本機絕對路徑。")
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+@contextmanager
+def _new_file(path, verify=None):
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(path.name)
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.tmp-", delete=False)
+    staged = Path(tmp.name)
+    try:
+        with tmp:
+            yield tmp
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if verify:
+            verify(staged)
+        try:
+            os.link(staged, path)
+        except FileExistsError:
+            raise
+        except OSError:
+            # Some local filesystems do not support hard links.
+            if path.exists() or path.is_symlink():
+                raise FileExistsError(path.name) from None
+            os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _atomic_write_new(path, data):
+    with _new_file(path) as stream:
+        stream.write(data)
 
 
 class LocalLinks(HTMLParser):
@@ -43,6 +110,7 @@ def check_relative(name):
 
 def film_hashes(root):
     """Only three attested projection exports. No arbitrary source files or recordings."""
+    check_local_path(root)
     path = root / FILM_INDEX
     if path.resolve() != path or not path.is_file() or path.stat().st_size > 2048:
         raise ValueError("欠缺合成試演影片清單。")
@@ -99,6 +167,7 @@ def render_html(template, folders, *, extra=False, hardware=False, audition=Fals
 def render(folders, root=None, *, extra=False, hardware=None, audition=None, delivery=None, films=None, guide=True,
            opening=None):
     root = (OUTPUT if root is None else root).absolute()
+    check_local_path(root)
     # Optional report is decided at build time. A later report must not change
     # the expected contents of an existing file during browser verification.
     if hardware is None:
@@ -127,6 +196,7 @@ def render(folders, root=None, *, extra=False, hardware=None, audition=None, del
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--extra", action="store_true", help="Ten public lines, whole-line seats and optional equipment report")
     parser.add_argument("--opening", help="Include a specific synthetic opening-lab-NN in the extended menu")
@@ -140,7 +210,7 @@ def main(argv=None):
     if args.name is None:
         args.name = EXTRA_NAME if args.extra else "rehearsal-room.html"
     try:
-        if "/" in args.name or not args.name.startswith("rehearsal-room") or not args.name.endswith(".html"):
+        if "/" in args.name or "\\" in args.name or not args.name.startswith("rehearsal-room") or not args.name.endswith(".html"):
             raise ValueError("請指定 rehearsal-room 開頭的 HTML 檔名。")
         target = OUTPUT / check_relative(args.name)
         html, count = render(folders, extra=args.extra, opening=args.opening)
@@ -160,8 +230,9 @@ def main(argv=None):
             else:
                 print(f"Checked {count} local files for a new page. {target.name} has not been created.")
         else:
-            with target.open("x", encoding="utf-8", newline="\n") as f:
-                f.write(html)
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(target.name)
+            _atomic_write_new(target, html.encode("utf-8"))
             print(f"Checked {count} local files, wrote {target.name}")
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

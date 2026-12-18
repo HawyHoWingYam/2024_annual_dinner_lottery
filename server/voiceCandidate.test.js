@@ -493,3 +493,91 @@ test("forbid existing or nested outputs, active data options and incorrect sourc
     await assert.rejects(run());
   }
 });
+
+test("summary and saved coverage agree on fixture and unverified data sources",async t=>{
+  for (const live of [false,true]) {
+    const {run,out,root}=await setup(t,live);
+    const summary=await run();
+    for (const result of [summary,json(path.join(out,"coverage.json"))]) {
+      assert.equal(result.sourceChecked,!live);
+      assert.equal(result.sourceWarning,live ? "live-data-not-supplied" : null);
+    }
+    if (live) {
+      const report=await cli(["coverage","--data",path.join(root,"synthetic-data"),"--work",out]);
+      assert.equal(report.sourceChecked,true);
+    }
+  }
+});
+
+test("failed review and leaked staging after a failed rename leave no candidate",async t=>{
+  const {options,root,response,run,out}=await setup(t);
+  const clean=()=>{
+    assert.equal(fs.existsSync(out),false);
+    assert.deepEqual(fs.readdirSync(root).filter(n=>n.startsWith(".audio-staging-")),[]);
+  };
+  const review=t.mock.method(require("./voiceProduction"),"review",()=>{throw new Error("review failed");});
+  await assert.rejects(run(),/review failed/);
+  review.mock.restore();
+  clean();
+  const stage=async (target,write)=>{
+    await write(fs.mkdtempSync(path.join(path.dirname(target),".audio-staging-")));
+    throw new Error("rename failed");
+  };
+  await assert.rejects(candidate(options,{root,load:()=>response,stage}),/rename failed/);
+  clean();
+});
+
+test("beats work and re-signed ledgers reject fabricated renders and invalid replacements",async t=>{
+  const {work,jobs,run,out}=await setup(t);
+  const {register}=require("./voiceCandidate");
+  const file=path.join(work,"jobs.json");
+  for (const key of ["renderProvenance","renderId"]) {
+    save(file,{...jobs,[key]:null});
+    await assert.rejects(run(),/原始/);
+  }
+  save(file,jobs);
+  await run();
+  const next=json(path.join(out,"jobs.json"));
+  const {checksum,...ledger}=next.candidate;
+  const [a,b]=ledger.replacements;
+  const takes=new Map(ledger.replacements.map(r=>[r.takeId,{voiceId:r.voiceId,sha256:r.previousSha256}]));
+  const read=(candidate,extra={})=>register({...next,...extra,candidate},takes,new Map(),()=>{});
+  read(next.candidate);
+  for (const key of ["renderProvenance","renderId"]) assert.throws(()=>read(next.candidate,{[key]:null}));
+  for (const bad of [null,[],42]) assert.throws(()=>read(bad),/來源紀錄/);
+  for (const change of [
+    {baseVersion:ledger.version.toUpperCase()},{baseVersion:"../bad"},{baseVersion:123},
+    {replacements:[a,{...a,sourceSha256:b.sourceSha256,sha256:b.sha256}]},
+    {replacements:[a,{...b,sha256:a.sha256}]},
+    {replacements:[{...a,sha256:a.previousSha256},b]}
+  ]) {
+    const body={...ledger,...change};
+    assert.throws(()=>read({...body,checksum:digest(JSON.stringify(body))}),/來源紀錄|重複/);
+  }
+});
+
+test("clip audio must be canonical base64 even when permissive decoding yields the right digest",async t=>{
+  const {jobs,choices,response}=await setup(t);
+  const clip=response.clips[0];
+  for (const audio of [clip.audio+"\n",Buffer.from(clip.audio,"base64"),""]) {
+    clip.audio=audio;
+    assert.throws(()=>selectedClips(jobs,choices,"test",null,()=>response),/編碼/);
+  }
+});
+
+test("paths and all Python bridges reject unsafe names before launch",async t=>{
+  const {run,options,root,comparison,out}=await setup(t);
+  const {loadAutomatic,loadOpening}=require("./voiceCandidate");
+  const invalid=["",null,23,"https://host","file:python","//host/share","\\\\host\\share","a\0b","a\tb"];
+  for (const name of invalid) await assert.rejects(run({out:name}),/本機路徑/);
+  for (const python of [...invalid,"-c","  "]) {
+    assert.throws(()=>loadAutomatic(python),/本機 Python/);
+    assert.throws(()=>loadOpening(comparison,python),/本機 Python/);
+    await assert.rejects(candidate({...options,python},{root}),/本機 Python/);
+  }
+  const missing=path.join(root,"missing-python.exe");
+  assert.throws(()=>loadAutomatic(missing),/^Error: 未能核對自動主持試音。$/);
+  assert.throws(()=>loadOpening(comparison,missing),/^Error: 未能核對開獎試音。$/);
+  fs.symlinkSync(path.join(root,"absent"),out,process.platform==="win32"?"junction":"dir");
+  await assert.rejects(run(),/已存在/);
+});
