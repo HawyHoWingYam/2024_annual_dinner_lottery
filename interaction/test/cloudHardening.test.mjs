@@ -5,7 +5,7 @@ import test from 'node:test';
 import { signSeatToken, verifySeatToken, timingSafeEqualStr } from '../cloud/src/hmac.js';
 import { RaceCore } from '../cloud/src/raceCore.js';
 import {
-  RaceRoom, ADMIN_OPS_MAX_ROWS, WS_BUCKET_CAPACITY, WS_MAX_INVALID_FRAMES,
+  RaceRoom, MAX_ADMIN_BODY_BYTES, ADMIN_OPS_MAX_ROWS, WS_BUCKET_CAPACITY, WS_MAX_INVALID_FRAMES,
   SEAT_LIMIT_MAX_ENTRIES, SEAT_LIMIT_WINDOW_MS, WS_PENALTY_COOLDOWN_MS,
   WS_RECONNECT_MAX_PER_WINDOW, WS_RECONNECT_WINDOW_MS,
 } from '../cloud/src/raceRoom.js';
@@ -87,6 +87,136 @@ for (const native of [true, false]) {
     assert.deepEqual(calls, native ? [[16, false], [16, false]] : []);
   });
 }
+
+const auth = { Authorization: 'Bearer ' + secret };
+
+async function checkError(response, status, code) {
+  assert.equal(response.status, status);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+  const text = await response.text();
+  assert.doesNotMatch(text, /secret|sqlite|stack|Error:|worker\.js/i);
+  assert.deepEqual(JSON.parse(text), { ok: false, code });
+}
+
+for (const viaWorker of [true, false]) {
+  const target = viaWorker ? 'Worker' : 'RaceRoom';
+  test(target + ' bounds admin bytes before parsing and cancels oversized streams', async t => {
+    assert.equal(MAX_ADMIN_BODY_BYTES, 65536);
+    const { room } = roomFixture(t);
+    let lookups = 0;
+    const env = {
+      ADMIN_BEARER_SECRET: secret,
+      RACE_ROOM: {
+        idFromName() { return ++lookups; },
+        get() { return room; },
+      },
+    };
+    function post(body, length) {
+      const headers = { ...auth };
+      if (length !== undefined) headers['Content-Length'] = String(length);
+      const url = viaWorker ? 'https://example.test/api/admin/round' : 'https://room/admin/round';
+      const request = new Request(url, { method: 'POST', headers, body, duplex: 'half' });
+      return viaWorker ? worker.fetch(request, env) : room.fetch(request);
+    }
+    const exact = JSON.stringify({ opId: 'limit', ...round }).padEnd(65536);
+    await checkError(await post(exact + ' ', 65537), 413, 'PAYLOAD_TOO_LARGE');
+    for (const length of [65537, undefined, 10]) {
+      let pulls = 0;
+      let cancelled = false;
+      // Disable prefetch so pulls count only explicit reads.
+      const stream = new ReadableStream({
+        pull(controller) {
+          pulls++;
+          if (pulls === 1) controller.enqueue(new TextEncoder().encode(exact));
+          else if (pulls === 2) controller.enqueue(Uint8Array.of(32));
+          else controller.close();
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 });
+      await checkError(await post(stream, length), 413, 'PAYLOAD_TOO_LARGE');
+      assert.equal(cancelled, true);
+      assert.equal(pulls, length === 65537 ? 0 : 2);
+      assert.equal(stream.locked, false);
+    }
+    const wide = JSON.stringify({ value: '\u4e2d'.repeat(22000) });
+    assert.ok(wide.length < 65536 && new TextEncoder().encode(wide).length > 65536);
+    await checkError(await post(wide), 413, 'PAYLOAD_TOO_LARGE');
+    const broken = new ReadableStream({ pull() { throw new Error('secret'); } });
+    await checkError(await post(broken), 400, 'INVALID_JSON');
+    assert.equal(lookups, 0);
+    await checkError(await post('{'), 400, 'INVALID_JSON');
+    await checkError(await post(Uint8Array.of(34, 255, 34)), 400, 'INVALID_JSON');
+    const response = await post(exact, 65536);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal((await response.json()).ok, true);
+  });
+}
+
+test('Worker secures forwarded responses and strips client headers', async () => {
+  let forwarded;
+  const env = {
+    ADMIN_BEARER_SECRET: secret,
+    RACE_ROOM: {
+      idFromName: () => 'room',
+      get: () => ({ fetch(request) { forwarded = request; return new Response('ok'); } }),
+    },
+  };
+  for (const [method, path] of [['GET', '/admin/snapshot'], ['HEAD', '/admin/snapshot'],
+    ['POST', '/admin/round'], ['GET', '/public/state']]) {
+    const body = method === 'POST' ? '{}' : undefined;
+    const response = await worker.fetch(new Request('https://example.test/api' + path, {
+      method, body, headers: { ...auth, 'X-Client': 'private' },
+    }), env);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'ok');
+    assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.equal(forwarded.url, 'https://room' + path);
+    assert.equal(forwarded.method, method);
+    assert.equal(forwarded.headers.has('Authorization'), false);
+    assert.equal(forwarded.headers.has('X-Client'), false);
+    if (body) assert.equal(await forwarded.text(), body);
+    else assert.equal(forwarded.body, null);
+    if (path === '/public/state') {
+      assert.equal(response.headers.get('Content-Type'), 'application/json');
+      assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    }
+  }
+});
+
+test('Worker preserves the original WebSocket upgrade', async () => {
+  const sentinel = {};
+  const upgrade = { status: 101, webSocket: sentinel };
+  const token = await signSeatToken(seat, secret);
+  const response = await worker.fetch(new Request('https://example.test/ws/player?token=' + token, {
+    headers: { Upgrade: 'websocket' },
+  }), {
+    PLAYER_HMAC_SECRET: secret,
+    RACE_ROOM: { idFromName: () => 'room', get: () => ({ fetch: () => upgrade }) },
+  });
+  assert.equal(response, upgrade);
+  assert.equal(response.status, 101);
+  assert.equal(response.webSocket, sentinel);
+});
+
+test('Worker sanitizes synchronous errors and rejected room and asset requests', async () => {
+  function fail() { throw new Error('secret C:\\secret\\race.sqlite'); }
+  const reject = async () => fail();
+  const state = new Request('https://example.test/api/public/state');
+  for (const [request, env] of [
+    [state, { RACE_ROOM: { idFromName: fail } }],
+    [state, { RACE_ROOM: { idFromName: () => 'room', get: () => ({ fetch: reject }) } }],
+    [new Request('https://example.test/api/admin/snapshot', { headers: auth }), {
+      ADMIN_BEARER_SECRET: secret,
+      RACE_ROOM: { idFromName: () => 'room', get: () => ({ fetch: reject }) },
+    }],
+    [new Request('https://example.test/'), { ASSETS: { fetch: reject } }],
+    [{ url: 'invalid secret' }, {}],
+  ]) {
+    await checkError(await worker.fetch(request, env), 500, 'INTERNAL_ERROR');
+  }
+});
 
 class FakeSocket {
   readyState = 1;

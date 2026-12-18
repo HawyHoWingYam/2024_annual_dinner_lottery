@@ -3,6 +3,7 @@ import { RaceCore } from './raceCore.js';
 
 const commands = ['round', 'countdown', 'publish', 'abort', 'reset', 'revoke'];
 export const ADMIN_OPS_MAX_ROWS = 500;
+export const MAX_ADMIN_BODY_BYTES = 65_536;
 export const WS_BUCKET_CAPACITY = 12;
 export const WS_REFILL_PER_MS = 2 / 1000;
 export const WS_MAX_RATE_VIOLATIONS = 3;
@@ -13,9 +14,44 @@ export const WS_RECONNECT_WINDOW_MS = 30_000;
 export const WS_RECONNECT_MAX_PER_WINDOW = 10;
 export const WS_PENALTY_COOLDOWN_MS = 10_000;
 const json = (body, status = 200) => Response.json(body, {
-  status, headers: { 'Cache-Control': 'no-store' },
+  status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
 });
 const error = (code, status) => json({ ok: false, code }, status);
+
+export async function readBoundedBody(request, maxBytes = MAX_ADMIN_BODY_BYTES) {
+  const length = request.headers.get('Content-Length')?.trim();
+  if (length && /^\d+$/.test(length) && Number(length) > maxBytes) {
+    await request.body?.cancel?.().catch(() => {});
+    return { ok: false, code: 'PAYLOAD_TOO_LARGE', status: 413 };
+  }
+  if (!request.body) return { ok: true, bytes: new Uint8Array(0) };
+
+  const chunks = [];
+  let total = 0;
+  const reader = request.body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      if (total + chunk.byteLength > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, code: 'PAYLOAD_TOO_LARGE', status: 413 };
+      }
+      if (chunk.byteLength) chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes };
+}
 
 function close(ws, code, reason) {
   try { ws.close(code, reason); } catch { /* Already disconnected. */ }
@@ -168,7 +204,13 @@ export class RaceRoom {
       const name = path.slice(7);
       if (!commands.includes(name)) return error('NOT_FOUND', 404);
       let body;
-      try { body = await request.json(); } catch { return error('INVALID_JSON', 400); }
+      try {
+        const read = await readBoundedBody(request, MAX_ADMIN_BODY_BYTES);
+        if (!read.ok) return error(read.code, read.status);
+        body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(read.bytes));
+      } catch {
+        return error('INVALID_JSON', 400);
+      }
       if (typeof body?.opId !== 'string' || !/^[\w.:-]{1,128}$/.test(body.opId)) return error('INVALID_OP', 400);
       const now = Date.now();
       await this.advance(now);
