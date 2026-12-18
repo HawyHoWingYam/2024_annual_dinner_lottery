@@ -38,7 +38,7 @@ def make_test_panel(folder):
     if(!source.panel.testOnly) throw Error('TEST ONLY');
     writePages(process.argv[1],source);
     """
-    subprocess.run(["node", "-e", builder, str(folder)], cwd=ROOT, check=True, input=json.dumps(pairs).encode())
+    subprocess.run(["node", "-e", builder, str(folder)], cwd=ROOT, check=True, input=json.dumps(pairs).encode(), timeout=60)
     panel = json.loads((folder / "panel.json").read_bytes())
     assert panel["testOnly"] is True
     return panel
@@ -86,7 +86,7 @@ def run(browser, folder, panel):
     files = []
     for i, seat in enumerate(panel["seats"]):
         path = folder / ("TEST-" + str(i) + ".json")
-        path.write_text(json.dumps(dict(first, seat=seat, session=f"{i:032x}")), encoding="utf8")
+        path.write_text(json.dumps(dict(first, seat=seat, session=f"{i:032x}")), encoding="utf-8")
         files.append(path)
     page.goto((folder / "index.html").as_uri())
     assert "TEST ONLY" in page.inner_text(".test")

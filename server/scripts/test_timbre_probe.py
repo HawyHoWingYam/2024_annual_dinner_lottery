@@ -14,8 +14,28 @@ else:
 
 try:
     import numpy as np
-except ImportError:
+except ModuleNotFoundError as exc:
+    if (exc.name or "").split(".", 1)[0] != "numpy":
+        raise
     np = None
+
+
+def _import_live_voice(importer=None):
+    try:
+        if importer is not None:
+            return importer()
+        if __package__:
+            from . import live_voice as live
+        else:
+            import live_voice as live
+        return live
+    except ModuleNotFoundError as exc:
+        root = (exc.name or "").split(".", 1)[0]
+        if root not in {"numpy", "soundfile", "websockets"}:
+            raise
+        raise unittest.SkipTest(
+            f"Use the local mc-onnx Python for postprocessor imports (missing {root})"
+        ) from exc
 
 
 class Limits(unittest.TestCase):
@@ -31,6 +51,15 @@ class Limits(unittest.TestCase):
             with patch.object(Path, attr, lambda part: part == path.parent, create=True):
                 with self.assertRaisesRegex(ValueError, "junctions"):
                     p.output_path(path)
+
+    def test_live_voice_skips_only_missing_optional_dependencies(self):
+        for name in ("numpy", "soundfile", "websockets.client"):
+            with self.subTest(name=name), self.assertRaisesRegex(unittest.SkipTest, name.split(".")[0]):
+                _import_live_voice(Mock(side_effect=ModuleNotFoundError(name=name)))
+        for error in (ModuleNotFoundError(name="live_voice"), ImportError("broken import")):
+            with self.subTest(error=error), self.assertRaises(type(error)) as caught:
+                _import_live_voice(Mock(side_effect=error))
+            self.assertIs(caught.exception, error)
 
     def test_fixed_input_sets_and_wrong_holdout(self):
         self.assertEqual(p.inputs(False), list(p.h.PINS))
@@ -158,13 +187,7 @@ class Analysis(unittest.TestCase):
 
     def test_replay_matches_real_postprocessing_and_detects_drift(self):
         # Use the actual NumPy postprocessor without loading any graph.
-        try:
-            if __package__:
-                from . import live_voice as live
-            else:
-                import live_voice as live
-        except ImportError:
-            self.skipTest("Use the local mc-onnx Python for postprocessor imports")
+        live = _import_live_voice()
         t = np.arange(416*12) / 16000
         synthetic = (.012*np.sin(2*np.pi*200*t) + .025*np.sin(2*np.pi*4050*t)*(t>.1)).astype(np.float32)
         for role in p.h.ROLES:
