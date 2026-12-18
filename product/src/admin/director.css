@@ -233,3 +233,9 @@ html { scroll-padding-block:80px 150px; }
   #mc-position { max-width:48vw; }
   .live-dock { max-height:33vh; overflow-y:auto; }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-mode {
+    transition: none;
+  }
+}

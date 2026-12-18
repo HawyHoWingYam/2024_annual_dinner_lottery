@@ -1054,6 +1054,10 @@ button {
 }
 
 #stageKeyLockBadge {
+  top: 0.75rem !important;
+  bottom: auto !important;
+  left: 50% !important;
+  transform: translateX(-50%);
   border: 1.5px solid #ffd56b99;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
   font-size: clamp(14px, 1.6vh, 22px) !important;
@@ -1109,9 +1113,15 @@ button {
   50% { translate: 0 -3px; }
 }
 
-button:focus-visible {
-  outline: 3px solid #d19a45;
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 3px solid #144d43;
   outline-offset: 3px;
+  box-shadow: 0 0 0 6px #fffdf7;
 }
 
 @media (max-width: 720px) {
@@ -1348,6 +1358,11 @@ button:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .restock-worker.is-waiting {
+    animation: none;
+  }
+
+  .toast, .stage-prize-board,
   .avatar-stage-slot, .winner-card, .winner-card .winner-ball::after {
     transition: none;
   }
