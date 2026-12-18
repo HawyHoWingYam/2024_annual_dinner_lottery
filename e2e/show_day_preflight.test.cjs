@@ -58,7 +58,7 @@ const readyPacks = {
 };
 
 function fixture(t, count = 13) {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "show day & test "));
+  const temp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "show day & test "));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
   // Keep the stub's argv log outside the entire tree under observation.
   const base = path.join(temp, "base");

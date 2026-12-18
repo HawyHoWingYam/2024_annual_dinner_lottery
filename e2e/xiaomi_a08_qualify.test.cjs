@@ -116,7 +116,7 @@ function mock() {
   } else process.exit(4);
 }
 function fixture(t, options = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'a08 mock '));
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'a08 mock '));
   t.after(() => fs.rmSync(dir, { recursive:true, force:true }));
   const file = name => path.join(dir,name);
   fs.writeFileSync(file('mock.cjs'), '(' + mock.toString() + ')();');
