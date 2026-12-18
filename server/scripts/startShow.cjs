@@ -488,8 +488,8 @@ function gpuProfiles(c, runProbe = spawnSync) {
   const formats = profiles.map(id => data.tuning[id].format);
   if (formats.includes("rvc-pth-v2")) {
     const torch = runProbe(c.python, ["-B", "-X", "utf8", "-c",
-      "import numpy, soundfile, websockets, torch, sys; sys.exit(0 if torch.cuda.is_available() is True and torch.backends.cudnn.is_available() else 1)"], opts);
-    check(torch.status === 0, "RVC PyTorch requires numpy, soundfile, websockets and torch CUDA with cuDNN");
+      "import numpy, soundfile, websockets, torch, sys; from rvc import load_cuda_synthesizer; sys.exit(0 if callable(load_cuda_synthesizer) and torch.cuda.is_available() is True and torch.backends.cudnn.is_available() else 1)"], opts);
+    check(torch.status === 0, "RVC PyTorch requires numpy, soundfile, websockets, rvc.load_cuda_synthesizer and torch CUDA with cuDNN");
     if (!formats.includes("rvc-onnx-v1")) {
       return { ...info, runtime: "torch", cudaAvailable: true, cudnnAvailable: true, inferenceProbeOk: true };
     }
@@ -692,44 +692,51 @@ function verifyData({ dataDir, cacheDir, mirrorDir = null }, isolated = false) {
   const awards = csv.loadAwardsFile(dataDir);
   check(data.ok && !awards.errors.length &&
     require("../../product/src/lottery/lotteryEngine.cjs").validateDataset(data).ok, "Invalid event CSVs");
+  const help = require("../help");
+  const lotteryState = require("../lotteryState");
+  let state, rawSchema = null, backupPresent, backupMatches, auditPresent;
   try {
-    const help = require("../help");
     const rawPath = path.join(cacheDir, help.STATE_FILENAME);
     const bakPath = path.join(cacheDir, help.BACKUP_FILENAME);
     const auditPath = path.join(cacheDir, help.AUDIT_CSV_FILENAME);
     const rawBytes = help.readOptional(rawPath);
-    let rawSchema = null;
     if (rawBytes !== null) {
       const parsedRaw = JSON.parse(rawBytes.toString("utf8").replace(/^\uFEFF/, ""));
       rawSchema = parsedRaw.schemaVersion === undefined ? 1 : parsedRaw.schemaVersion;
     }
-    const state = help.loadState(cacheDir);
-    require("../lotteryState").assertMatchesDataset(state, data);
-    const backupPresent = Boolean(regular(bakPath));
-    const backupMatches = rawBytes !== null && backupPresent ? sha(rawBytes) === sha(fs.readFileSync(bakPath)) : null;
-    const auditPresent = Boolean(regular(auditPath));
-    const availableVideos = new Set(require("../mediaStore").scanVideoFiles(path.join(dataDir, "videos")).map(v => v.filename));
-    const missingAwardVideos = awards.sections
-      .filter(sec => sec.videoFile && !availableVideos.has(sec.videoFile))
-      .map(sec => ({ sectionId: sec.sectionId, videoFile: sec.videoFile }));
-    const packs = inspectPacksReadOnly(dataDir, awards, data);
-    return {
-      participants: data.participants.length,
-      records: state.records.length,
-      version: state.version,
-      rawSchema,
-      decodedSchema: state.schemaVersion,
-      migrationNeeded: rawSchema === 1,
-      backupPresent,
-      backupMatches,
-      auditPresent,
-      packs,
-      missingAwardVideos,
-      missingAwardVideoCount: missingAwardVideos.length
-    };
+    state = help.loadState(cacheDir);
+    lotteryState.assertMatchesDataset(state, data);
+    backupPresent = Boolean(regular(bakPath));
+    backupMatches = rawBytes !== null && backupPresent ? sha(rawBytes) === sha(fs.readFileSync(bakPath)) : null;
+    auditPresent = Boolean(regular(auditPath));
   } catch {
     check(false, "Event results do not match the dataset. Stop and verify the lottery backup");
   }
+  let availableVideos, missingAwardVideos, packs;
+  try {
+    availableVideos = new Set(require("../mediaStore").scanVideoFiles(path.join(dataDir, "videos")).map(v => v.filename));
+    missingAwardVideos = awards.sections
+      .filter(sec => sec.videoFile && !availableVideos.has(sec.videoFile))
+      .map(sec => ({ sectionId: sec.sectionId, videoFile: sec.videoFile }));
+    packs = inspectPacksReadOnly(dataDir, awards, data);
+  } catch (err) {
+    if (err?.reason || err?.code === "MODULE_NOT_FOUND") throw err;
+    check(false, "Cannot inspect event audio packs or videos: " + (err?.code || err?.message || "I/O error"));
+  }
+  return {
+    participants: data.participants.length,
+    records: state.records.length,
+    version: state.version,
+    rawSchema,
+    decodedSchema: state.schemaVersion,
+    migrationNeeded: rawSchema === 1,
+    backupPresent,
+    backupMatches,
+    auditPresent,
+    packs,
+    missingAwardVideos,
+    missingAwardVideoCount: missingAwardVideos.length
+  };
 }
 
 function cacheLocation(dir) {
@@ -1139,6 +1146,7 @@ async function main(argv) {
     await stopped;
   } finally {
     process.stdin.pause();
+    const hadServer = Boolean(server?.address());
     if (server?.listening) {
       const closed = new Promise(resolve => server.close(resolve));
       server.closeAllConnections();
@@ -1149,16 +1157,26 @@ async function main(argv) {
       await Promise.allSettled(children.map(child => child.close()));
       if (lock?.listening) await new Promise(resolve => lock.close(resolve));
       lease?.release();
-      if (server?.address || children.length) log("stopped");
+      if (hadServer || children.length) log("stopped");
     }
   }
 }
 
-module.exports = { leaseBuild, gpuProfiles };
+function formatErrorReason(err) {
+  if (err?.reason) return err.reason;
+  if (err?.code === "MODULE_NOT_FOUND") {
+    const firstLine = typeof err.message === "string" ? err.message.split(/\r?\n/)[0].trim() : "";
+    const detail = firstLine ? `${err.code}: ${firstLine}` : err.code;
+    return `${detail} (run npm ci in server/ or product/)`;
+  }
+  return err?.code || "Invalid local configuration or missing dependency";
+}
+
+module.exports = { leaseBuild, gpuProfiles, verifyData, formatErrorReason };
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch(err => {
-    log("error", { reason: err.reason || err.code || "Invalid local configuration or missing dependency" });
+    log("error", { reason: formatErrorReason(err) });
     process.exitCode = 1;
   });
 }

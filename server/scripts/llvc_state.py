@@ -227,6 +227,7 @@ def compare(path, blocks, benchmark):
     _verified(SOURCE, SOURCE_SHA)
     _verified(path, STATE_SHA)
     import numpy as np
+    import onnxruntime as ort
     if __package__:
         from . import live_voice
     else:
@@ -288,7 +289,7 @@ def compare(path, blocks, benchmark):
     report = dict(sourceSha256=SOURCE_SHA, sha256=STATE_SHA, bitwiseEqual=True, blockSize=BLOCK,
                   blocks=blocks, probeBlocks=1, warmupBlocks=warmup, checkedBlocks=blocks+warmup+1,
                   outputSha256={k: h.hexdigest() for k,h in hashes.items()},
-                  runtime=live_voice.ort.__version__, numpy=np.__version__)
+                  runtime=ort.__version__, numpy=np.__version__)
     if benchmark:
         report["inferenceMs"] = dict(reference=_summary(times[0]), optimized=_summary(times[1]))
         report["speedup"] = round(sum(times[0])/sum(times[1]), 4)

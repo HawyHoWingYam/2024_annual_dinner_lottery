@@ -738,7 +738,7 @@ test("legacy wrapper falls back to -NoVoice with a broken python.exe", {skip:pro
   const wrapper = path.join(root, "start-with-aimc.ps1");
   fs.copyFileSync(path.join(ROOT, path.basename(wrapper)), wrapper);
   fs.writeFileSync(path.join(root, "start-show.ps1"),
-    "param([int]$LotteryPort,[switch]$NoStudio,[switch]$NoVoice,[switch]$CheckOnly,[switch]$Offline)\n" +
+    "param([int]$LotteryPort,[switch]$NoStudio,[switch]$NoVoice,[switch]$CheckOnly,[switch]$Offline,[string]$VoicePython)\n" +
     "if ($NoVoice -and $CheckOnly -and $Offline) { exit 0 }; exit 2");
   const python = path.join(root, "artifacts/mc-onnx/Scripts/python.exe");
   fs.mkdirSync(path.dirname(python), {recursive:true});
@@ -747,6 +747,41 @@ test("legacy wrapper falls back to -NoVoice with a broken python.exe", {skip:pro
     {...cwd, timeout:15000, encoding:"utf8"});
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /-NoVoice/);
+});
+
+test("legacy wrapper forwards -VoicePython when probe succeeds and falls back when broken", {skip:process.platform !== "win32"}, t => {
+  const root = fixture(t);
+  const wrapper = path.join(root, "start-with-aimc.ps1");
+  fs.copyFileSync(path.join(ROOT, path.basename(wrapper)), wrapper);
+  fs.writeFileSync(path.join(root, "start-show.ps1"),
+    "param([int]$LotteryPort,[switch]$NoStudio,[switch]$NoVoice,[switch]$CheckOnly,[switch]$Offline,[string]$VoicePython)\n" +
+    "Write-Output \"FORWARD:$NoVoice|$VoicePython\"\n" +
+    "exit 0\n");
+  const broken = path.join(root, "custom-broken.exe");
+  fs.writeFileSync(broken, "not an exe");
+  const fallback = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly", "-VoicePython", broken],
+    {...cwd, timeout:15000, encoding:"utf8"});
+  assert.equal(fallback.status, 0, fallback.stderr);
+  assert.match(fallback.stdout, /FORWARD:True\|/);
+
+  const empty = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly", "-VoicePython", "   "],
+    {...cwd, timeout:15000, encoding:"utf8"});
+  assert.notEqual(empty.status, 0);
+  assert.match(empty.stderr, /Empty path: VoicePython/);
+
+  const pyLookup = spawnSync("where.exe", ["python.exe"], {...cwd, timeout:5000, encoding:"utf8"});
+  const sysPython = pyLookup.status === 0 ? pyLookup.stdout.trim().split(/\r?\n/)[0]?.trim() : "";
+  if (sysPython && fs.existsSync(sysPython)) {
+    const stubs = path.join(root, "py-stubs");
+    fs.mkdirSync(stubs);
+    for (const mod of ["numpy", "onnxruntime", "soundfile", "websockets"]) {
+      fs.writeFileSync(path.join(stubs, mod + ".py"), "");
+    }
+    const forwarded = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly", "-VoicePython", sysPython],
+      {...cwd, timeout:15000, encoding:"utf8", env: { ...process.env, PYTHONPATH: stubs }});
+    assert.equal(forwarded.status, 0, forwarded.stderr);
+    assert.ok(forwarded.stdout.includes(`FORWARD:False|${sysPython}`), forwarded.stdout);
+  }
 });
 
 test("check-only distinguishes manifest coverage from missing and corrupt WAV files", async t => {
@@ -848,13 +883,102 @@ test("torch-only preflight reports CUDA and cuDNN only after a successful probe"
   const { gpuProfiles } = require(ENTRY);
   const config = { voiceEngine: "rvc-cuda" };
   const stdout = JSON.stringify({ blockSizes: { male_host: 640 }, tuning: { male_host: { format: "rvc-pth-v2" } } });
-  const probe = status => (_, args) => args[4].includes("torch.cuda.is_available") ? { status } : { status: 0, stdout };
-  assert.throws(() => gpuProfiles(config, probe(1)), /torch CUDA with cuDNN/);
+  const probe = status => (_, args) => {
+    if (args[4].includes("torch.cuda.is_available")) {
+      assert.match(args[4], /from rvc import load_cuda_synthesizer/);
+      return { status };
+    }
+    return { status: 0, stdout };
+  };
+  assert.throws(() => gpuProfiles(config, probe(1)), /rvc\.load_cuda_synthesizer.*torch CUDA with cuDNN/);
   const info = gpuProfiles(config, probe(0));
   assert.equal(info.runtime, "torch");
   assert.equal(info.cudaAvailable, true);
   assert.equal(info.cudnnAvailable, true);
   assert.equal(info.inferenceProbeOk, true);
+});
+
+test("formatErrorReason surfaces missing module detail and npm ci hint on MODULE_NOT_FOUND", () => {
+  const { formatErrorReason } = require(ENTRY);
+  const missing = Object.assign(new Error("Cannot find module 'express'\nRequire stack:\n- server/server.js"), {
+    code: "MODULE_NOT_FOUND"
+  });
+  const reason = formatErrorReason(missing);
+  assert.match(reason, /MODULE_NOT_FOUND/);
+  assert.match(reason, /Cannot find module 'express'/);
+  assert.match(reason, /npm ci/);
+  assert.equal(formatErrorReason({ reason: "Explicit reason", code: "MODULE_NOT_FOUND" }), "Explicit reason");
+  assert.equal(formatErrorReason({ code: "EACCES", message: "denied" }), "EACCES");
+});
+
+test("verifyData separates media/pack I/O failures from lottery dataset mismatch", t => {
+  const Module = require("node:module");
+  const root = fixture(t);
+  const dataDir = path.join(root, "data");
+  const cacheDir = path.join(root, "cache");
+  fs.mkdirSync(dataDir);
+  fs.mkdirSync(cacheDir);
+  let stateMismatch = false;
+  let videoIoError = false;
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (parent?.filename === ENTRY) {
+      if (request === "../csvData") {
+        return {
+          loadDataFiles: () => ({ ok: true, participants: [1, 2], prizes: [] }),
+          loadAwardsFile: () => ({ errors: [], sections: [] })
+        };
+      }
+      if (request === "../../product/src/lottery/lotteryEngine.cjs") {
+        return { validateDataset: () => ({ ok: true }) };
+      }
+      if (request === "../help") {
+        return {
+          STATE_FILENAME: "state.json",
+          BACKUP_FILENAME: "state.json.bak",
+          AUDIT_CSV_FILENAME: "lottery_results.csv",
+          readOptional: () => null,
+          loadState: () => ({ records: [], version: 1, schemaVersion: 2 })
+        };
+      }
+      if (request === "../lotteryState") {
+        return {
+          assertMatchesDataset: () => {
+            if (stateMismatch) throw new Error("dataset mismatch");
+          }
+        };
+      }
+      if (request === "../mediaStore") {
+        return {
+          isAllowedVideoFilename: () => false,
+          scanVideoFiles: () => {
+            if (videoIoError) throw Object.assign(new Error("disk read failed"), { code: "EIO" });
+            return [];
+          }
+        };
+      }
+      if (request === "../speechPlan") {
+        return { buildExpectedClipPlan: () => [] };
+      }
+    }
+    return origLoad.apply(this, arguments);
+  };
+  t.after(() => { Module._load = origLoad; });
+  const { verifyData } = require(ENTRY);
+
+  const ok = verifyData({ dataDir, cacheDir }, true);
+  assert.equal(ok.participants, 2);
+  assert.equal(ok.missingAwardVideoCount, 0);
+
+  stateMismatch = true;
+  assert.throws(() => verifyData({ dataDir, cacheDir }, true), /Event results do not match the dataset/);
+  stateMismatch = false;
+
+  videoIoError = true;
+  assert.throws(
+    () => verifyData({ dataDir, cacheDir }, true),
+    err => /Cannot inspect event audio packs or videos: EIO/.test(err.reason) && !/do not match the dataset/.test(err.reason)
+  );
 });
 
 test("PowerShell rejects empty and whitespace MeanvcSteps", { skip: process.platform !== "win32" }, () => {

@@ -139,6 +139,18 @@ class Readings(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "一份"):
             r.read_take(self.folder, self.role)
 
+    def test_command_falls_back_to_resolved_path_across_drives(self):
+        job = r.job_for(self.role)
+        anchor = self.root / "fake-anchor.wav"
+        with patch.object(pilot.os.path, "relpath", side_effect=ValueError("path is on mount 'D:', start on mount 'C:'")):
+            flags = pilot.command(job, self.folder, anchor)
+        self.assertEqual(flags[flags.index("-m") + 1], str((pilot.CPU / pilot.MODEL).resolve()))
+        self.assertEqual(flags[flags.index("-mm") + 1], str((pilot.CPU / pilot.PROJECTOR).resolve()))
+        self.assertEqual(flags[flags.index("--tts-speaker-file") + 1], str(anchor.resolve()))
+        if os.name == "nt":
+            win_flags = pilot.command(job, Path("C:/tmp-cross-drive/take"), Path("D:/repo-cross-drive/anchor.wav"))
+            self.assertEqual(win_flags[win_flags.index("--tts-speaker-file") + 1], str(Path("D:/repo-cross-drive/anchor.wav").resolve()))
+
     def fake_comparison(self):
         def details(index):
             return dict(sha256=f"{index:064x}", lufs=-23, estimatedTruePeakDb=-6,

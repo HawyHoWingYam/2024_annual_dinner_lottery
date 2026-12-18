@@ -199,7 +199,10 @@ def anchor_sha(args, lines):
 
 def command(job, folder, anchor):
     def relative(path):
-        return os.path.relpath(path, folder)
+        try:
+            return os.path.relpath(path, folder)
+        except ValueError:
+            return str(Path(path).resolve())
     n = str(job["threads"])
     flags = ["--offline", "-ngl", "0", "--no-mmproj-offload", "-t", n, "-tb", n,
              "-s", str(job["seed"]), "-n", str(job["maxTokens"]),

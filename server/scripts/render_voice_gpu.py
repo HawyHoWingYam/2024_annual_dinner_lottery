@@ -991,14 +991,16 @@ def _shift_voice(signal, rate, pitch_semitones, formant_shift):
     if _dsp_engine() == "parselmouth":
         from parselmouth import Sound, praat
         sound = Sound(x, sampling_frequency=rate)
-        shifted = praat.call(sound, "Change gender", 75, 600, formant, 0, pitch, 1.0)
+        new_median = 0
         if pitch != 1.0:
-            # Praat's range multiplier alone leaves the median unchanged.
-            # Set the requested semitone offset even for a flat delivery.
+            # Praat's Change gender multiplicatively scales all F0 when given a
+            # non-zero new pitch median, so a single pass shifts median and
+            # preserves relative Cantonese tone contour without pitch^2 scaling.
             track = sound.to_pitch(pitch_floor=75, pitch_ceiling=600)
             median = praat.call(track, "Get quantile", 0, 0, 0.5, "Hertz")
             checked(math.isfinite(median) and median > 0, "Cannot determine voice pitch")
-            shifted = praat.call(shifted, "Change gender", 75, 600, 1.0, median * pitch, 1.0, 1.0)
+            new_median = median * pitch
+        shifted = praat.call(sound, "Change gender", 75, 600, formant, new_median, 1.0, 1.0)
         y = shifted.values[0]
     else:
         y = _ffmpeg_shift(x, rate, pitch, formant)

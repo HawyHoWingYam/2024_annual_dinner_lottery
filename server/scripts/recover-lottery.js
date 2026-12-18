@@ -1,6 +1,7 @@
 const path = require("node:path");
 const fs = require("node:fs");
 const { randomUUID } = require("node:crypto");
+const { parseArgs } = require("node:util");
 const help = require("../help");
 const { decode, digest, assertMatchesDataset } = require("../lotteryState");
 const { loadDataFiles } = require("../csvData");
@@ -63,17 +64,55 @@ function restore(cacheDir, dataDir, expectedHash) {
   return inspect(cacheDir, dataDir);
 }
 
-if (require.main === module) {
-  const args = process.argv.slice(2);
-  const cacheDir = path.resolve(__dirname, "../cache");
-  const dataDir = path.resolve(__dirname, "../data");
+const USAGE = "請使用 --status [--data <dir>] [--cache <dir>] 檢查，或先停止服務並核對備份後使用 --restore <backupHash> [--data <dir>] [--cache <dir>]。";
+
+function resolveOptionDir(value, flag, fallback) {
+  if (value === undefined) return fallback;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("--") || /^[\\/]{2}|^[a-z]+:\/\//i.test(trimmed)) {
+    throw new Error(`無效的 ${flag} 路徑，請提供本機目錄。`);
+  }
+  return path.resolve(trimmed);
+}
+
+function parseCliArgs(argv) {
+  let parsed;
   try {
-    if (args.length === 1 && args[0] === "--status") {
-      console.log(JSON.stringify(inspect(cacheDir, dataDir), null, 2));
-    } else if (args.length === 2 && args[0] === "--restore") {
-      console.log(JSON.stringify(restore(cacheDir, dataDir, args[1]), null, 2));
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: false,
+      options: {
+        status: { type: "boolean" },
+        restore: { type: "string" },
+        data: { type: "string" },
+        cache: { type: "string" }
+      }
+    });
+  } catch {
+    throw new Error(USAGE);
+  }
+  const { values } = parsed;
+  const hasStatus = Boolean(values.status);
+  const hasRestore = values.restore !== undefined;
+  if (hasStatus === hasRestore) {
+    throw new Error(USAGE);
+  }
+  const expectedHash = hasRestore ? values.restore.trim() : null;
+  if (hasRestore && (!expectedHash || expectedHash.startsWith("-"))) {
+    throw new Error(USAGE);
+  }
+  const cacheDir = resolveOptionDir(values.cache, "--cache", path.resolve(__dirname, "../cache"));
+  const dataDir = resolveOptionDir(values.data, "--data", path.resolve(__dirname, "../data"));
+  return { mode: hasStatus ? "status" : "restore", expectedHash, cacheDir, dataDir };
+}
+
+if (require.main === module) {
+  try {
+    const cli = parseCliArgs(process.argv.slice(2));
+    if (cli.mode === "status") {
+      console.log(JSON.stringify(inspect(cli.cacheDir, cli.dataDir), null, 2));
     } else {
-      throw new Error("請使用 --status 檢查，或先停止服務並核對備份後使用 --restore <backupHash>。");
+      console.log(JSON.stringify(restore(cli.cacheDir, cli.dataDir, cli.expectedHash), null, 2));
     }
   } catch (err) {
     console.error(err.code || err.message);
@@ -81,4 +120,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { inspect, restore };
+module.exports = { inspect, restore, parseCliArgs };
