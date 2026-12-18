@@ -2,6 +2,7 @@ import { createRaceRenderer } from './raceRenderer.js';
 import { createGameAudioController } from './gameAudio.js';
 
 const sections = new Set(['standby', 'leaderboard', 'draw', 'raceStage']);
+const hasValidSeq = value => Number.isSafeInteger(value) && value >= 0;
 
 function safeCall(fn) {
   try {
@@ -197,18 +198,18 @@ export function createProjectionController({
   windowObj = typeof window !== 'undefined' ? window : undefined,
   mediaDevices = windowObj?.navigator?.mediaDevices ?? globalThis.navigator?.mediaDevices,
   audioEl = doc?.getElementById?.('gameAudio') ?? null,
+  audioGuard = createAudioGuard(audioEl),
   gsapObj = windowObj?.gsap ?? globalThis.gsap ?? null,
   setIntervalFn = setInterval, clearIntervalFn = clearInterval,
 } = {}) {
   const connection = doc.getElementById('connection');
   const stageEl = doc.getElementById('raceStage');
   const intervals = new Set(), removers = [];
-  const audioGuard = createAudioGuard(audioEl);
   const gsapMode = { destroyed: false, zeroWidth: true, snap: false, inactive: true };
   const originalGsap = windowObj && Object.getOwnPropertyDescriptor(windowObj, 'gsap');
   const guardedGsap = gsapObj && createGuardedGsap(gsapObj, () => gsapMode);
   const killStage = () => safeCall(() => guardedGsap?.killAll(collectStageTargets(stageEl)));
-  let destroyed = false, lastStopSeq = 0;
+  let destroyed = false, lastStopSeq = 0, lastAudioRevision = -1;
   race ??= createTimedRenderer(stageEl, intervals);
   if (!audio) {
     audio = createGameAudioController({
@@ -290,14 +291,28 @@ export function createProjectionController({
     }
     if (!state || typeof state !== 'object' || Array.isArray(state)) return;
 
-    // A reconnect snapshot contains persisted cues that must not replay.
-    const seq = state.audio?.stopSeq;
-    const stopSeq = Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
-    const stopTriggered = !state.audio || state.audio.enabled !== true || stopSeq > lastStopSeq;
-    if (stopTriggered) audioGuard.emergencyStop(state.audio?.enabled !== true);
-    else audioGuard.setMuted(false);
-    lastStopSeq = Math.max(lastStopSeq, stopSeq);
-    safeCall(() => audio.sync(state.audio, baseline, state.race?.lastCue?.seq));
+    const audioState = state.audio && typeof state.audio === 'object' && !Array.isArray(state.audio) ? state.audio : null;
+    const stopSeq = hasValidSeq(audioState?.stopSeq) ? audioState.stopSeq : 0;
+    const audioRevision = hasValidSeq(audioState?.audioRevision) ? audioState.audioRevision : null;
+    const staleAudio = Boolean(audioState) && !baseline && (
+      (audioRevision !== null && lastAudioRevision >= 0 && audioRevision < lastAudioRevision) ||
+      stopSeq < lastStopSeq
+    );
+    if (!staleAudio) {
+      // A restarted server may reset both counters and retain old cues.
+      if (baseline) {
+        lastStopSeq = stopSeq;
+        lastAudioRevision = audioRevision ?? -1;
+      }
+      const stopTriggered = !audioState || audioState.enabled !== true || (!baseline && stopSeq > lastStopSeq);
+      if (stopTriggered) audioGuard.emergencyStop(audioState?.enabled !== true);
+      else audioGuard.setMuted(false);
+      if (!baseline) {
+        lastStopSeq = Math.max(lastStopSeq, stopSeq);
+        if (audioRevision !== null) lastAudioRevision = Math.max(lastAudioRevision, audioRevision);
+      }
+      safeCall(() => audio.sync(audioState, baseline, state.race?.lastCue?.seq));
+    }
     baseline = false;
     connection.textContent = '';
     delete connection.dataset.state;

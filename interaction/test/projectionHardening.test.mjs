@@ -81,8 +81,9 @@ function fixture(t, overrides = {}) {
     };
   }
   const timer = globalThis.setInterval;
+  const audioGuard = createAudioGuard(raw);
   const controller = createProjectionController({
-    doc, stream, windowObj: win, race: (...args) => races.push(args),
+    doc, stream, audioGuard, windowObj: win, race: (...args) => races.push(args),
     setIntervalFn: (fn, delay) => delay, clearIntervalFn: id => cleared.push(id),
     ...overrides,
   });
@@ -90,7 +91,7 @@ function fixture(t, overrides = {}) {
   t.after(controller.destroy);
   const send = state => controller.handleEvent({ data: JSON.stringify(state) });
   const audio = patch => send({ audio: { enabled: true, sinkId: '', volume: .5, stopSeq: 0, ...patch } });
-  return { controller, get, raw, win, stream, stage, send, audio, mediaDevices, gsap, calls, killed, races, cleared };
+  return { controller, get, raw, audioGuard, win, stream, stage, send, audio, mediaDevices, gsap, calls, killed, races, cleared };
 }
 
 function playing(raw) {
@@ -158,6 +159,111 @@ async function pendingClip(t) {
   assert.ok(started);
   return { ...f, pending };
 }
+
+function trackSync(t, f) {
+  const sync = t.mock.fn();
+  const spy = fixture(t, { audio: { sync, stopNow() {} } });
+  const send = (audio, panels = {}) => {
+    const frame = { audio, ...panels };
+    spy.send(frame);
+    f.send(frame);
+  };
+  return { sync, send };
+}
+
+for (const [reason, stale] of Object.entries({
+  'older stop and revision': { stopSeq: 0, audioRevision: 1 },
+  'older revision at same stop': { stopSeq: 1, audioRevision: 2 },
+  'older legacy stop': { stopSeq: 0 },
+})) {
+  test('stale audio cannot undo emergency stop: ' + reason, async t => {
+    const f = await pendingClip(t);
+    const { sync, send } = trackSync(t, f);
+    send({ enabled: true, stopSeq: 0, audioRevision: 1 });
+    send({ enabled: false, stopSeq: 1, audioRevision: stale.stopSeq === 1 ? 3 : 2 });
+    stopped(f.raw);
+    const race = { state: 'RUNNING' };
+    send({ enabled: true, ...stale, manualCue: { seq: 3, id: 'old' } }, { stageView: 'race', race });
+    assert.equal(f.stage.hidden, false);
+    assert.deepEqual(f.races.at(-1), [race, true]);
+    assert.equal(sync.mock.callCount(), 2);
+
+    playing(f.raw);
+    f.pending.resolve();
+    await flush();
+    stopped(f.raw);
+    const play = f.raw.play = t.mock.fn(() => { f.raw.paused = false; });
+    await f.audioGuard.element.play();
+    assert.equal(play.mock.callCount(), 0);
+    stopped(f.raw);
+
+    const winner = { enabled: true, stopSeq: 1, audioRevision: 4, manualCue: { seq: 4, id: 'winner' } };
+    send(winner);
+    await flush();
+    assert.equal(sync.mock.callCount(), 3);
+    assert.deepEqual(sync.mock.calls.at(-1).arguments, [winner, false, undefined]);
+    assert.equal(play.mock.callCount(), 1);
+    assert.equal(f.raw.src, '/api/interaction/audio/clip/winner');
+    assert.equal(f.raw.paused, false);
+  });
+}
+
+test('reconnect preserves stopSeq and resets audioRevision without replaying a persisted cue', async t => {
+  const f = fixture(t);
+  const send = audio => f.send({ audio });
+  send({ enabled: true, stopSeq: 0, audioRevision: 0 });
+  await f.get('audioUnlockBtn').onclick();
+  send({ enabled: false, stopSeq: 5, audioRevision: 12 });
+  f.controller.handleError();
+  const play = f.raw.play = t.mock.fn(() => { f.raw.paused = false; });
+  send({ enabled: true, stopSeq: 5, audioRevision: 0, manualCue: { seq: 1, id: 'old' } });
+  await flush();
+  assert.equal(play.mock.callCount(), 0);
+  await f.audioGuard.element.play();
+  assert.equal(play.mock.callCount(), 1);
+
+  send({ enabled: false, stopSeq: 6, audioRevision: 1 });
+  send({ enabled: true, stopSeq: 5, audioRevision: 0 });
+  await f.audioGuard.element.play();
+  assert.equal(play.mock.callCount(), 1);
+  stopped(f.raw);
+
+  send({ enabled: true, stopSeq: 6, audioRevision: 2, manualCue: { seq: 2, id: 'start' } });
+  await flush();
+  assert.equal(play.mock.callCount(), 2);
+  assert.equal(f.raw.src, '/api/interaction/audio/clip/start');
+  assert.equal(f.raw.paused, false);
+});
+
+test('projection resets both audio counters on a reconnect baseline', async t => {
+  const sync = t.mock.fn();
+  const spy = fixture(t, { audio: { sync, stopNow() {} } });
+  const send = audio => spy.send({ audio });
+  const play = spy.raw.play = t.mock.fn();
+  send({ enabled: false, stopSeq: 5, audioRevision: 12 });
+  spy.controller.handleError();
+
+  const snapshot = { enabled: true, stopSeq: 0, audioRevision: 0, manualCue: { seq: 1, id: 'old' } };
+  send(snapshot);
+  assert.deepEqual(sync.mock.calls.at(-1).arguments, [snapshot, true, undefined]);
+  await spy.audioGuard.element.play();
+  assert.equal(play.mock.callCount(), 1);
+
+  send({ enabled: false, stopSeq: 1, audioRevision: 1 });
+  assert.equal(sync.mock.callCount(), 3);
+  await spy.audioGuard.element.play();
+  assert.equal(play.mock.callCount(), 1);
+
+  send({ enabled: true, stopSeq: 0, audioRevision: 0 });
+  assert.equal(sync.mock.callCount(), 3);
+  await spy.audioGuard.element.play();
+  assert.equal(play.mock.callCount(), 1);
+
+  send({ enabled: true, stopSeq: 1, audioRevision: 2 });
+  assert.equal(sync.mock.callCount(), 4);
+  await spy.audioGuard.element.play();
+  assert.equal(play.mock.callCount(), 2);
+});
 
 for (const [reason, stop] of Object.entries({
   stopSeq: f => { f.audio({ stopSeq: 1 }); f.audio({ stopSeq: 2 }); },
