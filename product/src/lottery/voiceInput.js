@@ -15,6 +15,32 @@ function deviceError(engineName) {
     : "變聲器未連接，請先啟動本機變聲服務（MeanVC2/RVC/LLVC）同測試咪高峰");
 }
 
+const permissionDenied = "未授權使用咪高峰，請在主投影核對權限";
+const MIC_ERRORS = new Map([
+  ["NotAllowedError", permissionDenied],
+  ["SecurityError", permissionDenied],
+  ["NotFoundError", "找不到所選咪高峰，請核對裝置"],
+  ["NotReadableError", "未能讀取咪高峰，請檢查是否被其他程式佔用"],
+  ["OverconstrainedError", "咪高峰不支援此設定，請核對選擇"],
+  ["AbortError", "咪高峰啟動已取消，請重試"]
+]);
+
+function abortError(message) {
+  return typeof DOMException === "function"
+    ? new DOMException(message, "AbortError")
+    : Object.assign(new Error(message), { name: "AbortError" });
+}
+
+function mapMicError(err) {
+  const name = typeof err?.name === "string" ? err.name : "Error";
+  const message = MIC_ERRORS.get(name) ?? "未能開啟咪高峰，請核對裝置及權限";
+  if (name === "AbortError") return abortError(message);
+  const mapped = new Error(message);
+  mapped.name = name;
+  mapped.cause = err;
+  return mapped;
+}
+
 let nextSession = 0;
 
 function stopTracks(stream) {
@@ -86,7 +112,7 @@ export async function openConvertedInput({
     try { worker.postMessage({ type: "stop" }); } catch {}
     const terminate = () => { try { worker.terminate(); } catch {} };
     try { setTimeout(terminate, 250); } catch { terminate(); }
-    if (!settled && failOpen) failOpen(new DOMException("取消接手", "AbortError"));
+    if (!settled && failOpen) failOpen(abortError("取消接手"));
   }
   function fault(err = deviceError(activeEngine)) {
     if (done) return;
@@ -121,14 +147,20 @@ export async function openConvertedInput({
     activeEngine = normalizeEngineName(meta.engine) || activeEngine;
     if (done) throw deviceError(activeEngine);
     const enableAecNs = aecNs !== false;
-    const acquired = await navigator.mediaDevices.getUserMedia({ video: false, audio: {
-      ...(input === "default" ? {} : { deviceId: { exact: input } }),
-      channelCount: 1, echoCancellation: enableAecNs, noiseSuppression: enableAecNs, autoGainControl: false
-    } });
+    let acquired;
+    try {
+      acquired = await navigator.mediaDevices.getUserMedia({ video: false, audio: {
+        ...(input === "default" ? {} : { deviceId: { exact: input } }),
+        channelCount: 1, echoCancellation: enableAecNs, noiseSuppression: enableAecNs, autoGainControl: false
+      } });
+    } catch (err) {
+      if (done || signal?.aborted) throw abortError("取消接手");
+      throw mapMicError(err);
+    }
     // Permission may arrive after close() has already released this session.
     if (done || signal?.aborted) {
       stopTracks(acquired);
-      throw new DOMException("取消接手", "AbortError");
+      throw abortError("取消接手");
     }
     stream = acquired;
     track = stream.getAudioTracks()[0];

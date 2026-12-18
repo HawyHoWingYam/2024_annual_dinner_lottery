@@ -94,7 +94,7 @@ function receive({ data }) {
   if (samples.some(x => x !== 0) && samples.every((x, i) => x === dry[i])) {
     return release("變聲器回傳未經處理訊號，已截斷");
   }
-  if (latency > 320) return release("變聲回傳超時");
+  if (latency > 320) return release("變聲回傳逾時");
   if (samples.some(x => !Number.isFinite(x) || Math.abs(x) > 1.01)) return release("變聲音量無效");
   try { link.postMessage(converted, [converted]); } catch { return release("變聲串流已中斷"); }
   peakMs = Math.max(peakMs, latency);
