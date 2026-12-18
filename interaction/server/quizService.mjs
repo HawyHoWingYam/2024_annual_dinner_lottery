@@ -1,5 +1,5 @@
 import { createHash, randomInt } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { access, readFile, rm } from 'node:fs/promises';
 import { safeWatchDir } from './downloadsWatcher.mjs';
 import path from 'node:path';
 import { formatGroupedCode, normalizeGameCode } from '../src/scoring/codeCheck.js';
@@ -82,6 +82,7 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
     try {
       parsed = await extractQuizRows(saved, { mapping, answerKey, questionCount });
       if (parsed.sha256 !== receipt.sha256 ||
+          (!parsed.usedCorrectCountColumn && parsed.questionColumns.length !== questionCount) ||
           (mapping?.questionColumns && !mapping.correctCountColumn && mapping.questionColumns.length !== questionCount)) {
         throw problem('WORKBOOK_MISMATCH');
       }
@@ -132,19 +133,24 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
         const bytes = buffer ?? (filePath && await readFile(outsideRepo(filePath)));
         if (!(bytes instanceof Uint8Array) || !bytes.length) throw problem('QUIZ_XLSX_INVALID', 422);
         const sha256 = createHash('sha256').update(bytes).digest('hex');
-        if (state.importedHashes.includes(sha256)) return { ok: true, duplicateFile: true, state: await admin(state) };
+        const isDuplicate = source === 'manual'
+          ? state.lastImport?.sha256 === sha256
+          : state.importedHashes.includes(sha256);
+        if (isDuplicate) return { ok: true, duplicateFile: true, state: await admin(state) };
         const original = path.win32.basename(fileName || filePath || 'quiz.xlsx');
         const base = original.replace(/\.xlsx$/i, '').slice(0, 90).replace(/[^\p{L}\p{N}_. -]/gu, '_') || 'quiz';
         const savedFile = sha256.slice(0, 12) + '-' + base + '.xlsx';
+        const targetPath = store.importPath(savedFile);
+        const existed = await access(targetPath).then(() => true, () => false);
         await store.saveImport(savedFile, bytes);
         let audit;
         try {
           audit = await scoreWorkbook(state, { fileName: original, savedFile, sha256, source, importedAt: now() });
         } catch (err) {
-          await rm(store.importPath(savedFile), { force: true });
+          if (!existed) await rm(targetPath, { force: true });
           throw err;
         }
-        state.importedHashes.push(sha256);
+        if (!state.importedHashes.includes(sha256)) state.importedHashes.push(sha256);
         await commit(state, 'QUIZ_IMPORT', actor, audit);
         return { ok: true, duplicateFile: false, state: await admin(state) };
       });

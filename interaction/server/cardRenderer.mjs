@@ -2,20 +2,11 @@ import QRCode from 'qrcode';
 import { signSeatToken, TEAMS } from '../cloud/src/hmac.js';
 import { formatGroupedCode } from '../src/scoring/codeCheck.js';
 import { defaults, problem } from './store.mjs';
+import { assertSafeCardOutput, checkParticipantCardSafety, escapeHtml as escape, forbidden } from './cardSafety.mjs';
 
-const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
-  .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+export { assertSafeCardOutput, checkParticipantCardSafety };
+
 const qr = url => QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
-const forbidden = /(?:FFT|FPT|SFT|SPT|OFT|OPT|GST|TKT)-|頭獎|特等獎|[一二三]等獎|大獎|小獎|\b(?:Grand|Large|Medium|Small|FT|PT|Guest|tier|pool|ticket_?no)\b/i;
-
-export function assertSafeCardOutput(html, participant = {}) {
-  const id = participant.participantId;
-  if ((id && [id, escape(id), encodeURIComponent(id)].some(value => html.includes(value))) ||
-      forbidden.test(html)) {
-    throw problem('UNSAFE_CARD_OUTPUT', 422);
-  }
-  return html;
-}
 
 export function validateConfig(config) {
   for (const key of Object.keys(defaults)) {

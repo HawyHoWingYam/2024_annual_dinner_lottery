@@ -147,14 +147,25 @@ export class RaceCore {
     if (this.state === 'RUNNING' && nowMs >= this.endAt) this.state = 'SETTLING';
     if (this.state === 'SETTLING' && nowMs >= this.sealAt) {
       if (this.recoveryThrough) {
+        let eligibleCount = 0;
+        let missingCount = 0;
         for (const nonce of this.lockedSeats) {
           const seat = this.seats.get(nonce);
+          if (!seat || seat.revoked) continue;
+          eligibleCount++;
           for (let n = 1; n <= this.recoveryThrough; n++) {
             if (!seat.acceptedBatches.has(n)) {
-              this.abort();
-              return this.state;
+              missingCount++;
+              break;
             }
           }
+        }
+        // Abort only on systemic recovery loss (or zero recovered seats),
+        // not over isolated offline/sleeping clients or revoked seats.
+        const maxMissing = Math.floor(eligibleCount * 0.2);
+        if (eligibleCount > 0 && (missingCount > maxMissing || missingCount === eligibleCount)) {
+          this.abort();
+          return this.state;
         }
       }
       this.sealedResult = this.settle();
@@ -292,11 +303,20 @@ export class RaceCore {
   }
 
   getPublicSnapshot(nowMs) {
-    return { ...this.clock(nowMs), ...this.stats(nowMs), sealedResult: this.sealedResult };
+    return {
+      ...this.clock(nowMs),
+      ...this.stats(nowMs),
+      sealedResult: this.state === 'PUBLISHED' ? this.sealedResult : null,
+    };
   }
 
   getAdminSnapshot(nowMs) {
-    return { ...this.getPublicSnapshot(nowMs), telemetry: { ...this.telemetry } };
+    return {
+      ...this.clock(nowMs),
+      ...this.stats(nowMs),
+      sealedResult: this.sealedResult,
+      telemetry: { ...this.telemetry },
+    };
   }
 
   toCheckpointJson() {

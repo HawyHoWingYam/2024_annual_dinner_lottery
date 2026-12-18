@@ -4,6 +4,7 @@ import { parse } from 'csv-parse/sync';
 import { TEAM_IDS } from '../cloud/src/hmac.js';
 import { generateUniqueCodes, normalizeGameCode } from '../src/scoring/codeCheck.js';
 import { renderPortal } from './cardRenderer.mjs';
+import { checkParticipantCardSafety } from './cardSafety.mjs';
 import { problem } from './store.mjs';
 
 const snapshot = new URL('../../server/data/participants.csv', import.meta.url);
@@ -52,10 +53,12 @@ function credentials(previous, count) {
 export function validateRoster({ participants, importIssues = {} }) {
   const teamCounts = Object.fromEntries(TEAM_IDS.map(id => [id, { count: 0, tables: new Set() }]));
   const names = new Map();
-  const unseatedParticipantIds = [], unmapped = new Set();
+  const unseatedParticipantIds = [], unmapped = new Set(), unsafeCardParticipants = [];
   for (const p of participants) {
     if (!names.has(p.name)) names.set(p.name, []);
     names.get(p.name).push(p.department);
+    const unsafeFields = checkParticipantCardSafety(p);
+    if (unsafeFields.length) unsafeCardParticipants.push({ participantId: p.participantId, fields: unsafeFields });
     if (!p.tableNo) unseatedParticipantIds.push(p.participantId);
     else if (!TEAM_IDS.includes(p.teamId)) unmapped.add(p.tableNo);
     else {
@@ -71,7 +74,7 @@ export function validateRoster({ participants, importIssues = {} }) {
   const errors = {
     duplicateParticipantIds: duplicates(participants.map(p => p.participantId)),
     duplicateSeatingIds: [], unknownSeatingParticipantIds: [], invalidTeamMappings: [],
-    ...importIssues, unseatedParticipantIds, unmappedTables: [...unmapped],
+    ...importIssues, unseatedParticipantIds, unmappedTables: [...unmapped], unsafeCardParticipants,
   };
   return {
     totalParticipants: participants.length, guestCount: participants.filter(p => p.isGuest).length,
@@ -144,13 +147,22 @@ export function findParticipant(roster, { participantId, gameCode }) {
   return matches[0];
 }
 
-export function hasCloudConfig({ cloudBaseUrl, adminBearerSecret }) {
-  return Boolean(adminBearerSecret && URL.canParse(cloudBaseUrl) && new URL(cloudBaseUrl).protocol === 'https:');
+function cloudOrigin(value) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return '';
+  const url = new URL(value);
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/') return '';
+  return url.protocol === 'https:' ||
+    (url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname)) ? url.origin : '';
+}
+
+export function hasCloudConfig({ cloudBaseUrl, adminBearerSecret } = {}) {
+  return Boolean(adminBearerSecret && cloudOrigin(cloudBaseUrl));
 }
 
 async function revoke(secrets, body) {
-  if (!hasCloudConfig(secrets)) return { ok: false, code: 'CLOUD_NOT_CONFIGURED' };
-  const response = await fetch(secrets.cloudBaseUrl.replace(/\/+$/, '') + '/api/admin/revoke', {
+  const origin = cloudOrigin(secrets?.cloudBaseUrl);
+  if (!secrets?.adminBearerSecret || !origin) return { ok: false, code: 'CLOUD_NOT_CONFIGURED' };
+  const response = await fetch(origin + '/api/admin/revoke', {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000),
     headers: { Authorization: 'Bearer ' + secrets.adminBearerSecret, 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -201,12 +213,17 @@ export function createRosterService({ store, cloudAdminClient }) {
     registerWalkIn({ name, department, tableNo, teamId, isGuest = true, actor }) {
       return mutate(async roster => {
         tableNo = clean(String(tableNo ?? ''));
-        if (!clean(name) || !tableNo || !TEAM_IDS.includes(teamId)) throw problem('INVALID_WALKIN');
+        const cleanName = clean(name);
+        const cleanDepartment = clean(department);
+        if (!cleanName || !tableNo || !TEAM_IDS.includes(teamId)) throw problem('INVALID_WALKIN');
+        if (checkParticipantCardSafety({ participantId: '', name: cleanName, department: cleanDepartment, tableNo }).length) {
+          throw problem('UNSAFE_CARD_OUTPUT', 422);
+        }
         if (roster.participants.some(p => p.tableNo === tableNo && p.teamId !== teamId)) {
           throw problem('TABLE_TEAM_CONFLICT', 409);
         }
         const p = { participantId: 'WALKIN-' + randomBytes(8).toString('hex'), walkIn: true,
-          name: clean(name), department: clean(department), tableNo, teamId, isGuest: isGuest !== false,
+          name: cleanName, department: cleanDepartment, tableNo, teamId, isGuest: isGuest !== false,
           eligible: false, ...credentials(roster.participants, 1)() };
         roster.participants.push(p);
         await save(roster, 'WALKIN', actor, { participantId: p.participantId });
@@ -247,6 +264,9 @@ export function createRosterService({ store, cloudAdminClient }) {
         if (opId === p.lastReissueOpId) return issued();
         if (roster.participants.some(other => other !== p &&
           [other.pendingReissue?.opId, other.lastReissueOpId].includes(opId))) throw problem('OP_ID_CONFLICT', 409);
+        if (!p.pendingReissue && !cloudAdminClient && !hasCloudConfig(secrets)) {
+          throw problem('CLOUD_NOT_CONFIGURED', 409);
+        }
 
         // Persist intent first. A crash after remote success must replay the same Worker operation.
         if (!p.pendingReissue) {
@@ -263,17 +283,17 @@ export function createRosterService({ store, cloudAdminClient }) {
         }
         const details = { participantId: p.participantId, opId, targetVer };
         if (ack?.ok !== true || (ack.opId !== undefined && ack.opId !== opId) ||
-            (ack.minVer !== undefined && ack.minVer !== targetVer)) {
+            (ack.minVer !== undefined && (!Number.isSafeInteger(ack.minVer) || ack.minVer < targetVer))) {
           const error = ack?.code === 'CLOUD_NOT_CONFIGURED' ? ack.code : 'CLOUD_REVOKE_FAILED';
           p.pendingReissue.lastError = error;
           await save(roster, 'REISSUE_PENDING', input.actor, { ...details, error });
           return { ok: false, status: 'PENDING_CLOUD_REVOKE', opId, targetVer, gameCode: p.gameCode,
             backupMentiUrl: config.mentiJoinUrl, error };
         }
-        p.tokenVersion = targetVer;
+        p.tokenVersion = ack.minVer !== undefined ? Math.max(targetVer, ack.minVer) : targetVer;
         p.lastReissueOpId = opId;
         p.pendingReissue = null;
-        await save(roster, 'REISSUE_ACK', input.actor, details);
+        await save(roster, 'REISSUE_ACK', input.actor, { ...details, tokenVersion: p.tokenVersion });
         return issued();
       });
     },

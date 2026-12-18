@@ -540,7 +540,11 @@ test('tagged hibernation, RAM-only frames, one checkpoint per alarm and atomic f
   assert.equal(f.saved().teamTotal.red, 12);
   await f.fire(clock.endAt);
   red.onSend = msg => {
-    if (msg.state === 'SEALED') assert.deepEqual(f.saved().sealedResult, msg.sealedResult);
+    if (msg.state === 'SEALED') {
+      assert.equal(msg.sealedResult, null);
+      assert.equal(f.saved().state, 'SEALED');
+      assert.equal(f.saved().sealedResult.coopTotal, 72);
+    }
   };
   const beforeSeal = f.queries.length;
   await f.fire(clock.sealAt);
@@ -551,15 +555,19 @@ test('tagged hibernation, RAM-only frames, one checkpoint per alarm and atomic f
   for (const peer of peers) {
     assert.deepEqual(peer.messages.filter(m => m.type === 'state').map(m => m.state),
       ['COUNTDOWN', 'RUNNING', 'SETTLING', 'SEALED']);
+    assert.equal(peer.messages.at(-1).sealedResult, null);
   }
   f.cold();
-  assert.deepEqual((await f.snapshot(false)).sealedResult, sealed.sealedResult);
+  assert.equal((await f.snapshot(false)).sealedResult, null);
+  assert.deepEqual((await f.snapshot(true)).sealedResult, sealed.sealedResult);
   assert.equal((await f.snapshot()).telemetry.connectedSockets, 6);
   const oldWrites = f.saved().telemetry.sqliteWrites;
   await f.fire(clock.sealAt + 1000);
   assert.equal(f.saved().telemetry.sqliteWrites, oldWrites);
   assert.equal((await f.post('publish')).state, 'PUBLISHED');
   assert.equal(f.saved().state, 'PUBLISHED');
+  assert.deepEqual((await f.snapshot(false)).sealedResult, sealed.sealedResult);
+  assert.deepEqual(peers[0].messages.at(-1).sealedResult, sealed.sealedResult);
 });
 
 test('an expired tab is told to spectate before it can start tapping', async t => {
@@ -721,14 +729,16 @@ test('newer hibernation attachments win over the last saved epoch, and the next 
 const portalSource = await readFile(new URL('../cloud/public/app.js', import.meta.url), 'utf8');
 const portalHtml = await readFile(new URL('../cloud/public/index.html', import.meta.url), 'utf8');
 
-function portal(hash, storage = new Map(), clipboard = true) {
+function portal(hash, storage = new Map(), clipboard = true, userAgent = '') {
   const sockets = [];
   const copied = [];
   const listeners = {};
+  const docListeners = {};
   const elements = {};
-  let tick, field, path, retry, now = 0;
+  let tick, field, path, retry, now = 0, visibilityState = 'visible';
   for (const [, id] of portalHtml.matchAll(/id="(\w+)"/g)) {
     elements[id] = {
+      hidden: id === 'invalid' || id === 'browserHint' || id === 'race' || id === 'retry',
       addEventListener(name, fn) { this[name] = fn; },
       setAttribute(name, value) { this[name] = value; },
     };
@@ -745,12 +755,14 @@ function portal(hash, storage = new Map(), clipboard = true) {
   runInNewContext(portalSource, {
     URL, URLSearchParams, WebSocket: Socket,
     Date: { now: () => now }, Math: { ...Math, floor: Math.floor, ceil: Math.ceil,
-      max: Math.max, min: Math.min, random: () => .8 },
+      max: Math.max, min: Math.min, pow: Math.pow, random: () => .8 },
     location: new URL('https://example.test/' + hash),
     history: { replaceState(a, b, value) { path = value; } },
     window: { addEventListener(name, fn) { listeners[name] = fn; } },
     document: {
       getElementById: id => elements[id],
+      get visibilityState() { return visibilityState; },
+      addEventListener(name, fn) { docListeners[name] = fn; },
       documentElement: { style: { setProperty() {} } },
       body: { append(el) { field = el; }, classList: { toggle() {} } },
       createElement: () => ({ select() {}, setSelectionRange() {}, remove() { field = null; } }),
@@ -758,12 +770,18 @@ function portal(hash, storage = new Map(), clipboard = true) {
     },
     sessionStorage: { getItem: key => storage.get(key), removeItem: key => storage.delete(key),
       setItem: (key, value) => storage.set(key, value) },
-    navigator: { clipboard: clipboard ? { writeText: async text => copied.push(text) } : undefined },
-    setInterval(fn) { tick = fn; }, clearInterval() { tick = null; },
-    setTimeout(fn) { retry = fn; }, clearTimeout() { retry = null; },
+    navigator: { userAgent, clipboard: clipboard ? { writeText: async text => copied.push(text) } : undefined },
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() { tick = null; },
+    setTimeout(fn, delay) { retry = { fn, delay }; return 1; }, clearTimeout() { retry = null; },
   });
-  return { sockets, elements, path, copied, listeners, storage,
-    at(ms) { now = ms; tick?.(); }, reconnect() { retry?.(); } };
+  return {
+    sockets, elements, path, copied, listeners, docListeners, storage,
+    get hasTicker() { return Boolean(tick); },
+    get retryDelay() { return retry?.delay ?? null; },
+    setVisibility(state) { visibilityState = state; docListeners.visibilitychange?.(); },
+    at(ms) { now = ms; tick?.(); },
+    reconnect() { const next = retry?.fn; retry = null; next?.(); },
+  };
 }
 
 test('portal clears the fragment, strictly validates cards and Menti links, and copies continuous digits', async () => {
@@ -857,4 +875,156 @@ test('portal resumes on a connection loss but never automatically takes back a r
     assert(ui.elements.tap.disabled);
     assert.match(ui.elements.status.textContent, code === 4003 ? /失效/ : /另一個/);
   }
+});
+
+test('WS per-socket token bucket rate limits floods and disconnects on repeated invalid frames', async t => {
+  const f = roomFixture(t);
+  await f.post('round', { roundId, allowEmptyTeams: true });
+  const flooder = await f.join('red', 'flooder_seat');
+  for (let i = 0; i < 12; i++) {
+    assert.equal((await f.send(flooder, { type: 'ping' })).type, 'pong');
+  }
+  assert.equal((await f.send(flooder, { type: 'ping' })).code, 'RATE_LIMITED');
+  assert.equal((await f.send(flooder, { type: 'ping' })).code, 'RATE_LIMITED');
+  await f.send(flooder, { type: 'ping' });
+  assert.deepEqual(flooder.closed, { code: 1008, reason: 'RATE_LIMITED' });
+
+  const badPeer = await f.join('blue', 'bad_frame_seat');
+  for (let i = 0; i < 4; i++) {
+    assert.equal((await f.send(badPeer, '{bad')).code, 'INVALID_MESSAGE');
+    assert.equal(badPeer.readyState, 1);
+  }
+  assert.equal((await f.send(badPeer, '{bad')).code, 'INVALID_MESSAGE');
+  assert.deepEqual(badPeer.closed, { code: 1008, reason: 'TOO_MANY_INVALID_FRAMES' });
+
+  const normalPeer = await f.join('green', 'normal_seat');
+  for (let i = 0; i < 12; i++) assert.equal((await f.send(normalPeer, { type: 'ping' })).type, 'pong');
+  f.at(2000); // Refills 4 tokens (2 tokens/sec).
+  assert.equal((await f.send(normalPeer, { type: 'ping' })).type, 'pong');
+  assert.equal(normalPeer.readyState, 1);
+});
+
+test('LOBBY cold reload reconciles recent hibernated joiners before snapshot and countdown', async t => {
+  const f = roomFixture(t);
+  await f.post('round', { roundId });
+  const peers = [];
+  for (const id of TEAM_IDS) peers.push(await f.join(id));
+  // Reload BEFORE any 1s alarm checkpoint persists the 6 new seats.
+  f.cold();
+  const snap = await f.snapshot(true);
+  for (const id of TEAM_IDS) assert.equal(snap.teams[id].activeCount, 1);
+  // Cold reload again right before countdown without any prior heartbeat.
+  f.cold();
+  const clock = await f.post('countdown');
+  assert.equal(clock.state, 'COUNTDOWN');
+  assert.equal(f.room.core.lockedSeats.size, 6);
+  f.at(clock.startAt + 5000);
+  for (const peer of peers) {
+    assert.equal(peer.readyState, 1);
+    const ack = await f.send(peer, { type: 'batch', roundId, seq: 1, delta: 10 });
+    assert.equal(ack.ok, true);
+    assert.equal(ack.confirmedTaps, 10);
+  }
+});
+
+test('recovery skips revoked seats and tolerates isolated offline clients without aborting the room', async t => {
+  const f = roomFixture(t);
+  // Case 1: revoked seat in a 2-seat round is skipped during recovery check.
+  await f.post('round', { roundId: 'revoked-recovery', allowEmptyTeams: true });
+  const activeWs = await f.join('red', 'active_seat');
+  await f.join('blue', 'revoked_seat');
+  await f.post('countdown');
+  await f.fire(9100);
+  await f.post('revoke', { seatNonce: 'revoked_seat', minVer: 2 });
+  f.at(10100);
+  await f.send(activeWs, { type: 'batch', roundId: 'revoked-recovery', seq: 1, delta: 20 });
+  f.cold();
+  const resumedActive = await f.join('red', 'active_seat');
+  assert.equal((await f.send(resumedActive, { type: 'batch', roundId: 'revoked-recovery', seq: 1, delta: 20 })).ok, true);
+  await f.fire(38000);
+  assert.equal(f.saved().state, 'SEALED');
+  assert.equal(f.saved().sealedResult.coopTotal, 20);
+  await f.post('publish');
+
+  // Case 2: 6-player room with 1 offline client seals after reload, while systemic loss still aborts.
+  f.at(50000);
+  await f.post('round', { roundId: 'isolated-offline' });
+  const onlinePeers = [];
+  for (const id of TEAM_IDS) onlinePeers.push(await f.join(id, 'player_' + id));
+  const c2 = await f.post('countdown');
+  await f.fire(c2.startAt + 4100);
+  f.at(c2.startAt + 5100);
+  // 5 of 6 players submit batch 1; purple's phone slept.
+  for (const peer of onlinePeers.slice(0, 5)) {
+    await f.send(peer, { type: 'batch', roundId: 'isolated-offline', seq: 1, delta: 10 });
+  }
+  await f.fire(c2.startAt + 6000);
+  f.cold();
+  // Trigger reload during RUNNING; 5/6 already have batch 1, only 1/6 (<=20%) is offline.
+  await f.snapshot();
+  await f.fire(c2.sealAt);
+  assert.equal(f.saved().state, 'SEALED');
+  assert.equal(f.saved().sealedResult.coopTotal, 50);
+  await f.post('publish');
+});
+
+test('portal preserves WeChat fragment for Safari handoff, keeps offline tapping on reconnect, caps final jitter and surfaces ack errors', async () => {
+  const token = await signSeatToken(seat, secret);
+  const fragment = '#t=' + token + '&c=583723&m=https%3A%2F%2Fwww.menti.com%2Fabc';
+  const wechat = portal(fragment, new Map(), true, 'Mozilla/5.0 MicroMessenger/8.0.40');
+  assert.equal(wechat.path, undefined); // Fragment NOT stripped inside WeChat webview.
+  assert.equal(wechat.elements.browserHint.hidden, false);
+
+  const ui = portal(fragment);
+  assert.equal(ui.path, '/'); // Normal browser still strips fragment.
+  assert.equal(ui.elements.browserHint.hidden, true);
+  ui.elements.join.click();
+  const core = lobby({ allowEmptyTeams: true, graceMs: 1000 });
+  core.startCountdown(0); // startAt=5000, endAt=35000, sealAt=36000
+  ui.at(5000);
+  ui.sockets[0].receive({ type: 'hello', ...core.clock(5000), state: 'RUNNING', confirmedTaps: 0, ackedSeqs: [] });
+  ui.at(6000);
+  assert.equal(ui.elements.tap.disabled, false);
+
+  // Drop connection 4 times (> old 3-retry limit) while RUNNING: ticker stays alive and tapping keeps working offline.
+  for (let i = 0; i < 4; i++) {
+    ui.sockets.at(-1).close(1006);
+    assert.equal(ui.hasTicker, true);
+    assert.equal(ui.elements.tap.disabled, false);
+    assert.match(ui.elements.status.textContent, /可繼續點擊/);
+    ui.elements.tap.click({ isTrusted: true });
+    ui.reconnect();
+    assert.equal(ui.elements.tap.disabled, false);
+  }
+  assert.equal(ui.elements.local.textContent, 4);
+  assert.equal(ui.sockets.length, 5);
+
+  // Reconnect succeeds via visibilitychange/online after a drop and flushes offline batch 1.
+  ui.sockets.at(-1).close(1006);
+  ui.setVisibility('visible');
+  assert.equal(ui.sockets.length, 6);
+  ui.sockets.at(-1).close(1006);
+  ui.listeners.online();
+  assert.equal(ui.sockets.length, 7);
+  const recovered = ui.sockets.at(-1);
+  ui.at(12500);
+  recovered.receive({ type: 'hello', ...core.clock(12500), state: 'RUNNING', confirmedTaps: 0, ackedSeqs: [] });
+  assert.deepEqual(recovered.frames[0], { type: 'batch', roundId, seq: 1, delta: 4, missedBatches: [] });
+
+  // Non-terminal ACK rejection is surfaced visibly instead of silently ignored.
+  recovered.receive({ type: 'ack', roundId, ok: false, code: 'RATE_LIMITED' });
+  assert.match(ui.elements.status.textContent, /傳送過密/);
+  ui.at(13000); // Still visible inside 4s notice window.
+  assert.match(ui.elements.status.textContent, /傳送過密/);
+
+  // Final batch jitter is capped at 0.5 * (sealAt - endAt) = 500ms; with random=0.8 -> due at 35400 (< 36000).
+  ui.at(35000);
+  assert.equal(recovered.frames.some(f => f.seq === 6), false);
+  ui.at(35400);
+  assert.equal(recovered.frames.at(-1).seq, 6);
+
+  // Blocking ACK rejection stops tapping and displays reason.
+  recovered.receive({ type: 'ack', roundId, ok: false, code: 'LATE_JOIN_SPECTATE' });
+  assert.equal(ui.elements.tap.disabled, true);
+  assert.match(ui.elements.status.textContent, /已鎖定席位/);
 });

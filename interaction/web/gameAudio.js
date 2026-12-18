@@ -3,13 +3,14 @@ export function createGameAudioController({
   documentObj = document, windowObj = window,
   audioEl = documentObj.getElementById('gameAudio'),
   AudioContextCtor = windowObj.AudioContext || windowObj.webkitAudioContext,
+  mediaDevices = windowObj.navigator?.mediaDevices ?? globalThis.navigator?.mediaDevices,
 } = {}) {
   const unlockBtn = documentObj.getElementById('audioUnlockBtn');
   const badge = documentObj.getElementById('audioStatus');
   let enabled = false, unlocked = false, busy = false, pending = null;
   let lastStopSeq = 0, lastManualCueSeq = 0, lastRaceCueSeq = 0;
   let context, destination, oscillator, gain, generation = 0;
-  let sinkId = '', routed = true, routing = Promise.resolve();
+  let sinkId = '', routed = true, routingInFlight = false, routing = Promise.resolve();
 
   function status(message = '') {
     badge.textContent = enabled ? (routed ? message : 'PA 輸出未就緒') : '';
@@ -33,11 +34,12 @@ export function createGameAudioController({
     }
   }
 
-  function route(id) {
-    if (id === sinkId) return;
+  function route(id, force = false) {
+    if (id === sinkId && (routed || routingInFlight) && !force) return;
     stopNow();
     sinkId = id;
     routed = false;
+    routingInFlight = true;
     status();
     // Serialize changes so a slow device switch cannot supersede a newer selection.
     routing = routing.then(async () => {
@@ -47,11 +49,39 @@ export function createGameAudioController({
         else if (id) throw new Error('No output selection');
         if (sinkId !== id) return;
         routed = true;
+        routingInFlight = false;
         status();
         pump();
       } catch {
         if (sinkId === id) {
+          routingInFlight = false;
           pending = null;
+          status();
+        }
+      }
+    });
+  }
+
+  function handleDeviceChange() {
+    if (!sinkId) return;
+    if (!routed) {
+      route(sinkId, true);
+      return;
+    }
+    const id = sinkId;
+    routing = routing.then(async () => {
+      if (sinkId !== id) return;
+      try {
+        if (typeof audioEl.setSinkId === 'function') await audioEl.setSinkId(id);
+        else throw new Error('No output selection');
+        if (sinkId !== id) return;
+        routed = true;
+        status();
+        pump();
+      } catch {
+        if (sinkId === id) {
+          stopNow();
+          routed = false;
           status();
         }
       }
@@ -169,6 +199,7 @@ export function createGameAudioController({
 
   unlockBtn.onclick = unlock;
   windowObj.addEventListener('interaction:race-cue', raceCue);
+  mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
   status();
   return { sync, stopNow, unlock };
 }

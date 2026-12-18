@@ -348,7 +348,7 @@ class LoadRun {
       const publicState = await this.http('/api/public/state');
       assert.equal('telemetry' in publicState, false);
       assert.doesNotMatch(JSON.stringify(publicState), /seatNonce|revokedMinVer|connEpoch/);
-      assert.deepEqual(publicState.sealedResult, snapshot.sealedResult);
+      assert.equal(publicState.sealedResult, null);
       const deadline = Date.now() + 2000;
       while (players.some(p => !p.peer.states.has('SEALED')) && Date.now() < deadline) await sleep(25);
       for (const player of players) {
@@ -358,6 +358,8 @@ class LoadRun {
       }
       assert.equal((await this.admin('publish')).state, 'PUBLISHED');
       published = true;
+      const publishedPublic = await this.http('/api/public/state');
+      assert.deepEqual(publishedPublic.sealedResult, snapshot.sealedResult);
       this.results.push({ roundId, players: players.length, exact: true,
         takeovers: Math.min(players.length, 10), piggybacks: Math.min(players.length, 20),
         reordered: Math.min(5, Math.max(0, players.length - 20)), duplicateRetries: 5,

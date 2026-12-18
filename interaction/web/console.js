@@ -9,11 +9,19 @@ const messages = {
   ZERO_TEAM_BLOCKED: '有隊伍未就緒，請先核對人數。',
   INVALID_CLOUD_URL: '請填寫 HTTPS 網站根網址。本機測試可使用 http://localhost 或 http://127.0.0.1。',
   CLOUD_NOT_CONFIGURED: '請先設定 Worker 網址及管理密鑰。', UNAUTHORIZED: '請核對管理密鑰。',
+  CLOUD_UNAVAILABLE: '雲端連線中斷或逾時，請稍候重試或啟用後備畫面。',
+  CLOUD_REJECTED: '雲端拒絕此操作，請重新核對回合狀態。',
+  INVALID_ACK: '雲端回傳確認異常，請稍候重新核對狀態。',
+  OP_ID_REUSED: '操作編號重複，請重新整理後再試。',
+  ROUND_MISMATCH: '回合編號不符，請重新核對現時回合。',
+  ROUND_ID_REUSED: '回合編號已使用，請建立新回合。',
   ROUND_ACTIVE: '請先完成或中止現時回合。', INVALID_STATE: '回合狀態已變更，請重新核對。',
   INVALID_CSV: 'CSV 格式有誤，請檢查欄數和引號。', INVALID_HEADERS: 'CSV 欄名不符，請核對檔案。',
   MISSING_ID_OR_NAME: '參加者編號或姓名漏填。', MISSING_CSV: '請選擇所需 CSV。',
   INVALID_URL: '請使用 HTTPS 入口及有效的 Mentimeter 參加網址。',
   TABLE_TEAM_CONFLICT: '此枱已有其他隊伍，請核對枱號。', ROSTER_LOCKED: '名單已鎖定。',
+  ROSTER_NOT_READY: '名單仍有未處理事項，暫時無法鎖定。',
+  PENDING_CLOUD_REVOKE: '尚有待確認的雲端撤銷，請先完成補發。',
   INVALID_CONFIG: '設定不能留空，文字上限為 100 字。', UNSAFE_CARD_OUTPUT: '卡面包含內部資料，請檢查。',
   REISSUE_CONFLICT: '已有補發申請，請重新搜尋並重試。', BODY_TOO_LARGE: '上傳資料超過容量上限。',
   QUIZ_XLSX_INVALID: 'Excel 檔案無法解析，請核對欄名、答案及工作表配對。',
@@ -22,6 +30,7 @@ const messages = {
   QUIZ_SETTINGS_LOCKED: '賽前規則已鎖定。', QUIZ_RANKING_LOCKED: '排名已鎖定。',
   QUIZ_IMPORT_CHANGED: '已匯入另一個檔案，請重新核對成績後再鎖榜。',
   QUIZ_ALREADY_DRAWN: '已完成抽籤。', ALREADY_CLAIMED: '得獎者已簽領。',
+  NO_QUALIFIED_ENTRANTS: '沒有符合資格的入圍參加者，無法抽籤。',
 };
 function element(tag, text, className = '') {
   const node = document.createElement(tag);
@@ -118,6 +127,9 @@ async function refresh() {
     unseatedParticipantIds: '未編座', unmappedTables: '未分隊枱號',
   })) if (v[key].length) issues.push(label + '　' + v[key].join('、'));
   for (const item of v.invalidTeamMappings) issues.push('分隊有誤　' + item.tableNo + ' → ' + item.teamId);
+  for (const item of v.unsafeCardParticipants ?? []) {
+    issues.push('卡面包含內部或禁用字眼　' + item.participantId + '（' + item.fields.join('、') + '）');
+  }
   for (const item of v.duplicateNames) issues.push('同名提醒　' + item.name + ' × ' + item.count + '　' + item.departments.join('、'));
   $('issuesLabel').textContent = issues.length ? '核對事項（' + issues.length + '）' : '名單檢查完成';
   $('issuesBody').replaceChildren(...issues.map(s => element('p', s)));
@@ -412,11 +424,41 @@ async function audioAction(route, body) {
     throw error;
   }
 }
+function sinkSupported() {
+  return typeof globalThis.HTMLMediaElement?.prototype?.setSinkId === 'function';
+}
+function updateSinkCapability() {
+  const el = $('sinkCapability');
+  if (!el) return;
+  if (!sinkSupported()) {
+    el.textContent = '此瀏覽器不支援指定 PA 輸出（setSinkId），將使用系統預設輸出。';
+    el.className = 'warn';
+  } else if (!outputs.length) {
+    el.textContent = '支援 setSinkId · 尚未掃描到具名 PA 裝置，請按「授權掃描 PA 裝置」或手動輸入裝置 ID。';
+    el.className = '';
+  } else {
+    el.textContent = '支援 setSinkId · 已偵測 ' + outputs.length + ' 個音訊輸出裝置。';
+    el.className = '';
+  }
+}
 async function listOutputs() {
   try {
-    outputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput' && d.deviceId);
+    outputs = (await globalThis.navigator?.mediaDevices?.enumerateDevices?.() ?? [])
+      .filter(d => d.kind === 'audiooutput' && d.deviceId);
   } catch { outputs = []; }
+  updateSinkCapability();
   if (audioState) displayOutputs();
+}
+async function authorizeOutputs() {
+  const devices = globalThis.navigator?.mediaDevices;
+  if (typeof devices?.getUserMedia !== 'function') throw new Error('此瀏覽器不支援掃描音訊裝置。');
+  const stream = await devices.getUserMedia({ audio: true });
+  try {
+    for (const track of stream?.getTracks?.() ?? []) track.stop();
+  } finally {
+    await listOutputs();
+  }
+  notify(outputs.length ? '已授權並掃描到 ' + outputs.length + ' 個 PA 輸出裝置。' : '已授權，但未發現具名音訊輸出裝置。');
 }
 async function refreshAudio() {
   await audioAction('state');
@@ -428,7 +470,9 @@ function syncAudio(audio) {
   }
 }
 globalThis.navigator?.mediaDevices?.addEventListener?.('devicechange', listOutputs);
+updateSinkCapability();
 $('audioRefresh').onclick = action(refreshAudio);
+if ($('audioAuthorize')) $('audioAuthorize').onclick = action(authorizeOutputs);
 $('audioToggle').onclick = action(() => audioAction('settings', { enabled: !audioState.enabled }));
 $('audioStop').onclick = action(() => audioAction('stop', { mute: true }));
 $('audioVolume').oninput = () => { $('audioLevel').textContent = $('audioVolume').value + '%'; };
@@ -463,8 +507,9 @@ function displayRace(state) {
   const active = !['IDLE', 'PUBLISHED', 'ABORTED'].includes(state.state);
   const empty = state.teams.some(team => !team.activeCount);
   $('sourceMode').value = sourceMode;
-  disable('sourceMode', active);
-  $('raceConnection').textContent = local ? '綵排 · 不接收手機點擊' : connected ? '● 已連線' : '○ 雲端連線中斷';
+  disable('sourceMode', active && !(sourceMode === 'cloud' && !connected));
+  $('raceConnection').textContent = local ? '綵排 · 不接收手機點擊' : connected ? '● 已連線' :
+    '○ 雲端連線中斷' + (state.pendingCloudAbortRoundId ? '（待中止舊回合）' : '');
   $('roundFields').disabled = active || !connected;
   if (active) {
     const form = $('roundForm').elements;
@@ -487,7 +532,8 @@ function displayRace(state) {
   $('populate').hidden = !local;
   disable('populate', !lobby || !local);
   disable('countdown', !connected || !lobby || (empty && !allowEmptyTeams));
-  disable('publish', !connected || state.state !== 'SEALED');
+  disable('publish', !connected || state.state !== 'SEALED' ||
+    Boolean(state.pendingCloudAbortRoundId && state.pendingCloudAbortRoundId === state.roundId));
   disable('abort', !active);
   disable('reset', active || state.state === 'IDLE');
   $('fallbackLabel').textContent = { none: '未啟用', 'menti-100-points': 'Menti 打氣中',
@@ -537,7 +583,16 @@ $('cloudForm').onsubmit = action(async () => {
   $('cloudDialog').close();
   showConfig(await api('/config'));
 });
-$('sourceMode').onchange = action(() => raceAction('source-mode', { sourceMode: $('sourceMode').value }));
+$('sourceMode').onchange = action(() => {
+  const nextMode = $('sourceMode').value;
+  const force = Boolean(raceState && raceState.sourceMode === 'cloud' && nextMode === 'local-sim' &&
+    !raceState.connected && !['IDLE', 'PUBLISHED', 'ABORTED'].includes(raceState.state));
+  if (force && !confirm('雲端連線已中斷，確定強制切至本機離線模擬？原本未完成的雲端回合會標記為待中止，不可發布。')) {
+    $('sourceMode').value = raceState.sourceMode;
+    return;
+  }
+  return raceAction('source-mode', force ? { sourceMode: nextMode, force: true } : { sourceMode: nextMode });
+});
 $('roundForm').onsubmit = action(() => {
   const params = fields($('roundForm'));
   params.allowEmptyTeams = Boolean(params.allowEmptyTeams);
@@ -556,7 +611,15 @@ for (const id of ['countdown', 'publish', 'reset', 'abort']) {
   });
 }
 for (const button of document.querySelectorAll('[data-fallback]')) {
-  button.onclick = action(() => raceAction('fallback', { fallbackMode: button.dataset.fallback, abortActive: true }));
+  button.onclick = action(() => {
+    const fallbackMode = button.dataset.fallback;
+    const unfinished = Boolean(raceState && !['IDLE', 'PUBLISHED', 'ABORTED'].includes(raceState.state));
+    if (fallbackMode !== 'none' && unfinished &&
+        !confirm('目前有未發布的回合，啟用後備畫面將中止本回合且不能發布結果。確定繼續？')) {
+      return;
+    }
+    return raceAction('fallback', { fallbackMode, abortActive: fallbackMode !== 'none' });
+  });
 }
 setInterval(async () => {
   if ($('race').hidden) return;

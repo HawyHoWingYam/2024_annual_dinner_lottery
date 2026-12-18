@@ -200,7 +200,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.get('/race/state', (req, res) => res.json(race.getAdminState()));
   api.put('/race/cloud-config', async (req, res) => res.json(await race.updateCloudConfig(req.body)));
   api.post('/race/source-mode', async (req, res) =>
-    res.json(await race.setSourceMode(req.body.sourceMode, req.body.actor)));
+    res.json(await race.setSourceMode(req.body.sourceMode, req.body.actor, req.body.force === true)));
   for (const [path, method] of Object.entries({
     round: 'createRound', 'sim-populate': 'populate', publish: 'publish', abort: 'abort', reset: 'reset',
   })) {

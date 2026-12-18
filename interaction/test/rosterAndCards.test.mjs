@@ -13,7 +13,7 @@ import { TEAM_IDS, verifySeatToken } from '../cloud/src/hmac.js';
 import { isValidDammCode, formatGroupedCode } from '../src/scoring/codeCheck.js';
 import { createInteractionApp } from '../server/app.mjs';
 import { createStore, resolveDataDir, writeJsonAtomic, defaults } from '../server/store.mjs';
-import { createRosterService } from '../server/rosterService.mjs';
+import { createRosterService, hasCloudConfig } from '../server/rosterService.mjs';
 import { assertSafeCardOutput, renderPortal, renderSingleCardHtml } from '../server/cardRenderer.mjs';
 import { createBackup, verifyBackup, purgeData } from '../scripts/interactionBackup.mjs';
 
@@ -249,19 +249,25 @@ test('lost ACK persists intent, blocks QR handoff, replays on restart and valida
   assert.match(audit, /REISSUE_PENDING[\s\S]+REISSUE_ACK/);
 });
 
-test('default revoke requires configuration, HTTPS bearer auth and matching ACK', async t => {
+test('default revoke fails fast when unconfigured, allows loopback, checks bearer auth and accepts minVer >= targetVer', async t => {
   const { store, service } = await setup(t);
   await service.importRoster(input);
   const inputId = { participantId: 'FFT-1' };
-  const pending = await service.reissueCard(inputId);
-  assert.equal(pending.error, 'CLOUD_NOT_CONFIGURED');
+  await assert.rejects(service.reissueCard(inputId), { code: 'CLOUD_NOT_CONFIGURED', status: 409 });
+  assert.equal((await service.summary()).pendingCount, 0);
+  assert.equal(hasCloudConfig({ cloudBaseUrl: 'http://127.0.0.1:8787', adminBearerSecret: 'test' }), true);
+  assert.equal(hasCloudConfig({ cloudBaseUrl: 'http://localhost:8787', adminBearerSecret: 'test' }), true);
+  assert.equal(hasCloudConfig({ cloudBaseUrl: 'http://example.test', adminBearerSecret: 'test' }), false);
   await store.write('secrets', { ...await store.read('secrets'), cloudBaseUrl: 'https://cloud.test/', adminBearerSecret: 'test' });
   let request;
+  let reply = { ok: true, opId: 'wrong' };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     request = { url, ...options };
-    return Response.json({ ok: true, opId: 'wrong' });
+    return Response.json(typeof reply === 'function' ? reply(JSON.parse(options.body)) : reply);
   });
-  assert.equal((await service.reissueCard(inputId)).ok, false);
+  const pending = await service.reissueCard(inputId);
+  assert.equal(pending.ok, false);
+  assert.equal(pending.status, 'PENDING_CLOUD_REVOKE');
   assert.equal(request.url, 'https://cloud.test/api/admin/revoke');
   assert.equal(request.headers.Authorization, 'Bearer test');
   assert.equal(request.method, 'POST');
@@ -269,6 +275,30 @@ test('default revoke requires configuration, HTTPS bearer auth and matching ACK'
   const body = JSON.parse(request.body);
   assert.deepEqual(Object.keys(body).sort(), ['minVer', 'opId', 'seatNonce']);
   assert.equal(body.opId, pending.opId);
+  reply = reqBody => ({ ok: true, opId: reqBody.opId, minVer: reqBody.minVer + 3 });
+  const acked = await service.reissueCard(inputId);
+  assert.equal(acked.status, 'ACKED');
+  assert.equal(acked.tokenVersion, 5);
+  assert.equal((await service.summary()).pendingCount, 0);
+});
+
+test('pre-lock card safety blocks unsafe roster/walkin strings and allows numeric participantId rendering', async t => {
+  const { store, service } = await setup(t);
+  const unsafeCsv = fixture.participantsCsv.replace('Store 0', 'VIP Guest');
+  const imported = await service.importRoster({ ...input, participantsCsvText: unsafeCsv });
+  assert.equal(imported.validation.readyToLock, false);
+  assert.deepEqual(imported.validation.unsafeCardParticipants, [{ participantId: 'FFT-0', fields: ['department'] }]);
+  await assert.rejects(service.lockRoster({}), { code: 'ROSTER_NOT_READY', status: 409 });
+
+  await service.importRoster(input);
+  await assert.rejects(service.registerWalkIn({ name: 'Sam', department: 'PT', tableNo: '1', teamId: 'red' }),
+    { code: 'UNSAFE_CARD_OUTPUT', status: 422 });
+  assert.equal((await store.read('roster')).participants.length, 6);
+
+  const secret = (await store.read('secrets')).playerHmacSecret;
+  const p = (await store.read('roster')).participants[0];
+  const numericHtml = await renderSingleCardHtml({ ...p, participantId: '44', tableNo: '44' }, defaults, secret);
+  assert.match(numericHtml, /第 44 枱/);
 });
 
 test('accidental tier-like MAC text round trips without weakening card privacy checks', async () => {

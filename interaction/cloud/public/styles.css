@@ -93,6 +93,7 @@ button, .action {
 .next { border-top: 1px solid #ffffff36; padding-top: 20px; margin-top: 26px; }
 .next p { margin-bottom: 10px; }
 #invalid { color: #ffe0a8; margin: 20px 0 0; }
+#browserHint { color: #ffe0a8; background: #0c2c26; border: 1px solid #ffe0a866; border-radius: 12px; padding: 10px 12px; margin: 16px 0 0; font-size: .9rem; }
 .clip { position: fixed; left: -1000px; top: 0; opacity: 0; }
 
 .playing header { display: none; }

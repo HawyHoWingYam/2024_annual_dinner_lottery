@@ -3,6 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { appendFile, copyFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -51,6 +52,19 @@ export function resolveDataDir(explicitDir) {
     path.join(process.env.LOCALAPPDATA || os.tmpdir(), 'HanaMusubiInteractionData'));
 }
 
+const TRANSIENT_FS_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+export async function retryTransientFs(fn, { maxAttempts = 6, baseDelayMs = 15 } = {}) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!TRANSIENT_FS_ERRORS.has(err?.code) || attempt === maxAttempts) throw err;
+      await sleep(baseDelayMs * attempt);
+    }
+  }
+}
+
 export async function writeJsonAtomic(filePath, obj, { keepBackup = true } = {}) {
   return writeAtomic(filePath, JSON.stringify(obj, null, 2) + '\n', keepBackup);
 }
@@ -68,15 +82,16 @@ async function writeAtomic(filePath, data, keepBackup) {
     }
     if (keepBackup) {
       try {
-        await copyFile(file, temp + '.bak');
-        await rename(temp + '.bak', file + '.bak');
+        await retryTransientFs(() => copyFile(file, temp + '.bak'));
+        await retryTransientFs(() => rename(temp + '.bak', file + '.bak'));
       } catch (e) {
         if (e.code !== 'ENOENT') throw e;
       }
     }
-    await rename(temp, file);
+    await retryTransientFs(() => rename(temp, file));
   } finally {
-    await Promise.all([temp, temp + '.bak'].map(f => rm(f, { force: true })));
+    await Promise.all([temp, temp + '.bak'].map(f =>
+      retryTransientFs(() => rm(f, { force: true }), { maxAttempts: 3, baseDelayMs: 10 }).catch(() => {})));
   }
 }
 

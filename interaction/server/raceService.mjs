@@ -142,7 +142,8 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   function getAdminState() {
     return structuredClone({ ...view, telemetry, history: data.history, hasCloudConfig: configured(),
       cloudBaseUrl: credentials.url, allowEmptyTeams: config.allowEmptyTeams === true,
-      minTeamDenom: count(config.minTeamDenom, 1) });
+      minTeamDenom: count(config.minTeamDenom, 1),
+      pendingCloudAbortRoundId: data.pendingCloudAbortRoundId ?? null });
   }
 
   async function cloud(path, body) {
@@ -248,8 +249,35 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
         }
       }
     });
-    if (active(next.state)) schedule();
-    else cancel();
+    if (active(next.state) || (data.sourceMode === 'cloud' && data.pendingCloudAbortRoundId)) {
+      schedule(Boolean(data.pendingCloudAbortRoundId));
+    } else cancel();
+  }
+
+  async function clearPendingCloudAbort(roundId, actor, reason) {
+    await store.withLock(async () => {
+      if (data.pendingCloudAbortRoundId !== roundId) return;
+      const saved = { ...data };
+      delete saved.pendingCloudAbortRoundId;
+      await store.write('race', saved);
+      data = saved;
+      await store.audit('RACE_CLOUD_ABORT_RECONCILED', actor, { roundId, reason });
+    });
+  }
+
+  async function reconcilePendingCloudAbort(actor) {
+    const roundId = data.pendingCloudAbortRoundId;
+    if (!roundId) return;
+    try {
+      await cloud('abort', { opId: 'fallback-abort-' + roundId, roundId });
+      await clearPendingCloudAbort(roundId, actor, 'aborted');
+    } catch (err) {
+      if (err.status === 409 && ['INVALID_STATE', 'ROUND_MISMATCH'].includes(err.code)) {
+        await clearPendingCloudAbort(roundId, actor, err.code);
+        return;
+      }
+      throw err;
+    }
   }
 
   async function disconnected(reconcile = false) {
@@ -271,18 +299,22 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       if (terminal(core.state)) core.telemetry.connectedSockets = 0;
       return accept(core.getAdminSnapshot(time), actor, { persist });
     }
+    const hadPendingAbort = Boolean(data.pendingCloudAbortRoundId);
     try {
+      if (hadPendingAbort) await reconcilePendingCloudAbort(actor);
       const raw = await cloud('snapshot');
-      await accept(raw, actor, { persist });
+      await accept(raw, actor, { persist: persist || hadPendingAbort });
     } catch (error) {
-      await disconnected(persist);
+      await disconnected(persist || hadPendingAbort || Boolean(data.pendingCloudAbortRoundId));
       throw error;
     }
   }
 
   const ready = store.ready.then(async () => {
     data = await store.read('race');
-    if (!['local-sim', 'cloud'].includes(data.sourceMode) || !fallbacks.includes(data.fallbackMode)) {
+    if (!['local-sim', 'cloud'].includes(data.sourceMode) || !fallbacks.includes(data.fallbackMode) ||
+        (data.pendingCloudAbortRoundId !== undefined && data.pendingCloudAbortRoundId !== null &&
+          !validRound(data.pendingCloudAbortRoundId))) {
       throw problem('INVALID_RACE_STORE', 500);
     }
     data.history = readHistory(data.history);
@@ -295,7 +327,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       ...sanitize(raw, config), lastCue: null };
     telemetry = { ...defaults.telemetry };
     if (data.sourceMode === 'cloud') {
-      schedule();
+      schedule(Boolean(data.pendingCloudAbortRoundId));
       await refresh().catch(() => {});
     } else if (saved && unfinished(saved.state)) {
       // An interrupted rehearsal has no surviving seat engine. Never invent a result.
@@ -337,13 +369,19 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     return getAdminState();
   }
 
-  async function source(sourceMode, actor) {
+  async function source(sourceMode, actor, force = false) {
     if (!['local-sim', 'cloud'].includes(sourceMode)) throw problem('INVALID_SOURCE_MODE');
     if (data.sourceMode === sourceMode) {
       if (sourceMode === 'cloud') await refresh(actor, true);
       return getAdminState();
     }
-    if (unfinished(view.state)) throw problem('ROUND_ACTIVE', 409);
+    const forced = force === true && data.sourceMode === 'cloud' && sourceMode === 'local-sim' &&
+      unfinished(view.state) && !view.connected;
+    if (unfinished(view.state) && !forced) throw problem('ROUND_ACTIVE', 409);
+    const abandonedRoundId = forced ? view.roundId : null;
+    if (sourceMode === 'cloud' && data.pendingCloudAbortRoundId) {
+      await reconcilePendingCloudAbort(actor);
+    }
     const raw = sourceMode === 'cloud' ? await cloud('snapshot') : new RaceCore().getAdminSnapshot(now());
     sanitize(raw);
     cancel();
@@ -351,8 +389,9 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     core = new RaceCore();
     data.sourceMode = sourceMode;
     data.fallbackMode = 'none';
+    if (abandonedRoundId) data.pendingCloudAbortRoundId = abandonedRoundId;
     await accept(raw, actor);
-    await store.audit('RACE_SOURCE', actor, { sourceMode });
+    await store.audit('RACE_SOURCE', actor, { sourceMode, ...(forced && { forced: true, abandonedRoundId }) });
     return getAdminState();
   }
 
@@ -387,6 +426,10 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       return { ...getAdminState(), opId, replayed: true };
     }
     if (name !== 'round' && args.roundId !== view.roundId) throw problem('ROUND_MISMATCH', 409);
+    if (name === 'publish' && data.sourceMode === 'cloud' && data.pendingCloudAbortRoundId &&
+        args.roundId === data.pendingCloudAbortRoundId) {
+      throw problem('INVALID_STATE', 409);
+    }
     if (name === 'round' && data.history.some(h => h.roundId === args.roundId && h.sourceMode === data.sourceMode)) {
       throw problem('ROUND_ID_REUSED', 409);
     }
@@ -424,25 +467,40 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
 
   async function fallback(mode, actor, abortActive) {
     if (!fallbacks.includes(mode)) throw problem('INVALID_FALLBACK');
+    let pendingCloudAbort = null;
     if (mode !== 'none' && unfinished(view.state)) {
       if (abortActive !== true) throw problem('ROUND_ACTIVE', 409);
-      await command('abort', { actor });
-      if (view.state !== 'ABORTED') throw problem('ROUND_ACTIVE', 409);
+      if (data.sourceMode === 'cloud' && data.pendingCloudAbortRoundId === view.roundId) {
+        pendingCloudAbort = view.roundId;
+      } else {
+        try {
+          await command('abort', { actor });
+          if (view.state !== 'ABORTED') throw problem('ROUND_ACTIVE', 409);
+        } catch (err) {
+          if (data.sourceMode !== 'cloud' || err.status !== 502) throw err;
+          pendingCloudAbort = view.roundId;
+        }
+      }
     }
     await store.withLock(async () => {
       data.fallbackMode = mode;
+      if (pendingCloudAbort) data.pendingCloudAbortRoundId = pendingCloudAbort;
       await store.write('race', data);
-      await store.audit('RACE_FALLBACK', actor, { fallbackMode: mode, roundId: view.roundId });
-      view = { ...view, fallbackMode: mode, lastCue: null };
+      await store.audit('RACE_FALLBACK', actor, {
+        fallbackMode: mode, roundId: view.roundId,
+        ...(pendingCloudAbort && { pendingCloudAbortRoundId: pendingCloudAbort }),
+      });
+      view = { ...view, fallbackMode: mode, ...(pendingCloudAbort && { connected: false }), lastCue: null };
       await onProjection(getPublicRaceView());
     });
+    if (pendingCloudAbort) schedule(true);
     return getAdminState();
   }
 
   return {
     ready, getPublicRaceView, getAdminState,
     updateCloudConfig: body => run(() => updateCloudConfig(body)),
-    setSourceMode: (mode, actor) => run(() => source(mode, actor)),
+    setSourceMode: (mode, actor, force = false) => run(() => source(mode, actor, force)),
     createRound: (body = {}) => run(() => command('round', body)),
     populate: (body = {}) => run(() => populate(body)),
     startCountdown: (body = {}) => run(() => command('countdown', body)),
