@@ -142,7 +142,9 @@ function merge(previous, text, seating, mapping) {
 
 function safeView(p) {
   const { participantId, name, department, tableNo, teamId, gameCode, tokenVersion, checkedInAt, pendingReissue, walkIn } = p;
-  return { participantId, name, department, tableNo, teamId, gameCode, tokenVersion, checkedInAt, pendingReissue, walkIn };
+  const { opId, targetVer, requestedAt, lastError } = pendingReissue ?? {};
+  return { participantId, name, department, tableNo, teamId, gameCode, tokenVersion, checkedInAt,
+    pendingReissue: pendingReissue ? { opId, targetVer, requestedAt, lastError } : null, walkIn };
 }
 
 export function findParticipant(roster, { participantId, gameCode }) {
@@ -162,6 +164,18 @@ function cloudOrigin(value) {
   if (url.username || url.password || url.search || url.hash || url.pathname !== '/') return '';
   return url.protocol === 'https:' ||
     (url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname)) ? url.origin : '';
+}
+
+function secretHash(value) {
+  return typeof value === 'string' && value ? createHash('sha256').update(value).digest('hex') : '';
+}
+
+function reissueBinding(secrets) {
+  return { cloudOrigin: cloudOrigin(secrets?.cloudBaseUrl), playerSecretHash: secretHash(secrets?.playerHmacSecret) };
+}
+
+function bindingMatches(a, b) {
+  return a.cloudOrigin === b.cloudOrigin && a.playerSecretHash === b.playerSecretHash;
 }
 
 export function hasCloudConfig({ cloudBaseUrl, adminBearerSecret } = {}) {
@@ -298,16 +312,27 @@ export function createRosterService({ store, cloudAdminClient }) {
         }
 
         // Persist intent first. A crash after remote success must replay the same Worker operation.
+        const binding = reissueBinding(secrets);
         if (!p.pendingReissue) {
-          p.pendingReissue = { opId, targetVer: p.tokenVersion + 1, requestedAt: now(), lastError: null };
+          p.pendingReissue = { opId, targetVer: p.tokenVersion + 1, requestedAt: now(), lastError: null, ...binding };
           await store.write('roster', roster);
+        } else if (p.pendingReissue.cloudOrigin === undefined || p.pendingReissue.playerSecretHash === undefined) {
+          Object.assign(p.pendingReissue, binding);
+          await store.write('roster', roster);
+        } else if (!bindingMatches(p.pendingReissue, binding)) {
+          p.pendingReissue.lastError = 'REISSUE_CONFIG_CHANGED';
+          await save(roster, 'REISSUE_CONFIG_CHANGED', input.actor, {
+            participantId: p.participantId, opId, targetVer: p.pendingReissue.targetVer,
+            expectedOrigin: p.pendingReissue.cloudOrigin, currentOrigin: binding.cloudOrigin,
+          });
+          throw problem('REISSUE_CONFIG_CHANGED', 409);
         }
         const { promise, resolve: resolveOp, reject: rejectOp } = Promise.withResolvers();
         promise.catch(() => {});
         const entry = { opId, promise };
         inFlightReissues.set(p.participantId, entry);
         return { participantId: p.participantId, opId, targetVer: p.pendingReissue.targetVer,
-          seatNonce: p.seatNonce, secrets, entry, resolveOp, rejectOp };
+          seatNonce: p.seatNonce, secrets, binding, entry, resolveOp, rejectOp };
       });
 
       if (intent.p) return issued(intent);
@@ -331,17 +356,24 @@ export function createRosterService({ store, cloudAdminClient }) {
 
         const outcome = await mutate(async roster => {
           try {
-            const [config, secrets] = await Promise.all([store.read('config'), store.read('secrets')]);
+            const [config, currentSecrets] = await Promise.all([store.read('config'), store.read('secrets')]);
+            const currentBinding = reissueBinding(currentSecrets);
             const p = roster.participants.find(item => item.participantId === participantId);
             if (!p) throw problem('PARTICIPANT_NOT_FOUND', 404);
             if (p.pendingReissue?.opId !== opId) {
-              if (!p.pendingReissue && p.lastReissueOpId === opId) return { p, config, secrets, opId };
+              if (!p.pendingReissue && p.lastReissueOpId === opId) return { p, config, secrets: currentSecrets, opId };
               throw problem('REISSUE_CONFLICT', 409);
             }
             if (p.pendingReissue.targetVer !== targetVer || p.seatNonce !== seatNonce) {
               throw problem('REISSUE_CONFLICT', 409);
             }
             const details = { participantId, opId, targetVer };
+            if (!bindingMatches(p.pendingReissue, currentBinding) || !bindingMatches(intent.binding, currentBinding)) {
+              p.pendingReissue.lastError = 'REISSUE_CONFIG_CHANGED';
+              await save(roster, 'REISSUE_CONFIG_CHANGED', input.actor, { ...details,
+                expectedOrigin: p.pendingReissue.cloudOrigin, currentOrigin: currentBinding.cloudOrigin });
+              throw problem('REISSUE_CONFIG_CHANGED', 409);
+            }
             if (ack?.ok !== true || ack.opId !== opId ||
                 !Number.isSafeInteger(ack.minVer) || ack.minVer < targetVer) {
               const error = ack?.code === 'CLOUD_NOT_CONFIGURED' ? ack.code : 'CLOUD_REVOKE_FAILED';
@@ -358,7 +390,7 @@ export function createRosterService({ store, cloudAdminClient }) {
             p.lastReissueOpId = opId;
             p.pendingReissue = null;
             await save(roster, 'REISSUE_ACK', input.actor, { ...details, tokenVersion: p.tokenVersion });
-            return { p, config, secrets, opId };
+            return { p, config, secrets: currentSecrets, opId };
           } finally {
             cleanup();
           }
