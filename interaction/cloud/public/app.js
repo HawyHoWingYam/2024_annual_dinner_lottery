@@ -145,6 +145,10 @@ let resumeOnShow = false;
 let blocked = false;
 let lastAckNotice = null;
 let offset = 0;
+const PING_TIMEOUT_MS = 3000;
+let socketOpened = false;
+let countdownPingRoundId = null;
+let countdownPingPending = false;
 let pingSeq = 0;
 let pendingPing = null;
 let bestRtt = Infinity;
@@ -178,10 +182,18 @@ function syncReceipt(msg) {
 }
 
 function syncRound(msg) {
+  const prevState = round?.state;
   const oneWay = msg.serverNow - monoNow();
   // Delayed broadcasts must not pull a midpoint estimate backwards.
   if (!hasRttOffset || oneWay > offset) offset = oneWay;
-  if (round?.roundId !== msg.roundId) {
+  const newRound = round?.roundId !== msg.roundId;
+  // A late sample from the previous countdown cannot satisfy the next one.
+  if (prevState === 'COUNTDOWN' && (newRound || msg.state !== 'COUNTDOWN') && pendingPing) {
+    pendingPing.forCountdown = false;
+  }
+  if (newRound) {
+    countdownPingRoundId = null;
+    countdownPingPending = false;
     frozen.clear();
     deltas.clear();
     acked.clear();
@@ -190,6 +202,13 @@ function syncRound(msg) {
     $('local').textContent = $('confirmed').textContent = '0';
   }
   round = msg;
+  if (msg.state !== 'COUNTDOWN') {
+    countdownPingPending = false;
+  } else if (countdownPingRoundId !== msg.roundId) {
+    countdownPingRoundId = msg.roundId;
+    countdownPingPending = true;
+    if (msg.type === 'hello' && pendingPing) pendingPing.forCountdown = true;
+  }
   if (msg.type === 'hello') {
     retries = 0;
     nextHeartbeat = monoNow() + 8000;
@@ -247,6 +266,10 @@ function tick() {
   const m = monoNow();
   const t = m + offset;
   const { state, startAt, endAt, sealAt } = round;
+  if (socketOpened && countdownPingPending && state === 'COUNTDOWN' && sendPing()) {
+    pendingPing.forCountdown = true;
+    countdownPingPending = false;
+  }
   const notice = lastAckNotice && m < lastAckNotice.until ? lastAckNotice.text : null;
   if (finished.has(state)) {
     const status = state === 'ABORTED' ? '回合已中止，請留意主持人指示。'
@@ -287,13 +310,20 @@ $('tap').addEventListener('click', ev => {
 });
 
 function sendPing() {
-  if (!connected() || pendingPing) return;
+  if (!connected()) return false;
+  const m = monoNow();
+  if (pendingPing && m - pendingPing.sentAt >= PING_TIMEOUT_MS) pendingPing = null;
+  if (pendingPing) return false;
   pingSeq++;
-  pendingPing = { seq: pingSeq, sentAt: monoNow() };
+  pendingPing = { seq: pingSeq, sentAt: m, forCountdown: false };
   send({ type: 'ping', seq: pingSeq });
+  return true;
 }
 
 function closeSocket() {
+  socketOpened = false;
+  countdownPingRoundId = null;
+  countdownPingPending = false;
   pendingPing = null;
   bestRtt = Infinity;
   hasRttOffset = false;
@@ -328,6 +358,7 @@ function connect(preserveActive = false) {
   let joined = false;
   live.onopen = () => {
     if (socket !== live) return;
+    socketOpened = true;
     sendPing();
   };
   live.onmessage = event => {
@@ -338,7 +369,9 @@ function connect(preserveActive = false) {
       const t1 = monoNow();
       const rtt = Math.max(0, t1 - pendingPing.sentAt);
       const sample = msg.serverNow - (pendingPing.sentAt + t1) / 2;
+      const wasCountdownPing = pendingPing.forCountdown;
       pendingPing = null;
+      if (wasCountdownPing) countdownPingPending = false;
       if (!hasRttOffset) {
         offset = sample;
         bestRtt = rtt;
@@ -358,6 +391,7 @@ function connect(preserveActive = false) {
     } else if (msg.type === 'ack' && (msg.roundId === round?.roundId || msg.ok === false)) {
       if (msg.ackedSeqs && msg.roundId === round?.roundId) syncReceipt(msg);
       if (msg.ok === false) {
+        if (msg.code === 'RATE_LIMITED') pendingPing = null;
         if (msg.code === 'EARLY_BATCH') {
           if (frozen.has(msg.seq)) {
             const b = frozen.get(msg.seq);

@@ -89,7 +89,9 @@ function raceClock(source = 'performance', autoHello = true) {
     send(data) { this.frames.push(JSON.parse(data)); }
     receive(msg) { this.onmessage({ data: JSON.stringify(msg) }); }
   }
-  const probe = runInNewContext(app + '\n;({ sendPing, get offset() { return offset; } })', {
+  const probe = runInNewContext(app + `
+    ;({ sendPing, get offset() { return offset; }, get bestRtt() { return bestRtt; },
+      get hasRttOffset() { return hasRttOffset; } })`, {
     URL, URLSearchParams, WebSocket: Socket, location: new URL('https://example.test/' + hash),
     Date: { now: () => clock.wallNow },
     ...(source === 'absent' ? {} : { performance: { now: () => source === 'NaN' ? NaN : clock.perfNow } }),
@@ -112,6 +114,102 @@ function raceClock(source = 'performance', autoHello = true) {
   return { clock, ws, hello, probe, status: elements.status, tick: () => ticker(), tap: elements.tap, local: elements.local,
     click: () => elements.tap.click({ isTrusted: true }) };
 }
+
+const countdown = { ...running, type: 'state', state: 'COUNTDOWN', serverNow: 10000, startAt: 20000 };
+const limited = { type: 'ack', ok: false, code: 'RATE_LIMITED' };
+const ping = seq => ({ type: 'ping', seq });
+
+test('W-06 a new send expires a stuck ping at exactly 3000 ms', () => {
+  const { clock, ws, probe } = raceClock('performance', false);
+  ws.onopen();
+  clock.perfNow = 3999;
+  assert.equal(probe.sendPing(), false);
+  assert.deepEqual(ws.frames, [ping(1)]);
+  clock.perfNow = 4000;
+  assert.equal(probe.sendPing(), true);
+  assert.deepEqual(ws.frames, [ping(1), ping(2)]);
+  ws.receive({ type: 'pong', seq: 1, serverNow: 12000 });
+  assert.equal(probe.hasRttOffset, false);
+  clock.perfNow = 4100;
+  ws.receive({ type: 'pong', seq: 2, serverNow: 13050 });
+  assert.equal(probe.offset, 9000);
+});
+
+test('W-06 RATE_LIMITED allows immediate calibration at countdown', () => {
+  const { clock, ws, hello, probe, status, tick } = raceClock('performance', false);
+  ws.onopen();
+  hello('LOBBY');
+  ws.receive(limited);
+  assert.equal(status.textContent, '傳送過密，請稍候再試。');
+  tick();
+  assert.deepEqual(ws.frames, [ping(1)]);
+  clock.perfNow = 1200;
+  ws.receive(countdown);
+  assert.deepEqual(ws.frames, [ping(1), ping(2)]);
+  clock.perfNow = 1300;
+  ws.receive({ type: 'pong', seq: 2, serverNow: 10250 });
+  assert.equal(probe.hasRttOffset, true);
+  assert.equal(probe.offset, 9000);
+});
+
+test('W-06 countdown refines a congested lobby sample once per round', () => {
+  const { clock, ws, hello, probe, tick } = raceClock('performance', false);
+  ws.onopen();
+  hello('LOBBY');
+  clock.perfNow = 4000;
+  ws.receive({ type: 'pong', seq: 1, serverNow: 11500 });
+  assert.equal(probe.bestRtt, 3000);
+  assert.equal(probe.offset, 9000);
+  ws.receive(countdown);
+  assert.deepEqual(ws.frames, [ping(1), ping(2)]);
+  ws.receive(countdown);
+  tick();
+  clock.perfNow = 4100;
+  ws.receive({ type: 'pong', seq: 2, serverNow: 12050 });
+  assert.equal(probe.bestRtt, 100);
+  assert.equal(probe.offset, 8300); // 30% of 9000 + 70% of 8000
+  ws.receive(countdown);
+  tick();
+  assert.deepEqual(ws.frames, [ping(1), ping(2)]);
+  ws.receive({ ...countdown, roundId: 'next' });
+  assert.deepEqual(ws.frames, [ping(1), ping(2), ping(3)]);
+});
+
+test('W-06 countdown waits for a dropped lobby ping and retries only once', () => {
+  const { clock, ws, hello, tick } = raceClock('performance', false);
+  ws.onopen();
+  hello('LOBBY');
+  clock.perfNow = 2000;
+  ws.receive(countdown);
+  clock.perfNow = 3999;
+  tick();
+  assert.deepEqual(ws.frames, [ping(1)]);
+  clock.perfNow = 4000;
+  tick();
+  assert.deepEqual(ws.frames, [ping(1), ping(2)]);
+  clock.perfNow = 7000;
+  tick();
+  assert.deepEqual(ws.frames, [ping(1), ping(2)]);
+});
+
+test('W-06 direct countdown joins reuse the opening ping or retry once on failure', () => {
+  for (const outcome of ['pong', 'limited', 'timeout']) {
+    const { clock, ws, hello, tick } = raceClock('performance', false);
+    ws.onopen();
+    hello('COUNTDOWN');
+    assert.deepEqual(ws.frames, [ping(1)]);
+    if (outcome === 'pong') ws.receive({ type: 'pong', seq: 1, serverNow: 10000 });
+    if (outcome === 'limited') ws.receive(limited);
+    if (outcome === 'timeout') clock.perfNow = 4000;
+    tick();
+    const expected = outcome === 'pong' ? [ping(1)] : [ping(1), ping(2)];
+    assert.deepEqual(ws.frames, expected);
+    if (outcome !== 'pong') ws.receive(limited);
+    clock.perfNow = 7000;
+    tick();
+    assert.deepEqual(ws.frames, expected);
+  }
+});
 
 test('C-05 midpoint calibration survives delayed state and sends batch six before seal', () => {
   const { clock, ws, hello, probe, tick, click } = raceClock('performance', false);
