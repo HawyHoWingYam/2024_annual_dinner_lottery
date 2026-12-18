@@ -222,7 +222,7 @@ async function connect(endpoint, report) {
     for (const job of pending.values()) job({ message: "Browser disconnected" });
   };
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => { ws.close(); reject(Error("CDP connection timeout")); }, CDP_CONNECT_TIMEOUT_MS).unref();
+    const timer = setTimeout(() => { ws.close(); reject(Error("CDP connection timeout")); }, CDP_CONNECT_TIMEOUT_MS);
     ws.onopen = () => { clearTimeout(timer); resolve(); };
     ws.onerror = () => { clearTimeout(timer); reject(Error("CDP connection failed")); };
   });
@@ -230,7 +230,7 @@ async function connect(endpoint, report) {
     return new Promise((resolve, reject) => {
       if (ws.readyState !== WebSocket.OPEN) return reject(Error("CDP disconnected"));
       const id = ++seq;
-      const timer = setTimeout(() => finish({ message: "timeout" }), timeoutMs).unref();
+      const timer = setTimeout(() => finish({ message: "timeout" }), timeoutMs);
       function finish(error, result) {
         clearTimeout(timer);
         pending.delete(id);
