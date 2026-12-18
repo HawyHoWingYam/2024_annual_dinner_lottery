@@ -12,10 +12,10 @@ const usage = [
   "  prepare   --version ID --out WORK (--model ID | --edge --cache DIR | --edge-beats [--cache DIR])",
   "            (--data DIR | --fixture [--public-only] | --pilot --cache DIR)",
   "            [--role-matrix FILE | --voices LIST --personalities LIST --emotions LIST] [--style original|expressive|edge-beats|colloquial] [--original]",
-  "  review    --work WORK [--data DIR] [--cache DIR] [--out HTML] [--public-preview | --inline-local]",
-  "  coverage  --work WORK [--data DIR] [--cache DIR] [--review JSON] [--role-matrix FILE | --voices LIST --personalities LIST --emotions LIST]",
+  "  review    --work WORK [--require-render-origin] [--data DIR] [--cache DIR] [--out HTML] [--public-preview | --inline-local]",
+  "  coverage  --work WORK [--strict] [--require-render-origin] [--data DIR] [--cache DIR] [--review JSON] [--role-matrix FILE | --voices LIST --personalities LIST --emotions LIST]",
   "  candidate --work WORK [--comparison DIR] [--automatic-comparison DIR] [--opening-comparison DIR] --selection JSON --version ID --out NEW_WORK [--python EXE]",
-  "  build     --work WORK --review JSON --out PACK (--data DIR | --fixture) [--cache DIR]",
+  "  build     --work WORK --review JSON --out PACK (--data DIR | --fixture) [--cache DIR] [--require-render-origin]",
   "  install   --pack PACK --cache DIR (--data DIR | --fixture) [--edge]",
   "  verify    --cache DIR (--data DIR | --fixture) [--edge]",
   "  export    --out PACK --cache DIR (--data DIR | --fixture) [--edge]",
@@ -74,7 +74,8 @@ function checkInstalled(store, args, command) {
 async function main(argv) {
   const extra = ["comparison", "automatic-comparison", "opening-comparison", "selection", "python"];
   const strings = ["model", "version", "cache", "data", "work", "out", "review", "pack", "voices", "personalities", "emotions", "role-matrix", "style", ...extra];
-  const flags = ["fixture", "edge", "edge-beats", "public-only", "public-preview", "inline-local", "pilot", "original", "help"];
+  const flags = ["fixture", "edge", "edge-beats", "public-only", "public-preview", "inline-local", "pilot", "original", "help",
+    "strict", "require-render-origin"];
   const {values: args, positionals} = parseArgs({
     args: argv, allowPositionals: true,
     options: Object.fromEntries([
@@ -90,6 +91,10 @@ async function main(argv) {
     install: ["pack", "cache"], export: ["out", "cache"], verify: ["cache"], rollback: ["cache"], status: ["cache"]
   };
   if (positionals.length !== 1 || !Object.hasOwn(required, command)) throw new Error(usage);
+  if (args.strict && command!=="coverage") throw new Error("--strict 只適用於 coverage。");
+  if (args["require-render-origin"] && !["review","coverage","build"].includes(command)) {
+    throw new Error("--require-render-origin 只適用於 review、coverage、build。");
+  }
   for (const key of required[command]) if (!args[key]) throw new Error("欠缺 --" + key);
   if (command==="candidate") {
     if (Object.keys(args).some(key=>![...required.candidate,...extra].includes(key))) {
@@ -124,8 +129,9 @@ if (require.main === module) {
   main(process.argv.slice(2)).then(result => {
     console.log(typeof result === "string" ? result : JSON.stringify(result, null, 2));
   }).catch(error => {
+    if (error.report) console.log(JSON.stringify(error.report, null, 2));
     console.error(error.message);
-    process.exitCode = 1;
+    process.exitCode = Number.isInteger(error.exitCode) ? error.exitCode : 1;
   });
 }
 

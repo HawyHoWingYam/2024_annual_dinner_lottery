@@ -156,6 +156,29 @@ async function automaticSetup(t, mixed=false) {
   return {...original,choices,reply,config,run};
 }
 
+test("strict candidate coverage needs current CSVs and fresh replacement approvals",async t=>{
+  const {out,run,reply}=await automaticSetup(t,true);
+  await run(()=>reply);
+  const args=["coverage","--strict","--work",out];
+  const root=path.dirname(out),data=path.join(root,"synthetic-data");
+  assert.equal(json(path.join(out,"coverage.json")).sourceWarning,"live-data-not-supplied");
+  await assert.rejects(cli(args),err=>err.exitCode===2 && !err.report.sourceChecked &&
+    err.report.sourceWarning==="live-data-not-supplied");
+  await assert.rejects(cli([...args,"--data",data]),err=>
+    err.exitCode===2 && err.report.sourceChecked && err.report.sourceWarning===null && err.strictFailures.includes("unapproved") &&
+    err.report.issues.some(item=>item.reason==="replacement"));
+  const jobs=json(path.join(out,"jobs.json")),record=path.join(root,"approved.json"),pack=path.join(root,"pack");
+  assert(!Object.hasOwn(jobs,"renderId"));
+  const scopes=require("./audioPacks").reviewScopes(jobs.entries);
+  const pairs=uniqueTakes(jobs.entries).map(row=>[readTake(out,row).token,scopes.get(row.takeId)]);
+  save(record,{schema:2,approved:pairs.map(([token])=>token),scopes:Object.fromEntries(pairs)});
+  await cli(["build","--work",out,"--data",data,"--review",record,"--out",pack]);
+  const manifest=json(path.join(pack,"manifest.json"));
+  assert(!Object.hasOwn(manifest,"renderProvenance"));
+  assert(manifest.entries.every(entry=>!Object.hasOwn(entry,"renderProof")));
+  assert(!fs.readdirSync(root).some(name=>name.startsWith(".audio-staging-")));
+});
+
 test("explicit shared public selections leave names and other roles byte-identical, and require fresh review",async t=>{
   const {work,out,run,jobs,choices,reply}=await automaticSetup(t,true);
   const before=snapshot(work);

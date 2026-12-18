@@ -2,7 +2,7 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const {randomBytes} = require("node:crypto");
+const {randomBytes, randomUUID} = require("node:crypto");
 const {isDeepStrictEqual} = require("node:util");
 const {parseAwardsCsv, parsePrizesCsv} = require("./csvData");
 const {digest, computeClipHash, selectRole, scriptHash, DEFAULT_PERSONALITY, DEFAULT_EMOTION, splitMultilingualSegments} = require("./speechPlan");
@@ -10,7 +10,48 @@ const {audioInfo, timedSegments, validateSegments, languageChunks} = require("./
 const {stageFolder, audioFileName, prepareJobs, validateManifest, readBytes, reviewToken, reviewScopes} = require("./audioPacks");
 
 const ID = /^[0-9a-f]{64}$/;
+const GPU_BACKENDS = new Set(["cosyvoice2-yue", "cosyvoice3-yue", "qwen3-tts", "hk-qwen3-tts",
+  "voxcpm2-cuda", "human-rvc", "human-ingest", "mascot-dsp"]);
 const PILOT = new Set(["soundboard_countdown", "soundboard_congrats", "soundboard_bonus_hype"]);
+
+function renameWithRetrySync(src, dst, {retries=8, delayMs=20, renameSync=fs.renameSync,
+  sleepMs=ms=>Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms)}={}) {
+  for (let attempt=0; ; attempt++) {
+    try { return renameSync(src,dst); }
+    catch (error) {
+      if (attempt>=retries || !["EPERM","EBUSY","EACCES"].includes(error.code)) throw error;
+      sleepMs(delayMs*(attempt+1));
+    }
+  }
+}
+
+function writeFileAtomicSync(destination, content, {exclusive=false, retries=8, delayMs=20,
+  renameSync, linkSync=fs.linkSync, sleepMs}={}) {
+  function checkDestination() {
+    if (fs.lstatSync(destination,{throwIfNoEntry:false}) && exclusive) {
+      throw Object.assign(new Error("EEXIST: 目標檔案已存在。"),{code:"EEXIST"});
+    }
+  }
+  checkDestination();
+  const tmp=path.join(path.dirname(destination),`.${path.basename(destination)}.tmp-${randomUUID()}`);
+  const fd=fs.openSync(tmp,"wx");
+  try {
+    try {
+      fs.writeFileSync(fd,content);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    if (exclusive) {
+      try { return linkSync(tmp,destination); }
+      catch (error) {
+        if (!["EPERM","ENOSYS","EXDEV","EOPNOTSUPP","EINVAL"].includes(error.code)) throw error;
+      }
+    }
+    renameWithRetrySync(tmp,destination,{retries,delayMs,sleepMs,renameSync:(src,dst)=>{
+      if (exclusive) checkDestination();
+      (renameSync ?? fs.renameSync)(src,dst);
+    }});
+  } finally { fs.rmSync(tmp,{force:true}); }
+}
 
 function readJson(file) {
   return JSON.parse(readBytes(file, 64 * 1024 * 1024).toString("utf8"));
@@ -200,10 +241,10 @@ async function prepare(options) {
       jobs.renderId = randomBytes(16).toString("hex");
       const origin = {format:"voice-render-1", renderId:jobs.renderId, model:jobs.model,
         jobsSha256:digest(JSON.stringify(jobs)), renderSha256:digest(render), batch:null};
-      fs.writeFileSync(path.join(dir,"render-origin.json"),JSON.stringify(origin),{flag:"wx"});
-      fs.writeFileSync(path.join(dir,"render.json"),render,{flag:"wx"});
+      writeFileAtomicSync(path.join(dir,"render-origin.json"),JSON.stringify(origin),{exclusive:true});
+      writeFileAtomicSync(path.join(dir,"render.json"),render,{exclusive:true});
     }
-    fs.writeFileSync(path.join(dir, "jobs.json"), JSON.stringify(jobs), {flag: "wx"});
+    writeFileAtomicSync(path.join(dir, "jobs.json"), JSON.stringify(jobs), {exclusive:true});
     return {version, entries: jobs.entries.length, takes: unique.length, copied,
       missing: unique.length - (edge || beats ? copied : 0)};
   });
@@ -249,11 +290,20 @@ function readTake(work, row, baseline = false, pilot = false) {
   return {bytes, metadata, token, rate, channels, relative: kind + "/" + row.takeId + "." + ext};
 }
 
+function sourceWarningFor(jobs, checked) {
+  if (jobs.pilot) return "pilot-not-applicable";
+  return checked ? null : "live-data-not-supplied";
+}
+
 function checkSource(jobs, options) {
   if (jobs.pilot) return false;
   if (jobs.fixture && options.data) throw new Error("試音資料與正式名單不可混用。");
   if (!jobs.fixture && options.fixture) throw new Error("請指定原本的演出名單。");
-  if (!jobs.fixture && !options.data) return false;
+  if (!jobs.fixture && options.data === undefined) return false;
+  if (!jobs.fixture && (typeof options.data!=="string" ||
+      !fs.lstatSync(options.data,{throwIfNoEntry:false})?.isDirectory())) {
+    throw new Error("--data 必須是現有且非符號連結的資料夾。");
+  }
   const data = jobs.fixture ? loadShow({fixture:true}) : loadShow({data:options.data});
   if (jobs.publicOnly) data.awardsSections[0].winners = [];
   const expected = prepareJobs(data,jobs);
@@ -289,15 +339,26 @@ function usages(entries) {
 // Only direct model workspaces use this ledger. A null batch still permits
 // hand-supplied files with the usual unverified-source warning. Once rendering
 // starts, every raw take needs a receipt, even across incremental --limit runs.
-function renderOrigins(work, jobs, remember) {
+function renderOrigins(work, jobs, remember, {requireRenderOrigin=false}={}) {
+  const isLiveDirectModel = jobs.channel==="roles" && jobs.style!=="edge-beats" &&
+    !jobs.pilot && !jobs.fixture && !jobs.candidate;
+  const invalid = Object.assign(new Map(), {provenance:null, proofs:new Map(), receiptSha:new Map()});
+  const anchors = path.join(work,"anchors");
+  function manual() {
+    if (requireRenderOrigin) throw new Error("需要有效的 render-origin.json 及非空的 batch（不可為 null）。");
+    if (!isLiveDirectModel) return null;
+    // Defer until after readTake so unfinished renders still report missing audio.
+    for (const row of uniqueTakes(jobs.entries)) invalid.set(row.takeId,"origin-missing");
+    return invalid;
+  }
   const file = path.join(work,"render-origin.json");
   const receipts = path.join(work,"render-receipts");
   const requireOrigin = ok => {
     if (!ok) throw new Error("整句製作來源與工作不符，請核對工作版本、發聲稿及參考聲線。");
   };
   if (!Object.hasOwn(jobs,"renderId")) {
-    requireOrigin(!fs.existsSync(file) && !fs.existsSync(receipts));
-    return null;
+    requireOrigin(!fs.existsSync(file) && !fs.existsSync(receipts) && !fs.existsSync(anchors));
+    return manual();
   }
   requireOrigin(jobs.channel==="roles" && jobs.style!=="edge-beats" && !jobs.candidate &&
     /^[a-f0-9]{32}$/.test(jobs.renderId) && fs.existsSync(file));
@@ -311,16 +372,25 @@ function renderOrigins(work, jobs, remember) {
   const {batch} = origin;
   if (batch===null) {
     requireOrigin(!fs.existsSync(receipts));
-    return null;
+    return manual();
   }
-  const anchors = path.join(work,"anchors");
   const voices = new Set(rows.map(row=>row.voiceId));
   const moodKey = row => row.voiceId+":"+row.emotion;
   const allowed = new Set([...voices,...rows.map(moodKey)]);
   requireOrigin(batch && Number.isSafeInteger(batch.seed) && typeof batch.splitLanguages==="boolean" &&
-    ID.test(batch.configSha256) && batch.anchors &&
+    typeof batch.configSha256==="string" && ID.test(batch.configSha256) && batch.anchors &&
     [...voices].every(voice=>Object.hasOwn(batch.anchors,voice)) &&
     new Set(Object.values(batch.anchors)).size===Object.keys(batch.anchors).length);
+  const {sampleRate,channels,backend,targetLufs,truePeakLimitDbtp,anchorTextSha256} = batch;
+  requireOrigin(sampleRate===undefined || (Number.isSafeInteger(sampleRate) && sampleRate>0));
+  requireOrigin(channels===undefined || channels===1 || (sampleRate!==24000 && channels===2));
+  requireOrigin(backend===undefined || (typeof backend==="string" && GPU_BACKENDS.has(backend)));
+  requireOrigin(targetLufs===undefined || (Number.isFinite(targetLufs) && targetLufs>=-30 && targetLufs<=-6));
+  requireOrigin(truePeakLimitDbtp===undefined ||
+    (Number.isFinite(truePeakLimitDbtp) && truePeakLimitDbtp>=-12 && truePeakLimitDbtp<=0));
+  requireOrigin(anchorTextSha256===undefined || (anchorTextSha256 && typeof anchorTextSha256==="object" &&
+    !Array.isArray(anchorTextSha256) && Object.entries(anchorTextSha256).every(([key,value])=>
+      Object.hasOwn(batch.anchors,key) && typeof value==="string" && ID.test(value))));
   for (const dir of [anchors,receipts]) {
     const stat = fs.lstatSync(dir);
     requireOrigin(stat.isDirectory() && !stat.isSymbolicLink());
@@ -329,8 +399,14 @@ function renderOrigins(work, jobs, remember) {
     requireOrigin(allowed.has(key) && /^[a-z_]+(?::[a-z0-9_-]+)?$/.test(key));
     requireOrigin(batch.anchors[key]===digest(readBytes(path.join(anchors,key.replace(":",".")+".wav"))));
   }
-  const batchSha256 = digest(bytes), invalid = new Map();
+  const batchSha256 = digest(bytes);
   invalid.requireMono24k = batch.sampleRate === 24000;
+  const {format,renderId,model,jobsSha256,renderSha256}=origin;
+  invalid.provenance={format,renderId,model,jobsSha256,renderSha256,batchSha256,
+    seed:batch.seed,splitLanguages:batch.splitLanguages,configSha256:batch.configSha256,anchors:{...batch.anchors}};
+  for (const key of ["backend","sampleRate","channels","targetLufs","truePeakLimitDbtp","anchorTextSha256"]) {
+    if (Object.hasOwn(batch,key)) invalid.provenance[key]=batch[key];
+  }
   for (const row of rows) {
     const receipt = path.join(receipts,row.takeId+".json");
     if (!fs.existsSync(receipt)) {
@@ -343,6 +419,13 @@ function renderOrigins(work, jobs, remember) {
         ID.test(r.sha256) && r.voiceId===row.voiceId && r.personality===row.personality && r.emotion===row.emotion &&
         r.textSha256===digest(row.text) && r.instructionSha256===digest(row.instruction) &&
         r.anchorSha256===(batch.anchors[moodKey(row)] ?? batch.anchors[row.voiceId]));
+      if (truePeakLimitDbtp!==undefined) {
+        requireOrigin(Number.isFinite(r.lufsAfter) && Number.isFinite(r.truePeakDbtp) && r.truePeakDbtp<=truePeakLimitDbtp);
+      }
+      const proof={batchSha256,anchorSha256:r.anchorSha256,textSha256:r.textSha256,instructionSha256:r.instructionSha256};
+      for (const key of ["lufsAfter","truePeakDbtp"]) if (Number.isFinite(r[key])) proof[key]=r[key];
+      invalid.proofs.set(row.takeId,proof);
+      invalid.receiptSha.set(row.takeId,r.sha256);
       remember(r);
     } catch {
       invalid.set(row.takeId,"origin-mismatch");
@@ -354,7 +437,7 @@ function renderOrigins(work, jobs, remember) {
 // Metadata from the renderer and local cache copies is production-only. A
 // replacement with a new digest needs a new review. A known different take
 // (including an intact swapped audio+timing pair) must not be approved.
-function takeReader(work,jobs,cache) {
+function takeReader(work,jobs,cache,options) {
   const file = path.join(work,"metrics.json");
   const metrics = fs.existsSync(file) ? readJson(file) : [];
   const byTake = new Map(), byHash = new Map(), seen = new Map();
@@ -367,7 +450,7 @@ function takeReader(work,jobs,cache) {
   }
   for (const m of [...(jobs.origins || []),...metrics]) remember(m);
   if (jobs.candidate) require("./voiceCandidate").register(jobs,byTake,byHash,remember);
-  const direct = renderOrigins(work,jobs,remember);
+  const direct = renderOrigins(work,jobs,remember,options);
   // Older work predates the copy ledger. Only when explicitly requested, look
   // up the exact expected local MP3s. Never scan a cache or check overrides.
   if (!jobs.pilot && !jobs.publicOnly) {
@@ -391,7 +474,7 @@ function takeReader(work,jobs,cache) {
       const raw = jobs.pilot ? readTake(work,row).metadata : result.metadata;
       const known = byHash.get(raw.sha256);
       if (known && !known.has(row.voiceId)) throw issue("wrong-voice","整句錄音與已知聲線不符。編號 "+row.takeId);
-      if (raw.ext!=="wav" || byTake.get(row.takeId)?.sha256!==raw.sha256) {
+      if (raw.ext!=="wav" || direct.receiptSha.get(row.takeId)!==raw.sha256) {
         throw issue("wrong-take","整句錄音與原始 WAV 摘要不符。編號 "+row.takeId);
       }
       if (direct.requireMono24k && !jobs.pilot && (result.rate !== 24000 || result.channels !== 1)) {
@@ -423,7 +506,7 @@ function takeReader(work,jobs,cache) {
     result.measured=original?.sha256===sha256 ? original : null;
     return result;
   }
-  return {read,metrics,missingSources};
+  return {read,metrics,missingSources,renderProvenance:direct?.provenance ?? null,renderProofs:direct?.proofs ?? new Map()};
 }
 
 function decisions(record,jobs) {
@@ -480,7 +563,8 @@ function coverage(options) {
   const receipt=options.review ? readJson(options.review) : {};
   const {state}=decisions(receipt,jobs);
   const history=Array.isArray(receipt.history) ? receipt.history : [];
-  const reader=takeReader(options.work,jobs,options.cache);
+  const requireRenderOrigin=Boolean(options["require-render-origin"] || options.requireRenderOrigin);
+  const reader=takeReader(options.work,jobs,options.cache,{requireRenderOrigin});
   const items=new Map();
   for (const row of uniqueTakes(jobs.entries)) {
     const item={row};
@@ -525,11 +609,25 @@ function coverage(options) {
       if (selected.length) layers.push({voiceId,layer,...auditStats(selected,history)});
     }
   }
-  return {version:jobs.version,model:jobs.model,sourceChecked:checked,channel:jobs.channel,roles,
+  const report={version:jobs.version,model:jobs.model,sourceChecked:checked,channel:jobs.channel,roles,
+    sourceWarning:sourceWarningFor(jobs,checked),
+    renderOriginVerified:Boolean(reader.renderProvenance),...(!checked && !jobs.pilot ? {sourceUnchecked:true} : {}),
     totalCues:jobs.entries.length,uniqueTakes:items.size,sharedTakes:[...shared.values()].filter(g=>g.length>1).length,
     unavailableTakeIds:all.filter(i=>i.state==="unavailable").map(i=>i.row.takeId),
     cacheRequested:Boolean(options.cache),missingSourceTakeIds:reader.missingSources,
     historyAvailable:history.length>0,totals,layers,issues};
+  if (options.strict) {
+    const strictFailures=[];
+    if (!report.sourceChecked) strictFailures.push("source-unchecked");
+    if (totals.unavailable) strictFailures.push("unavailable");
+    if (totals.pending || totals.flagged) strictFailures.push("unapproved");
+    if (issues.length) strictFailures.push("issues");
+    if (reader.missingSources.length) strictFailures.push("missing-sources");
+    if (!roles.every(role=>role.prepared && role.readyForReview)) strictFailures.push("roles-not-ready");
+    if (strictFailures.length) throw Object.assign(new Error("--strict 核對未通過："+strictFailures.join(", ")),
+      {report,strictFailures,exitCode:2});
+  }
+  return report;
 }
 
 function requirePrivateOutput(work, destination) {
@@ -561,7 +659,8 @@ function review(options) {
     requirePrivateOutput(work,destination);
   }
   const cards = [];
-  const {read,metrics} = takeReader(work,jobs,options.cache);
+  const requireRenderOrigin=Boolean(options["require-render-origin"] || options.requireRenderOrigin);
+  const {read,metrics} = takeReader(work,jobs,options.cache,{requireRenderOrigin});
   for (const row of uniqueTakes(jobs.entries)) {
     if (preview && row.category === "award-winner") continue;
     const trials = (jobs.pilot ? [true, false] : [false]).map(baseline => {
@@ -589,8 +688,8 @@ function review(options) {
       inline, checked, roles:jobs.roles, version:jobs.version, channel:jobs.channel,
       session:digest(JSON.stringify([jobs.version,jobs.channel,jobs.model,jobs.planHash]))
     });
-  fs.writeFileSync(destination, html, {flag: "wx"});
-  return {cards: cards.length, pilot: Boolean(jobs.pilot)};
+  writeFileAtomicSync(destination, html, {exclusive:true});
+  return {cards: cards.length, pilot: Boolean(jobs.pilot), sourceChecked:checked, sourceWarning:sourceWarningFor(jobs,checked)};
 }
 
 async function build(options) {
@@ -599,11 +698,12 @@ async function build(options) {
   if (jobs.pilot || jobs.publicOnly || Boolean(jobs.fixture) !== Boolean(options.fixture)) {
     throw new Error("試音工作不能製作正式音庫。");
   }
-  const data = loadShow(options);
   checkSource(jobs,options);
+  const data = loadShow(options);
   const record = readJson(receipt);
   const {state,scopes} = decisions(record,jobs);
-  const reader = takeReader(work,jobs,options.cache);
+  const requireRenderOrigin=Boolean(options["require-render-origin"] || options.requireRenderOrigin);
+  const reader = takeReader(work,jobs,options.cache,{requireRenderOrigin});
   return stageFolder(out, async dir => {
     const audio = path.join(dir, "audio");
     fs.mkdirSync(audio);
@@ -614,19 +714,26 @@ async function build(options) {
       if (state(row,token)!=="approved") throw new Error("錄音、時間軸或使用位置未核准，請用新版核音頁重新核對。");
       reviewed.set(row.takeId, {...metadata, approval: token});
       const file = audioFileName(metadata);
-      if (!files.has(file)) fs.writeFileSync(path.join(audio, file), bytes, {flag:"wx"});
+      if (!files.has(file)) writeFileAtomicSync(path.join(audio, file), bytes, {exclusive:true});
       files.add(file);
     }
     const manifest = {...jobs, reviewScopes:Object.fromEntries(scopes),
       entries: jobs.entries.map(e => ({...e, ...reviewed.get(e.takeId)}))};
     delete manifest.origins;
     delete manifest.renderId;
+    delete manifest.renderProvenance;
+    for (const entry of manifest.entries) delete entry.renderProof;
+    if (reader.renderProvenance) {
+      manifest.renderProvenance=reader.renderProvenance;
+      for (const entry of manifest.entries) entry.renderProof=reader.renderProofs.get(entry.takeId);
+    }
     validateManifest(manifest, data);
-    fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest), {flag:"wx"});
+    writeFileAtomicSync(path.join(dir, "manifest.json"), JSON.stringify(manifest), {exclusive:true});
     return {version: jobs.version, assets: files.size, entries: manifest.entries.length};
   });
 }
 
 module.exports = {
+  writeFileAtomicSync, renameWithRetrySync,
   loadShow, loadRoleMatrix, RECOMMENDED_ROLE_PAIRS, roleChoices, prepare, review, coverage, build, readTake, uniqueTakes, takeReader
 };

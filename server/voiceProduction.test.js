@@ -70,6 +70,223 @@ function directFixture(work, moodAnchor=false) {
   return {jobs,marker,anchors,rows,audio,receipt};
 }
 
+function approveAll(work,file) {
+  const {entries}=read(path.join(work,"jobs.json"));
+  const scopes=require("./audioPacks").reviewScopes(entries);
+  const pairs=uniqueTakes(entries).map(row=>[readTake(work,row).token,scopes.get(row.takeId)]);
+  write(file,{schema:2,approved:pairs.map(([token])=>token),scopes:Object.fromEntries(pairs)});
+}
+
+test("GPU proof survives build, install and verify and rejects invalid levels or batch metadata",async t=>{
+  const file=temporary(t),work=file("work"),pack=file("pack"),approval=file("approval.json");
+  await cli(["prepare","--fixture","--version","gpu","--model","gpu-test","--out",work]);
+  const {marker,rows,audio,receipt}=directFixture(work);
+  const origin=read(marker), {batch}=origin;
+  const gpu={backend:"hk-qwen3-tts",sampleRate:24000,channels:1,targetLufs:-16,truePeakLimitDbtp:-1,
+    anchorTextSha256:{[rows[0].voiceId]:digest("reference")}};
+  Object.assign(batch,gpu);
+  write(marker,{...origin,batch:{...batch,privateNote:"discard"}});
+  const batchSha256=digest(fs.readFileSync(marker));
+  for (const row of rows) {
+    const bytes=Buffer.concat([fs.readFileSync(audio(row)),Buffer.alloc(4000)]);
+    bytes.writeUInt32LE(bytes.length-8,4);
+    bytes.writeUInt32LE(24000,24);
+    bytes.writeUInt32LE(48000,28);
+    bytes.writeUInt32LE(bytes.length-44,40);
+    fs.writeFileSync(audio(row),bytes);
+    write(receipt(row),{...read(receipt(row)),batchSha256,sha256:digest(bytes),
+      lufsAfter:-16,truePeakDbtp:-1,privateNote:"discard"});
+  }
+  const args=["--work",work,"--require-render-origin"];
+  assert.equal((await cli(["coverage",...args])).renderOriginVerified,true);
+  assert.equal((await cli(["review",...args])).cards,rows.length);
+  approveAll(work,approval);
+  await cli(["build",...args,"--fixture","--review",approval,"--out",pack]);
+  const manifest=read(path.join(pack,"manifest.json"));
+  const {batch:ignored,...header}=origin;
+  assert.deepEqual(manifest.renderProvenance,{...header,...batch,batchSha256});
+  assert(!Object.hasOwn(manifest,"renderId"));
+  for (const entry of manifest.entries) {
+    const {anchorSha256,textSha256,instructionSha256}=read(receipt(entry));
+    assert.deepEqual(entry.renderProof,{batchSha256,anchorSha256,textSha256,instructionSha256,lufsAfter:-16,truePeakDbtp:-1});
+  }
+  const cache=["--fixture","--cache",file("cache")];
+  await cli(["install","--pack",pack,...cache]);
+  await cli(["verify",...cache]);
+  const first=receipt(rows[0]),valid=read(first);
+  for (const change of [{truePeakDbtp:-0.9},{lufsAfter:undefined}]) {
+    write(first,{...valid,...change});
+    assert.equal((await cli(["coverage",...args])).issues[0].reason,"origin-mismatch");
+  }
+  for (const change of [{channels:2},{anchorTextSha256:{unknown:digest("x")}},
+    {anchorTextSha256:{[rows[0].voiceId]:"bad"}},{backend:"unknown-backend"},{targetLufs:-31},{truePeakLimitDbtp:1},{sampleRate:0}]) {
+    write(marker,{...origin,batch:{...batch,...change}});
+    await assert.rejects(cli(["coverage",...args]),/整句製作來源/);
+  }
+});
+
+test("required origins reject null batches and stripped work, even orphan anchors block legacy mode",async t=>{
+  const file=temporary(t),work=file("manual"),record=file("review.json");
+  await cli(["prepare","--fixture","--version","manual","--model","external","--out",work]);
+  write(record,{});
+  const build=["build","--work",work,"--fixture","--review",record,"--out",file("pack")];
+  for (const stripped of [false,true]) {
+    if (stripped) {
+      const name=path.join(work,"jobs.json"),jobs=read(name);
+      delete jobs.renderId;
+      write(name,jobs);
+      fs.unlinkSync(path.join(work,"render-origin.json"));
+    }
+    for (const args of [build,["coverage","--work",work],["review","--work",work]]) {
+      await assert.rejects(cli([...args,"--require-render-origin"]),/render-origin.json.*batch/);
+    }
+  }
+  fs.mkdirSync(path.join(work,"anchors"));
+  await assert.rejects(cli(["coverage","--work",work]),/整句製作來源/);
+  await assert.rejects(cli(build),/整句製作來源/);
+});
+
+test("atomic publication retries locks, preserves existing destinations and cleans failed writes",t=>{
+  const {writeFileAtomicSync,renameWithRetrySync}=require("./voiceProduction");
+  const file=temporary(t),dst=file("target"),delays=[];
+  const fail=code=>{throw Object.assign(new Error(code),{code});};
+  const locks=["EPERM","EBUSY"];
+  renameWithRetrySync("a","b",{sleepMs:ms=>delays.push(ms),renameSync:()=>{if (locks.length) fail(locks.shift());}});
+  assert.deepEqual(delays,[20,40]);
+  writeFileAtomicSync(dst,"old",{exclusive:true,linkSync:()=>fail("ENOSYS")});
+  assert.throws(()=>writeFileAtomicSync(dst,"new",{exclusive:true}),{code:"EEXIST"});
+  assert.throws(()=>writeFileAtomicSync(dst,"new",{renameSync:()=>fail("EACCES"),retries:1,sleepMs:()=>{}}),{code:"EACCES"});
+  assert.equal(fs.readFileSync(dst,"utf8"),"old");
+  assert.deepEqual(fs.readdirSync(file(".")),["target"]);
+});
+
+async function liveWork(t) {
+  const file=temporary(t),work=file("work"),data=file("data"),record=file("approved.json");
+  fs.mkdirSync(data);
+  fs.writeFileSync(path.join(data,"prizes.csv"),"prize_id,label,item_name,tier,count,draw_count\nA,示範,試聽甲,Small,1,1\n");
+  fs.writeFileSync(path.join(data,"awards.csv"),"section_id,section_title,name,winner_id\nD,示範,試音甲,one\n");
+  await cli(["prepare","--data",data,"--model","external","--version","test","--out",work]);
+  return {file,work,data,record};
+}
+
+test("live direct audio requires receipts despite approvals, counterfeit metrics and reset or stripped origins",async t=>{
+  const {file,work,data,record}=await liveWork(t);
+  const args=["--work",work,"--data",data],jobsFile=path.join(work,"jobs.json");
+  const jobs=read(jobsFile),takes=uniqueTakes(jobs.entries);
+  const marker=path.join(work,"render-origin.json"),initial=read(marker);
+  const clip=row=>path.join(work,"takes",row.takeId+".mp3");
+  fs.writeFileSync(clip(takes[0]),mp3());
+  const partial=await cli(["coverage",...args]);
+  assert.equal(partial.issues[0].reason,"origin-missing");
+  assert(partial.issues.slice(1).every(i=>i.reason==="missing"));
+  async function blocked() {
+    approveAll(work,record);
+    const report=await cli(["coverage",...args,"--review",record]);
+    assert.equal(report.issues.length,takes.length);
+    assert(report.issues.every(i=>i.reason==="origin-missing"));
+    await assert.rejects(cli(["review",...args]),{issue:"origin-missing"});
+    await assert.rejects(cli(["build",...args,"--review",record,"--out",file("blocked")]),{issue:"origin-missing"});
+  }
+  for (const row of takes) fs.writeFileSync(clip(row),mp3());
+  await blocked();
+  for (const row of takes) fs.unlinkSync(clip(row));
+  const {rows,audio,receipt}=directFixture(work);
+  const metrics=rows.map(({takeId,voiceId})=>({takeId,voiceId,sha256:digest(fs.readFileSync(audio({takeId})))}));
+  write(path.join(work,"metrics.json"),metrics);
+  const first=receipt(rows[0]);
+  write(first,{...read(first),sha256:digest("different")});
+  assert.equal((await cli(["coverage",...args])).issues[0].reason,"wrong-take");
+  fs.unlinkSync(first);
+  assert.equal((await cli(["coverage",...args])).issues[0].reason,"origin-missing");
+  fs.renameSync(path.join(work,"render-receipts"),file("receipts"));
+  write(marker,initial);
+  await blocked();
+  fs.renameSync(path.join(work,"anchors"),file("anchors"));
+  fs.unlinkSync(marker);
+  delete jobs.renderId;
+  write(jobsFile,{...jobs,origins:metrics});
+  await blocked();
+});
+
+test("CPU batches replace injected workspace provenance with compact verified proofs",async t=>{
+  const {file,work,data,record}=await liveWork(t);
+  const jobsFile=path.join(work,"jobs.json"),jobs=read(jobsFile),marker=path.join(work,"render-origin.json");
+  jobs.renderProvenance={forged:true};
+  jobs.entries[0].renderProof={forged:true};
+  write(jobsFile,jobs);
+  write(marker,{...read(marker),jobsSha256:digest(JSON.stringify(jobs))});
+  const {receipt}=directFixture(work);
+  approveAll(work,record);
+  await cli(["build","--work",work,"--data",data,"--review",record,"--out",file("pack")]);
+  const manifest=read(file("pack/manifest.json")),{batch,...header}=read(marker);
+  const batchSha256=digest(fs.readFileSync(marker));
+  assert.deepEqual(manifest.renderProvenance,{...header,...batch,batchSha256});
+  for (const entry of manifest.entries) {
+    const {anchorSha256,textSha256,instructionSha256}=read(receipt(entry));
+    assert.deepEqual(entry.renderProof,{batchSha256,anchorSha256,textSha256,instructionSha256});
+  }
+});
+
+test("strict real-data coverage distinguishes readiness from CLI errors and review publishes exclusively",async t=>{
+  const {file,work,data,record}=await liveWork(t);
+  const run=args=>require("node:child_process").spawnSync(process.execPath,
+    [require.resolve("./scripts/voice_pack"),...args],{encoding:"utf8"});
+  const base=["coverage","--work",work],plain=run(base);
+  assert.equal(plain.status,0);
+  assert.equal(JSON.parse(plain.stdout).sourceChecked,false);
+  assert.equal(JSON.parse(plain.stdout).sourceUnchecked,true);
+  for (const command of ["coverage","review"]) {
+    await assert.rejects(cli([command,"--work",work,"--data",file("missing")]),/--data/);
+  }
+  for (const command of ["review","build","status","prepare"]) {
+    const result=run([command,"--strict"]);
+    assert.equal(result.status,1);
+    assert.match(result.stderr,/--strict/);
+  }
+  await assert.rejects(cli(["status","--require-render-origin"]),/--require-render-origin/);
+  assert.equal(run([...base,"--strict","--data",file("missing")]).status,1);
+  const args=[...base,"--strict","--data",data];
+  for (const reason of ["unavailable","pending"]) {
+    await assert.rejects(cli(args),err=>err.exitCode===2 && err.report.totals[reason]>0 &&
+      err.strictFailures.includes(reason==="pending" ? "unapproved" : "unavailable"));
+    const result=run(args);
+    assert.equal(result.status,2);
+    assert(JSON.parse(result.stdout).totals[reason]>0);
+    assert.doesNotMatch(result.stdout+result.stderr,/試音甲|試聽甲/);
+    if (reason==="unavailable") directFixture(work);
+  }
+  const review=["review","--work",work,"--data",data];
+  const failure=t.mock.method(fs,"linkSync",()=>{throw Object.assign(new Error("link failure"),{code:"EIO"});});
+  await assert.rejects(cli(review),{code:"EIO"});
+  failure.mock.restore();
+  assert(!fs.existsSync(path.join(work,"review.html")));
+  assert(!fs.readdirSync(work).some(name=>name.includes(".tmp-")));
+  assert.equal((await cli(["review","--work",work,"--out",file("unchecked.html")])).sourceWarning,"live-data-not-supplied");
+  const checked=await cli(review);
+  assert.equal(checked.sourceChecked,true);
+  assert.equal(checked.sourceWarning,null);
+  const html=path.join(work,"review.html"),before=fs.readFileSync(html);
+  await assert.rejects(cli(review),{code:"EEXIST"});
+  assert.deepEqual(fs.readFileSync(html),before);
+  assert(!fs.readdirSync(work).some(name=>name.includes(".tmp-")));
+  approveAll(work,record);
+  const result=run([...args,"--review",record]);
+  assert.equal(result.status,0,result.stderr);
+  const {totals}=JSON.parse(result.stdout);
+  assert.equal(totals.approved,totals.takes);
+  const missing=run([...base,"--strict","--review",record]);
+  assert.equal(missing.status,2);
+  assert.equal(JSON.parse(missing.stdout).sourceWarning,"live-data-not-supplied");
+  assert.equal(JSON.parse(missing.stdout).totals.approved,totals.takes);
+  const approved=read(record);
+  write(record,{...approved,flags:[{token:approved.approved[0],decision:"rejected"}]});
+  const flagged=run([...args,"--review",record]);
+  assert.equal(flagged.status,2);
+  assert.equal(JSON.parse(flagged.stdout).totals.flagged,1);
+  fs.appendFileSync(path.join(data,"awards.csv"),"D,示範,試音乙,two\n");
+  assert.equal(run(args).status,1);
+});
+
 test("mood-specific receipts must match the selected reference",async t=>{
   const work=temporary(t)("render");
   await cli(["prepare","--fixture","--version","test","--emotions","neutral,happy",
