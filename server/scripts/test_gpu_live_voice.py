@@ -236,7 +236,11 @@ class GPUVoiceTests(unittest.TestCase):
                 rvc.load_pth_profile(spec)
             factory = Mock()
             factory.return_value.open_stream.return_value.convert.side_effect = lambda pcm: -pcm
-            stream = rvc.load_pth_profile(spec, factory)()
+            self.assertFalse(hasattr(rvc.load_pth_profile(spec, factory), "formant_applied"))
+            factory.return_value.formant_applied = False
+            open_stream = rvc.load_pth_profile(spec, factory)
+            self.assertIs(open_stream.formant_applied, False)
+            stream = open_stream()
             self.assertEqual(factory.call_args.kwargs["device"], "cuda")
             pcm = np.full(stream.n, .1, np.float32)
             np.testing.assert_array_equal(stream.convert(pcm), -pcm)
@@ -253,6 +257,26 @@ class GPUVoiceTests(unittest.TestCase):
         np.testing.assert_allclose(out, wave, atol=1e-6)
         self.assertLess(np.max(np.abs(np.diff(out))), .044)
         self.assertEqual(len(rvc.sola_crossfade(np.zeros(320), chunk, 320)), len(chunk))
+
+    def test_sola_first_tail_centers_second_block_search(self):
+        spec = self.spec(dict(self.artifact("model.onnx"), modelSampleRate=16000))
+        session = single_graph()
+        with patch.object(rvc, "cuda_session", return_value=session):
+            model = rvc.RvcOnnxModel(spec)
+        n = spec["blockSize"]
+        pcm = np.zeros(n, np.float32)
+        t = np.arange(3*n + 128)
+        wave = (.3*np.sin(.071*t) + .2*np.sin(.173*t) + .1*np.cos(.311*t)).astype(np.float32)
+        for search, shifts in ((64, (32, 20, 0, -20, -32)), (31, (0,)), (0, (0,))):
+            for shift in shifts:
+                with self.subTest(search=search, shift=shift):
+                    stream = model.open_stream()
+                    length = n + stream.fade + search
+                    session.run = Mock(side_effect=[[wave[:length]], [wave[n+shift:n+shift+length]]])
+                    start = search // 2
+                    np.testing.assert_allclose(stream.convert(pcm), wave[start:start+n], atol=1e-5)
+                    np.testing.assert_array_equal(stream.tail, wave[start+n:start+n+stream.fade])
+                    np.testing.assert_allclose(stream.convert(pcm), wave[start+n:start+2*n], atol=1e-5)
 
     def test_single_graph_dry_delay_and_nonfinite(self):
         spec = self.spec(self.artifact("model.onnx"))
@@ -301,12 +325,16 @@ class GPUVoiceTests(unittest.TestCase):
                              male_host=dict(self.artifact("b.onnx"), **shared, pitchShift=2))
         encoder = graph([node("wave", [1, None])], lambda *_: [np.ones((1, 10, 8), np.float32)])
         pitch = graph([node("pcm", [1, None])], lambda *_: [np.full(20, 220, np.float32)])
-        synths = [graph([], lambda *_: [np.full(8000, .2, np.float32)]) for _ in range(2)]
+        synths = [graph(inputs, lambda *_: [np.full(8000, .2, np.float32)])
+                  for inputs in ([node("formant_scale", [1])], [])]
         with patch.object(rvc, "cuda_session", side_effect=[encoder, pitch, *synths]) as create:
             profiles = live.load_rvc_profiles(path)
         self.assertCountEqual([call.args[0]["file"].name for call in create.call_args_list],
                               ["hubert.onnx", "rmvpe.onnx", "a.onnx", "b.onnx"])
         a, b = profiles[ROLE].open_stream(), profiles["male_host"].open_stream()
+        self.assertIs(a.formant_applied, True)
+        self.assertIs(b.formant_applied, False)
+        asyncio.run(self.roundtrip(profiles, "RVC", 640, {ROLE: True, "male_host": False}))
         self.assertIs(a.model.hubert, b.model.hubert)
         self.assertIs(a.model.rmvpe, b.model.rmvpe)
         self.assertIsNot(a.model.synth, b.model.synth)
@@ -328,6 +356,7 @@ class GPUVoiceTests(unittest.TestCase):
                       Mock(return_value=[np.full(8000, .2, np.float32)]))
         with patch.object(rvc, "cuda_session", side_effect=[encoder, pitch, synth]):
             stream = rvc.RvcOnnxModel(spec).open_stream()
+        self.assertIs(stream.formant_applied, True)
         for _ in range(3):
             np.testing.assert_allclose(stream.convert(np.zeros(640, np.float32)), .2, atol=1e-6)
         feeds = synth.run.call_args.args[1]
@@ -336,7 +365,8 @@ class GPUVoiceTests(unittest.TestCase):
         np.testing.assert_allclose(feeds["pitchf"], 220 * 2**(7/12), rtol=1e-6)
         np.testing.assert_allclose(feeds["formant_shift"], [.4])
 
-    async def roundtrip(self, profiles, engine, size):
+    @asynccontextmanager
+    async def service(self, profiles):
         bound = asyncio.get_running_loop().create_future()
         serve = live.serve
 
@@ -350,41 +380,80 @@ class GPUVoiceTests(unittest.TestCase):
         with patch.object(live, "serve", capture), patch("builtins.print"):
             task = asyncio.create_task(live.run_service(profiles, 0, 18888, False))
             try:
-                port = await asyncio.wait_for(bound, 4)
-                def health():
-                    with urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as response:
-                        return json.load(response)
-                status = await asyncio.to_thread(health)
-                self.assertEqual(status["engine"], engine)
-                self.assertEqual(status["provider"], rvc.CUDA)
-                self.assertEqual(status["blockSize"], size)
-                if engine == "MeanVC2":
-                    self.assertTrue(status["backstageLatencyWarning"])
-                    self.assertEqual(status["estimatedPaLatencyMs"], 230)
-                else:
-                    self.assertEqual(status["tuning"][ROLE]["pitchShift"], 7)
-                async with connect(f"ws://127.0.0.1:{port}/convert", proxy=None,
-                                   origin="http://127.0.0.1:18888", subprotocols=[live.PROTOCOL]) as ws:
-                    await ws.send(json.dumps(dict(voiceId=ROLE)))
-                    hello = json.loads(await ws.recv())
-                    self.assertEqual(hello["engine"], engine)
-                    self.assertEqual(hello["profileRevision"], status["profileRevisions"][ROLE])
-                    self.assertEqual(hello["blockSize"], size)
-                    self.assertLessEqual(len(hello["profile"]), 48)
-                    pcm = np.linspace(-.2, .2, size, dtype="<f4")
-                    for seq in range(1, 4):
-                        header = struct.pack("<I", seq)
-                        await ws.send(header + pcm.tobytes())
-                        reply = await asyncio.wait_for(ws.recv(), 4)
-                        self.assertEqual(reply[:4], header)
-                        audio = np.frombuffer(reply[4:], "<f4")
-                        self.assertEqual(audio.shape, pcm.shape)
-                        self.assertTrue(np.isfinite(audio).all())
-                        self.assertFalse(np.array_equal(audio, pcm))
+                yield await asyncio.wait_for(bound, 4)
             finally:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+
+    async def roundtrip(self, profiles, engine, size, formants=None):
+        async with self.service(profiles) as port:
+            def health():
+                with urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as response:
+                    return json.load(response)
+            status = await asyncio.to_thread(health)
+            self.assertEqual(status["engine"], engine)
+            self.assertEqual(status["provider"], rvc.CUDA)
+            self.assertEqual(status["blockSize"], size)
+            if engine == "MeanVC2":
+                self.assertTrue(status["backstageLatencyWarning"])
+                self.assertEqual(status["estimatedPaLatencyMs"], 230)
+            else:
+                self.assertEqual(status["tuning"][ROLE]["pitchShift"], 7)
+                for key, expected in formants.items():
+                    self.assertIs(status["tuning"][key]["formantApplied"], expected)
+                self.assertIs(status["formantApplied"], all(formants.values()))
+            async with connect(f"ws://127.0.0.1:{port}/convert", proxy=None,
+                               origin="http://127.0.0.1:18888", subprotocols=[live.PROTOCOL]) as ws:
+                await ws.send(json.dumps(dict(voiceId=ROLE)))
+                hello = json.loads(await ws.recv())
+                self.assertEqual(hello["engine"], engine)
+                self.assertEqual(hello["profileRevision"], status["profileRevisions"][ROLE])
+                self.assertEqual(hello["blockSize"], size)
+                self.assertLessEqual(len(hello["profile"]), 48)
+                pcm = np.linspace(-.2, .2, size, dtype="<f4")
+                for seq in range(1, 4):
+                    header = struct.pack("<I", seq)
+                    await ws.send(header + pcm.tobytes())
+                    reply = await asyncio.wait_for(ws.recv(), 4)
+                    self.assertEqual(reply[:4], header)
+                    audio = np.frombuffer(reply[4:], "<f4")
+                    self.assertEqual(audio.shape, pcm.shape)
+                    self.assertTrue(np.isfinite(audio).all())
+                    self.assertFalse(np.array_equal(audio, pcm))
+
+    def test_check_only_does_not_open_or_reserve_stream(self):
+        factory = Mock(side_effect=lambda: SimpleNamespace(n=640, convert=lambda pcm: -pcm))
+        profile = live.VoiceProfile("RVC", rvc.CUDA, 640, "CUDA", "a"*64, factory)
+
+        async def exercise():
+            async with self.service({ROLE: profile}) as port:
+                def client():
+                    return connect(f"ws://127.0.0.1:{port}/convert", proxy=None,
+                                   origin="http://127.0.0.1:18888", subprotocols=[live.PROTOCOL])
+
+                probe = json.dumps(dict(voiceId=ROLE, checkOnly=True))
+                async with client() as check:
+                    await check.send(probe)
+                    self.assertEqual(json.loads(await check.recv()), dict(
+                        ready=True, engine="RVC", voiceId=ROLE, sampleRate=live.RATE,
+                        profileRevision=profile.profile_revision, blockSize=profile.block_size,
+                        profile=profile.profile_label))
+                    factory.assert_not_called()
+                    async with client() as ws:
+                        await ws.send(json.dumps(dict(voiceId=ROLE)))
+                        self.assertTrue(json.loads(await ws.recv())["ready"])
+                        factory.assert_called_once_with()
+                        async with client() as busy:
+                            await busy.send(probe)
+                            self.assertEqual(json.loads(await busy.recv()), {"ready": False})
+                        header = struct.pack("<I", 1)
+                        pcm = np.full(640, .1, "<f4")
+                        await ws.send(header + pcm.tobytes())
+                        self.assertEqual(await ws.recv(), header + (-pcm).tobytes())
+                        factory.assert_called_once_with()
+
+        asyncio.run(exercise())
 
     def test_mocked_meanvc_roundtrip(self):
         row = self.artifact("voice.f32", VECTOR)
@@ -403,13 +472,15 @@ class GPUVoiceTests(unittest.TestCase):
     def test_mocked_rvc_roundtrip_1600(self):
         row = dict(self.artifact("model.onnx"), blockSize=1600)
         with patch.object(rvc, "cuda_session", return_value=single_graph()):
-            asyncio.run(self.roundtrip(live.load_rvc_profiles(self.manifest(row)), "RVC", 1600))
+            profiles = live.load_rvc_profiles(self.manifest(row))
+            self.assertIs(profiles[ROLE].open_stream().formant_applied, True)
+            asyncio.run(self.roundtrip(profiles, "RVC", 1600, {ROLE: True}))
 
     @unittest.skipUnless(CUDA, "CUDAExecutionProvider required")
     def test_real_rvc_cuda_roundtrip_1600(self):
         raw = onnx_fixture([("pcm", [1, 4160])], "audio", [1, 4160], "Sigmoid")
         row = dict(self.artifact("stream.onnx", raw), blockSize=1600)
-        asyncio.run(self.roundtrip(live.load_rvc_profiles(self.manifest(row)), "RVC", 1600))
+        asyncio.run(self.roundtrip(live.load_rvc_profiles(self.manifest(row)), "RVC", 1600, {ROLE: False}))
 
     @unittest.skipUnless(CUDA, "CUDAExecutionProvider required")
     def test_real_modular_rvc_cuda(self):
@@ -422,4 +493,4 @@ class GPUVoiceTests(unittest.TestCase):
                              "audio", wave, "Sigmoid", wave)
         row = dict(self.artifact("synth.onnx", synth), modelSampleRate=16000,
                    hubert=self.artifact("encoder.onnx", hubert), rmvpe=self.artifact("pitch.onnx", pitch))
-        asyncio.run(self.roundtrip(live.load_rvc_profiles(self.manifest(row)), "RVC", 640))
+        asyncio.run(self.roundtrip(live.load_rvc_profiles(self.manifest(row)), "RVC", 640, {ROLE: False}))

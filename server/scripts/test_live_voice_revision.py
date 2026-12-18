@@ -43,8 +43,29 @@ class ProfileRevisionTests(unittest.TestCase):
         spec = dict(format="rvc-onnx-v1", sha256="a"*64, pitchShift=7., formantShift=.4, f0Method="rmvpe",
                     blockSize=640, crossfadeMs=20, extraContextMs=160, indexRate=0., speakerId=0, modelSampleRate=16000)
         revision = voice.rvc_engine.profile_revision(spec)
+        self.assertEqual(voice.rvc_tuning(spec), dict(pitchShift=7., formantShift=.4,
+                                                     f0Method="rmvpe", format="rvc-onnx-v1"))
+        for applied in (True, False):
+            tuning = voice.rvc_tuning(spec, applied)
+            self.assertIs(tuning["formantApplied"], applied)
+            self.assertEqual(voice.rvc_engine.profile_revision({**spec, **tuning}), revision)
         for key, value in dict(sha256="b"*64, pitchShift=6., formantShift=.5, hubert={"sha256": "a"*64}).items():
             self.assertNotEqual(revision, voice.rvc_engine.profile_revision({**spec, key: value}))
+
+    def test_rvc_formant_summary_requires_every_voice_to_report(self):
+        for flags in ((True,), (False,), (True, False), (True, None), (False, 1)):
+            with self.subTest(flags=flags):
+                profiles = {str(i): voice.VoiceProfile(
+                    "RVC", "CUDAExecutionProvider", 640, "CUDA", "b"*64, Mock(),
+                    tuning=None if flag is None else {"formantApplied": flag})
+                    for i, flag in enumerate(flags)}
+                status = voice.health_status(profiles, False)
+                for key, profile in profiles.items():
+                    self.assertEqual(status["tuning"][key], profile.tuning)
+                if all(isinstance(flag, bool) for flag in flags):
+                    self.assertIs(status["formantApplied"], all(flags))
+                else:
+                    self.assertNotIn("formantApplied", status)
 
     def test_health_provider_for_gpu_and_legacy_tuples(self):
         session = Mock()

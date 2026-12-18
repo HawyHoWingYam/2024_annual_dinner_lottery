@@ -386,8 +386,11 @@ def load_meanvc2_profiles(models_dir=meanvc_engine.DEFAULT, anchors_dir=ROOT / "
     return profiles
 
 
-def rvc_tuning(spec):
-    return {k: spec[k] for k in ("pitchShift", "formantShift", "f0Method", "format")}
+def rvc_tuning(spec, formant_applied=None):
+    tuning = {k: spec[k] for k in ("pitchShift", "formantShift", "f0Method", "format")}
+    if formant_applied is not None:
+        tuning["formantApplied"] = bool(formant_applied)
+    return tuning
 
 
 def load_rvc_profiles(profiles_path):
@@ -396,12 +399,17 @@ def load_rvc_profiles(profiles_path):
     profiles = {}
     sessions = {}  # One load only. Each open_stream still creates fresh audio state.
     for key, spec in rvc_engine.validate_profiles_manifest(profiles_path, PITCH.keys()).items():
-        factory = (rvc_engine.RvcOnnxModel(spec, sessions=sessions).open_stream
-                   if spec["format"] == "rvc-onnx-v1"
-                   else rvc_engine.load_pth_profile(spec))
+        if spec["format"] == "rvc-onnx-v1":
+            model = rvc_engine.RvcOnnxModel(spec, sessions=sessions)
+            factory = model.open_stream
+            applied = model.formant_applied
+        else:
+            factory = rvc_engine.load_pth_profile(spec)
+            applied = getattr(factory, "formant_applied", None)
+        tuning = rvc_tuning(spec, formant_applied=applied if isinstance(applied, bool) else None)
         label = f"CUDA · {spec['f0Method'].upper()} ({spec['pitchShift']:+.1f}st)"
         profile = VoiceProfile("RVC", rvc_engine.CUDA, spec["blockSize"], label,
-                               spec["profile_revision"], factory, tuning=rvc_tuning(spec))
+                               spec["profile_revision"], factory, tuning=tuning)
         rvc_engine.warmup(profile.open_stream)
         _probe(profile)
         profiles[key] = profile
@@ -422,7 +430,12 @@ def health_status(profiles, reference):
         extra = dict(backstageLatencyWarning=True, estimatedPaLatencyMs=230,
                      steps=first.steps if len(set(steps.values())) == 1 else steps)
     elif first.engine == "RVC":
-        extra = dict(tuning={k: p.tuning for k, p in rows.items()})
+        tuning = {k: p.tuning for k, p in rows.items()}
+        extra = dict(tuning=tuning)
+        applied = [t["formantApplied"] for t in tuning.values()
+                   if isinstance(t, dict) and isinstance(t.get("formantApplied"), bool)]
+        if len(applied) == len(rows):
+            extra["formantApplied"] = all(applied)
     lengths = {key: p.block_size for key, p in rows.items()}
     revisions = {key: p.profile_revision for key, p in rows.items()}
     common = next(iter(lengths.values())) if len(set(lengths.values())) == 1 else None
@@ -474,13 +487,16 @@ async def run_service(profiles, port, stage_port, reference):
                 return
             check = hello.get("checkOnly") is True
             profile = _normalize_profile(profiles[voice_id], reference)
-            stream = profile.open_stream()
-            if not check:
+            if check:
+                revision, size = profile.profile_revision, profile.block_size
+            else:
+                stream = profile.open_stream()
                 active = socket
+                revision, size = stream.profile_revision, stream.n
             await socket.send(json.dumps({
                 "ready": True, "engine": profile.engine, "voiceId": voice_id, "sampleRate": RATE,
-                "profileRevision": stream.profile_revision,
-                "blockSize": stream.n, "profile": profile.profile_label
+                "profileRevision": revision,
+                "blockSize": size, "profile": profile.profile_label
             }))
             # A check may hold the socket while the OS grants access. No mic
             # frame is required, recorded, echoed or written to a log.
