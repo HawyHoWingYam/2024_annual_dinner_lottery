@@ -37,6 +37,10 @@ function duplicates(values) {
   }));
 }
 
+function hasCompletedReissueOp(p, opId) {
+  return p.lastReissueOpId === opId || (Array.isArray(p.reissueOpIds) && p.reissueOpIds.includes(opId));
+}
+
 function credentials(previous, count) {
   const existingCodes = new Set(previous.map(p => p.gameCode));
   if (existingCodes.size + count > 90000) throw problem('CODE_CAPACITY');
@@ -46,7 +50,7 @@ function credentials(previous, count) {
     let seatNonce;
     do { seatNonce = randomBytes(8).toString('hex'); } while (nonces.has(seatNonce));
     nonces.add(seatNonce);
-    return { gameCode: codes.pop(), seatNonce, tokenVersion: 1, checkedInAt: null, pendingReissue: null };
+    return { gameCode: codes.pop(), seatNonce, tokenVersion: 1, checkedInAt: null, pendingReissue: null, reissueOpIds: [] };
   };
 }
 
@@ -265,9 +269,10 @@ export function createRosterService({ store, cloudAdminClient }) {
         if (typeof opId !== 'string' || !/^[\w.:-]{1,128}$/.test(opId)) throw problem('INVALID_OP');
         if (p.pendingReissue && opId !== p.pendingReissue.opId) throw problem('REISSUE_CONFLICT', 409);
         const [config, secrets] = await Promise.all([store.read('config'), store.read('secrets')]);
-        if (opId === p.lastReissueOpId) return { p, config, secrets, opId };
+        if (!p.pendingReissue && opId === p.lastReissueOpId) return { p, config, secrets, opId };
+        if (hasCompletedReissueOp(p, opId)) throw problem('OP_ID_CONFLICT', 409);
         if (roster.participants.some(other => other !== p &&
-          [other.pendingReissue?.opId, other.lastReissueOpId].includes(opId))) throw problem('OP_ID_CONFLICT', 409);
+          (other.pendingReissue?.opId === opId || hasCompletedReissueOp(other, opId)))) throw problem('OP_ID_CONFLICT', 409);
         const active = inFlightReissues.get(p.participantId);
         if (active) {
           if (active.opId !== opId) throw problem('REISSUE_CONFLICT', 409);
@@ -322,15 +327,19 @@ export function createRosterService({ store, cloudAdminClient }) {
               throw problem('REISSUE_CONFLICT', 409);
             }
             const details = { participantId, opId, targetVer };
-            if (ack?.ok !== true || (ack.opId !== undefined && ack.opId !== opId) ||
-                (ack.minVer !== undefined && (!Number.isSafeInteger(ack.minVer) || ack.minVer < targetVer))) {
+            if (ack?.ok !== true || ack.opId !== opId ||
+                !Number.isSafeInteger(ack.minVer) || ack.minVer < targetVer) {
               const error = ack?.code === 'CLOUD_NOT_CONFIGURED' ? ack.code : 'CLOUD_REVOKE_FAILED';
               p.pendingReissue.lastError = error;
               await save(roster, 'REISSUE_PENDING', input.actor, { ...details, error });
               return { ok: false, status: 'PENDING_CLOUD_REVOKE', opId, targetVer, gameCode: p.gameCode,
                 backupMentiUrl: config.mentiJoinUrl, error };
             }
-            p.tokenVersion = ack.minVer !== undefined ? Math.max(targetVer, ack.minVer) : targetVer;
+            p.tokenVersion = Math.max(targetVer, ack.minVer);
+            const history = Array.isArray(p.reissueOpIds) ? [...p.reissueOpIds] : [];
+            if (p.lastReissueOpId && !history.includes(p.lastReissueOpId)) history.push(p.lastReissueOpId);
+            if (!history.includes(opId)) history.push(opId);
+            p.reissueOpIds = history;
             p.lastReissueOpId = opId;
             p.pendingReissue = null;
             await save(roster, 'REISSUE_ACK', input.actor, { ...details, tokenVersion: p.tokenVersion });

@@ -292,7 +292,10 @@ test('a late revoke ACK cannot overwrite a replacement pending reissue', async t
 
 test('serialized simultaneous check-ins, identical ACK retries and repeat import retain credentials', async t => {
   let calls = 0;
-  const { store, service } = await setup(t, { async revokeSeat() { calls++; return { ok: true }; } });
+  const { store, service } = await setup(t, { async revokeSeat(body) {
+    calls++;
+    return { ok: true, opId: body.opId, minVer: body.minVer };
+  } });
   await service.importRoster(input);
   const before = (await store.read('roster')).participants;
   const issue = () => service.reissueCard({ participantId: 'FFT-0', opId: 'same' });
@@ -304,6 +307,86 @@ test('serialized simultaneous check-ins, identical ACK retries and repeat import
   assert.ok(after.every((p, i) => p.checkedInAt && p.gameCode === before[i].gameCode && p.seatNonce === before[i].seatNonce));
   assert.equal(after[0].department, 'New Dept');
   assert.equal(after[0].tokenVersion, 2);
+});
+
+test('only the latest completed reissue can be replayed, including after restart', async t => {
+  const calls = [];
+  const cloudAdminClient = { async revokeSeat({ opId, minVer }) {
+    calls.push(opId);
+    return { ok: true, opId, minVer };
+  } };
+  const { store, service } = await setup(t, cloudAdminClient);
+  await service.importRoster(input);
+  const a = { participantId: 'FFT-0', opId: 'A' };
+  const b = { ...a, opId: 'B' };
+  const conflict = { code: 'OP_ID_CONFLICT', status: 409 };
+  assert.equal((await service.reissueCard(a)).tokenVersion, 2);
+  assert.equal((await service.reissueCard(b)).tokenVersion, 3);
+  const latest = await service.reissueCard(b);
+  assert.equal(latest.status, 'ACKED');
+  assert.equal(latest.tokenVersion, 3);
+  await assert.rejects(service.reissueCard(a), conflict);
+  await assert.rejects(service.reissueCard({ ...a, participantId: 'FFT-1' }), conflict);
+  assert.deepEqual(calls, ['A', 'B']);
+  const [first, second] = (await store.read('roster')).participants;
+  assert.equal(first.pendingReissue, null);
+  assert.equal(first.tokenVersion, 3);
+  assert.deepEqual(first.reissueOpIds, ['A', 'B']);
+  assert.equal(second.pendingReissue, null);
+
+  const restarted = createRosterService({ store: createStore(store.dir), cloudAdminClient });
+  await assert.rejects(restarted.reissueCard(a), conflict);
+  const next = await restarted.reissueCard({ ...a, opId: 'C' });
+  assert.equal(next.status, 'ACKED');
+  assert.equal(next.tokenVersion, 4);
+  assert.deepEqual(calls, ['A', 'B', 'C']);
+});
+
+test('a new ACK carries the last legacy operation into completed history', async t => {
+  const { store, service } = await setup(t, { async revokeSeat({ opId, minVer }) {
+    return { ok: true, opId, minVer };
+  } });
+  await service.importRoster(input);
+  const roster = await store.read('roster');
+  const p = roster.participants[0];
+  p.tokenVersion = 2;
+  p.lastReissueOpId = 'legacy-a';
+  delete p.reissueOpIds;
+  await store.write('roster', roster);
+  const participantId = p.participantId;
+  assert.equal((await service.reissueCard({ participantId, opId: 'legacy-b' })).status, 'ACKED');
+  assert.deepEqual((await store.read('roster')).participants[0].reissueOpIds, ['legacy-a', 'legacy-b']);
+  await assert.rejects(service.reissueCard({ participantId, opId: 'legacy-a' }), { code: 'OP_ID_CONFLICT', status: 409 });
+});
+
+test('incomplete or invalid HTTP revoke ACKs leave the same intent pending until a valid ACK', async t => {
+  const { store, service } = await setup(t);
+  await service.importRoster(input);
+  await store.write('secrets', { ...await store.read('secrets'), cloudBaseUrl: 'https://cloud.test', adminBearerSecret: 'test' });
+  const opId = 'strict-ack';
+  const issue = () => service.reissueCard({ participantId: 'FFT-0', opId });
+  let reply;
+  t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
+  for (const invalid of [
+    { ok: true }, { ok: true, opId }, { ok: true, minVer: 2 },
+    { ok: true, opId, minVer: 1 }, { ok: true, opId, minVer: '2' },
+    { ok: true, opId: 'wrong', minVer: 2 },
+  ]) {
+    reply = invalid;
+    const result = await issue();
+    assert.equal(result.status, 'PENDING_CLOUD_REVOKE', JSON.stringify(invalid));
+    assert.equal(result.error, 'CLOUD_REVOKE_FAILED');
+    const p = (await store.read('roster')).participants[0];
+    assert.equal(p.tokenVersion, 1);
+    assert.equal(p.pendingReissue.opId, opId);
+    assert.equal(p.pendingReissue.targetVer, 2);
+    assert.deepEqual(p.reissueOpIds, []);
+  }
+  reply = { ok: true, opId, minVer: 2 };
+  const result = await issue();
+  assert.equal(result.status, 'ACKED');
+  assert.equal(result.tokenVersion, 2);
+  assert.equal((await store.read('roster')).participants[0].pendingReissue, null);
 });
 
 test('lost ACK persists intent, blocks QR handoff, replays on restart and validates the new signed token', async t => {
