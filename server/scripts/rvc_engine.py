@@ -41,7 +41,7 @@ def profile_revision(spec):
     params = ["RVC", "onigiri.llvc.1", RATE, CUDA, spec["format"], spec["sha256"],
               *(spec.get(key, {}).get("sha256") for key in COMPANIONS),
               *(spec[key] for key in TUNING)]
-    return hashlib.sha256(json.dumps(params, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(params, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def _validate_onnx_topology(spec):

@@ -92,6 +92,14 @@ class ProviderTests(unittest.TestCase):
 
 @unittest.skipUnless(rvc, "Requires NumPy")
 class RvcTests(unittest.TestCase):
+    def test_profile_revision_rejects_nonfinite_floats(self):
+        config = dict(spec(), format="rvc-onnx-v1", formantShift=0.4, speakerId=0)
+        self.assertRegex(rvc.profile_revision(config), r"^[0-9a-f]{64}$")
+        for field in ("pitchShift", "formantShift", "indexRate"):
+            for value in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    rvc.profile_revision({**config, field: value})
+
     def test_diagnostics_and_policy_isolation(self):
         config = dict(spec(), hubert=dict(spec(), file=Path("h")), rmvpe=dict(spec(), file=Path("r")))
         session = graph(lambda x: -x)
