@@ -13,7 +13,10 @@ const {readTake,uniqueTakes} = require("./voiceProduction");
 
 function temporary(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),"public-beats-"));
-  t.after(()=>fs.rmSync(dir, {recursive:true, force:true}));
+  t.after(()=>{
+    t.mock.reset();
+    fs.rmSync(dir, {recursive:true, force:true});
+  });
   return name=>path.join(dir,name);
 }
 function mp3() {
@@ -257,8 +260,11 @@ test("strict real-data coverage distinguishes readiness from CLI errors and revi
   }
   const review=["review","--work",work,"--data",data];
   const failure=t.mock.method(fs,"linkSync",()=>{throw Object.assign(new Error("link failure"),{code:"EIO"});});
-  await assert.rejects(cli(review),{code:"EIO"});
-  failure.mock.restore();
+  try {
+    await assert.rejects(cli(review),{code:"EIO"});
+  } finally {
+    failure.mock.restore();
+  }
   assert(!fs.existsSync(path.join(work,"review.html")));
   assert(!fs.readdirSync(work).some(name=>name.includes(".tmp-")));
   assert.equal((await cli(["review","--work",work,"--out",file("unchecked.html")])).sourceWarning,"live-data-not-supplied");
