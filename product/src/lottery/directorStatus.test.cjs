@@ -285,3 +285,37 @@ test("pack errors describe recovery without promising fallback or missing import
   assert.equal(formatPackInfo({ pack, rehearsal: {} }), "角色音庫　v2　·　合成示範組合 1　·　Edge 備援 e1　·　上一版 v1");
   assert.match(formatPackInfo({ pack: { ...pack, edgeError: true } }), /e1.*異常.*重新驗證/);
 });
+
+test("preview and stage cue badges strip controls and go idle on stale or inactive tracking", () => {
+  const { formatTrackingCues } = require("../admin/directorStatus.cjs");
+  const stage = { cameraActive: true, activeGesture: "wave", activeGestureLabel: " 揮\0手 ",
+    activeFaceCue: "wink", activeFaceCueLabel: "眨眼" };
+  assert.deepEqual(formatTrackingCues(stage), { gesture: "揮手", face: "眨眼" });
+  assert.deepEqual(formatTrackingCues(stage, { activeGesture: "v", activeGestureLabel: "比耶" }),
+    { gesture: "比耶", face: "眨眼" });
+  const idle = { gesture: "", face: "" };
+  for (const extra of [{ cameraActive: false }, { connected: false }, { cameraState: "camera-error" },
+    { frameAgeMs: 1501 }, { activeGesture: "x/", activeFaceCue: null }]) {
+    assert.deepEqual(formatTrackingCues({ ...stage, ...extra }), idle);
+  }
+  assert.deepEqual(formatTrackingCues(stage, { active: false }), idle);
+});
+
+test("monitor expands on camera entry and respects collapse or replacement through telemetry and reconnection", () => {
+  const { monitorSession } = require("../admin/directorStatus.cjs");
+  for (const reason of ["closed", "replaced"]) {
+    const monitor = monitorSession();
+    assert.equal(monitor.sync(false, true, false), undefined);
+    assert.equal(monitor.sync(true, true, false), "open");
+    monitor.status({ reason: "waiting" });
+    assert.equal(monitor.sync(true, true, false), undefined);
+    monitor.status({ reason });
+    assert.equal(monitor.sync(true, true, false), undefined);
+    monitor.sync(true, false, false);
+    assert.equal(monitor.sync(true, true, false), undefined);
+    assert.equal(monitor.sync(false, true, false), "close");
+    assert.equal(monitor.sync(true, false, false), undefined);
+    assert.equal(monitor.sync(true, true, false), "open");
+    assert.equal(monitor.sync(true, true, true), undefined);
+  }
+});

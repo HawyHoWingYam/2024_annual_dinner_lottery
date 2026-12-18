@@ -26,6 +26,8 @@ function createDirector({
   let mode = MODES.includes(initial?.mode) ? initial.mode : "auto";
   let personality = initial?.personality ?? "lively";
   let emotion = initial?.emotion ?? "neutral";
+  let autoGestureSwap = true;
+  let micLocked = false;
   let pendingRole = null;
   let pendingRoleId = null;
   // An interrupted draw still owns its role. Never reconstruct a cue or
@@ -57,7 +59,7 @@ function createDirector({
   const enabled = () => !blocked() && !NO_SPEECH.has(mode);
   const failureAtPosition = () => Boolean(lastFailed && sequence?.items[sequence.next] === lastFailed.item);
   const view = () => ({
-    mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole, pendingRoleId,
+    mode, autoGestureSwap, micLocked, noRig: NO_RIG.has(mode), personality, emotion, pendingRole, pendingRoleId,
     playbackRevision, pendingMode, paused, revision, message,
     segment: segment?.kind || null, mute: mute.status, panicRevision, lastEnded,
     sfxMuted, sfxVolume,
@@ -91,7 +93,9 @@ function createDirector({
   function configure(options = {}) {
     const config = {
       mode: NO_RIG.has(mode) ? "manual" : mode,
-      noRig: NO_RIG.has(mode), ...role(),
+      noRig: NO_RIG.has(mode), ...role(), autoGestureSwap, micLocked,
+      // Studio interprets null as explicit neutral. Release overrides with inherit.
+      leftEye: av().leftEye ?? "inherit", rightEye: av().rightEye ?? "inherit", mouth: av().mouth ?? "inherit",
       expression: bridge.mapLogicalExpressionToStudio(emotionFaces[emotion] || av().expression),
       ...options
     };
@@ -881,6 +885,18 @@ function createDirector({
         }
         break;
       }
+      case "set-mocap-config": {
+        const swap = Object.hasOwn(cmd, "autoGestureSwap");
+        const lock = Object.hasOwn(cmd, "micLocked");
+        if ((!swap && !lock) || (swap && typeof cmd.autoGestureSwap !== "boolean") ||
+            (lock && typeof cmd.micLocked !== "boolean")) return fail("無效動捕聯動設定");
+        if (swap) autoGestureSwap = cmd.autoGestureSwap;
+        if (lock) micLocked = cmd.micLocked;
+        if (!getShow().video.active && !NO_RIG.has(mode)) {
+          channel.send("config", { config: { mode, autoGestureSwap, micLocked, mappingOnly: true } });
+        }
+        break;
+      }
       case "set-slot":
       case "set-award-presenter":
       case "set-lottery-mute":
@@ -892,10 +908,15 @@ function createDirector({
         if (!r.ok) return r;
         if (r.interruptRequired) stop("主持已暫停");
         if (action === "set-expression" && !getShow().video.active && !NO_RIG.has(mode)) {
+          const expression = bridge.mapLogicalExpressionToStudio(av().expression);
+          if (!Array.isArray(cmd.props) && !cmd.motionPreset) {
+            configure({ expression });
+            break;
+          }
           const motionPreset = Object.hasOwn(bridge.MOTION_PRESETS, cmd.motionPreset) ? cmd.motionPreset : undefined;
           const keyframes = bridge.MOTION_PRESETS[motionPreset] || [];
           configure({
-            expression: bridge.mapLogicalExpressionToStudio(av().expression),
+            expression,
             props: bridge.buildAvatarPartsPatch(av().props),
             // A selected pose (including idle) replaces the previous manual
             // action. Emotion changes and the speech timeline are independent.

@@ -202,3 +202,42 @@ test('Camera region pills meet WCAG AA in every state', () => {
     checkContrast(state, { ...base, ...pill }, tokens);
   }
 });
+
+test('Monitor defaults to black and both live cue states and video warning meet AA', () => {
+  assert.equal(rule(director, '#mc-camera-canvas').background, '#000000');
+  for (const selector of ['#mc-camera-cues span', '#mc-camera-cues [data-active=true]', '#mc-camera-preview-mode[aria-pressed=true]']) {
+    checkContrast(selector, rule(director, selector), rule(admin, ':root'));
+  }
+  assert.match(sources['admin/director.js'], /<summary>真人手勢與表情聯動對照表<\/summary>/);
+  for (const id of ['aimc-left-eye', 'aimc-right-eye', 'aimc-mouth']) {
+    assert.match(byId(id), /data-facial-channel=/);
+  }
+});
+
+test('Face buttons preserve props and structural updates retain the original facial controls', () => {
+  const source = sources['admin/index.js'];
+  const start = source.indexOf('function syncFacialControls()');
+  const end = source.indexOf('function renderLiveDock()', start);
+  const { REACTIONS, SPEECH_KEYS } = require('./mcKeys.cjs');
+  const ui = { state: { avatar: { enabled: true, leftEye: 'heart' } } };
+  const parts = { '.aimc-header': {}, '.aimc-soundboard': {} };
+  const deck = { classList: { toggle() {} }, querySelector: key => parts[key] };
+  const container = { querySelector: () => container.innerHTML ? deck : null };
+  const select = { dataset: { facialChannel: 'leftEye' }, value: '' };
+  const document = { getElementById: () => container, querySelectorAll: () => [select], activeElement: select };
+  const render = require('node:vm').runInNewContext(source.slice(start, end) +
+    '\n() => { renderAimcSection(); syncFacialControls(); }', { document, ui, REACTIONS, SPEECH_KEYS, escapeHtml: String, URL });
+  render();
+  const buttons = [...container.innerHTML.matchAll(/<button [^>]*data-cmd="set-expression"[^>]*>[^<]*/g)].map(m => m[0]);
+  assert.equal(buttons.filter(tag => tag.includes('data-clear-props')).length, 1);
+  assert.match(buttons.find(tag => tag.includes('清空道具')), /data-clear-props="true"/);
+  for (const expr of ['default', 'happy', 'wink', 'starry', 'pout', 'focused', 'smug', 'sleepy']) {
+    assert.ok(buttons.some(tag => tag.includes('data-expression="' + expr + '"') && !/data-(prop|clear|motion)/.test(tag)), expr);
+  }
+  assert.equal(select.value, 'heart');
+  Object.freeze(container);
+  ui.state.avatar.leftEye = null;
+  render();
+  assert.equal(select.value, '');
+  assert.equal(document.activeElement, select);
+});

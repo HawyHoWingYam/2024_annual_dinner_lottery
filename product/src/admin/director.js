@@ -1,7 +1,7 @@
 import "./director.css";
 import { classifyTrackingRegions, createCameraPreviewController } from "./cameraPreview";
 const {
-  effectiveRole, formatPackInfo,
+  effectiveRole, formatPackInfo, formatTrackingCues, monitorSession,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable,
   cameraNotice, stageWarningNotice, roleNotice, roundNotice, editingField, roleChoices
 } = require("./directorStatus.cjs");
@@ -123,7 +123,55 @@ function mount(root) {
             <div id="mc-camera-regions"></div>
             <p id="mc-camera-hint" role="status"></p>
             <small id="mc-camera-meta"></small>
+            <div id="mc-camera-cues" role="status" aria-atomic="true">
+              <span id="mc-gesture">手勢：待命</span><span id="mc-face-cue">臉部：常態</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="mc-camera-preview-mode"
+              data-direct="toggle-preview-mode" aria-pressed="false" disabled>切換原鏡頭畫面</button>
           </div>
+          <div class="mc-mocap-toggles">
+            <label><input type="checkbox" id="mc-auto-gesture-swap" checked>自動手勢／表情聯動</label>
+            <label><input type="checkbox" id="mc-mic-locked">右手握麥鎖定（純視覺姿勢）</label>
+          </div>
+          <details class="mc-cheat-sheet" id="mc-cheat-sheet">
+            <summary>真人手勢與表情聯動對照表</summary>
+            <p>預設純黑骨架。架機才切原畫面，調好立即返回。收合、退出鏡頭模式、斷線或急停會重設為純黑骨架。</p>
+            <p>面捕跟隨頭、眼眉及嘴型，上半身加軀幹和雙臂，全身再加重心和雙腳。關閉聯動仍會連續跟隨，停用離散手勢與彩蛋。切換聯動不會開啟或重啟鏡頭。</p>
+            <table>
+              <caption>上半身／全身 · 穩定保持約 0.28s，須有連續新鮮觀測。雙手合體優先，比耶優先於舉拳。</caption>
+              <thead><tr><th>手勢</th><th>動作要領</th><th>角色反應</th></tr></thead>
+              <tbody>
+                <tr><th>🍙 雙手三角飯糰</th><td>胸前指尖碰頂，拇指平接</td><td>三角手、星芒眼，嘴型自由。鎖麥時停用</td></tr>
+                <tr><th>🫶 雙手空心大比心</th><td>指尖拱起，拇指向下相接</td><td>愛心眼、飄浮愛心音符。鎖麥改左手比心</td></tr>
+                <tr><th>🫰 單手手指比心</th><td>拇指食指交叉，其餘收攏</td><td>左手比心、愛心眼</td></tr>
+                <tr><th>👍👍 雙手比讚</th><td>雙拇指豎起</td><td>雙手比讚、笑眼臉紅</td></tr>
+                <tr><th>👍 單手比讚</th><td>單側豎拇指</td><td>同側比讚、笑眼臉紅</td></tr>
+                <tr><th>✌️✌️ 雙手比耶</th><td>雙手剪刀 V 字</td><td>雙臂應援、星芒眼</td></tr>
+                <tr><th>✌️ 單手比耶</th><td>單手剪刀 V 字</td><td>同側舉手、單眼 Wink</td></tr>
+                <tr><th>👋👋 雙手擺手</th><td>雙掌張開過肩或揮動</td><td>雙手揮動、笑眼</td></tr>
+                <tr><th>👋 單手擺手</th><td>單掌張開過肩或揮動</td><td>同側擺手、自然表情</td></tr>
+                <tr><th>🙌 雙手歡呼</th><td>雙拳高舉過肩</td><td>雙臂歡呼、星芒眼</td></tr>
+                <tr><th>✊ 單手舉拳</th><td>單拳高舉過肩</td><td>同側應援、自然表情</td></tr>
+                <tr><th>😌 雙手放下</th><td>垂至肩下或新鮮觀測連續無手超過 1.2s</td><td>回待機，釋放手勢表情和愛心，還原合體時暫藏的道具</td></tr>
+              </tbody>
+            </table>
+            <p>鎖麥只固定右手握麥，左手照常，放下後右手仍握麥。絕不收音或變聲。</p>
+            <table>
+              <caption>六種臉部表情適用所有鏡頭模式，放鬆後淡出。身體彩蛋限指定模式。</caption>
+              <thead><tr><th>表情／動作</th><th>最短保持</th><th>角色反應</th></tr></thead>
+              <tbody>
+                <tr><th>😱 睜大眼、張大 O 嘴</th><td>0.25s</td><td>大白眼、禮帽彈飛，放鬆約 0.45s 復原</td></tr>
+                <tr><th>✨ 挑眉睜眼，無大 O 嘴</th><td>0.30s</td><td>星芒眼</td></tr>
+                <tr><th>😄 嘴角大幅上揚</th><td>0.28s</td><td>笑眼、臉紅、星光</td></tr>
+                <tr><th>😉 單眼閉緊，另一眼張開</th><td>0.28s</td><td>單側 Wink 和臉紅，另一眼可疊加特效</td></tr>
+                <tr><th>😗 鼓腮或閉嘴嘟唇</th><td>0.32s</td><td>嘟嘴、鼓腮臉紅</td></tr>
+                <tr><th>😢 深皺眉、嘴角下撇</th><td>0.38s</td><td>瀑布淚、波浪嘴</td></tr>
+                <tr><th>🎩 上半身／全身前傾超過 6°</th><td>0.25s</td><td>鞠躬脫帽，回正戴回</td></tr>
+                <tr><th>🦘 全身原地跳躍</th><td>快速向上</td><td>禮帽彈起，落地回落</td></tr>
+              </tbody>
+            </table>
+            <p>導播手動操作的通道各有約 3 秒保護，其餘繼續跟隨。預錄語音及唸名全程接管嘴型（包括句間靜默），結束才恢復。唸名期間鎖定手動動作及道具。</p>
+          </details>
         </div>
       </section>
       <div class="mc-reading">
@@ -370,12 +418,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     });
   }
   let previewStatus = { enabled: false };
+  const monitor = monitorSession();
+  const previewModeButton = $("mc-camera-preview-mode");
+  const swap = $("mc-auto-gesture-swap");
+  const lockMic = $("mc-mic-locked");
   const previewToggle = $("mc-camera-preview-toggle");
   const previewOpen = $("mc-camera-open");
   const preview = createCameraPreviewController({
     canvas: $("mc-camera-canvas"),
     onStatus(status) {
       previewStatus = status;
+      monitor.status(status);
       renderMonitor(state()?.director);
       if (status.reason === "unsupported") error("此瀏覽器未能開啟鏡頭預覽");
     }
@@ -387,8 +440,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     previewToggle.setAttribute("aria-expanded", String(enabled));
     text("mc-camera-preview-toggle", enabled ? "關閉鏡頭預覽" : "開啟鏡頭預覽");
     text("mc-camera-open", enabled ? "查看鏡頭監察" : "開啟鏡頭預覽");
-    if (!enabled) return;
     const active = !!d?.stage.cameraActive;
+    const video = previewStatus.previewMode === "video";
+    previewModeButton.disabled = !enabled || !active || !d?.stage.connected || !!d.panicked;
+    previewModeButton.setAttribute("aria-pressed", String(video));
+    text("mc-camera-preview-mode", video ? "返回純黑骨架" : "切換原鏡頭畫面");
+    const { gesture, face } = formatTrackingCues(enabled ? d?.stage : null, tracking);
+    text("mc-gesture", "手勢：" + (gesture || "待命"));
+    text("mc-face-cue", "臉部：" + (face || "常態"));
+    $("mc-gesture").dataset.active = String(!!gesture);
+    $("mc-face-cue").dataset.active = String(!!face);
+    if (!enabled) return;
     const { regions, hint } = classifyTrackingRegions(tracking?.mode || d?.mode, tracking, active);
     const row = $("mc-camera-regions");
     const states = { ok: "正常", stale: "未偵測", latched: "已鎖定", unused: "未使用" };
@@ -410,8 +472,12 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     }
     text("mc-camera-meta", receiving ? meta.join(" · ") : "");
   }
-  previewOpen.addEventListener("click", () => {
+  function openMonitor() {
+    monitor.open();
     preview.start();
+  }
+  previewOpen.addEventListener("click", () => {
+    openMonitor();
     if (previewStatus.enabled) {
       previewToggle.focus({ preventScroll: true });
       $("mc-camera-monitor").scrollIntoView({ block: "nearest" });
@@ -446,7 +512,13 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const disabled = !a.enabled;
     const panic = disabled || d.panicked;
     renderRecordedClips(s);
-    preview.syncContext({ cameraActive: !!st.cameraActive, panic, connected: st.connected });
+    preview.syncContext({ cameraActive: camera && !!st.cameraActive, panic, connected: st.connected });
+    const transition = monitor.sync(camera, st.connected, panic);
+    if (transition === "close") preview.stop("closed");
+    if (transition === "open") preview.start();
+    swap.checked = d.autoGestureSwap !== false;
+    lockMic.checked = d.micLocked === true;
+    swap.disabled = lockMic.disabled = panic || !!d.studioDisabled;
     renderMonitor(d);
     previewOpen.disabled = panic || !st.connected;
     const devicesBlocked = d.rehearsal && !d.rehearsal.enableDevices;
@@ -490,7 +562,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const busy = Boolean(d.active);
     const active = Boolean(st.connected && a.enabled && !a.suppressedByVideo);
     const held = !!p?.needsReview;
-    document.querySelectorAll('[data-action="avatar-cmd"][data-cmd="set-expression"]').forEach(btn => {
+    document.querySelectorAll('[data-action="avatar-cmd"][data-cmd="set-expression"], [data-facial-channel], #aimc-facial-reset').forEach(btn => {
       btn.disabled = !cueAllowed(s, {action: "set-expression"});
       btn.title = d.active?.kind === "name" ? "讀名期間維持原有姿勢" : "";
     });
@@ -642,6 +714,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       repair: !!s.auditPending,
       "set-mode": !disabled, "set-preset": !disabled, "toggle-sfx-mute": !disabled,
       "toggle-camera-preview": !previewOpen.disabled,
+      "toggle-preview-mode": previewStatus.enabled && st.cameraActive && !previewOpen.disabled,
       "stop-camera": !!st.connected && camera,
       "preload-tracking": active && !busy && !camera && !d.noRig && st.rigReady && !st.cameraActive &&
         !s.videos?.active?.active && !d.studioDisabled && st.trackerPreload !== "loading",
@@ -759,7 +832,11 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const btn = event.target.closest("[data-direct]");
     if (!btn || btn.disabled) return;
     if (btn.dataset.direct === "toggle-camera-preview") {
-      return previewStatus.enabled ? preview.stop() : preview.start();
+      if (!previewStatus.enabled) return openMonitor();
+      return preview.stop("closed");
+    }
+    if (btn.dataset.direct === "toggle-preview-mode") {
+      return preview.setPreviewMode(preview.getPreviewMode() === "video" ? "skeleton" : "video");
     }
     const cmd = { action: btn.dataset.direct };
     if (btn.dataset.mode) cmd.mode = btn.dataset.mode;
@@ -775,6 +852,11 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   });
   root.addEventListener("change", event => {
     const { id, value } = event.target;
+    if (event.target === swap || event.target === lockMic) {
+      void apply({ action: "set-mocap-config", autoGestureSwap: swap.checked, micLocked: lockMic.checked })
+        .finally(() => render());
+      return;
+    }
     if (id === "mc-sfx-volume") {
       const pct = Number(value);
       if (Number.isFinite(pct)) void apply({ action: "set-sfx", sfxVolume: Math.max(0, Math.min(1, pct / 100)) });
@@ -794,5 +876,5 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const btn = root.querySelector(`[data-direct="${cmd.action}"]` + choice);
     if (!btn?.disabled) void apply(cmd);
   });
-  return { render, transport };
+  return { render, transport, disconnect: () => preview.stop("stopped") };
 }

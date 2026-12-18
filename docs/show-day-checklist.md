@@ -2,7 +2,7 @@
 
 > **任何階段遇異常先於實體 PA 混音台靜音並執行 `Shift+X`（B1）＋ A3「立即靜音」（B3），任一必過閘未達標即切換對應降級方案，不抱僥倖上台。**
 
-[現場操作卡](operator-card.md) · [Windows 啟動指引](start-show.md) · [場次備份與還原](event-backup.md) · [音庫復原與鏡頭橋接](audio-recovery.md) · [互動操作卡](../interaction/docs/operator-interaction-runbook.md) · [P0B 壓測手冊](../interaction/docs/p0b-runbook.md) · [ADR-0004 互動隔離架構](adr/0004-isolated-interaction-and-cloud-race.md)
+[現場操作卡](operator-card.md) · [飯糰動捕手勢與表情聯動手冊](mocap-gesture-expression-guide.md) · [Windows 啟動指引](start-show.md) · [場次備份與還原](event-backup.md) · [音庫復原與鏡頭橋接](audio-recovery.md) · [互動操作卡](../interaction/docs/operator-interaction-runbook.md) · [P0B 壓測手冊](../interaction/docs/p0b-runbook.md) · [ADR-0004 互動隔離架構](adr/0004-isolated-interaction-and-cloud-race.md)
 
 場次＿＿＿＿　主控＿＿＿＿　聲畫＿＿＿＿　覆核＿＿＿＿　版本＿＿＿＿
 於專案根目錄用 Windows PowerShell 5.1 逐行執行，先替換 `<…>`。每步成功才繼續。
@@ -75,7 +75,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-xiaomi-bri
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-xiaomi-bridge.ps1
 ```
 
-- [ ] OBS 新增視窗擷取 `Xiaomi-13U-Cam` → 啟動「虛擬攝影機」→ 後台「Studio 鏡頭」選 `OBS Virtual Camera` →「預載追蹤模型」→ 開追蹤 →「鏡頭監察 · 只限後台」按「開啟鏡頭預覽」→ 核取景、方向及 FPS →「校正姿勢」。
+- [ ] OBS 新增視窗擷取 `Xiaomi-13U-Cam` → 啟動「虛擬攝影機」→ 後台「Studio 鏡頭」選 `OBS Virtual Camera` →「預載追蹤模型」→ 開追蹤 →「鏡頭監察 · 只限後台」自動展開純黑骨架 → 核對分區及 FPS →「校正姿勢」。
+- [ ] 架機暫按「切換原鏡頭畫面」，核對取景、方向及主投影無原畫面後，立即「返回純黑骨架」。核對收合後不自動打開，重開、退出鏡頭模式再進入、急停恢復或斷線重連均無原畫面殘留。
+- [ ] 上半身模式核對「自動手勢／表情聯動」（`autoGestureSwap`）預設開啟，比讚與單眼眨眼時「手勢／臉部」標籤更新，放鬆後清除。關閉再開啟，確認連續追蹤不中斷。
+- [ ] 「右手握麥鎖定（純視覺姿勢）」（`micLocked`）預設關閉。開啟時右手握麥、雙手飯糰停用、大比心改為左手比心，無收音或重開鏡頭。測後恢復演出設定。
 
 **互動及 B3 PA**
 
@@ -102,7 +105,7 @@ npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-inte
 | □ 抽獎／投影／Studio | `ready`、獨立窗、音訊解鎖、角色就緒、無綵排標記。依 [ADR-0001](adr/0001-separate-display-label-from-eligibility-tier.md) 核對舞台及主持只用中性標籤、主題與細項描述獎品 | 角色故障轉已驗證 3A／3C。抽獎、投影或內容有誤先停抽修正 |
 | □ USB／停機備份 | 零延遲、備用 USB 在手、封版 SHA-256 已封存 | 換碟補同步，欠備份先停機補驗 |
 | □ 主庫／Plan 3A | `activeVersion`、`edgeVersion` 均通過 `verify` | 標記 3A 不可用，備 3B 影片／3C 真人 |
-| □ 鏡頭／追蹤 | 預載就緒，後台監察正常 | 手動 `Shift+4`／`Shift+5` 無鏡頭 |
+| □ 鏡頭／追蹤 | 預載就緒，後台純黑骨架及手勢／臉部標籤正常 | 手動 `Shift+4`／`Shift+5` 無鏡頭 |
 | □ 互動 `:18890`／P0B | 08:00 HKT 重設後餘額足、B3「PA 試聲」通過、聲帶 13/13 | 雲端異常轉卡背 Menti 100 Points／離線飯糰彩蛋。聲帶異常關 B3 語音，改真人 |
 | □ 單機三道閘 | 鍵盤、十次切換、遮擋全過 | 雙機＋AV Switcher，一機 A1／B1，另一機 A2／B2 及 A3／B3 |
 

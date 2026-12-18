@@ -1592,6 +1592,7 @@ scenario("A10 a name keeps its pose through load and playback, then accepts the 
   const id = h.view().active.id;
   const before = h.events("config").length;
   assert.match(h.cmd("set-expression",photo).error,/讀名/);
+  assert.match(h.cmd("set-expression",{ leftEye: "closed" }).error,/讀名/);
   h.ack("started");
   assert.equal(h.cmd("set-expression",photo).ok,false);
   assert.equal(h.view().active.id,id);
@@ -1762,4 +1763,52 @@ scenario("demo voice performances retain independent mood controls", async t => 
   h.control("set-role", { personality: "formal" });
   h.control("set-emotion", { emotion: "touched" });
   assert.equal(h.director.role().emotion, "touched");
+});
+
+scenario("mocap mapping changes are atomic and independent of camera, expression and pose", t => {
+  const h = setup(t);
+  assert.equal(h.view().autoGestureSwap, true);
+  assert.equal(h.view().micLocked, false);
+  for (const fields of [{}, { micLocked: 1 }, { autoGestureSwap: "false", micLocked: true },
+    { autoGestureSwap: false, micLocked: null }]) assert.equal(h.cmd("set-mocap-config", fields).ok, false);
+  assert.equal(h.events("config").length, 0);
+  h.control("set-expression", { expression: "sleepy", props: ["arm_R_wave", "prop_party_shades"] });
+  assert.equal(h.last("config").config.replaceGesture, true);
+  h.control("set-expression", { leftEye: "closed", rightEye: "heart", mouth: "normal" });
+  const face = h.last("config").config;
+  assert.equal(face.expression, "sleepy");
+  assert.equal(face.leftEye, "closed");
+  assert.equal(face.rightEye, "heart");
+  assert.equal(face.mouth, "normal");
+  for (const key of ["replaceGesture", "keyframes", "props", "motionPreset"]) assert.ok(!(key in face));
+  h.control("set-mocap-config", { micLocked: true });
+  h.control("set-mocap-config", { autoGestureSwap: false });
+  assert.deepEqual(h.last("config").config, { mode: h.view().mode, mappingOnly: true, micLocked: true, autoGestureSwap: false });
+  h.control("set-expression", { expression: "sleepy" });
+  const preset = h.last("config").config;
+  assert.equal(preset.leftEye, "inherit");
+  assert.equal(preset.mouth, "inherit");
+  assert.equal(preset.micLocked, true);
+  assert.equal(preset.autoGestureSwap, false);
+  assert.ok(!("props" in preset));
+});
+
+scenario("live toggles in camera modes never start a camera and defer while video or a fallback owns output", t => {
+  const h = setup(t);
+  h.mode("upper");
+  assert.equal(h.last("config").config.startCamera, true);
+  h.control("set-mocap-config", { micLocked: true });
+  assert.deepEqual(h.last("config").config, { mode: "upper", micLocked: true, autoGestureSwap: true, mappingOnly: true });
+  h.video(true);
+  const beforeVideo = h.events("config").length;
+  h.control("set-mocap-config", { autoGestureSwap: false });
+  assert.equal(h.events("config").length, beforeVideo);
+  h.video(false);
+  h.mode("human");
+  const beforeHuman = h.events("config").length;
+  h.control("set-mocap-config", { micLocked: false });
+  assert.equal(h.events("config").length, beforeHuman);
+  h.mode("manual");
+  assert.equal(h.last("config").config.autoGestureSwap, false);
+  assert.equal(h.last("config").config.micLocked, false);
 });

@@ -157,8 +157,15 @@ html { scroll-padding-block:80px 150px; }
   gap:16px;
   margin-top:10px;
 }
-#mc-camera-canvas { width:100%; height:auto; border-radius:8px; background:#142b29; }
-#mc-camera-regions span {
+#mc-camera-canvas { width:100%; height:auto; border-radius:8px; background:#000000; }
+#mc-camera-cues, .mc-mocap-toggles, .aimc-facial {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px 14px;
+  margin:10px 0;
+}
+#mc-camera-cues span, #mc-camera-regions span {
   padding:4px 9px;
   border-radius:16px;
   font-size:12px;
@@ -169,6 +176,21 @@ html { scroll-padding-block:80px 150px; }
 #mc-camera-regions [data-state=ok] { color:#17583a; background:#daf4e4; }
 #mc-camera-regions [data-state=stale] { color:#7a4903; background:#ffedc2; }
 #mc-camera-regions [data-state=latched] { color:#952b26; background:#ffe1dc; }
+#mc-camera-cues span { overflow-wrap:anywhere; }
+#mc-camera-cues [data-active=true] { color:#174d42; background:#daf4e4; }
+#mc-camera-preview-mode[aria-pressed=true] { color:#ffffff; background:#952b26; border-color:#952b26; }
+.mc-mocap-toggles, .mc-cheat-sheet { grid-column:1 / -1; color:#253c38; font-size:14px; }
+.mc-mocap-toggles label, .aimc-facial label { display:flex; gap:6px; align-items:center; min-height:36px; }
+.mc-mocap-toggles input { width:18px; height:18px; accent-color:#17583a; }
+.aimc-facial select { padding:7px; border:1px solid #686259; border-radius:6px; color:#253c38; background:#fff; }
+.mc-cheat-sheet { line-height:1.6; border-top:1px solid var(--edge); }
+.mc-cheat-sheet summary { padding:10px 0; cursor:pointer; font-weight:700; }
+.mc-cheat-sheet table { width:100%; min-width:0; table-layout:fixed; border-collapse:collapse; }
+.mc-cheat-sheet caption { padding:8px 0; text-align:left; font-weight:700; }
+.mc-cheat-sheet th, .mc-cheat-sheet td {
+  padding:6px; text-align:left; white-space:normal; overflow-wrap:anywhere; border:1px solid #c8d5cf;
+}
+.mc-cheat-sheet thead th { color:#174d42; background:#e0f1ea; }
 #mc-camera-hint { margin:10px 0 4px; font-weight:700; line-height:1.5; }
 #mc-camera-meta { color:var(--ink-soft); }
 @media (max-width:760px) {

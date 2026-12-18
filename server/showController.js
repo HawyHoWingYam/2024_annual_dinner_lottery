@@ -1,5 +1,10 @@
 const { normalizeVideoMode, normalizeEndBehavior } = require("./mediaStore");
 
+const { EYE_CHANNEL_VALUES: VALID_EYE_CHANNELS, MOUTH_CHANNEL_VALUES: VALID_MOUTH_CHANNELS,
+  normalizeFacialChannelInput } = require("./avatarBridge");
+const FACIAL_CHANNELS = { leftEye: VALID_EYE_CHANNELS, rightEye: VALID_EYE_CHANNELS, mouth: VALID_MOUTH_CHANNELS };
+const INHERIT_FACE = Object.freeze({ leftEye: null, rightEye: null, mouth: null });
+
 const DEFAULT_AWARD_PER_PAGE = 10;
 const VALID_CORNERS = new Set(["bottom-right", "bottom-left", "top-right", "top-left"]);
 const VALID_CORNER_SIZES = new Set(["sm", "md", "lg"]);
@@ -17,7 +22,8 @@ const VALID_AVATAR_EXPRESSIONS = new Set([
   "feast_full",
   "pout",
   "focused",
-  "smug"
+  "smug",
+  "sleepy"
 ]);
 const VALID_AVATAR_PROPS = new Set([
   "prop_golden_onigiri",
@@ -132,6 +138,7 @@ function createDefaultShowState() {
       activeAwardHighlightIndex: -1,
       speakingText: "",
       expression: "default",
+      ...INHERIT_FACE,
       props: []
     }
   };
@@ -909,6 +916,7 @@ function buildStageAvatarView(
       : -1,
     speakingText: av.speakingText || "",
     expression: av.expression || "default",
+    leftEye: av.leftEye ?? null, rightEye: av.rightEye ?? null, mouth: av.mouth ?? null,
     props: Array.isArray(av.props) ? av.props : [],
     embedUrl: baseUrl
       ? `${baseUrl}/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary${process.env.MC_INFERENCE === "cpu" ? "&inference=cpu" : ""}`
@@ -964,6 +972,7 @@ function applyAvatarControl(showState, command = {}) {
           activeAwardHighlightIndex: -1,
           speakingText: "",
           expression: "default",
+          ...INHERIT_FACE,
           props: []
         }
       }
@@ -1082,8 +1091,18 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "set-expression") {
-    const expr = String(cmd.expression || "default").trim().toLowerCase();
-    const safeExpr = VALID_AVATAR_EXPRESSIONS.has(expr) ? expr : "default";
+    const facial = {};
+    for (const [key, allowed] of Object.entries(FACIAL_CHANNELS)) {
+      if (!Object.hasOwn(cmd, key)) continue;
+      const result = normalizeFacialChannelInput(cmd[key], allowed);
+      if (!result.ok) return { ok: false, error: "無效的表情通道設定" };
+      facial[key] = result.value;
+    }
+    if (Object.hasOwn(cmd, "expression")) {
+      if (!Object.keys(facial).length) Object.assign(facial, INHERIT_FACE);
+      const expr = String(cmd.expression || "default").trim().toLowerCase();
+      facial.expression = VALID_AVATAR_EXPRESSIONS.has(expr) ? expr : "default";
+    }
     const incomingProps = Array.isArray(cmd.props)
       ? cmd.props.filter(p => VALID_AVATAR_PROPS.has(p))
       : prev.props;
@@ -1095,7 +1114,7 @@ function applyAvatarControl(showState, command = {}) {
         showSeq: showState.showSeq + 1,
         avatar: {
           ...prev,
-          expression: safeExpr,
+          ...facial,
           props: incomingProps
         }
       }
@@ -1131,7 +1150,7 @@ module.exports = {
   VALID_CORNERS,
   VALID_CORNER_SIZES,
   VALID_AVATAR_SLOTS,
-  VALID_AVATAR_EXPRESSIONS,
+  VALID_AVATAR_EXPRESSIONS, VALID_EYE_CHANNELS, VALID_MOUTH_CHANNELS,
   VALID_AVATAR_PROPS,
   VALID_AVATAR_VOICES,
   normalizeCorner,

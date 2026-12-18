@@ -933,6 +933,7 @@ function bindEvents() {
     confirm: openConfirmModal,
     blocked: () => !!(ui.isMutating || ui.voidModalRecord || ui.confirmModal || ui.connectionError)
   });
+  ui.disconnectMonitor = director.disconnect;
   root.addEventListener("click", event => {
     const deskBtn = event.target.closest("[data-desk-view]");
     if (deskBtn) {
@@ -1027,6 +1028,8 @@ function bindEvents() {
     } else if (action === "video-delete") {
       const filename = actionEl.dataset.filename;
       if (filename) handleDeleteVideo(filename);
+    } else if (action === "reset-facial") {
+      handleAvatarControl({ action: "set-expression", leftEye: "inherit", rightEye: "inherit", mouth: "inherit" });
     } else if (action === "avatar-cmd") {
       const cmd = actionEl.dataset.cmd;
       if (!cmd) return;
@@ -1060,7 +1063,11 @@ function bindEvents() {
   root.addEventListener("change", event => {
     const target = event.target;
     if (!target) return;
-    if (target.matches("[data-playlist-field]")) {
+    if (target.matches("[data-facial-channel]")) {
+      const channel = target.dataset.facialChannel;
+      void handleAvatarControl({ action: "set-expression", [channel]: target.value || "inherit" })
+        .finally(syncFacialControls);
+    } else if (target.matches("[data-playlist-field]")) {
       const filename = target.dataset.filename;
       const field = target.dataset.playlistField;
       if (!filename || !field) return;
@@ -3007,6 +3014,14 @@ function renderVideosSection({ skipTable = false } = {}) {
     .join("");
 }
 
+function syncFacialControls() {
+  const av = ui.state?.avatar;
+  document.querySelectorAll("select[data-facial-channel]").forEach(select => {
+    const value = av?.[select.dataset.facialChannel] ?? "";
+    if (select.value !== value) select.value = value;
+  });
+}
+
 function renderAimcSection() {
   const container = document.getElementById("aimc-director-body");
   if (!container || !ui.state) return;
@@ -3040,7 +3055,7 @@ function renderAimcSection() {
           ? `data-props="${escapeHtml(b.props)}"`
           : b.prop
             ? `data-prop="${escapeHtml(b.prop)}"`
-            : `data-clear-props="true"`;
+            : b.clearProps === true ? `data-clear-props="true"` : "";
         const motionAttr = b.motion ? `data-motion="${escapeHtml(b.motion)}"` : "";
         return `<button type="button" class="btn btn-secondary btn-sm" data-action="avatar-cmd" data-cmd="set-expression" data-expression="${escapeHtml(b.expr)}" ${propsAttr} ${motionAttr}>${b.label}${b.key ? ` <kbd>⇧ ${b.key}</kbd>` : ""}</button>`;
       })
@@ -3067,6 +3082,11 @@ function renderAimcSection() {
   ]);
 
   const exprButtons = renderHotkeyList([
+    { label: "自然表情", expr: "default" },
+    { label: "😪 困倦打呵欠", expr: "sleepy" },
+    { label: "害羞嘟嘴", expr: "pout" },
+    { label: "專注", expr: "focused" },
+    { label: "得意", expr: "smug" },
     { label: "😊 開心大笑", expr: "happy" },
     { label: "😉 俏皮眨眼", expr: "wink" },
     { label: "🤩 發光金星眼", expr: "starry" },
@@ -3089,7 +3109,7 @@ function renderAimcSection() {
     { label: "🍙 華御結御結", expr: "feast_happy", prop: "prop_hana_onigiri_snack" },
     { label: "🎉 派對拉炮", expr: "happy", prop: "prop_party_popper" },
     { label: "🕶️ 派對墨鏡", expr: "smug", prop: "prop_party_shades" },
-    { label: "🧹 清空道具", expr: "default", props: "arm_R,arm_L,headdress_top_hat" }
+    { label: "🧹 清空道具", expr: "default", clearProps: true }
   ]);
 
   const soundboardHtml = soundboard
@@ -3111,8 +3131,7 @@ function renderAimcSection() {
     studioEndpointLabel = ":5173";
   }
 
-  container.innerHTML = `
-    <div class="video-deck aimc-deck ${!enabled ? "is-aimc-disabled" : ""}">
+  const header = `
       <div class="video-deck-top">
         <div class="video-now-playing">
           <div class="video-now-title">
@@ -3150,6 +3169,22 @@ function renderAimcSection() {
         </div>
       </div>
 
+  `;
+  // Keep the hotkeys and native select nodes mounted during structural refreshes.
+  const deck = container.querySelector(".aimc-deck");
+  if (deck) {
+    deck.classList.toggle("is-aimc-disabled", !enabled);
+    deck.querySelector(".aimc-header").innerHTML = header;
+    deck.querySelector(".aimc-soundboard").innerHTML = soundboardHtml;
+    return;
+  }
+  const options = values => Object.entries({ "": "跟隨預設", normal: "正常", ...values })
+    .map(([value, label]) => `<option value="${value}">${label}</option>`).join("");
+  const eyes = options({ closed: "閉眼 Wink", starry: "星芒", heart: "愛心", surprised: "大白眼", cry: "瀑布淚", money: "金幣" });
+  const mouths = options({ smile: "微笑", open: "大笑張嘴", pout: "害羞嘟嘴", yawn: "打呵欠", cry_wavy: "委屈波浪", feast_drool: "吃貨流口水" });
+  container.innerHTML = `
+    <div class="video-deck aimc-deck ${!enabled ? "is-aimc-disabled" : ""}">
+      <div class="aimc-header">${header}</div>
       <div class="aimc-hotkeys-grid">
         <div class="deck-group">
           <span class="deck-group-label">姿勢、招牌手勢與活體律動（含脫帽／跳舞）</span>
@@ -3158,6 +3193,13 @@ function renderAimcSection() {
         <div class="deck-group">
           <span class="deck-group-label">戲劇化 3D 表情組</span>
           <div class="row-action-group">${exprButtons}</div>
+          <span class="deck-group-label">表情自由組合（左眼 × 右眼 × 嘴巴）</span>
+          <div class="aimc-facial">
+            <label>左眼<select id="aimc-left-eye" data-facial-channel="leftEye">${eyes}</select></label>
+            <label>右眼<select id="aimc-right-eye" data-facial-channel="rightEye">${eyes}</select></label>
+            <label>嘴巴<select id="aimc-mouth" data-facial-channel="mouth">${mouths}</select></label>
+            <button type="button" class="btn btn-secondary btn-sm" id="aimc-facial-reset" data-action="reset-facial">重設臉部組合</button>
+          </div>
         </div>
         <div class="deck-group">
           <span class="deck-group-label">開獎・應援・開飯吃飽・派對 3D 道具組</span>
@@ -3165,7 +3207,7 @@ function renderAimcSection() {
         </div>
         <div class="deck-group">
           <span class="deck-group-label">本機快捷聲卡</span>
-          <div class="row-action-group">${soundboardHtml}</div>
+          <div class="row-action-group aimc-soundboard">${soundboardHtml}</div>
         </div>
       </div>
     </div>
@@ -3377,6 +3419,7 @@ function renderAll({ force = false } = {}) {
   runSection("csvMeta", renderCsvSectionMeta);
   runSection("liveDock", renderLiveDock);
   patchVideoTelemetryUi();
+  syncFacialControls();
   director.render();
   if (ui.csvPreview) {
     renderCsvValidationPanel();
@@ -3490,6 +3533,7 @@ function applyAdminState(data, forceRender = false) {
     }
     delete ui.sectionKeys.aimc;
   }
+  syncFacialControls();
   director.render();
   return true;
 }
@@ -3498,6 +3542,7 @@ async function fetchAdminState({ forceRender = false, showToastOnSuccess = false
   const { httpOk, data, networkError } = await apiRequest("/api/state?view=admin");
 
   if (networkError || !httpOk || !data) {
+    ui.disconnectMonitor?.();
     ui.connectionError = networkError || data?.error || "伺服器回應異常";
     updateSyncPill();
     renderAlertBanners();
@@ -3545,6 +3590,7 @@ function connectAdminEvents() {
     scheduleNextPoll();
   });
   source.addEventListener("error", () => {
+    ui.disconnectMonitor?.();
     scheduleNextPoll();
   });
   source.addEventListener("telemetry", event => {

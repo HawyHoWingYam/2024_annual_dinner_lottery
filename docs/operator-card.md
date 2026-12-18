@@ -57,11 +57,14 @@
 
 ## 鏡頭監察 · 只限後台
 
-啟動追蹤後按「開啟鏡頭預覽」，看完按「關閉鏡頭預覽」。預設關閉，影像只在 Admin 顯示，不上主投影。透過本機 `BroadcastChannel`、每次預覽專用令牌及心跳傳送。`Shift+X`、停鏡頭、斷線或關閉 Admin 會自動停止預覽。
+切入面捕、上半身或全身模式時，監察窗自動展開，預設只顯示純黑底和彩色骨架。按「關閉鏡頭預覽」可收合，同一輪追蹤不會自行展開。畫面只經本機 `BroadcastChannel`、專用令牌及心跳傳到後台，絕不上主投影。
 
+- 架機時才按「切換原鏡頭畫面」，核對取景後立即按「返回純黑骨架」。每次切換即清屏、作廢在途影格並更換令牌。收合、退出鏡頭模式、急停、斷線、另一控台接管或關閉分頁後，下次預覽回到純黑骨架。
+- 看「手勢」和「臉部」標籤核對比讚及單眼眨眼，追蹤過期時回到「待命」和「常態」。展開「真人手勢與表情聯動對照表」或查看[飯糰動捕手勢與表情聯動手冊](mocap-gesture-expression-guide.md)。
+- 「自動手勢／表情聯動」預設開啟，關閉後保留連續跟隨。「右手握麥鎖定（純視覺姿勢）」預設關閉，開啟也不收音。兩者均可即時切換，毋須重開鏡頭。
 - 看 FPS、GPU／CPU 及「面部」「雙肩」「左手」「右手」（全身另有「左腳」「右腳」）。各區顯示「正常」「未偵測」「已鎖定」或「未使用」。
 - 離開鏡頭超過 1.5 秒見「已鎖定」，先站回取景範圍，按「重連鏡頭」，取景穩定才按「校正姿勢」。
-- 桌面綵排用 Xiaomi 13 Ultra 經 `scrcpy` 及 OBS 橋接時，先用[橋接腳本](../scripts/start-xiaomi-bridge.ps1)執行 `.\scripts\start-xiaomi-bridge.ps1 -CheckOnly`，再於「Studio 鏡頭」選 `OBS Virtual Camera`，再開預覽核對。見[本機音庫復原與鏡頭橋接](audio-recovery.md)。
+- 桌面綵排用 Xiaomi 13 Ultra 經 `scrcpy` 及 OBS 橋接時，先用[橋接腳本](../scripts/start-xiaomi-bridge.ps1)執行 `.\scripts\start-xiaomi-bridge.ps1 -CheckOnly`，再於「Studio 鏡頭」選 `OBS Virtual Camera`，再於純黑骨架監察窗核對。見[本機音庫復原與鏡頭橋接](audio-recovery.md)。
 
 ## 舞台音效及快捷預設
 

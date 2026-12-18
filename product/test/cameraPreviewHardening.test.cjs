@@ -19,9 +19,11 @@ const inactive = { ...active, cameraActive: false };
 const panic = { ...active, panic: true };
 const rect = [0, 0, 640, 360];
 const jpeg = () => Uint8Array.of(0xff, 0xd8, 0xff, 0xd9).buffer;
-const receiving = { enabled: true, receiving: true, tracking: undefined };
-const idle = (reason, enabled = true) => ({ enabled, receiving: false, reason });
-const heartbeat = (token, enabled = true) => ({ type: "preview-heartbeat", enabled, token });
+const receiving = { enabled: true, receiving: true, tracking: undefined, previewMode: "skeleton" };
+const idle = (reason, enabled = true) => ({ enabled, receiving: false, reason, previewMode: "skeleton" });
+const heartbeat = (token, enabled = true) => ({
+  type: "preview-heartbeat", enabled, token, ...(enabled === true ? { previewMode: "skeleton" } : {})
+});
 
 function fixture({ fault, decode, defaultToken = false, start = true } = {}) {
   let time = 0;

@@ -267,6 +267,7 @@ const numbers = ["fps", "cameraFps", "frameAgeMs", "dropped", "audioLatencyMs", 
   "stageFps", "stageP95", "stageP99", "stageMax", "stageStalls", "poseFps", "handFps", "faceFps"];
 const fill = (keys, value) => Object.fromEntries(keys.map(key => [key, value]));
 const defaults = {
+  activeGesture: "", activeGestureLabel: "", activeFaceCue: "", activeFaceCueLabel: "", previewMode: "",
   ...fill(flags, false), ...fill(texts, ""), devices: [],
   selected: { output: "", camera: "" }
 };
@@ -292,7 +293,7 @@ statsTest("malformed stats reset prior values and unknown keys are stripped", ch
 });
 
 statsTest("flags require true and text is coerced and capped at 160", check => {
-  check(fill(flags, true), fill(flags, true));
+  check(fill(flags, true), { ...fill(flags, true), previewMode: "skeleton" });
   for (const value of ["true", 1, {}, [], null]) check(fill(flags, value));
   for (const value of [false, "", 0, null, undefined, NaN]) check(fill(texts, value));
   check(fill(texts, 42), fill(texts, "42"));
@@ -341,7 +342,8 @@ channelTest("each tracked field independently increments revision and signals st
   const stats = {};
   c.presence({ stageId: A, stats });
   const changes = {
-    ...fill(flags, true), ...fill(texts, "new"), devices: [camera], selected: { output: "pa" }, delegates: { face: "GPU" }
+    ...fill(flags, true), ...fill(texts, "new"), activeGesture: "v", activeGestureLabel: "比耶",
+    activeFaceCue: "wink", activeFaceCueLabel: "眨眼", previewMode: "video", micLocked: true, autoGestureSwap: false, devices: [camera], selected: { output: "pa" }, delegates: { face: "GPU" }
   };
   for (const [key, value] of Object.entries(changes)) {
     const revision = c.view().revision;
@@ -418,4 +420,41 @@ test("real Node intervals start and shut down cleanly across multiple channels",
   }
   for (const c of channels) assert.deepEqual(c.view(), offline(2));
   assert.equal(h.events.length, 10);
+});
+
+statsTest("camera telemetry is bounded and excludes images and coordinates", check => {
+  const live = { cameraActive: true, previewMode: "video", activeGesture: "wave_L", activeFaceCue: "wink-1",
+    micLocked: false, autoGestureSwap: true };
+  check({ ...live, activeGestureLabel: " \0揮\n手\x7f ", activeFaceCueLabel: "笑".repeat(70),
+    landmarks: [1], overlayLandmarks: [2], pose: [3], hands: [4], face: [5], bytes: [6], jpeg: {}, image: {},
+    cameraWarning: [7], cameraFps: [8] },
+    { ...live, activeGestureLabel: "揮手", activeFaceCueLabel: "笑".repeat(48) });
+  check({ ...live, activeGesture: "bad/id", activeFaceCue: "a".repeat(41), activeGestureLabel: "x",
+    activeFaceCueLabel: "x", micLocked: 1, autoGestureSwap: "true", previewMode: "raw" },
+    { cameraActive: true, previewMode: "skeleton" });
+});
+
+channelTest("fresh holds renew cues but stale frames, silence, camera stops and lease loss release them", h => {
+  const c = h.create();
+  const send = extra => c.presence({ stageId: A, stats: { cameraActive: true, frameAgeMs: 16,
+    activeGesture: "wave", activeGestureLabel: "揮手", activeFaceCue: "wink", activeFaceCueLabel: "眨眼", ...extra } });
+  send();
+  h.advance(2400);
+  send();
+  h.advance(2400);
+  assert.equal(c.view().activeGesture, "wave");
+  h.advance(601);
+  h.fireIntervals();
+  assert.equal(c.view().activeFaceCueLabel, "");
+  assert.equal(c.view().connected, true);
+  assert.equal(h.events.length, 2);
+  for (const extra of [{ frameAgeMs: 1501 }, { active: false }, { cameraActive: false },
+    { cameraState: "camera-error" }, { cameraState: "camera-stopped" }]) {
+    send();
+    send(extra);
+    for (const key of ["activeGesture", "activeGestureLabel", "activeFaceCue", "activeFaceCueLabel"]) assert.equal(c.view()[key], "");
+  }
+  send();
+  h.advance(5200);
+  assert.equal(c.view().activeGesture, undefined);
 });

@@ -327,3 +327,52 @@ test("a rapid restore waits for the local panic POST even after the stop event",
   h.stage.sync(restored);
   assert.equal(h.stage.panicked(), false);
 });
+
+test("mapping-only config leaves pending speech face and pose ordering unchanged", async () => {
+  const h = await projection();
+  h.play();
+  await settle();
+  h.config({ mappingOnly: true, autoGestureSwap: false, micLocked: true,
+    startCamera: true, expression: "cry", props: outfit, replaceGesture: true });
+  const sent = h.configs().at(-1);
+  assert.deepEqual(sent, { type: "AVATAR_STAGE_CONFIG", seq: sent.seq, stageInstance: "rig",
+    mode: "auto", autoGestureSwap: false, micLocked: true });
+  await h.release();
+  const [start] = h.starts();
+  assert.equal(start.expression, opening.expression);
+  assert.equal(start.motionPreset, opening.motionPreset);
+});
+
+test("READY restores independent facial channels, static pose and live mapping preferences", async () => {
+  const h = await projection();
+  const face = { expression: "sleepy", leftEye: "heart", rightEye: "closed", mouth: "inherit" };
+  h.config({ expression: "happy", props: outfit, replaceGesture: true });
+  h.config(face);
+  const sent = h.configs().at(-1);
+  for (const key of ["props", "keyframes", "replaceGesture"]) assert.ok(!(key in sent));
+  h.lose();
+  h.config({ mappingOnly: true, autoGestureSwap: false, micLocked: true, emotion: "tense" });
+  h.restore();
+  const ready = h.configs().at(-1);
+  assert.deepEqual(ready.props, outfit);
+  assert.equal(ready.emotion, role.emotion);
+  assert.equal(ready.autoGestureSwap, false);
+  assert.equal(ready.micLocked, true);
+  for (const [key, value] of Object.entries(face)) assert.equal(ready[key], value);
+  assert.ok(!ready.startCamera);
+});
+
+test("READY uses a fresh stage snapshot without a queued camera request", async () => {
+  const h = await projection();
+  h.lose();
+  h.stage.sync({ avatar: { enabled: true, leftEye: "normal", mouth: "yawn" },
+    director: { ...role, mode: "upper", autoGestureSwap: false, micLocked: true } });
+  h.restore();
+  const ready = h.configs().at(-1);
+  assert.equal(ready.leftEye, "normal");
+  assert.equal(ready.rightEye, "inherit");
+  assert.equal(ready.mouth, "yawn");
+  assert.equal(ready.autoGestureSwap, false);
+  assert.equal(ready.micLocked, true);
+  assert.ok(!ready.startCamera);
+});

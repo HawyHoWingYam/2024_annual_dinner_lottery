@@ -881,12 +881,13 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
-    const { mode, noRig, personality, emotion, revision, progress, active, failed, playbackRevision, sfxMuted, sfxVolume } = director.view();
+    const { mode, noRig, personality, emotion, revision, progress, active, failed, playbackRevision, sfxMuted, sfxVolume,
+      autoGestureSwap, micLocked } = director.view();
 
     return {
       director: { mode, panicked: !showState.avatar.enabled, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
         playbackRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
-        sfxMuted, sfxVolume },
+        sfxMuted, sfxVolume, autoGestureSwap, micLocked },
       version: state.version,
       showSeq: showState.showSeq,
       drawKeyLocked: Boolean(showState.drawKeyLocked),
@@ -2026,7 +2027,7 @@ function createApp({
     if (rehearsal?.demoVoices && body.voiceId === "female_warm") {
       return res.status(409).json({ok:false, error:"試聽包只提供活潑女聲及男聲，性格與情緒可獨立選擇"});
     }
-    if (studioDisabled && (["calibrate", "reconnect-camera", "retry-rig", "preload-tracking"].includes(command) ||
+    if (studioDisabled && (["set-mocap-config", "calibrate", "reconnect-camera", "retry-rig", "preload-tracking"].includes(command) ||
         (command === "set-mode" && ["face", "upper", "full"].includes(body.mode)))) {
       return res.status(409).json({ ok: false, error: "本場未啟用 Studio" });
     }

@@ -1,4 +1,5 @@
 const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
+export const normalizePreviewMode = mode => mode === "video" ? "video" : "skeleton";
 const labels = {
   face: "面部", pose: "雙肩", leftHand: "左手", rightHand: "右手", leftFoot: "左腳", rightFoot: "右腳"
 };
@@ -47,6 +48,7 @@ export function createCameraPreviewController({
 }) {
   let channel, heartbeatTimer, staleTimer, lastFrame;
   let token = "";
+  let previewMode = "skeleton";
   let epoch = 0;
   let cameraActive = true;
   let available = true;
@@ -56,14 +58,21 @@ export function createCameraPreviewController({
     epoch++;
     decoding = false;
     lastFrame = undefined;
-    try { canvas?.getContext?.("2d")?.clearRect(0, 0, canvas.width, canvas.height); } catch {}
+    try {
+      const ctx = canvas?.getContext?.("2d");
+      ctx?.clearRect?.(0, 0, canvas.width, canvas.height);
+      if (typeof ctx?.fillRect === "function") {
+        ctx.fillStyle = "#000000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+    } catch {}
   }
   function waiting(reason) {
     clear();
-    onStatus({ enabled: true, receiving: false, reason });
+    onStatus({ enabled: true, receiving: false, reason, previewMode });
   }
   function heartbeat() {
-    channel.postMessage({ type: "preview-heartbeat", enabled: true, token });
+    channel.postMessage({ type: "preview-heartbeat", enabled: true, token, previewMode });
   }
   function unsubscribe(target = channel) {
     const activeToken = token;
@@ -88,21 +97,49 @@ export function createCameraPreviewController({
     }, 250);
   }
   function stop(reason = "closed") {
-    if (!channel) return;
+    const wasVideo = previewMode === "video";
+    previewMode = "skeleton";
+    if (!channel) {
+      if (wasVideo) {
+        clear();
+        onStatus({ enabled: false, receiving: false, reason, previewMode });
+      }
+      return;
+    }
     const activeChannel = channel;
     channel = null;
     unsubscribe(activeChannel);
     try { activeChannel.onmessage = null; } catch {}
     try { activeChannel.close(); } catch {}
     clear();
-    onStatus({ enabled: false, receiving: false, reason });
+    onStatus({ enabled: false, receiving: false, reason, previewMode });
+  }
+  function setPreviewMode(mode) {
+    const next = normalizePreviewMode(mode);
+    if (next === previewMode) return previewMode;
+    previewMode = next;
+    clear();
+    if (channel && cameraActive && available) {
+      unsubscribe();
+      try { subscribe(); } catch { stop("unsupported"); return previewMode; }
+      onStatus({ enabled: true, receiving: false, reason: "waiting", previewMode });
+    } else {
+      onStatus({ enabled: Boolean(channel), receiving: false, reason: channel ? "inactive" : "closed", previewMode });
+    }
+    return previewMode;
   }
   async function receive({ data: msg }) {
     if (!token || msg?.token !== token) return;
     if (msg.type === "preview-stopped") {
       if (["stopped", "replaced", "pagehide"].includes(msg.reason)) return stop(msg.reason);
+      if (previewMode === "video") {
+        // Retire the raw token now. Only the next scheduled heartbeat may renew.
+        previewMode = "skeleton";
+        try { token = createToken(); } catch { return stop("unsupported"); }
+      }
       return waiting(msg.reason);
     }
+    if (previewMode === "skeleton" && msg.tracking?.previewMode === "video") return;
     if (msg.type !== "preview-frame" || decoding || !(msg.bytes instanceof ArrayBuffer) ||
         !msg.bytes.byteLength || msg.bytes.byteLength > 262144) return;
 
@@ -117,7 +154,7 @@ export function createCameraPreviewController({
       if (!context) throw new Error("Canvas unavailable");
       context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       lastFrame = receivedAt;
-      onStatus({ enabled: true, receiving: true, tracking: msg.tracking });
+      onStatus({ enabled: true, receiving: true, tracking: msg.tracking, previewMode });
     } catch {
       if (session === epoch) waiting("decode-error");
     } finally {
@@ -134,7 +171,7 @@ export function createCameraPreviewController({
       waiting(cameraActive ? "waiting" : "inactive");
     } catch {
       if (channel) stop("unsupported");
-      else onStatus({ enabled: false, receiving: false, reason: "unsupported" });
+      else onStatus({ enabled: false, receiving: false, reason: "unsupported", previewMode });
     }
   }
   function syncContext({ cameraActive: active, panic, connected }) {
@@ -142,11 +179,18 @@ export function createCameraPreviewController({
     const changed = cameraActive !== active;
     cameraActive = active;
     if (!available) return stop("stopped");
+    if (!active && previewMode === "video") {
+      previewMode = "skeleton";
+      if (channel) unsubscribe();
+      clear();
+      onStatus({ enabled: Boolean(channel), receiving: false, reason: "inactive", previewMode });
+      return;
+    }
     if (!channel || !changed) return;
     if (active) {
       try { subscribe(); } catch { return stop("unsupported"); }
     } else unsubscribe();
     waiting(active ? "waiting" : "inactive");
   }
-  return { start, stop, syncContext };
+  return { start, stop, syncContext, setPreviewMode, getPreviewMode: () => previewMode };
 }

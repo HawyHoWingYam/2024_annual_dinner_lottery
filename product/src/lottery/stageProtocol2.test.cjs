@@ -74,7 +74,7 @@ function eventTarget() {
   };
 }
 
-async function mountedProjection({ realMeter = false, ready = true, route = noop } = {}) {
+async function mountedProjection({ realMeter = false, ready = true, route = noop, now = () => 100 } = {}) {
   const events = [];
   const window = eventTarget();
   const document = eventTarget();
@@ -128,7 +128,7 @@ async function mountedProjection({ realMeter = false, ready = true, route = noop
       panicCut: () => events.push("panicCut")
     }),
     window, document, navigator: { mediaDevices }, location: { search: "" },
-    crypto: { randomUUID: () => "stage" }, performance: { now: () => 100, getEntriesByType: () => [] },
+    crypto: { randomUUID: () => "stage" }, performance: { now, getEntriesByType: () => [] },
     URL, URLSearchParams, AbortController, AbortSignal: { timeout: noop },
     BroadcastChannel: class { constructor() { return channel; } },
     fetch: async (url, options) => {
@@ -407,3 +407,50 @@ for (const [name, message, stopCamera] of [
     assert.equal(Object.hasOwn(events[0], "panic"), false);
   });
 }
+
+test("tracking only forwards bounded scalars, expires stalled cues and clears on camera loss", async () => {
+  let time = 100;
+  const h = await mountedProjection({ now: () => time });
+  const status = (status, tracking) => h.studioMessage("AVATAR_STAGE_STATUS", status, { tracking });
+  const sample = { activeGesture: "wave", activeGestureLabel: "揮\0手", activeFaceCue: "wink",
+    activeFaceCueLabel: "a".repeat(60), autoGestureSwap: false, micLocked: true, previewMode: "video",
+    fps: [12345], frameAgeMs: 16, hands: [12345], bytes: [12345], landmarks: [12345], overlayLandmarks: [12345] };
+  status("camera-started");
+  status("tracking", sample);
+  const stats = await h.drainPresence();
+  assert.equal(stats.activeGestureLabel, "揮手");
+  assert.equal(stats.activeFaceCueLabel.length, 48);
+  assert.equal(stats.autoGestureSwap, false);
+  assert.equal(stats.micLocked, true);
+  assert.equal(stats.previewMode, "video");
+  assert.doesNotMatch(JSON.stringify(stats), /12345|landmarks|bytes/);
+  time += 2501;
+  h.studioMessage("AVATAR_STAGE_STATUS", "camera-devices", { devices: [] });
+  assert.equal((await h.drainPresence()).activeGesture, "");
+  for (const extra of [{ frameAgeMs: 1501 }, { active: false }, { activeGesture: "?", activeFaceCue: "bad id" }]) {
+    status("tracking", sample);
+    status("tracking", { ...sample, ...extra });
+    const stale = await h.drainPresence();
+    assert.equal(stale.activeGestureLabel, "");
+    assert.equal(stale.activeFaceCue, "");
+  }
+  status("camera-error", sample);
+  const stopped = await h.drainPresence();
+  assert.equal(stopped.previewMode, "");
+  assert.equal(stopped.activeGesture, "");
+  assert.equal(stopped.micLocked, undefined);
+});
+
+test("late tracking after renderer loss cannot repopulate cleared telemetry", async () => {
+  const stage = await mountedProjection();
+  const tracking = { activeFaceCue: "wink", activeFaceCueLabel: "眨眼", previewMode: "video", micLocked: true };
+  stage.studioMessage("AVATAR_STAGE_STATUS", "camera-started", { tracking });
+  assert.equal((await stage.drainPresence()).activeFaceCue, "wink");
+  stage.studioMessage("AVATAR_STAGE_NOT_READY", "context-lost");
+  stage.studioMessage("AVATAR_STAGE_STATUS", "camera-started", { tracking });
+  const lost = await stage.drainPresence();
+  assert.equal(lost.cameraActive, false);
+  assert.equal(lost.previewMode, "");
+  assert.equal(lost.activeFaceCue, "");
+  assert.equal(lost.micLocked, undefined);
+});

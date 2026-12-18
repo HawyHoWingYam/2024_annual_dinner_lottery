@@ -218,8 +218,18 @@ const MOTION_PRESETS = Object.freeze({
   ])
 });
 
+const EYE_CHANNEL_VALUES = Object.freeze(["normal", "closed", "starry", "heart", "surprised", "cry", "money"]);
+const MOUTH_CHANNEL_VALUES = Object.freeze(["normal", "smile", "open", "pout", "yawn", "cry_wavy", "feast_drool"]);
+
+function normalizeFacialChannelInput(raw, allowed) {
+  if ([null, "", "inherit", "clear"].includes(raw)) return { ok: true, value: null };
+  return allowed.includes(raw) ? { ok: true, value: raw } : { ok: false };
+}
+
 function mapLogicalExpressionToStudio(expression) {
   switch (String(expression || "default").trim().toLowerCase()) {
+    case "sleepy":
+      return "sleepy";
     case "happy":
       return "happy";
     case "wink":
@@ -652,6 +662,7 @@ function createAvatarBridge({
 }
 
 module.exports = {
+  EYE_CHANNEL_VALUES, MOUTH_CHANNEL_VALUES, normalizeFacialChannelInput,
   MAX_RESPONSE_BYTES,
   parseStudioOrigin,
   resolveStudioUrl,

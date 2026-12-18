@@ -22,6 +22,45 @@ const CAMERA_MODES = new Set(["face", "upper", "full"]);
 const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
 const hidden = new Set(["audio", "video", "human"]);
 
+const EMPTY_CUES = { activeGesture: "", activeGestureLabel: "", activeFaceCue: "", activeFaceCueLabel: "" };
+const trackingMetrics = ["fps", "frameAgeMs", "dropped", "faceAgeMs", "poseAgeMs", "leftHandAgeMs",
+  "rightHandAgeMs", "leftFootAgeMs", "rightFootAgeMs", "faceFps", "poseFps", "handFps"];
+const regions = ["face", "pose", "leftHand", "rightHand", "leftFoot", "rightFoot"];
+const boundedText = (value, limit = 160) => typeof value === "string"
+  ? value.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, limit) : "";
+
+function sanitizeTrackingTelemetry(tr, cameraActive) {
+  const result = { ...EMPTY_CUES,
+    previewMode: cameraActive ? (tr.previewMode === "video" ? "video" : "skeleton") : "",
+    autoGestureSwap: cameraActive && typeof tr.autoGestureSwap === "boolean" ? tr.autoGestureSwap : undefined,
+    micLocked: cameraActive && typeof tr.micLocked === "boolean" ? tr.micLocked : undefined
+  };
+  if (cameraActive && tr.active !== false && !(Number.isFinite(tr.frameAgeMs) && tr.frameAgeMs > 1500)) {
+    for (const key of ["activeGesture", "activeFaceCue"]) {
+      const id = tr[key];
+      if (typeof id !== "string" || !/^[a-z0-9_-]{1,40}$/i.test(id)) continue;
+      result[key] = id;
+      result[key + "Label"] = boundedText(tr[key + "Label"], 48);
+    }
+  }
+  return result;
+}
+
+function sanitizeTracking(tr) {
+  const safe = { warning: boundedText(tr.warning), mode: CAMERA_MODES.has(tr.mode) ? tr.mode : "" };
+  for (const key of trackingMetrics) if (Number.isFinite(tr[key])) safe[key] = tr[key];
+  for (const key of [...regions, "active", "recalibrateRequired"]) {
+    if (typeof tr[key] === "boolean") safe[key] = tr[key];
+  }
+  if (Array.isArray(tr.rearm)) safe.rearm = ["frame", ...regions].filter(key => tr.rearm.includes(key));
+  for (const key of ["face", "hand", "pose"]) {
+    const value = tr.delegates?.[key];
+    if (value === "GPU" || value === "CPU") (safe.delegates ??= {})[key] = value;
+  }
+  if (["GPU", "CPU"].includes(tr.requestedDelegate)) safe.requestedDelegate = tr.requestedDelegate;
+  return safe;
+}
+
 const { frameMeter } = require("./frameMeter.cjs");
 
 export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, onPanic, isVideoQuiet = () => true, audioUnlocked, phase,
@@ -164,10 +203,17 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   // Keep the local preview separate from presence, renderer stats and public output.
   let previewChannel;
   let previewToken = "";
+  let previewMode = "skeleton";
+  let lastTrackingAt;
+  function clearTracking() {
+    lastTrackingAt = undefined;
+    Object.assign(stats, { cameraActive: false }, sanitizeTrackingTelemetry({}, false));
+  }
   let previewExpiry;
   const canPreview = () => owns() && rigReady && stats.cameraActive && !isPanicked && latest?.avatar?.enabled !== false;
   function stopPreview(reason) {
     clearTimeout(previewExpiry);
+    previewMode = "skeleton";
     if (!previewToken) return;
     const token = previewToken;
     previewToken = "";
@@ -184,9 +230,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (enabled !== true || typeof token !== "string" || token.length < 8 || token.length > 128 || !canPreview()) return;
     if (previewToken && token !== previewToken) stopPreview("replaced");
     previewToken = token;
+    previewMode = data.previewMode === "video" ? "video" : "skeleton";
     clearTimeout(previewExpiry);
     previewExpiry = setTimeout(() => stopPreview("expired"), 2200);
-    post({ type: "AVATAR_STAGE_PREVIEW", enabled: true, token });
+    post({ type: "AVATAR_STAGE_PREVIEW", enabled: true, token, previewMode });
   }
   if (typeof BroadcastChannel !== "undefined") {
     try {
@@ -270,16 +317,30 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     faceSeq = poseSeq = 0;
     lastVisual = {};
     post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera, ...(panic ? { panic: true } : {}) });
-    if (stopCamera) stats.cameraActive = false;
+    if (stopCamera) clearTracking();
   }
   function config(data, seq) {
-    const { startCamera, stopCamera, calibrate, ...visual } = data;
+    const { startCamera, stopCamera, calibrate, mappingOnly, ...visual } = data;
+    for (const key of ["autoGestureSwap", "micLocked"]) {
+      if ((seq || mappingOnly) && typeof visual[key] === "boolean") lastVisual[key] = visual[key];
+    }
+    // Mapping changes do not participate in the ordering of speech, face or pose.
+    if (mappingOnly === true) {
+      if (owns() && rigReady) post({
+        type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, mode: visual.mode || latest?.director?.mode || "auto",
+        autoGestureSwap: lastVisual.autoGestureSwap, micLocked: lastVisual.micLocked
+      });
+      return;
+    }
     if (seq) {
       // Keep only durable choices for READY. A nod, wave or wink issued
       // while the renderer is absent must not start when it returns.
       const transient = visual.motionPreset || visual.keyframes?.length;
       const { mode, personality, emotion, expression } = visual;
       Object.assign(lastVisual, { mode, personality, emotion });
+      for (const key of ["leftEye", "rightEye", "mouth"]) {
+        if (Object.hasOwn(visual, key)) lastVisual[key] = visual[key] ?? "inherit";
+      }
       faceSeq = seq;
       if (!transient && expression !== "amused") lastVisual.expression = expression;
       else delete lastVisual.expression;
@@ -290,6 +351,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       }
     }
     if (stopCamera) {
+      clearTracking();
       cameraConfig = null;
       stopPreview("stopped");
     }
@@ -297,14 +359,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!owns()) return;
     if (!rigReady) {
       if (stopCamera) {
-        stats.cameraActive = false;
         post({ mode: visual.mode || latest?.director?.mode || "manual",
           type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, stopCamera: true });
         announce();
       }
       return;
     }
-    post({ ...visual, keyframes: directedFrames(visual), type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
+    if (visual.keyframes || visual.motionPreset) visual.keyframes = directedFrames(visual);
+    post({ ...visual, type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
       calibrate, deviceId: selected.camera || undefined });
   }
   function finishPreload(state = "") {
@@ -336,7 +398,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     cameraConfig = null;
     // Do not carry old tracking success, timings or a request to open
     // the camera into the next renderer.
-    Object.assign(stats, { cameraActive: false, cameraState: "", cameraMode: "",
+    clearTracking();
+    Object.assign(stats, { cameraState: "", cameraMode: "",
       cameraWarning: "", cameraFps: null, faceFps: null, handFps: null, poseFps: null, frameAgeMs: null,
       faceAgeMs: null, poseAgeMs: null, leftHandAgeMs: null, rightHandAgeMs: null,
       leftFootAgeMs: null, rightFootAgeMs: null, dropped: null, delegates: null, requestedDelegate: "",
@@ -352,7 +415,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     markRig(true);
     const startCamera = !!cameraConfig && cameraConfig.mode === d.mode && cameraConfig.until > performance.now();
     cameraConfig = null;
-    config({ mode: d.mode || "auto", personality: d.personality, emotion: d.emotion,
+    const av = latest.avatar;
+    config({ mode: d.mode || "auto", autoGestureSwap: d.autoGestureSwap ?? true, micLocked: d.micLocked ?? false,
+      leftEye: av.leftEye ?? "inherit", rightEye: av.rightEye ?? "inherit", mouth: av.mouth ?? "inherit",
+      personality: d.personality, emotion: d.emotion,
       ...lastVisual, startCamera });
     const item = audio.active();
     if (item && !item.done && !item.cue.silent && !item.cue.noRig &&
@@ -386,7 +452,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     activeVisual = null;
     rejoinCue = null;
     attempts = 0;
-    stats.cameraActive = false;
+    clearTracking();
     if (!url && prev) {
       rigWarning = latest?.avatar?.online === false && !latest?.director?.noRig ? "Studio 未連線" : "";
       cameraConfig = null;
@@ -410,9 +476,13 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
           // Drop late frames without sending any preview traffic from an expired lease.
           performance.now() < leaseDeadline && previewToken && m.token === previewToken && m.bytes instanceof ArrayBuffer &&
           m.bytes.byteLength > 0 && m.bytes.byteLength <= 262144 && canPreview()) {
+        if (previewMode === "skeleton" && m.tracking?.previewMode === "video") return;
+        const tr = m.tracking || {};
         previewChannel.postMessage({
-          type: "preview-frame", token: m.token, width: m.width, height: m.height,
-          mime: m.mime, bytes: m.bytes, at: m.at, tracking: m.tracking
+          type: "preview-frame", token: m.token, width: Number.isFinite(m.width) ? m.width : 0,
+          height: Number.isFinite(m.height) ? m.height : 0, mime: "image/jpeg", bytes: m.bytes,
+          at: Number.isFinite(m.at) ? m.at : 0,
+          tracking: { ...sanitizeTracking(tr), ...sanitizeTrackingTelemetry(tr, true) }
         });
       }
       return;
@@ -460,42 +530,40 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     } else if (m.status === "camera-devices" && Array.isArray(m.devices)) {
       // Camera identifiers are scoped to the Studio origin.
       stats.devices = (stats.devices || []).filter(d => d.kind !== "videoinput")
-        .concat(m.devices.filter(d => d.kind === "videoinput"));
+        .concat(m.devices.filter(d => d?.kind === "videoinput" && typeof d.id === "string").slice(0, 48)
+          .map(d => ({ kind: d.kind, id: d.id.slice(0, 180), label: boundedText(d.label, 80) })));
       announce();
     } else if (m.status === "render") {
       if (!rigReady) return;
       lastRender = performance.now();
-      Object.assign(stats, { fps: m.fps, p95: m.p95Ms, maxFrame: m.maxMs, p99: m.p99Ms, stalls: m.stalls });
+      for (const [key, value] of Object.entries({
+        fps: m.fps, p95: m.p95Ms, maxFrame: m.maxMs, p99: m.p99Ms, stalls: m.stalls
+      })) stats[key] = Number.isFinite(value) ? value : undefined;
     } else if (["camera-error", "camera-started", "camera-stopped", "tracking"].includes(m.status)) {
+      if ((!rigReady || isPanicked) && (m.status === "tracking" || m.status === "camera-started")) return;
       if (m.status !== "tracking") {
         finishPreload();
         stats.cameraActive = m.status === "camera-started";
         if (!stats.cameraActive) stopPreview(m.status);
       }
-      const tr = m.tracking || {};
-      const problem = m.detail || tr.warning || "";
+      const tr = sanitizeTracking(m.tracking || {});
+      const telemetry = sanitizeTrackingTelemetry(m.tracking || {}, stats.cameraActive);
+      const telemetryChanged = Object.keys(telemetry).some(key => telemetry[key] !== stats[key]);
+      lastTrackingAt = stats.cameraActive ? performance.now() : undefined;
+      const problem = boundedText(m.detail) || tr.warning;
       const changed = stats.cameraWarning !== problem;
-      const nextDelegates = tr.delegates && typeof tr.delegates === "object"
-        ? Object.fromEntries(["face", "hand", "pose"]
-            .filter(k => tr.delegates[k] === "GPU" || tr.delegates[k] === "CPU")
-            .map(k => [k, tr.delegates[k]]))
-        : null;
-      const delegatesPayload = nextDelegates && Object.keys(nextDelegates).length > 0
-        ? nextDelegates
-        : (m.status === "camera-stopped" ? (stats.delegates || null) : null);
-      const nextRequestedDelegate = tr.requestedDelegate === "GPU" || tr.requestedDelegate === "CPU"
-        ? tr.requestedDelegate
-        : (m.status === "camera-stopped" ? (stats.requestedDelegate || "") : "");
+      const delegatesPayload = tr.delegates || (m.status === "camera-stopped" ? stats.delegates || null : null);
+      const nextRequestedDelegate = tr.requestedDelegate || (m.status === "camera-stopped" ? stats.requestedDelegate || "" : "");
       const delegatesChanged = JSON.stringify(stats.delegates || null) !== JSON.stringify(delegatesPayload) ||
         stats.requestedDelegate !== nextRequestedDelegate;
       Object.assign(stats, {
-        cameraWarning: problem, cameraFps: tr.fps, leftFootAgeMs: tr.leftFootAgeMs, rightFootAgeMs: tr.rightFootAgeMs,
-        cameraState: m.status, cameraMode: m.mode, frameAgeMs: tr.frameAgeMs, dropped: tr.dropped,
+        ...telemetry, cameraWarning: problem, cameraFps: tr.fps, leftFootAgeMs: tr.leftFootAgeMs, rightFootAgeMs: tr.rightFootAgeMs,
+        cameraState: m.status, cameraMode: boundedText(m.mode, 16), frameAgeMs: tr.frameAgeMs, dropped: tr.dropped,
         faceAgeMs: tr.faceAgeMs, poseAgeMs: tr.poseAgeMs, leftHandAgeMs: tr.leftHandAgeMs,
         rightHandAgeMs: tr.rightHandAgeMs, faceFps: tr.faceFps, poseFps: tr.poseFps, handFps: tr.handFps,
         delegates: delegatesPayload, requestedDelegate: nextRequestedDelegate
       });
-      if (m.status !== "tracking" || changed || delegatesChanged) announce();
+      if (m.status !== "tracking" || changed || delegatesChanged || telemetryChanged) announce();
     }
   }
   window.addEventListener("message", onWindowMessage);
@@ -603,6 +671,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         : 1800;
       const genAtSend = revokeGen;
       const sentAt = performance.now();
+      if (stats.cameraActive && lastTrackingAt !== undefined && sentAt - lastTrackingAt > 2500) {
+        Object.assign(stats, EMPTY_CUES);
+      }
       const r = await send("/api/stage/presence", { claim: true, instanceId: epoch, stats: {
         ...stats, rigReady, selected, phase: phase(),
         warning: [document.hidden && "主投影分頁已隱藏，請切回舞台畫面", deviceWarning, stats.warning, rigWarning].filter(Boolean).join(" · ")
@@ -678,7 +749,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (rigReady && mounted && owns() && !renderPaused && !document.hidden &&
         performance.now() - lastRender > 4500) {
       renderStalled = true;
+      // A stalled renderer may still own the device. Keep stop-camera available.
       activeVisual = rejoinCue = cameraConfig = null;
+      Object.assign(stats, sanitizeTrackingTelemetry({}, false));
       markRig(false, "未收到角色畫面更新，請手動重試飯糰");
     }
     if (!primary && isManualClaimActive()) {

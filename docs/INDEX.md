@@ -12,6 +12,7 @@
 
 - [show-day-checklist.md](show-day-checklist.md) — 年會演出日主控 Go / No-Go 總核對清單（T−24h／T−2h／T−30m、急停階梯、PDPO 三處清理）
 - [operator-card.md](operator-card.md) — 飯糰主持現場操作卡（急停、鍵盤鎖、八種模式、鏡頭監察、音效）
+- [mocap-gesture-expression-guide.md](mocap-gesture-expression-guide.md) — 純黑骨架監察、真人手勢與表情速查
 - [start-show.md](start-show.md) — Windows 本機演出啟動（完整參數、離線音庫、鏡頭預檢）
 - [event-backup.md](event-backup.md) — 場次備份、隔離還原、即時 USB 鏡像與備用碟熱插拔
 - [lottery-recovery.md](lottery-recovery.md) — 抽獎資料核對、雙控台競態與主檔復原
@@ -44,6 +45,7 @@
 - [rig-rehearsal.md](rig-rehearsal.md) — 飯糰主持 v2／v2.1 離線重製與確定性雜湊驗收
 - [rig-recovery.md](rig-recovery.md) — A25 飯糰投影中斷與 WebGL 復原綵排
 - [pose-panel.md](pose-panel.md) — A10 飯糰動作辨識盲測與姿勢擷取
+- [mocap-gesture-expression-guide.md](mocap-gesture-expression-guide.md) — 追蹤範圍、手勢觸發、獨立通道與排錯
 - [detector-fixtures.md](detector-fixtures.md) — 飯糰面捕與動捕三種隔離合成測試
 - [character-sheets/README.md](character-sheets/README.md) — 年會角色標準設定圖與熱替換規範
   - [飯糰主持](character-sheets/onigiri_mc_sheet.png) · [女店員](character-sheets/staff_female_sheet.png) · [男店員](character-sheets/staff_male_sheet.png)

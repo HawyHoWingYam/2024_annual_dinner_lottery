@@ -54,6 +54,49 @@ function translateStageSegment(segment) {
   return status;
 }
 
+// Only a new camera session or an explicit click can reclaim a replaced monitor.
+function monitorSession() {
+  let wasCameraMode = false;
+  let userCollapsedMonitor = false;
+  let lastPreviewReason = "";
+  return {
+    status({ reason }) {
+      lastPreviewReason = reason || "";
+      if (reason === "replaced" || reason === "closed") userCollapsedMonitor = true;
+    },
+    sync(camera, connected, panic) {
+      const entering = camera && !wasCameraMode;
+      const leaving = !camera && wasCameraMode;
+      wasCameraMode = camera;
+      if (leaving || entering) userCollapsedMonitor = false;
+      if (leaving) return "close";
+      if (!camera || userCollapsedMonitor) return;
+      if (!connected || panic) {
+        lastPreviewReason = "stopped";
+        return;
+      }
+      if (entering || lastPreviewReason === "stopped") {
+        lastPreviewReason = "";
+        return "open";
+      }
+    },
+    open() { userCollapsedMonitor = false; }
+  };
+}
+
+function formatTrackingCues(stage, previewTracking) {
+  const fresh = sample => sample?.active !== false && !(Number.isFinite(sample?.frameAgeMs) && sample.frameAgeMs > 1500);
+  const live = stage?.cameraActive && stage.connected !== false &&
+    !["camera-stopped", "camera-error"].includes(stage.cameraState) && fresh(stage) && fresh(previewTracking);
+  function label(key) {
+    const source = previewTracking && Object.hasOwn(previewTracking, key) ? previewTracking : stage;
+    if (!live || typeof source[key] !== "string" || !/^[a-z0-9_-]{1,40}$/i.test(source[key])) return "";
+    const value = source[key + "Label"];
+    return typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 48) : "";
+  }
+  return { gesture: label("activeGesture"), face: label("activeFaceCue") };
+}
+
 function cameraNotice(signal) {
   if (!signal) return "";
   const regions = [], messages = [];
@@ -192,7 +235,7 @@ function effectiveRole(d, a, choices) {
 }
 
 module.exports = {
-  effectiveRole, formatPackInfo,
+  effectiveRole, formatPackInfo, formatTrackingCues, monitorSession,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable,
   cameraNotice, stageWarningNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 };
