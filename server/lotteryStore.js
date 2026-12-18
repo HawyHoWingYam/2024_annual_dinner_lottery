@@ -26,10 +26,7 @@ function decodeMirror(bytes) {
 }
 
 function sleepMs(ms) {
-  return new Promise(resolve => {
-    const timer = setTimeout(resolve, ms);
-    if (typeof timer.unref === "function") timer.unref();
-  });
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 async function renameAsyncWithRetry(fsp, srcPath, destPath, validate) {
@@ -359,7 +356,6 @@ class LotteryStore {
             timedOut = true;
             resolve();
           }, Math.max(10, Number(timeoutMs) || 2500));
-          if (typeof timer.unref === "function") timer.unref();
         })
       ]);
     } finally {

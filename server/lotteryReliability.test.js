@@ -1107,8 +1107,6 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   for (const [kind, content] of Object.entries({ participants, prizes, pool_quotas: quotas, awards })) {
     fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
   }
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-
   // Disjoint path validation via eventPaths.cjs
   assert.throws(() => eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: cacheDir }), { code: "INVALID_MIRROR_PATH" });
   assert.throws(() => eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: path.join(cacheDir, "sub") }), { code: "INVALID_MIRROR_PATH" });
@@ -1132,6 +1130,7 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
         const blocker = blockNextWrite;
         blockNextWrite = null;
         await blocker;
+        if (unplugged) throw Object.assign(new Error("USB device disconnected"), { code: "ENOENT" });
       }
       return fsp.open(filePath, flags);
     },
@@ -1144,7 +1143,14 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   };
 
   const store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 120, mirrorFs });
-  t.after(() => store.closeMirror(200));
+  let releaseGate;
+  t.after(async () => {
+    unplugged = true;
+    releaseGate?.();
+    await store.closeMirror(200);
+    await store._mirrorInFlight;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 
   // 1. Initial regular commit writes immutable bytes + SHA-256 digest atomically to mirrorDir
   store.commit({ selectedPrizeId: "P01" }, data);
@@ -1159,7 +1165,6 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   assert.equal(lotteryState.digest(mirrored1), firstHash);
 
   // 2. Coalesce rapid commits including a presentation commit (which does NOT bump version!)
-  let releaseGate;
   blockNextWrite = new Promise(resolve => { releaseGate = resolve; });
   const vBefore = store.state.version;
   store.commit({ selectedPrizeId: "P02" }, data);
@@ -1207,13 +1212,87 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   assert.equal(lotteryState.digest(fs.readFileSync(path.join(mirrorDir, help.STATE_FILENAME))), unpluggedHash);
 
   // 5. Bounded shutdown wait: hung USB write must NOT hang closeMirror()
-  blockNextWrite = new Promise(() => {}); // Never resolves
+  blockNextWrite = new Promise(resolve => { releaseGate = resolve; });
   store.commit({ selectedPrizeId: "P02" }, data);
   const startMs = Date.now();
   const closed = await store.closeMirror(120);
   const elapsedMs = Date.now() - startMs;
   assert.equal(closed.timedOut, true);
   assert.ok(elapsedMs < 2000, `closeMirror should honor bounded timeout, took ${elapsedMs}ms`);
+});
+
+test("USB mirror keeps active waits alive and allows idle retry to exit", async t => {
+  const { spawnSync } = require("node:child_process");
+
+  async function runChild() {
+    const { SERVER_DIR, DATA_DIR, CACHE_DIR, MIRROR_DIR, SCENARIO } = process.env;
+    const { LotteryStore } = require(SERVER_DIR + "/lotteryStore");
+    const data = require(SERVER_DIR + "/csvData").loadDataFiles(DATA_DIR);
+    const fsp = require("node:fs").promises;
+    const result = { renameCount: 0, closeResolved: false };
+    let unplugged = SCENARIO === "idle";
+    let release;
+    const blockNextWrite = new Promise(resolve => { release = resolve; });
+    const mirrorFs = {
+      ...fsp,
+      async open(file, flags) {
+        if (SCENARIO === "close") await blockNextWrite;
+        if (unplugged) throw Object.assign(new Error("Disconnected"), { code: "ENOENT" });
+        return fsp.open(file, flags);
+      },
+      async rename(src, dest) {
+        if (++result.renameCount === 1) throw Object.assign(new Error("Busy"), { code: "EBUSY" });
+        return fsp.rename(src, dest);
+      }
+    };
+    const store = new LotteryStore(CACHE_DIR, data, { mirrorDir: MIRROR_DIR, mirrorRetryMs: 60000, mirrorFs });
+    process.once("beforeExit", () => {
+      result.beforeExitBeforeClose = SCENARIO === "close" && !result.closeResolved;
+      if (result.beforeExitBeforeClose || !result.status) process.exitCode = 1;
+      console.log(JSON.stringify(result));
+    });
+    store.commit({ selectedPrizeId: "P01" }, data);
+    if (SCENARIO === "close") {
+      const start = Date.now();
+      const { timedOut, flushed } = await store.closeMirror(120);
+      Object.assign(result, { closeResolved: true, timedOut, flushed, elapsed: Date.now() - start });
+      unplugged = true;
+      release();
+      await store._mirrorInFlight;
+    } else if (SCENARIO === "rename") {
+      await store._mirrorInFlight;
+    } else {
+      // A settled flush must clear its deadline even when a background retry remains.
+      await store.flushMirror(60000);
+    }
+    result.status = store.getMirrorStatus().status;
+  }
+
+  for (const scenario of ["close", "rename", "idle"]) {
+    await t.test(scenario, t => {
+      const { dataDir, cacheDir } = fixture(t);
+      const child = spawnSync(process.execPath, ["-e", `(${runChild})()`], {
+        env: { ...process.env, SERVER_DIR: __dirname, DATA_DIR: dataDir, CACHE_DIR: cacheDir,
+          MIRROR_DIR: path.join(path.dirname(cacheDir), "usb"), SCENARIO: scenario },
+        encoding: "utf8", timeout: 3000
+      });
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, child.stderr + child.stdout);
+      const result = JSON.parse(child.stdout);
+      if (scenario === "close") {
+        assert.equal(result.beforeExitBeforeClose, false);
+        assert.equal(result.closeResolved, true);
+        assert.equal(result.timedOut, true);
+        assert.equal(result.flushed, false);
+        assert.ok(result.elapsed >= 80 && result.elapsed < 3000);
+      } else if (scenario === "rename") {
+        assert.equal(result.renameCount, 2);
+        assert.equal(result.status, "synced");
+      } else {
+        assert.equal(result.status, "error");
+      }
+    });
+  }
 });
 
 for (const swapAt of ["before open", "before rename", "state link"]) {
