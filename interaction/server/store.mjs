@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
-import { appendFile, copyFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { appendFile, copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+export const CORE_STATE_FILES = Object.freeze(['roster', 'config', 'audio', 'race', 'quiz', 'secrets']);
 export const audioDefaults = Object.freeze({
   schemaVersion: 1, enabled: false, volume: 0.9, sinkId: '', stopSeq: 0, lastManualCue: null,
 });
@@ -118,7 +119,13 @@ export function createStore(dataDir) {
     return task;
   }
   const read = async name => JSON.parse(await readFile(file(name + '.json'), 'utf8'));
-  const write = (name, value) => writeJsonAtomic(file(name + '.json'), value);
+  const write = async (name, value) => {
+    // A participant-only update must retain the roster's lock and schema metadata.
+    if (name === 'roster' && Array.isArray(value?.participants) && Object.keys(value).length === 1) {
+      value = { ...await read(name), participants: value.participants };
+    }
+    return writeJsonAtomic(file(name + '.json'), value);
+  };
   const audit = (action, actor, details) => appendFile(file('audit.ndjson'),
     JSON.stringify({ ts: new Date().toISOString(), action,
       actor: typeof actor === 'string' && actor.trim() ? actor.trim().slice(0, 100) : 'A3', details }) + '\n',
@@ -126,10 +133,22 @@ export function createStore(dataDir) {
 
   async function init() {
     await mkdir(dir, { recursive: true, mode: 0o700 });
+    const initial = new Set((await readdir(dir)).map(name => name.toLowerCase()));
+    const initialized = initial.has('audit.ndjson') || CORE_STATE_FILES.some(name =>
+      initial.has(name + '.json') || initial.has(name + '.json.bak'));
     const ensure = async (name, value) => {
       try { return await read(name); }
       catch (e) {
+        if (name === 'secrets' && e instanceof SyntaxError) throw problem('INVALID_SECRETS_STATE', 500);
         if (e.code !== 'ENOENT') throw e;
+        const stateFile = name + '.json';
+        const backupFile = stateFile + '.bak';
+        const backup = await lstat(file(backupFile)).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (backup || initial.has(backupFile) || (name === 'secrets' && initialized)) {
+          throw Object.assign(problem('PRIMARY_STATE_MISSING', 500), { stateFile, backupFile });
+        }
         await write(name, value);
         return value;
       }
@@ -153,7 +172,8 @@ export function createStore(dataDir) {
     });
     const generate = () => randomBytes(32).toString('hex');
     const secrets = await ensure('secrets', { playerHmacSecret: generate(), adminBearerSecret: '', cloudBaseUrl: '' });
-    if (!secrets.playerHmacSecret) await write('secrets', { ...secrets, playerHmacSecret: generate() });
+    if (!secrets || typeof secrets !== 'object' || typeof secrets.playerHmacSecret !== 'string' ||
+        !secrets.playerHmacSecret.trim()) throw problem('INVALID_SECRETS_STATE', 500);
     await appendFile(file('audit.ndjson'), '', { mode: 0o600 });
   }
   const ready = withLock(init);

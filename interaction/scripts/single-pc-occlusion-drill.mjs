@@ -3,7 +3,8 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 
@@ -16,13 +17,14 @@ const help = `Windows headed Stage occlusion drill (Node 22+)
   --out <report.json>        Write a JSON report
   --help                     Show this help
 
+Requires rehearsal mode and an active Studio rig for 600s clearance.
 Use an idle rehearsal with a drawable prize and no other primary projection.
 The drill locks B1, sends keys and a board click, tests Shift+X, restores and unlocks.
 Keep the desktop unlocked. Simulated covers do not replace the six-window AV rehearsal.
-Exit 0 = pass, 1 = usage/setup error, 2 = failed verification.`;
+Exit 0 = pass, 1 = usage/setup error or incomplete, 2 = failed verification.`;
 
-function options() {
-  const { values } = parseArgs({ options: {
+export function options(args = process.argv.slice(2)) {
+  const { values } = parseArgs({ args, options: {
     url: { type: "string", default: "http://127.0.0.1:18888" },
     "duration-sec": { type: "string", default: "600" },
     "switch-interval-sec": { type: "string", default: "60" },
@@ -50,22 +52,6 @@ function browserPath() {
     }
   }
   throw Error("Chrome/Edge not found. Supply --browser <path>.");
-}
-
-let interrupted;
-for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { interrupted = signal; });
-function checkRunning() {
-  if (interrupted) throw Error("Interrupted by " + interrupted);
-}
-async function until(probe, description, timeout = 10000) {
-  const end = performance.now() + timeout;
-  do {
-    checkRunning();
-    const value = await probe();
-    if (value) return value;
-    await sleep(150);
-  } while (performance.now() < end);
-  throw Error("Timed out waiting for " + description);
 }
 
 async function connect(endpoint, report) {
@@ -124,8 +110,8 @@ async function connect(endpoint, report) {
   return { send, page, close: () => ws.close() };
 }
 
-async function launch(browser, profile, report, resources) {
-  const child = spawn(browser, ["--user-data-dir=" + profile, "--remote-debugging-port=0",
+async function launch(browser, profile, report, resources, until) {
+  const child = spawn(browser || browserPath(), ["--user-data-dir=" + profile, "--remote-debugging-port=0",
     "--no-first-run", "--no-default-browser-check", "about:blank"], { stdio: "ignore" });
   resources.child = child;
   let failure;
@@ -182,12 +168,41 @@ function installProbe() {
   });
 }
 
-async function drill(config) {
+export function computeVerdict(report, { started, duration }) {
+  if (report.errors.length) return started
+    ? { exitCode: 2, verdict: "FAIL (Promote 2 PCs + AV Switcher)" }
+    : { exitCode: 1, verdict: "SETUP ERROR" };
+  if (!report.rigObserved) {
+    report.incompleteReason = "No active Studio rig observed; render watchdog coverage unverified";
+    return { exitCode: 1, verdict: "INCOMPLETE (No Active Studio Rig — 1 PC Not Cleared)" };
+  }
+  if (duration < 600) return { exitCode: 0, verdict: "SMOKE PASS (Short Run — Repeat 600s for 1 PC Clearance)" };
+  return { exitCode: 0, verdict: "PASS (1 PC Cleared)" };
+}
+
+export async function drill(config, deps = {}) {
+  const { launchImpl = launch, coverImpl = cover, pressImpl = press, sleepImpl = sleep,
+    isInterrupted = () => false, fetchImpl = fetch } = deps;
+  function checkRunning() {
+    const signal = isInterrupted();
+    if (signal) throw Error("Interrupted by " + signal);
+  }
+  async function until(probe, description, timeout = 10000) {
+    const end = performance.now() + timeout;
+    do {
+      checkRunning();
+      const value = await probe();
+      if (value) return value;
+      await sleepImpl(150);
+    } while (performance.now() < end);
+    throw Error("Timed out waiting for " + description);
+  }
+
   const { origin, duration, interval } = config;
   const report = { duration, interval, samples: 0, leaseDrops: 0, renderStalled: 0, blockedAttempts: 0,
     switches: [], visibility: [], panicVerified: false, rigObserved: false, errors: [] };
   async function api(path, body) {
-    const response = await fetch(origin + "/api/" + path, {
+    const response = await fetchImpl(origin + "/api/" + path, {
       method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(4000),
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
     });
@@ -204,9 +219,17 @@ async function drill(config) {
   }
 
   const resources = {};
+  let baselineEpoch, baselinePanicRevision;
+  let panicSent = false;
   let started = false, unlock = false, restoreRevision;
   try {
     const [baseline, view] = await Promise.all([admin(), api("stage/state")]);
+    if (!baseline?.director?.rehearsal) {
+      throw Error("Refusing to run against non-rehearsal server (baseline.director.rehearsal is required)");
+    }
+    if (baseline.serverEpoch == null) throw Error("Missing baseline serverEpoch");
+    baselineEpoch = baseline.serverEpoch;
+    baselinePanicRevision = baseline.director?.panicRevision ?? null;
     if (baseline.director.stage.connected || baseline.drawKeyLocked !== false || view.drawKeyLocked !== false ||
         !view.nextPrize || view.stageMode !== "lottery" || view.drawBlocked || view.video?.active ||
         !view.avatar?.enabled || baseline.director.active || baseline.director.live !== "off") {
@@ -214,7 +237,7 @@ async function drill(config) {
     }
     report.recordsBefore = baseline.records.length;
     resources.profile = await mkdtemp(join(tmpdir(), "b1-occlusion-"));
-    const stage = await launch(config.browser || browserPath(), resources.profile, report, resources);
+    const stage = await launchImpl(config.browser, resources.profile, report, resources, until);
     await stage.call("Page.navigate", { url: origin + "/" });
     await until(() => stage.evaluate('document.documentElement.dataset.stagePrimary === "true"'), "B1 primary lease");
     await stage.evaluate("(" + installProbe.toString() + ")()");
@@ -239,7 +262,7 @@ async function drill(config) {
         report.renderStalled++;
       }
       if (report.leaseDrops || report.renderStalled) throw Error("Lost B1 lease or renderer");
-      if (!page.locked || !state.drawKeyLocked || state.serverEpoch !== baseline.serverEpoch) {
+      if (!page.locked || !state.drawKeyLocked || !state.director.rehearsal || state.serverEpoch !== baselineEpoch) {
         throw Error("Stage restarted or lost its lock");
       }
       if (report.blockedAttempts || report.recordsAfter !== report.recordsBefore ||
@@ -249,23 +272,23 @@ async function drill(config) {
     }
 
     await sample();
-    await press(stage, "Space", " ", 32);
-    await press(stage, "Enter", "Enter", 13);
-    await press(stage, "ArrowRight", "ArrowRight", 39);
-    await press(stage, "KeyD", "D", 68, 8);
+    await pressImpl(stage, "Space", " ", 32);
+    await pressImpl(stage, "Enter", "Enter", 13);
+    await pressImpl(stage, "ArrowRight", "ArrowRight", 39);
+    await pressImpl(stage, "KeyD", "D", 68, 8);
     await stage.evaluate('document.querySelector("#stagePrizeBoard").click()');
     const { keys } = await sample();
     if (!["Space", "Enter", "ArrowRight", "KeyD"].every(code => keys.includes(code))) {
       throw Error("B1 did not swallow every controlled key");
     }
 
-    const covers = [await cover(resources.cdp, "B2", "#163454"), await cover(resources.cdp, "B3", "#502441")];
+    const covers = [await coverImpl(resources.cdp, "B2", "#163454"), await coverImpl(resources.cdp, "B3", "#502441")];
     const start = performance.now();
     let current, nextSwitch = 0;
     for (let tick = 0; ; tick++) {
       checkRunning();
       const elapsed = performance.now() - start;
-      if (elapsed >= nextSwitch && elapsed < duration * 1000) {
+      if (!current || (elapsed >= nextSwitch && elapsed < duration * 1000)) {
         current = covers[report.switches.length % 2];
         await current.front();
         await until(() => current.evaluate("document.hasFocus()"), "foreground cover", 2500);
@@ -280,7 +303,7 @@ async function drill(config) {
           a.left > b.left || a.top > b.top || a.left + a.width < b.left + b.width ||
           a.top + a.height < b.top + b.height) throw Error("B1 is not fully covered");
       if (elapsed >= duration * 1000) break;
-      await sleep(Math.max(0, start + (tick + 1) * 1000 - performance.now()));
+      await sleepImpl(Math.max(0, start + (tick + 1) * 1000 - performance.now()));
     }
     report.elapsedSec = (performance.now() - start) / 1000;
 
@@ -292,11 +315,13 @@ async function drill(config) {
     if (report.rigObserved) {
       for (let i = 0; i < 6; i++) {
         checkRunning();
-        await sleep(1000);
+        await sleepImpl(1000);
         await sample();
       }
     }
-    await press(stage, "KeyX", "X", 88, 8);
+    checkRunning();
+    panicSent = true;
+    await pressImpl(stage, "KeyX", "X", 88, 8);
     restoreRevision = await until(async () => {
       const state = await admin();
       return state.drawKeyLocked && !state.avatar.enabled && state.director.panicRevision;
@@ -306,17 +331,44 @@ async function drill(config) {
   } catch (error) {
     report.errors.push(error.message);
   } finally {
-    if (restoreRevision) {
-      try {
-        const result = await control({ action: "restore", panicRevision: restoreRevision });
-        if (!result.state?.avatar.enabled) throw Error("Restore not confirmed");
-      } catch (error) { report.errors.push("Check panic state: " + error.message); }
-    }
-    if (unlock) {
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try { await lock(false); break; }
-        catch (error) {
-          if (attempt === 3) report.errors.push("Verify unlock in A1: " + error.message);
+    if (restoreRevision || panicSent || unlock) {
+      let changed = false;
+      async function readSameRehearsalEpoch() {
+        const state = await admin();
+        if (!state?.director?.rehearsal || state.serverEpoch !== baselineEpoch) {
+          changed = true;
+          throw Error("Skipped cleanup: server restarted or left rehearsal mode (serverEpoch mismatch)");
+        }
+        return state;
+      }
+      if (restoreRevision || panicSent) {
+        try {
+          let latest = await readSameRehearsalEpoch();
+          if (!restoreRevision) {
+            // A signal can arrive before Stage's panic POST completes.
+            for (let i = 0; i < 5 && latest.avatar?.enabled !== false; i++) {
+              await sleepImpl(150);
+              latest = await readSameRehearsalEpoch();
+            }
+            const rev = latest.director?.panicRevision;
+            if (latest.avatar?.enabled === false && rev && rev !== baselinePanicRevision) {
+              restoreRevision = rev;
+            }
+          }
+          if (restoreRevision) {
+            const result = await control({ action: "restore", panicRevision: restoreRevision });
+            if (!result.state?.avatar?.enabled) throw Error("Restore not confirmed");
+          }
+        } catch (error) { report.errors.push(error.message); }
+      }
+      for (let attempt = 1; unlock && !changed && attempt <= 3; attempt++) {
+        try {
+          await readSameRehearsalEpoch();
+          await lock(false);
+          break;
+        } catch (error) {
+          if (changed) report.errors.push(error.message);
+          else if (attempt === 3) report.errors.push("Verify unlock in A1: " + error.message);
         }
       }
     }
@@ -326,7 +378,7 @@ async function drill(config) {
       cdp.close();
     }
     if (child?.pid) {
-      for (let i = 0; i < 30 && child.exitCode === null && !child.signalCode; i++) await sleep(100);
+      for (let i = 0; i < 30 && child.exitCode === null && !child.signalCode; i++) await sleepImpl(100);
       if (child.exitCode === null && !child.signalCode) child.kill();
     }
     if (profile) {
@@ -334,24 +386,29 @@ async function drill(config) {
         .catch(error => report.errors.push("Profile cleanup: " + error.message));
     }
   }
-  report.exitCode = report.errors.length ? (started ? 2 : 1) : 0;
-  report.verdict = ["PASS (1 PC Cleared)", "SETUP ERROR", "FAIL (Promote 2 PCs + AV Switcher)"][report.exitCode];
+  Object.assign(report, computeVerdict(report, { started, duration }));
   if (config.out) await writeFile(config.out, JSON.stringify(report, null, 2) + "\n");
-  for (const error of report.errors) console.error(error);
-  if (started) {
-    console.log(`samples=${report.samples} leaseDrops=${report.leaseDrops} renderStalled=${report.renderStalled} blockedAttempts=${report.blockedAttempts} panic=${report.panicVerified}`);
-    if (!report.rigObserved) console.warn("No active Studio rig observed. Repeat with Studio for render watchdog coverage.");
-    if (duration < 600) console.warn("Short smoke run only. Repeat for 600 seconds on show hardware.");
-  }
-  console.log(report.verdict);
-  process.exitCode = report.exitCode;
+  return report;
 }
 
-try {
-  const config = options();
-  if (config) await drill(config);
-  else console.log(help);
-} catch (error) {
-  console.error("SETUP ERROR:", error.message);
-  process.exitCode = 1;
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const config = options();
+    if (!config) console.log(help);
+    else {
+      let interrupted;
+      for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { interrupted = signal; });
+      const report = await drill(config, { isInterrupted: () => interrupted });
+      for (const error of report.errors) console.error(error);
+      if (report.samples) {
+        console.log(`samples=${report.samples} leaseDrops=${report.leaseDrops} renderStalled=${report.renderStalled} blockedAttempts=${report.blockedAttempts} panic=${report.panicVerified}`);
+      }
+      if (report.incompleteReason) console.warn(report.incompleteReason);
+      console.log(report.verdict);
+      process.exitCode = report.exitCode;
+    }
+  } catch (error) {
+    console.error("SETUP ERROR:", error.message);
+    process.exitCode = 1;
+  }
 }

@@ -4,7 +4,7 @@ import { chmod, copyFile, mkdir, open, readdir, readFile, rmdir, unlink } from '
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { contains, outsideRepo, problem, resolveDataDir, writeJsonAtomic } from '../server/store.mjs';
+import { CORE_STATE_FILES, contains, outsideRepo, problem, resolveDataDir, writeJsonAtomic } from '../server/store.mjs';
 
 const usage = [
   'Stop the interaction server first. Store backups securely outside the repository.',
@@ -44,12 +44,76 @@ async function describe(dir, name) {
   return { name, size, sha256: hash.digest('hex') };
 }
 
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const schemas = {
+  roster: v => v.schemaVersion === 1 && typeof v.locked === 'boolean' && Array.isArray(v.participants),
+  config: v => ['eventTitle', 'portalBaseUrl', 'mentiJoinUrl'].every(key => typeof v[key] === 'string'),
+  audio: v => v.schemaVersion === 1 && typeof v.enabled === 'boolean' && typeof v.volume === 'number',
+  race: v => v.schemaVersion === 1 && typeof v.sourceMode === 'string' && Array.isArray(v.history),
+  quiz: v => v.schemaVersion === 1 && object(v.settings) && Array.isArray(v.ranked) && Array.isArray(v.winners),
+  secrets: v => typeof v.playerHmacSecret === 'string' && v.playerHmacSecret.trim().length > 0,
+};
+const isCore = name => CORE_STATE_FILES.some(key => name.toLowerCase() === key + '.json');
+
+async function validateState(dir, names, { partial = false, backup = false } = {}) {
+  const error = partial ? 'RECEIPT_EXISTS' : backup ? 'INCOMPLETE_BACKUP' : 'INVALID_DATA_DIRECTORY';
+  const files = new Map();
+  for (const name of names) {
+    const key = name.toLowerCase();
+    if (files.has(key) && isCore(key)) throw problem(error);
+    files.set(key, name);
+  }
+  if (files.has('manifest.json') || (!partial && !files.has('audit.ndjson'))) throw problem(error);
+  let saved;
+  for (const key of CORE_STATE_FILES) {
+    const name = files.get(key + '.json');
+    if (!name && partial) continue;
+    if (!name) throw problem(error);
+    let value;
+    try { value = JSON.parse(await readFile(path.join(dir, name), 'utf8')); }
+    catch { throw problem(error); }
+    if (!object(value) || !schemas[key](value)) throw problem(error);
+    if (key === 'quiz') saved = value.lastImport?.savedFile;
+  }
+  if (!partial && typeof saved === 'string' && saved) {
+    const target = 'imports/' + saved;
+    if (/[/\\]/.test(saved) || saved === '.' || saved === '..' ||
+        !(process.platform === 'win32' ? files.has(target.toLowerCase()) : names.includes(target))) {
+      throw problem('MISSING_IMPORT_FILE');
+    }
+  }
+}
+
+function isOwnedPurgeFile(name) {
+  return /^(?:(?:roster|quiz|race|audio|secrets|config)\.json|audit\.ndjson)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
+    /^[^/]+\.pdf(?:\.bak)?$/i.test(name) ||
+    /^imports\/[^/]+\.xlsx(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
+    /^exports\/[^/]+\.(?:xlsx|pdf)(?:\.bak)?$/i.test(name) || /^audio\//i.test(name);
+}
+
+async function pendingReceipt(receipt, dir) {
+  let existing;
+  try { existing = JSON.parse(await readFile(receipt, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw problem('RECEIPT_EXISTS');
+  }
+  const plan = existing?.plannedFiles;
+  if (existing?.schemaVersion !== 1 || existing.status !== 'PENDING' || existing.signature ||
+      existing.dataDir !== dir || typeof existing.owner !== 'string' || !existing.owner.trim() ||
+      !Array.isArray(plan) ||
+      !plan.every(name => typeof name === 'string' && isOwnedPurgeFile(name) &&
+        name.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\:\0]/.test(part))) ||
+      !plan.some(isCore)) throw problem('RECEIPT_EXISTS');
+  return existing;
+}
+
 export async function createBackup(dataDir, out) {
   const dir = directory(resolveDataDir(dataDir));
   const backup = directory(out);
   if (contains(dir, backup) || contains(backup, dir)) throw problem('OVERLAPPING_DIRECTORIES');
   const names = await inventory(dir);
-  if (!names.length || names.includes('manifest.json')) throw problem('INVALID_DATA_DIRECTORY');
+  await validateState(dir, names);
   await mkdir(backup, { recursive: true, mode: 0o700 });
   if ((await readdir(backup)).length) throw problem('BACKUP_NOT_EMPTY');
   const files = [];
@@ -86,6 +150,7 @@ export async function verifyBackup(from) {
     if (check.size !== size || check.sha256 !== sha256) throw problem('CHECKSUM_MISMATCH');
   }
   if (actual.size) throw problem('UNEXPECTED_FILE');
+  await validateState(dir, [...seen], { backup: true });
   return { ok: true, count: seen.size };
 }
 
@@ -93,18 +158,18 @@ export async function purgeData(dataDir, owner, outReceipt) {
   if (!owner?.trim() || owner.startsWith('--')) throw problem('OWNER_REQUIRED');
   const dir = directory(resolveDataDir(dataDir));
   const receipt = outsideRepo(outReceipt || path.join(dir, 'purge-receipt.json'));
-  if (contains(path.join(dir, 'audio'), receipt)) throw problem('INVALID_RECEIPT_PATH');
-  const directories = [];
-  const names = await inventory(dir, '', directories);
-  if (!names.includes('roster.json') && !names.includes('audit.ndjson')) throw problem('INVALID_DATA_DIRECTORY');
-  const deletedFiles = names.filter(name =>
-    name.startsWith('audio/') ||
-    /^(?:(?:roster|quiz|race|audio|secrets|config)\.json|audit\.ndjson)(?:\.bak|\.\d+\.[a-f0-9]+\.tmp(?:\.bak)?)?$/i.test(name) ||
-    /^imports\/[^/]+\.xlsx\.\d+\.[a-f0-9]+\.tmp$/i.test(name) ||
-    /\.(?:xlsx|pdf)(?:\.bak)?$/i.test(name));
-  if (/\.(?:xlsx|pdf)$/i.test(receipt) || /^(roster|quiz|race|audio|secrets|config)\.json$|^audit\.ndjson$/i.test(path.basename(receipt))) {
+  const relative = path.relative(dir, receipt).split(path.sep).join('/');
+  const base = path.basename(receipt);
+  if (/^audio(?:\/|$)/i.test(relative) || isOwnedPurgeFile(relative) || /\.(xlsx|pdf)$/i.test(base) ||
+      isCore(base) || /^audit\.ndjson$/i.test(base) || /^manifest\.json$/i.test(relative)) {
     throw problem('INVALID_RECEIPT_PATH');
   }
+  const existing = await pendingReceipt(receipt, dir);
+  const directories = [];
+  const names = await inventory(dir, '', directories);
+  await validateState(dir, names, { partial: Boolean(existing) });
+  const remainingFiles = names.filter(isOwnedPurgeFile);
+  const deletedFiles = [...new Set([...(existing?.plannedFiles ?? []), ...remainingFiles])].sort();
   await mkdir(path.dirname(receipt), { recursive: true, mode: 0o700 });
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   const time = new Date();
@@ -120,23 +185,35 @@ export async function purgeData(dataDir, owner, outReceipt) {
   };
   // Reserve the destination and flush the unsigned plan before deleting anything.
   // Publish the signed record only after every unlink succeeds.
-  const reservation = await open(receipt, 'wx', 0o600).catch(e => {
-    if (e.code === 'EEXIST') throw problem('RECEIPT_EXISTS');
-    throw e;
-  });
-  try {
-    await reservation.writeFile(JSON.stringify({ status: 'PENDING', owner: record.owner, plannedFiles: deletedFiles }));
-    await reservation.sync();
-  } finally {
-    await reservation.close();
+  const pending = {
+    schemaVersion: 1, status: 'PENDING', dataDir: dir, owner: record.owner,
+    startedAt: existing?.startedAt || record.utc, plannedFiles: deletedFiles,
+  };
+  if (existing) {
+    await writeJsonAtomic(receipt, pending, { keepBackup: false });
+  } else {
+    const reservation = await open(receipt, 'wx', 0o600).catch(e => {
+      if (e.code === 'EEXIST') throw problem('RECEIPT_EXISTS');
+      throw e;
+    });
+    try {
+      await reservation.writeFile(JSON.stringify(pending));
+      await reservation.sync();
+    } finally {
+      await reservation.close();
+    }
   }
-  for (const name of deletedFiles) await unlink(path.join(dir, name));
+  for (const name of remainingFiles) {
+    await unlink(path.join(dir, name)).catch(e => {
+      if (e.code !== 'ENOENT') throw e;
+    });
+  }
   for (const name of directories) {
-    if (name === 'audio' || name.startsWith('audio/')) await rmdir(path.join(dir, name));
+    if (!/^audio(?:\/|$)/i.test(name) && !/^imports$/i.test(name)) continue;
+    await rmdir(path.join(dir, name)).catch(e => {
+      if (e.code !== 'ENOENT' && !(e.code === 'ENOTEMPTY' && /^imports$/i.test(name))) throw e;
+    });
   }
-  await rmdir(path.join(dir, 'imports')).catch(e => {
-    if (!['ENOENT', 'ENOTEMPTY'].includes(e.code)) throw e;
-  });
   const signature = sign(null, Buffer.from(JSON.stringify(record)), privateKey).toString('base64');
   await writeJsonAtomic(receipt, { ...record, signature }, { keepBackup: false });
   return { ok: true, count: deletedFiles.length, receipt };
