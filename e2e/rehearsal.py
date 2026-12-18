@@ -20,7 +20,6 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
-from playwright.sync_api import sync_playwright
 from stage_cases import StageCases
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,21 +35,43 @@ const server=await createServer({configFile:false,base:'./',plugins,logLevel:'er
  server:{host:'127.0.0.1',port:Number(process.argv[1]),strictPort:true,open:false,hmr:false,watch:null}});
 await server.listen();
 console.log('READY '+server.httpServer.address().port);
-process.stdin.once('data',async()=>{await server.close();process.exit(0)});
+let stopping = false;
+async function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  setTimeout(() => process.exit(0), 4000).unref();
+  try { await server.close(); } catch (error) { console.error(error); }
+  process.exit(0);
+}
+process.stdin.once("data", shutdown);
+process.stdin.once("end", shutdown);
+process.stdin.once("close", shutdown);
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);
+process.stdin.resume();
 """
 PROBE = """
 if (location.protocol === "about:") {
   // A fresh noopener popup starts with an opaque about:blank document.
   // It has no mediaDevices. The probe runs again on the actual stage.
 } else if (window.parent === window) {
-  window.measurements = {events:[], media:[], visuals:[], levels:[], muted:[], frames:[]};
+  window.measurements = {events:[], media:[], visuals:[], levels:[], muted:[], frames:[], iframeCaptures:[]};
   const log = window.measurements;
+  window.addEventListener("message", ({data:m}) => {
+    if (m?.type === "__E2E_IFRAME_CAMERA__") log.iframeCaptures.push({at:m.at, width:m.width});
+  });
   addEventListener("pointerdown", e=>{
     if (e.target.closest?.('[data-direct="set-mode"]')) log.events.push({ms:Date.now(), modePress:true});
   },true);
   addEventListener("keydown", e=>{ if(e.shiftKey) log.events.push({ms:Date.now(),key:e.code}); },true);
   const nativeFetch = window.fetch.bind(window);
   window.fetch = function(url, opts) {
+    if (url === '/api/stage/presence' && opts?.body) {
+      try {
+        const body = JSON.parse(opts.body);
+        if (body.stageId) window.__stageId = body.stageId;
+      } catch {}
+    }
     if (url==='/api/stage/mc' || url==='/api/admin/avatar/control' || url==='/api/draw' ||
         (String(url).includes('/rounds/') && String(url).endsWith('/ack'))) {
       log.events.push({ms:Date.now(),url,...JSON.parse(opts.body)});
@@ -131,7 +152,9 @@ if (location.protocol === "about:") {
   navigator.mediaDevices.getUserMedia = async opts => {
     if (opts.audio || !opts.video) throw Error('Unexpected non-camera request in iframe');
     const stream = await original(opts);
-    captureLog.push({at:Date.now(),width:stream.getVideoTracks()[0].getSettings().width});
+    const at = Date.now(), width = stream.getVideoTracks()[0].getSettings().width;
+    captureLog.push({at, width});
+    try { window.top.postMessage({type:"__E2E_IFRAME_CAMERA__", at, width}, "*"); } catch {}
     cameraTracks.push(...stream.getVideoTracks());
     stream.getVideoTracks().forEach(t=>t.addEventListener("ended",()=>console.warn("Synthetic track ended",t.readyState)));
     console.info("Opened synthetic track");
@@ -159,10 +182,47 @@ def camera_pattern(folder):
     return path.resolve()
 
 
+def free_ports(count):
+    with contextlib.ExitStack() as stack:
+        ports = []
+        for _ in range(count):
+            sock = stack.enter_context(socket.socket())
+            sock.bind(("127.0.0.1", 0))
+            ports.append(sock.getsockname()[1])
+        return ports
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    return free_ports(1)[0]
+
+
+def _kill_tree(proc):
+    if os.name == "nt" and proc.poll() is None:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=5)
+    if proc.poll() is None:
+        proc.kill()
+
+
+def _close_stream(stream):
+    if stream is not None:
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
+
+
+def _reap_process(proc, timeout=5):
+    try:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                _kill_tree(proc)
+                proc.wait(5)
+    finally:
+        _close_stream(proc.stdin)
+        _close_stream(proc.stdout)
 
 
 def start(cmd, cwd, log, ready="READY ", timeout=50):
@@ -172,35 +232,77 @@ def start(cmd, cwd, log, ready="READY ", timeout=50):
     started = queue.Queue()
 
     def read():
-        with open(log, "a", encoding="utf-8") as fd:
+        fd = None
+        signaled = False
+
+        def signal(status, detail=None):
+            nonlocal signaled
+            if status == "error":
+                # Preserve failures that arrive after start() returned the process.
+                proc.log_error = detail
+            if not signaled:
+                started.put((status, detail))
+                signaled = True
+
+        try:
+            try:
+                fd = open(log, "a", encoding="utf-8")
+            except OSError as exc:
+                signal("error", exc)
             for line in proc.stdout:
-                fd.write(line)
-                fd.flush()
+                if fd is not None:
+                    try:
+                        fd.write(line)
+                        fd.flush()
+                    except OSError as exc:
+                        signal("error", exc)
+                        _close_stream(fd)
+                        fd = None
+                # Keep draining even after a post-ready log failure.
                 if ready in line:
-                    started.put(True)
-        started.put(False)
-    threading.Thread(target=read, daemon=True).start()
+                    signal("ready")
+        except Exception as exc:
+            signal("reader", exc)
+        finally:
+            _close_stream(fd)
+            signal("eof")
+
+    reader = threading.Thread(target=read, daemon=True)
     try:
-        if started.get(timeout=timeout):
+        reader.start()
+        status, detail = started.get(timeout=timeout)
+        if status == "ready":
             return proc
-    except queue.Empty:
-        pass
-    if proc.poll() is None:
-        proc.terminate()
-    raise RuntimeError(Path(log).read_text(encoding="utf-8")[-1800:])
+        if status == "error":
+            raise RuntimeError(f"log write failed for {log}: {detail}")
+        raise RuntimeError(f"child stopped before readiness ({status}): {detail}")
+    except BaseException as exc:
+        try:
+            _reap_process(proc)
+        finally:
+            if reader.ident is not None:
+                reader.join(2)
+        if not isinstance(exc, Exception):
+            raise
+        tail = ""
+        with contextlib.suppress(OSError, ValueError):
+            tail = Path(log).read_text(encoding="utf-8", errors="replace")[-1800:]
+        reason = "startup timeout" if isinstance(exc, queue.Empty) else str(exc)
+        raise RuntimeError(f"{reason}\n{tail}") from exc
 
 
 def stop(proc, graceful=True):
-    if not proc or proc.poll() is not None:
+    if proc is None:
         return
-    if graceful:
-        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-            proc.stdin.write("stop\n")
-            proc.stdin.flush()
-            proc.wait(5)
-    if proc.poll() is None:
-        proc.terminate()
-        proc.wait(8)
+    try:
+        if graceful and proc.poll() is None and proc.stdin is not None:
+            with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+                _close_stream(proc.stdin)
+                proc.wait(5)
+    finally:
+        _reap_process(proc, timeout=8)
 
 
 class Show(StageCases):
@@ -209,7 +311,7 @@ class Show(StageCases):
         self.temp = Path(temp)
         self.out = Path(args.out).resolve()
         self.out.mkdir(parents=True, exist_ok=True)
-        self.port, self.studio_port, self.vc_port = free_port(), free_port(), free_port()
+        self.port, self.studio_port, self.vc_port = free_ports(3)
         self.url = "http://127.0.0.1:" + str(self.port)
         self.studio = self.vc = self.show = None
         self.step = "init"
@@ -239,8 +341,17 @@ class Show(StageCases):
                             ready='"ready": true')
 
     def close(self):
-        for name in ["show", "studio", "vc"]:
-            self.service(name, False)
+        first = None
+        for name in ("show", "studio", "vc"):
+            try:
+                self.service(name, False)
+            except Exception as exc:
+                if first is None:
+                    first = exc
+            finally:
+                setattr(self, name, None)
+        if first is not None:
+            raise first
 
     def api(self, path="/state?view=admin", body=None, expected=200):
         req = Request(self.url + "/api" + path, data=None if body is None else json.dumps(body).encode(),
@@ -307,9 +418,22 @@ class Show(StageCases):
                 log.write(name + " " + msg.type + " " + msg.text[:400] + "\n")
 
     def launch(self, pw, with_rig=True, voice=True):
-        self.service("studio", with_rig)
-        self.service("vc", voice)
-        self.service("show", True)
+        if not __debug__:
+            raise RuntimeError("Run E2E suites without Python -O / PYTHONOPTIMIZE so assertions stay enabled")
+        attempts = 1 if getattr(self.args, "suite", None) == "console-load" else 3
+        for attempt in range(attempts):
+            try:
+                self.service("studio", with_rig)
+                self.service("vc", voice)
+                self.service("show", True)
+                break
+            except RuntimeError as exc:
+                conflicts = ("eaddrinuse", "address already in use", "is already in use", "cannot bind")
+                if attempt + 1 == attempts or not any(msg in str(exc).lower() for msg in conflicts):
+                    raise
+                self.close()
+                self.port, self.studio_port, self.vc_port = free_ports(3)
+                self.url = "http://127.0.0.1:" + str(self.port)
         state = self.api()
         assert state["health"]["ok"] and state["avatar"]["cacheCoverage"]["allReady"], state["avatar"]["cacheCoverage"]
         angular = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] if self.args.gpu == "software" else (
@@ -652,6 +776,11 @@ def main():
     parser.add_argument("--inference", choices=["cpu", "auto"], default="cpu",
                         help="CPU projection detectors or Studio's standard WebGL preference")
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run rehearsal.py without Python -O / PYTHONOPTIMIZE so assertions stay enabled")
+    if args.samples < 1:
+        parser.error("--samples must be >= 1")
+    from playwright.sync_api import sync_playwright
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         success = False

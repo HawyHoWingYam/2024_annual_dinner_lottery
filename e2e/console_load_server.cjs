@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
-const { prepareFixture } = require("./show-server.cjs");
+const { prepareFixture, registerShutdown } = require("./show-server.cjs");
 const { createApp } = require("../server/server");
 const { audioInfo, timedSegments } = require("../server/audioFormat");
 const { createPackStore, reviewToken } = require("../server/audioPacks");
@@ -134,11 +134,7 @@ async function boot() {
     live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });
   const server = instrument(app);
   server.listen(Number(port), "127.0.0.1", () => console.log("READY " + server.address().port));
-  process.stdin.once("data", async () => {
-    await app.closeWatcher();
-    server.closeAllConnections();
-    server.close(() => process.exit(0));
-  });
+  registerShutdown(app, server);
 }
 
 if (require.main === module) boot().catch(error => { console.error(error); process.exit(1); });

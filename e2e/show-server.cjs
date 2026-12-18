@@ -72,20 +72,65 @@ function checkVoiceLibrary(root, {demoVoices = false, demoWhole = false, demoExt
   assert(manifest.synthetic === true && manifest.version === VERSION && manifest.channel === "roles", mismatch);
 }
 
+const comparable = p => process.platform === "win32" ? p.toLowerCase() : p;
+
+function assertContainedPath(realRoot, targetPath, { kind, required = false }) {
+  const stat = fs.lstatSync(targetPath, { throwIfNoEntry:false });
+  if (!stat && !required) return;
+  assert(stat, "Missing fixture path: " + targetPath);
+  assert(!stat.isSymbolicLink(), "Linked fixture path: " + targetPath);
+  assert(kind === "dir" ? stat.isDirectory() : stat.isFile(), "Invalid fixture type: " + targetPath);
+  const target = comparable(fs.realpathSync.native(targetPath));
+  const rel = path.relative(comparable(realRoot), target);
+  assert(rel && !rel.startsWith("..") && !path.isAbsolute(rel), target);
+  const repo = fs.realpathSync.native(path.resolve(__dirname, ".."));
+  for (const dir of [repo, path.join(repo, "server/data"), path.join(repo, "server/cache")]) {
+    const base = comparable(fs.existsSync(dir) ? fs.realpathSync.native(dir) : dir);
+    const delta = path.relative(base, target);
+    assert(path.isAbsolute(delta) || delta === ".." || delta.startsWith(".." + path.sep), target);
+  }
+}
+
+function registerShutdown(app, server) {
+  let stopping = false;
+  async function shutdown() {
+    if (stopping) return;
+    stopping = true;
+    setTimeout(() => process.exit(0), 4000).unref();
+    try {
+      await app.closeWatcher();
+      server.closeAllConnections?.();
+      await new Promise(resolve => server.close(resolve));
+    } catch (error) { console.error(error); }
+    process.exit(0);
+  }
+  process.stdin.once("data", shutdown);
+  process.stdin.once("end", shutdown);
+  process.stdin.once("close", shutdown);
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
+  process.stdin.resume();
+}
+
 async function prepareFixture(folder, {demoVoices = false, demoBackup = false, demoWhole = false, demoExtra = false, demoAuto = false} = {}) {
   assert(!demoAuto || demoExtra, "Automatic playback requires the extended rehearsal");
   assert(!demoExtra || demoWhole, "Extended playback requires the whole-phrase rehearsal");
   assert(!demoBackup || demoVoices, "Spoken backup needs the matching synthetic demo");
   assert(!demoWhole || demoVoices, "Whole-phrase playback needs the matching synthetic demo");
   const root = path.resolve(os.tmpdir(), path.basename(folder));
-  assert.equal(fs.realpathSync.native(root), fs.realpathSync.native(folder));
+  const realRoot = fs.realpathSync.native(root);
+  assert.equal(comparable(path.dirname(realRoot)), comparable(fs.realpathSync.native(os.tmpdir())));
+  assert.equal(comparable(realRoot), comparable(fs.realpathSync.native(folder)));
+  assert(!fs.lstatSync(folder).isSymbolicLink());
   assert.match(path.basename(root), /^mc-e2e-[\w-]+$/);
   assert(!fs.lstatSync(root).isSymbolicLink());
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "results");
   const demoMarker = path.join(root, "demo-voices");
   const backupMarker = path.join(root, "demo-backup");
-  if (!fs.existsSync(path.join(root, "synthetic.only"))) {
+  const marker = path.join(root, "synthetic.only");
+  const resumed = !!fs.lstatSync(marker, { throwIfNoEntry:false });
+  if (!resumed) {
     assert.deepEqual(fs.readdirSync(root), []);
     fs.writeFileSync(path.join(root, "synthetic.only"), "isolated", {flag:"wx"});
     writeFixture(dataDir);
@@ -123,7 +168,23 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false, d
     } else {
       await buildFixturePack({...base, roles, edgeOnly:false});
     }
-  } else {
+  }
+  assertContainedPath(realRoot, marker, {kind:"file", required:true});
+  assert.equal(fs.readFileSync(marker, "utf8"), "isolated");
+  for (const file of [demoMarker, backupMarker]) assertContainedPath(realRoot, file, {kind:"file"});
+  assertContainedPath(realRoot, dataDir, {kind:"dir", required:true});
+  assertContainedPath(realRoot, cacheDir, {kind:"dir"});
+  for (const name of ["videos", "audio_cache"]) {
+    assertContainedPath(realRoot, path.join(dataDir, name), {kind:"dir"});
+  }
+  assertContainedPath(realRoot, path.join(dataDir, "audio_cache", "packs"), {kind:"dir"});
+  for (const name of ["participants.csv", "awards.csv", "prizes.csv", "pool_quotas.csv"]) {
+    assertContainedPath(realRoot, path.join(dataDir, name), {kind:"file"});
+  }
+  for (const name of ["state.json", "lottery_results.csv"]) {
+    assertContainedPath(realRoot, path.join(cacheDir, name), {kind:"file"});
+  }
+  if (resumed) {
     assert.equal(demoBackup, fs.existsSync(backupMarker), "Start a new rehearsal to change its backup library");
     if (demoBackup) assert.equal(fs.readFileSync(backupMarker, "utf8"), require("../server/testing/demoBackup").VERSION);
   }
@@ -187,11 +248,7 @@ async function boot() {
       });
     });
   }
-  process.stdin.once("data", async () => {
-    await app.closeWatcher();
-    server.closeAllConnections();
-    server.close(() => process.exit(0));
-  });
+  registerShutdown(app, server);
 }
-module.exports = { prepareFixture, checkVoiceLibrary };
+module.exports = { prepareFixture, checkVoiceLibrary, registerShutdown };
 if (require.main === module) boot().catch(err => { console.error(err); process.exit(1); });

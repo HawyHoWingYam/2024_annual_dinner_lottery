@@ -6,8 +6,6 @@ import tempfile
 import time
 from types import SimpleNamespace
 
-from playwright.sync_api import sync_playwright
-
 from rehearsal import ROOT, Show
 from soak import read_counters
 
@@ -16,6 +14,15 @@ def stall(_):
     # Longer than the real 5.2 s output lease. Simulates a blocking OS query.
     time.sleep(6.3)
     return {"processes": 1}
+
+
+def revoke_delay(events, start, primary_stage_id):
+    revokes = [e for e in events if e.get("type") == "revoke" and e["ms"] >= start]
+    assert len(revokes) == 1, revokes
+    assert revokes[0].get("stageId") == primary_stage_id, revokes
+    delay_ms = revokes[0]["ms"] - start
+    assert 4500 <= delay_ms <= 7500, delay_ms
+    return delay_ms
 
 
 def trial(show):
@@ -39,18 +46,21 @@ def trial(show):
 
     # Negative control. Freeze only the synthetic Python request router. The
     # unmodified real lease must still revoke a page that stops checking in.
-    stage.wait_for_timeout(400)
+    primary_stage_id = stage.evaluate("window.__stageId")
+    assert isinstance(primary_stage_id, str) and primary_stage_id
+    seen = show.api()["director"]["stage"]["lastSeen"]
+    show.wait_mc(lambda d: d["stage"]["lastSeen"] > seen, what="fresh primary heartbeat")
     start = stage.evaluate("Date.now()")
     stall(None)
     stage.wait_for_function("since=>measurements.events.some(e=>e.type==='revoke' && e.ms>=since)", arg=start)
-    lost = [e["ms"]-start for e in show.get_log() if e.get("type") == "revoke" and e["ms"] >= start]
-    assert len(lost) == 1 and lost[0] > 0
+    delay_ms = revoke_delay(show.get_log(), start, primary_stage_id)
     assert not show.api()["records"] and not show.get_log("media") and not show.errors
-    show.note("blocked synthetic router revoked", delayMs=lost[0])
-    show.measurements["meter"] = {**sample, "withoutRouterMs":lost[0], "continuous":True}
+    show.note("blocked synthetic router revoked", delayMs=delay_ms)
+    show.measurements["meter"] = {**sample, "withoutRouterMs":delay_ms, "continuous":True}
 
 
 def main():
+    from playwright.sync_api import sync_playwright
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     p.add_argument("--out", type=Path, required=True)
