@@ -30,6 +30,7 @@ class Readings(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mc-open-"))).resolve()
         self.enterContext(patch.object(base, "ARTIFACTS", self.root))
+        self.enterContext(patch.object(pilot, "ARTIFACTS", self.root))
         self.folder = self.root/"opening-readings-03"
         self.out = self.root/"opening-lab-01"
         self.role = "male_host/lively/tense"

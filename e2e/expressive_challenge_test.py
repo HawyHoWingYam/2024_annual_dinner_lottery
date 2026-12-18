@@ -44,6 +44,7 @@ class ChallengeTest(unittest.TestCase):
         self.enterContext(contextlib.redirect_stderr(self.stderr))
         self.enterContext(patch.dict(os.environ))
         self.enterContext(patch.object(challenge.compare, "ARTIFACTS", self.base))
+        self.enterContext(patch.object(challenge.pilot, "ARTIFACTS", self.base))
         self.enterContext(patch.object(challenge.pilot, "CPU", self.base/"fake-cpu"))
         self.enterContext(patch.dict(challenge.MANIFESTS))
         self.enterContext(patch.dict(challenge.ANCHORS))
