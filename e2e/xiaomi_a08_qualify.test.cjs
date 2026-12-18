@@ -52,6 +52,37 @@ test('Windows PowerShell 5.1 AST and parameter contract', windowsOnly, () => {
   assert.equal(p.stdout.trim(), 'Serial,Resolution,Fps,MaxTempC,MinBatteryPct,SoakSeconds,SampleIntervalSeconds,AudioDevice,OutputFormat,JsonOut,MarkdownOut,CheckOnly');
 });
 
+test('Start-ProbeProcess rejects unsafe batch paths and arguments before launch', windowsOnly, () => {
+  const p = powershell(['-Command', `
+    $ErrorActionPreference = 'Stop'
+    $e = $t = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:A08_SCRIPT, [ref]$t, [ref]$e)
+    if ($e.Count) { throw $e[0] }
+    $fn = $ast.Find({
+      param($node)
+      $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-ProbeProcess'
+    }, $true)
+    # Fail safely even if validation regresses.
+    $source = $fn.Extent.Text.Replace('[System.Diagnostics.Process]::Start($info)', '$(throw "Unexpected process launch.")')
+    . ([scriptblock]::Create($source))
+    function Assert-Rejected($file, $token, $expected) {
+      try { Start-ProbeProcess $file @($token) @{} }
+      catch {
+        if ($_.Exception.Message -cne $expected) { throw }
+        return
+      }
+      throw "Expected $expected for $file and $token"
+    }
+    foreach ($ext in '.cmd', '.bat') {
+      foreach ($bad in [char]34, [char]13, [char]10) {
+        Assert-Rejected ("bad" + $bad + "tool" + $ext) 'version' 'Invalid tool path.'
+      }
+      Assert-Rejected ("tool" + $ext) 'bad arg' 'Invalid tool argument.'
+    }
+  `], {...clean, A08_SCRIPT:script});
+  assert.equal(p.status, 0, p.stderr + p.stdout);
+});
+
 // Executed only by temporary batch shims. Each devices call advances the sample.
 function mock() {
   const fs = require('node:fs');
