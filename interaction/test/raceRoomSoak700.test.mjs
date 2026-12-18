@@ -114,12 +114,16 @@ function fixture(t) {
         method: 'POST', body: JSON.stringify({ opId: 'op-' + ++op, ...body }),
       }, status);
     },
-    async join(player, epoch = 1) {
-      const { teamId, seatNonce } = player;
+    async connect({ teamId, seatNonce }) {
+      const before = sockets.length;
       await request('ws/player', { headers: {
         Upgrade: 'websocket', 'X-Seat': JSON.stringify({ teamId, seatNonce, ver: 1 }),
       } }, 101);
-      player.ws = sockets.at(-1);
+      assert.equal(sockets.length, before + 1);
+      return sockets.at(-1);
+    },
+    async join(player, epoch = 1) {
+      player.ws = await this.connect(player);
       const [hello] = player.ws.messages;
       assert.equal(hello.type, 'hello');
       assert.equal(hello.ok, true);
@@ -150,23 +154,28 @@ function fixture(t) {
       assert.ok(elapsed < 1000, state + ' alarm took ' + elapsed + 'ms');
       assert.equal(room.core.state, state);
     },
-    async budget() {
+    async budget(limits = {}) {
+      const { maxRowsWritten = 500, maxBillableRequests = 5000 } = limits;
       const { telemetry } = await this.snapshot();
       assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type = 'index'").get().n, 0);
       assert.equal(telemetry.sqliteWrites, sqliteWrites);
       assert.equal(telemetry.alarmWrites, alarmWrites);
-      assert.equal(telemetry.alarmInvocations, ticks.length);
+      const alarmSkips = telemetry.alarmSkips ?? 0;
+      const totalAlarms = telemetry.alarmInvocations + alarmSkips;
+      assert.equal(totalAlarms, ticks.length);
+      assert.ok(telemetry.sqliteWrites >= telemetry.alarmInvocations);
       assert.equal(telemetry.wsMessagesIn, messages);
       const rowsWritten = sqliteWrites + alarmWrites;
-      const doBillableRequests = roomRequests + Math.ceil(messages / 20) + ticks.length;
-      assert.ok(rowsWritten <= 500);
-      assert.ok(doBillableRequests < 5000);
-      return { sqliteWrites, alarmWrites, rowsWritten, doBillableRequests };
+      const doBillableRequests = roomRequests + Math.ceil(messages / 20) + totalAlarms;
+      assert.ok(rowsWritten <= maxRowsWritten);
+      assert.ok(doBillableRequests < maxBillableRequests);
+      return { sqliteWrites, alarmWrites, alarmInvocations: telemetry.alarmInvocations, alarmSkips,
+        rowsWritten, doBillableRequests };
     },
   };
 }
 
-async function start(f, roundId, mode = 'race', takeovers = false) {
+async function start(f, roundId, mode = 'race', { takeovers = false, walkIns = false } = {}) {
   f.roundId = roundId;
   f.mode = mode;
   const lobby = await f.post('round', { roundId, mode, ...timing });
@@ -186,14 +195,49 @@ async function start(f, roundId, mode = 'race', takeovers = false) {
   assert.equal(snapshot.telemetry.connectedSockets, 700);
   for (const id of TEAM_IDS) assert.equal(snapshot.teams[id].activeCount, counts[id]);
   await f.tick('LOBBY');
+  f.teamCounts = counts;
+  if (walkIns) {
+    await f.tick('LOBBY');
+    const skips = snapshot.telemetry.alarmSkips;
+    if (skips !== undefined) {
+      assert.equal(f.storage.scheduled, null);
+      assert.equal(f.core.telemetry.alarmSkips, skips + 1);
+    } else {
+      assert.equal(f.storage.scheduled, Date.now() + 1000);
+    }
+    for (let k = 0; k < 12; k++) {
+      const player = { i: f.players.length, teamId: TEAM_IDS[k % 6],
+        seatNonce: 'walkin_' + roundId + '_' + k, batches: new Map() };
+      await f.join(player);
+      f.players.push(player);
+      assert.equal(f.storage.scheduled, Date.now() + 1000);
+    }
+    f.teamCounts = Object.fromEntries(TEAM_IDS.map(id =>
+      [id, f.players.filter(p => p.teamId === id).length]));
+    const expanded = await f.snapshot();
+    assert.equal(expanded.telemetry.connectedSockets, 712);
+    for (const id of TEAM_IDS) {
+      assert.equal(f.teamCounts[id], counts[id] + 2);
+      assert.equal(expanded.teams[id].activeCount, f.teamCounts[id]);
+    }
+  }
   const countdown = await f.post('countdown');
   assert.equal(countdown.state, 'COUNTDOWN');
   f.sealAt = Date.now() + 38000;
   assert.equal(countdown.sealAt, f.sealAt);
-  assert.equal(f.core.lockedSeats.size, 700);
+  assert.equal(f.core.lockedSeats.size, f.players.length);
   assert.ok(Object.isFrozen(f.core.lockedCounts));
-  assert.deepEqual(f.core.lockedCounts, counts);
+  assert.deepEqual(f.core.lockedCounts, f.teamCounts);
   for (const p of f.players) assert.equal(p.ws.messages.at(-1).state, 'COUNTDOWN');
+  if (walkIns) {
+    for (const teamId of TEAM_IDS) {
+      const ws = await f.connect({ teamId, seatNonce: 'late_' + roundId + '_' + teamId });
+      assert.deepEqual(ws.closed, { code: 4004, reason: 'LATE_JOIN_SPECTATE' });
+      assert.equal(f.core.lockedSeats.size, f.players.length);
+      assert.deepEqual(f.core.lockedCounts, f.teamCounts);
+      assert.equal((await f.snapshot()).telemetry.connectedSockets, f.players.length);
+    }
+  }
   for (let s = 1; s <= 5; s++) await f.tick(s === 5 ? 'RUNNING' : 'COUNTDOWN');
 }
 
@@ -205,7 +249,7 @@ async function play(f, wave, terminal = 'SEALED', afterCheckpoint) {
   }
   assert.equal(Date.now(), f.sealAt);
   assert.equal(f.storage.scheduled, null);
-  assert.deepEqual(f.core.lockedCounts, counts);
+  assert.deepEqual(f.core.lockedCounts, f.teamCounts);
 }
 
 async function submit(f, p, seq, delta, missedBatches = []) {
@@ -223,11 +267,11 @@ async function submit(f, p, seq, delta, missedBatches = []) {
 
 // Build cumulative scores from the submitted inputs alone. At this scale
 // distinct rational averages are separated by much more than Number precision.
-function oracle({ players, roundId, mode, sealAt }) {
+function oracle({ players, teamCounts, roundId, mode, sealAt }) {
   const teams = {};
   let coopTotal = 0;
   for (const id of TEAM_IDS) {
-    const denom = counts[id];
+    const denom = teamCounts[id];
     const checkpointTotals = Array(7).fill(0);
     for (const p of players.filter(p => p.teamId === id)) {
       for (const [seq, taps] of p.batches) {
@@ -283,34 +327,44 @@ async function publish(f, online = f.players) {
   }
 }
 
+async function playAndPublish(f) {
+  const delta = (i, seq) => (i + seq) % 71 === 0 ? 150 : 62 - 10 * (i % 6) + (i + seq) % 4;
+  await play(f, async seq => {
+    for (const p of f.players) {
+      const { i } = p;
+      const delayed = i % 13 === 0;
+      if (delayed && seq === 2) continue;
+      const missed = { seq: 2, delta: delta(i, 2) };
+      const catchUp = delayed && seq === 3;
+      const piggyback = catchUp && i % 2 === 0;
+      await submit(f, p, seq, delta(i, seq), piggyback ? [missed] : []);
+      if (catchUp && !piggyback) await submit(f, p, 2, missed.delta);
+      if (i % 41 === 0) await submit(f, p, seq, delta(i, seq));
+    }
+  });
+  for (const p of f.players) assert.equal(p.batches.size, 6);
+  await publish(f);
+}
+
+const ms = value => Number(value.toFixed(3));
+function alarmMetrics(f) {
+  const sorted = [...f.ticks].sort((a, b) => a - b);
+  return {
+    maxAlarmTickMs: ms(sorted.at(-1)),
+    medianAlarmTickMs: ms(sorted[Math.floor(sorted.length / 2)]),
+    sealTickMs: f.seals.map(ms),
+  };
+}
+
 test('700 seats across race, charge and coop stay within the Free Tier budget', async t => {
   const begin = performance.now();
   const f = fixture(t);
-  const delta = (i, seq) => (i + seq) % 71 === 0 ? 150 : 62 - 10 * (i % 6) + (i + seq) % 4;
   for (const mode of ['race', 'charge', 'coop']) {
-    await start(f, 'soak-' + mode, mode, true);
-    await play(f, async seq => {
-      for (const p of f.players) {
-        const { i } = p;
-        const delayed = i % 13 === 0;
-        if (delayed && seq === 2) continue;
-        const missed = { seq: 2, delta: delta(i, 2) };
-        const catchUp = delayed && seq === 3;
-        const piggyback = catchUp && i % 2 === 0;
-        await submit(f, p, seq, delta(i, seq), piggyback ? [missed] : []);
-        if (catchUp && !piggyback) await submit(f, p, 2, missed.delta);
-        if (i % 41 === 0) await submit(f, p, seq, delta(i, seq));
-      }
-    });
-    for (const p of f.players) assert.equal(p.batches.size, 6);
-    await publish(f);
+    await start(f, 'soak-' + mode, mode, { takeovers: true });
+    await playAndPublish(f);
   }
   const budget = await f.budget();
-  const sorted = [...f.ticks].sort((a, b) => a - b);
-  const ms = value => Number(value.toFixed(3));
-  t.diagnostic(JSON.stringify({ ...budget, maxAlarmTickMs: ms(sorted.at(-1)),
-    medianAlarmTickMs: ms(sorted[Math.floor(sorted.length / 2)]),
-    sealTickMs: f.seals.map(ms), totalSoakMs: ms(performance.now() - begin) }));
+  t.diagnostic(JSON.stringify({ ...budget, ...alarmMetrics(f), totalSoakMs: ms(performance.now() - begin) }));
 });
 
 function checkAbort(value) {
@@ -417,4 +471,25 @@ test('ten abusive sockets are isolated while 690 honest players finish', async t
   });
   await publish(f, honest);
   t.diagnostic(JSON.stringify(await f.budget()));
+});
+
+test('six-round marathon wakes idle lobbies and rejects late walk-ins within daily quotas', async t => {
+  const begin = performance.now();
+  const f = fixture(t);
+  const modes = ['race', 'charge', 'coop', 'race', 'charge', 'coop'];
+  const rounds = modes.length;
+  for (const [index, mode] of modes.entries()) {
+    await start(f, 'r' + (index + 1), mode, { walkIns: true });
+    await playAndPublish(f);
+  }
+  const budget = await f.budget({ maxRowsWritten: 1000, maxBillableRequests: 10000 });
+  const dailyRowWritePct = Number((budget.rowsWritten / 100000 * 100).toFixed(3));
+  const dailyDoRequestPct = Number((budget.doBillableRequests / 100000 * 100).toFixed(3));
+  const projectedDailyHeadroomRounds = Math.floor(100000 /
+    Math.max(budget.rowsWritten / rounds, budget.doBillableRequests / rounds));
+  assert.ok(dailyRowWritePct < 1);
+  assert.ok(dailyDoRequestPct < 10);
+  assert.ok(projectedDailyHeadroomRounds >= 80);
+  t.diagnostic(JSON.stringify({ rounds, ...budget, dailyRowWritePct, dailyDoRequestPct,
+    projectedDailyHeadroomRounds, ...alarmMetrics(f), totalMarathonMs: ms(performance.now() - begin) }));
 });
