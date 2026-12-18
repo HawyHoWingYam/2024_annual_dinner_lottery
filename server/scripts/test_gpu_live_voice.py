@@ -239,7 +239,15 @@ class GPUVoiceTests(unittest.TestCase):
             with simulate, self.assertRaises(ValueError):
                 validate(self.manifest(dict(row, file=link.name)), live.PITCH)
 
-    def test_relative_ancestors_and_string_anchor_folder(self):
+    def test_missing_local_file_only_names_basename(self):
+        with self.assertRaisesRegex(ValueError, "linked") as caught:
+            mean.local_file(self.root / "anchors.json")
+        message = str(caught.exception)
+        self.assertEqual(message, "Missing or linked local file: anchors.json")
+        self.assertNotIn(str(self.root), message)
+        self.assertNotIn(self.root.name, message)
+
+    def write_anchors(self):
         voices = {}
         for i, role in enumerate(mean.ROLES, 1):
             row = self.artifact(role + ".f32", np.full(256, i, "<f4").tobytes())
@@ -247,6 +255,9 @@ class GPUVoiceTests(unittest.TestCase):
                                 sourceSha256=str(i)*64, vectorSha256=row["sha256"])
         self.artifact("anchors.json", json.dumps(dict(format=mean.VOICE_FORMAT, revision=mean.REVISION,
                                                        synthetic=True, voices=voices)).encode("utf-8"))
+
+    def test_relative_ancestors_and_string_anchor_folder(self):
+        self.write_anchors()
         self.artifact(mean.FLOW)
         with chdir(self.root):
             self.assertEqual(tuple(mean.load_anchors(".")), mean.ROLES)
@@ -668,6 +679,29 @@ class GPUVoiceTests(unittest.TestCase):
         self.assertEqual(status["encoderThreads"], threads)
         self.assertIs(status["hybrid"], True)
         self.assertEqual(status["activeProviders"], active)
+
+    def test_meanvc_specs_hybrid_revision(self):
+        self.write_anchors()
+        custom = self.manifest(dict(self.artifact("voice.f32", VECTOR), steps=1))
+        models = SimpleNamespace(encoder_provider="cpu", close=Mock())
+        with (patch.object(mean, "verify_runtime_models", return_value="a"*64),
+              patch.object(mean, "Models", return_value=models), patch.object(mean, "warmup"),
+              patch.object(live, "_probe")):
+            for path in (custom, None):
+                with self.subTest(profiles_path=path):
+                    args = (self.root, self.root, path, 2)
+                    spec = live.meanvc_specs(*args)[ROLE]
+                    profiles = live.load_meanvc2_profiles(*args)
+                    self.addCleanup(live.close_profiles, profiles)
+                    self.assertEqual(spec["profile_revision"], profiles[ROLE].profile_revision)
+                    cuda = live.meanvc_specs(*args, encoder_provider="cuda")[ROLE]["profile_revision"]
+                    self.assertNotEqual(cuda, spec["profile_revision"])
+                    self.assertEqual(cuda, live.meanvc_revision(
+                        spec["steps"], "a"*64, spec["sha256"], encoder_provider="cuda"))
+
+    def test_meanvc_specs_rejects_invalid_encoder_provider(self):
+        with self.assertRaisesRegex(ValueError, "Choose cpu or cuda encoder provider"):
+            live.meanvc_specs(self.root, self.root, None, 2, encoder_provider="invalid")
 
     def test_hybrid_health_and_revision(self):
         active = dict(encoder=["CPUExecutionProvider"], flow=[rvc.CUDA], synth=[rvc.CUDA])

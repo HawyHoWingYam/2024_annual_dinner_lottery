@@ -416,9 +416,11 @@ def meanvc_revision(steps, models_sha, embedding_sha, *, encoder_provider=None):
     return hashlib.sha256(json.dumps(params, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def meanvc_specs(models_dir, anchors_dir, profiles_path, steps):
+def meanvc_specs(models_dir, anchors_dir, profiles_path, steps, *, encoder_provider="cpu"):
     if type(steps) is not int or steps not in (1, 2):
         raise ValueError("Expected 1 or 2 MeanVC2 steps")
+    if encoder_provider is not None and encoder_provider not in meanvc_engine.PROVIDERS:
+        raise ValueError("Choose cpu or cuda encoder provider")
     models_sha = meanvc_engine.verify_runtime_models(models_dir)
     if profiles_path:
         specs = meanvc_engine.load_custom_profiles(profiles_path, PITCH.keys())
@@ -428,7 +430,8 @@ def meanvc_specs(models_dir, anchors_dir, profiles_path, steps):
     for spec in specs.values():
         spec["steps"] = spec.get("steps") or steps
         spec["models_sha"] = models_sha
-        spec["profile_revision"] = meanvc_revision(spec["steps"], models_sha, spec["sha256"])
+        spec["profile_revision"] = meanvc_revision(spec["steps"], models_sha, spec["sha256"],
+                                                  encoder_provider=encoder_provider)
     return specs
 
 
