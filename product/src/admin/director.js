@@ -295,13 +295,20 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const roles = installedRoles(director);
     let finish;
     if (roles) {
-      const field = { "aimc-voice-select": "voiceId", "mc-personality": "personality", "mc-emotion": "emotion" }[id];
-      const role = selectInstalledRole(roles, effectiveRole(director, avatar, choices), field, value);
+      const fields = { "aimc-voice-select": "voiceId", "mc-personality": "personality", "mc-emotion": "emotion" };
+      const field = fields[id];
+      // Build the preset from the server-accepted role so an unconfirmed choice in
+      // another selector is never sent and keeps its own pending token.
+      const base = {
+        voiceId: avatar.voiceId, personality: director.personality, emotion: director.emotion, ...director.pendingRole
+      };
+      const role = selectInstalledRole(roles, base, field, value);
       if (!role) return syncRoles(state());
       cmd = { action: "set-preset", ...role };
-      finish = choices.beginAll([
-        ["aimc-voice-select", role.voiceId], ["mc-personality", role.personality], ["mc-emotion", role.emotion]
-      ]);
+      finish = choices.beginAll(Object.entries(fields)
+        .filter(([depId, depField]) => depId !== id && !choices.waiting(depId) && role[depField] !== base[depField])
+        .map(([depId, depField]) => [depId, role[depField]])
+        .concat([[id, value]]));
       syncRoles(state());
     } else {
       finish = choices.begin(id, value);

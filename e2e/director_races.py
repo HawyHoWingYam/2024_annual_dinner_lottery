@@ -360,7 +360,9 @@ def exercise(show):
     show.until(lambda _: bool(media), 4, "held name before manual mode")
     _, waiting = posted(a, CONTROL, lambda: show.spin("Shift+5", a))
     assert waiting["state"]["director"]["pendingMode"] == "manual"
-    block_page_changes(start["state"]["director"]["active"]["id"], "manual")
+    # S02: the Stage POST returns the ADR-0001 stage view; read the active cue from Admin.
+    assert "records" not in start["state"]
+    block_page_changes(show.api()["director"]["active"]["id"], "manual")
     media[0].continue_()
     show.wait_mc(lambda d: d["mode"] == "manual" and not d["active"] and d["progress"]["next"] == 1)
     fresh = show.api("/admin/awards/navigate", {
@@ -379,7 +381,8 @@ def exercise(show):
     stage.route(AUDIO, lambda route: media.append(route), times=2)
     _, start = posted(stage, CONTROL, lambda: show.spin("Shift+R", stage))
     show.until(lambda _: bool(media), 4, "first backup name")
-    cue = start["state"]["director"]["active"]["id"]
+    assert "records" not in start["state"]
+    cue = show.api()["director"]["active"]["id"]
     takeovers = []
 
     def observe_backup(request):
