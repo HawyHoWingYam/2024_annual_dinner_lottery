@@ -16,7 +16,14 @@
 ## 5–8 分鐘｜匯出及重播
 
 - [ ] 記低封題時間，在 Results → Export results → Spreadsheet (XLSX) 按匯出，量度按掣至下載完成、下載完成至解析完成、封題至可揭榜三段時間。等下載完成才用原檔，勿用 Excel 另存。
-- [ ] 在專案根目錄執行以下指令。第一行快速看欄位，第二行按三條正式題檢查並保留報告。
+- [ ] 在專案根目錄執行 `npm --prefix interaction run p0a -- --help` 查看參數及結束碼。成功（GO、NEEDS_MAPPING、`--help`、`--dry-run`）為 `0`，NO_GO 為 `2`，參數、檔案或 JSON 錯誤為 `1`。加上 `--json`，出錯時會輸出 `{ ok: false, error }`。
+- [ ] 正式檢查前先用 `--dry-run` 核對參數、原檔是否可讀、兩份 JSON 是否物件，以及 `--out` 有否與輸入檔同名同路徑。預檢不會解析 XLSX 或寫入報告。未有欄位對照或答案時可略去相應參數，需要文字摘要可略去 `--json`。
+
+```powershell
+npm --prefix interaction run p0a -- "<path.xlsx>" --dry-run --questions 3 --mapping mapping.json --answer-key answers.json --out report.json --json
+```
+
+- [ ] 執行以下指令。第一行快速看欄位，第二行按三條正式題檢查並保留報告。
 
 ```powershell
 npm --prefix interaction run p0a -- "<path.xlsx>"
