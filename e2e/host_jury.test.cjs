@@ -245,3 +245,128 @@ test("helper errors, invalid payloads and attempts to remove TEST ONLY leave no 
   assert.throws(()=>main(args,{root,execute:()=>JSON.stringify({...data(),testOnly:false})}),/TEST ONLY/);
   assert.equal(fs.existsSync(dest),false);
 });
+
+function noStaging(base) {
+  assert.deepEqual(fs.readdirSync(base).filter(name=>name.includes(".tmp-")),[]);
+}
+
+for (const op of ["writeFileSync","fsyncSync","renameSync"]) {
+  test("staged pages roll back after failure in "+op,t=>{
+    const {root,args,base,dest} = fixture(t);
+    let calls = 0;
+    const failure = Error(op);
+    const fsOps = {...fs,[op](...params) {
+      if (++calls === (op==="renameSync" ? 1 : 3)) throw failure;
+      return fs[op](...params);
+    }};
+    assert.throws(()=>main(args,{root,fsOps,execute:()=>JSON.stringify(data())}),err=>err===failure);
+    assert.equal(fs.existsSync(dest),false);
+    noStaging(base);
+  });
+}
+
+for (const phase of ["helper","rename"]) {
+  test("destination created during "+phase+" survives publication attempt",t=>{
+    const {root,args,base,dest} = fixture(t);
+    const sentinel = path.join(dest,"sentinel");
+    function race() {
+      fs.mkdirSync(dest);
+      fs.writeFileSync(sentinel,"keep");
+    }
+    let renamed = false;
+    const fsOps = {...fs,renameSync() {
+      renamed = true;
+      race();
+      throw Error("EPERM");
+    }};
+    const execute = ()=>{
+      if (phase==="helper") race();
+      return JSON.stringify(data());
+    };
+    assert.throws(()=>main(args,{root,fsOps,execute}),/已存在/);
+    assert.equal(renamed,phase==="rename");
+    assert.deepEqual(fs.readdirSync(dest),["sentinel"]);
+    assert.equal(fs.readFileSync(sentinel,"utf8"),"keep");
+    noStaging(base);
+  });
+}
+
+test("all plan paths reject controls, schemes, network paths and missing strings",t=>{
+  const {root,input,dest} = fixture(t);
+  for (let i=0; i<3; i++) {
+    const paths = [root,input,dest];
+    const original = paths[i];
+    for (const bad of [null,undefined,1,{},""," ","file:artifacts/host-takes-TEST-01.json",
+        "custom+1:host-jury-TEST-01","http://example.invalid","\\\\server\\share\\file","\\\\?\\C:\\file",
+        ...["\0","\r","\n","\x1f","\x7f"].flatMap(c=>[c+original,original+c])]) {
+      paths[i] = bad;
+      assert.throws(()=>buildPlan(...paths),/請核對本機 artifacts/);
+    }
+  }
+});
+
+test("junction roots, existing destination links and out-of-range takes sizes are refused",t=>{
+  const {root,input,dest,tools} = fixture(t);
+  const type = process.platform==="win32" ? "junction" : "dir";
+  const alias = path.join(root,"alias");
+  fs.symlinkSync(root,alias,type);
+  try {
+    assert.throws(()=>buildPlan(alias,path.join(alias,path.relative(root,input)),
+      path.join(alias,path.relative(root,dest))),/請核對本機 artifacts/);
+  } finally { fs.unlinkSync(alias); }
+  for (const size of [0,32*1024*1024+1]) {
+    fs.truncateSync(input,size);
+    assert.throws(()=>buildPlan(root,input,dest),/請核對本機 artifacts/);
+  }
+  fs.truncateSync(input,1);
+  fs.symlinkSync(tools,dest,type);
+  assert.throws(()=>buildPlan(root,input,dest),/已存在/);
+});
+
+test("strict options stop before execution and helper output is limited by UTF-8 bytes",t=>{
+  const {root,input,dest,args,base} = fixture(t);
+  let calls = 0;
+  for (const argv of [[...args,"extra"],[...args,"--unknown"],[...args,"--"],
+      ["--takes"," ","--out",dest],["--takes",input,"--out","  "]]) {
+    assert.throws(()=>main(argv,{root,execute:()=>{ calls++; }}));
+  }
+  assert.equal(calls,0);
+  for (const value of [Buffer.from("{}")," ".repeat(20*1024*1024)+"{}",JSON.stringify("字".repeat(7*1024*1024))]) {
+    assert.throws(()=>main(args,{root,execute:()=>value}),/^Error: 未能配平。[^a-z]*Python[^a-z]*$/);
+  }
+  assert.equal(fs.existsSync(dest),false);
+  noStaging(base);
+});
+
+test("page markers reject markup and inline JSON safely preserves separators",()=>{
+  for (const doc of [null,42,"text",[],{},...[false,"","<script>",">","&",'"',"'","\r","\n","\0"].map(marker=>({marker}))])
+    assert.throws(()=>renderPage(doc),/頁面資料無效。/);
+  const doc = {marker:"TEST ONLY",value:"</script>\u2028\u2029"};
+  const page = renderPage(doc);
+  assert.doesNotMatch(page,/[\u2028\u2029]/);
+  assert.deepEqual(pageData(page),doc);
+});
+
+test("isolated operator scorer validates the entire panel and matches module results",()=>{
+  const embedded = new Function("return ("+scorePanel.toString()+")")();
+  const {panel} = createPanel(data());
+  const votes = testVotes(panel);
+  const result = embedded(panel,votes);
+  assert.deepEqual(result,scorePanel(panel,votes));
+  assert.deepEqual(result.map(r=>r.same),[3,...Array(15).fill(4)]);
+  for (const mutate of [
+    p=>delete p.marker, p=>p.format="bad", p=>p.panel="", p=>p.testOnly=1, p=>p.extra=true,
+    p=>p.seats.pop(), p=>p.seats[0].number=0, p=>p.seats[0].number=p.seats[1].number,
+    p=>p.seats[0].seat=p.seats[1].seat, p=>p.pairs[0].id=p.pairs[1].id,
+    p=>p.pairs[0].route="", p=>p.seats[0].pairs[0].id="missing",
+    p=>p.seats[0].pairs[0]=p.seats[0].pairs[1], p=>delete p.seats[0].pairs[0].order[1]
+  ]) {
+    const bad = structuredClone(panel);
+    mutate(bad);
+    for (const score of [scorePanel,embedded])
+      assert.throws(()=>score(bad,votes),{message:"覆核資料格式無效。"});
+  }
+  votes[0].seat = 42;
+  for (const score of [scorePanel,embedded])
+    assert.throws(()=>score(panel,votes),{message:"席位重複或編號不符。每席只可交一份答案。"});
+});
