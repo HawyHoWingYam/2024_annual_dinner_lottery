@@ -54,14 +54,19 @@ function credentials(previous, count) {
   };
 }
 
-export function validateRoster({ participants, importIssues = {} }) {
+const cardSafetyOptions = config => config
+  ? { portalBaseUrl: config.portalBaseUrl, mentiJoinUrl: config.mentiJoinUrl }
+  : {};
+
+export function validateRoster({ participants, importIssues = {}, config: embeddedConfig }, config = embeddedConfig) {
+  const safetyOptions = cardSafetyOptions(config);
   const teamCounts = Object.fromEntries(TEAM_IDS.map(id => [id, { count: 0, tables: new Set() }]));
   const names = new Map();
   const unseatedParticipantIds = [], unmapped = new Set(), unsafeCardParticipants = [];
   for (const p of participants) {
     if (!names.has(p.name)) names.set(p.name, []);
     names.get(p.name).push(p.department);
-    const unsafeFields = checkParticipantCardSafety(p);
+    const unsafeFields = checkParticipantCardSafety(p, safetyOptions);
     if (unsafeFields.length) unsafeCardParticipants.push({ participantId: p.participantId, fields: unsafeFields });
     if (!p.tableNo) unseatedParticipantIds.push(p.participantId);
     else if (!TEAM_IDS.includes(p.teamId)) unmapped.add(p.tableNo);
@@ -174,10 +179,10 @@ async function revoke(secrets, body) {
   return response.ok ? response.json() : { ok: false };
 }
 
-function summary(roster) {
+function summary(roster, config) {
   const { locked, lockedAt, sourceCsvSha256, participants } = roster;
   return { locked, lockedAt, sourceCsvSha256, checkedInCount: participants.filter(p => p.checkedInAt).length,
-    pendingCount: participants.filter(p => p.pendingReissue).length, validation: validateRoster(roster) };
+    pendingCount: participants.filter(p => p.pendingReissue).length, validation: validateRoster(roster, config) };
 }
 
 async function issued({ p, config, secrets, opId }) {
@@ -198,27 +203,33 @@ export function createRosterService({ store, cloudAdminClient }) {
     await store.audit(action, actor, details);
   }
   return {
-    async summary() { await store.ready; return summary(await store.read('roster')); },
+    async summary() {
+      await store.ready;
+      const [roster, config] = await Promise.all([store.read('roster'), store.read('config')]);
+      return summary(roster, config);
+    },
 
     importRoster({ participantsCsvText, seatingCsvText, teamMapCsvText, useFormalSnapshot, actor }) {
       return mutate(async roster => {
         if (roster.locked) throw problem('ROSTER_LOCKED', 409);
+        const config = await store.read('config');
         const text = useFormalSnapshot === true ? await readFile(snapshot, 'utf8') : participantsCsvText;
         Object.assign(roster, merge(roster.participants, text, seatingCsvText, teamMapCsvText));
         await save(roster, 'ROSTER_IMPORT', actor, { sha256: roster.sourceCsvSha256, count: roster.participants.length });
-        return summary(roster);
+        return summary(roster, config);
       });
     },
 
     lockRoster({ actor, force = false } = {}) {
       return mutate(async roster => {
+        const config = await store.read('config');
         if (!roster.locked) {
-          if (!validateRoster(roster).readyToLock && force !== true) throw problem('ROSTER_NOT_READY', 409);
+          if (!validateRoster(roster, config).readyToLock && force !== true) throw problem('ROSTER_NOT_READY', 409);
           roster.locked = true;
           roster.lockedAt = now();
           await save(roster, 'ROSTER_LOCK', actor, { force: force === true, sha256: roster.sourceCsvSha256 });
         }
-        return summary(roster);
+        return summary(roster, config);
       });
     },
 
@@ -228,13 +239,17 @@ export function createRosterService({ store, cloudAdminClient }) {
         const cleanName = clean(name);
         const cleanDepartment = clean(department);
         if (!cleanName || !tableNo || !TEAM_IDS.includes(teamId)) throw problem('INVALID_WALKIN');
-        if (checkParticipantCardSafety({ participantId: '', name: cleanName, department: cleanDepartment, tableNo }).length) {
+        const config = await store.read('config');
+        const participantId = 'WALKIN-' + randomBytes(8).toString('hex');
+        if (checkParticipantCardSafety({
+          participantId, name: cleanName, department: cleanDepartment, tableNo, teamId,
+        }, cardSafetyOptions(config)).length) {
           throw problem('UNSAFE_CARD_OUTPUT', 422);
         }
         if (roster.participants.some(p => p.tableNo === tableNo && p.teamId !== teamId)) {
           throw problem('TABLE_TEAM_CONFLICT', 409);
         }
-        const p = { participantId: 'WALKIN-' + randomBytes(8).toString('hex'), walkIn: true,
+        const p = { participantId, walkIn: true,
           name: cleanName, department: cleanDepartment, tableNo, teamId, isGuest: isGuest !== false,
           eligible: false, ...credentials(roster.participants, 1)() };
         roster.participants.push(p);
