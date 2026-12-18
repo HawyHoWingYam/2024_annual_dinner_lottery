@@ -7,6 +7,9 @@ import contextlib
 import io
 import json
 import math
+import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -496,12 +499,83 @@ class RenderVoiceGpuTest(unittest.TestCase):
         peak = 20 * math.log10(np.max(np.abs(resample_poly(pcm, 4, 1))))
         self.assertAlmostEqual(stats["truePeakDbtp"], peak, places=5)
 
-    def test_audit_rejects_quiet_take_with_valid_sha(self):
+    def test_audit_rejects_pending_takes(self):
         def synth(text, instruction, key, ref, row):
             return rgpu.read_wav_float32(ref)
 
         with patch.object(rgpu, "load_backend", return_value=SimpleNamespace(synthesize=synth)):
             rgpu.run(self.make_args(limit=1))
+        with self.assertRaisesRegex(ValueError, "1 of 2 takes pending"):
+            rgpu.run(self.make_args(audit=True))
+        result = subprocess.run([sys.executable, "-B", "-X", "utf8", rgpu.__file__,
+                                 "--work", str(self.work), "--audit"], capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"pending", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["pending"], 1)
+        self.assertEqual(summary["outOfTolerance"], [])
+
+    def test_ffmpeg_subprocess_timeouts(self):
+        rgpu._has_rubberband.cache_clear()
+        self.addCleanup(rgpu._has_rubberband.cache_clear)
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 15)) as run:
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg filter probe timed out after 15s"):
+                rgpu._has_rubberband("ffmpeg")
+            self.assertEqual(run.call_args.kwargs["timeout"], 15)
+        with (patch.object(rgpu, "_ffmpeg_path", return_value="ffmpeg"),
+              patch.object(rgpu, "_has_rubberband", return_value=True),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 120)) as run):
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg DSP shift timed out after 120s"):
+                rgpu._ffmpeg_shift(np.zeros(2400), 24000, 1.1, 1.0)
+            self.assertEqual(run.call_args.kwargs["timeout"], 120)
+
+    def test_hk_qwen_model_safetensors_provenance(self):
+        args = self.make_args(backend="hk-qwen3-tts", anchor_dir=None, hk_voice_speaker=["male_host=x"])
+        weights = self.model_dir / "model.safetensors"
+        previous = rgpu.compute_config_sha(args)
+        for content in (b"one", b"two", b"two!", (2).to_bytes(8, "little") + b"{}" + bytes(9 << 20)):
+            weights.write_bytes(content)
+            current = rgpu.compute_config_sha(args)
+            self.assertNotEqual(current, previous)
+            os.utime(weights, (1000000000, 1000000000))
+            self.assertEqual(rgpu.compute_config_sha(args), current)
+            previous = current
+        self.assertEqual(rgpu._safetensors_fingerprint(weights)["mode"], "header+sample")
+        for offset in (8, 100, weights.stat().st_size // 2, -1):
+            with weights.open("r+b") as stream:
+                stream.seek(offset, os.SEEK_END if offset < 0 else os.SEEK_SET)
+                stream.write(b"x")
+            current = rgpu.compute_config_sha(args)
+            self.assertNotEqual(current, previous)
+            previous = current
+        with weights.open("r+b") as stream:
+            stream.write(bytes(8))  # Invalid header length uses the first two MiB.
+        previous = rgpu.compute_config_sha(args)
+        with weights.open("r+b") as stream:
+            stream.seek(1500000)
+            stream.write(b"x")
+        self.assertNotEqual(rgpu.compute_config_sha(args), previous)
+        weights.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "Empty weights"):
+            rgpu.compute_config_sha(args)
+
+    def test_hk_qwen_sharded_and_adapter_provenance(self):
+        args = self.make_args(backend="hk-qwen3-tts", anchor_dir=None, hk_voice_speaker=["male_host=x"])
+        previous = rgpu.compute_config_sha(args)
+        for name in ("model.safetensors.index.json", "model-02.safetensors", "model-01.safetensors",
+                     "adapter_model.safetensors"):
+            for content in (b"{}", b"{ }"):
+                (self.model_dir / name).write_bytes(content)
+                current = rgpu.compute_config_sha(args)
+                self.assertNotEqual(current, previous)
+                previous = current
+
+    def test_audit_rejects_quiet_take_with_valid_sha(self):
+        def synth(text, instruction, key, ref, row):
+            return rgpu.read_wav_float32(ref)
+
+        with patch.object(rgpu, "load_backend", return_value=SimpleNamespace(synthesize=synth)):
+            rgpu.run(self.make_args())
         take = self.rows[0]["takeId"]
         wav = self.work / "takes" / f"{take}.wav"
         make_sine_wav(wav, 24000, 1, 220, amp=0.12)

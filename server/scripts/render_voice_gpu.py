@@ -41,6 +41,8 @@ TARGET_LUFS = -16.0
 PEAK_CEILING_DBFS = -1.0
 PEAK_CEILING_LINEAR = 10.0 ** (PEAK_CEILING_DBFS / 20.0)
 MAX_AUDIO_BYTES = 16 * 1024 * 1024
+FFMPEG_PROBE_TIMEOUT_SEC = 15
+FFMPEG_SHIFT_TIMEOUT_SEC = 120
 
 TTS_BACKENDS = ("cosyvoice2-yue", "cosyvoice3-yue", "qwen3-tts", "hk-qwen3-tts", "voxcpm2-cuda")
 BACKENDS = TTS_BACKENDS + ("human-rvc", "human-ingest", "mascot-dsp")
@@ -622,6 +624,32 @@ def _resolve_hk_speakers(args, rows) -> dict[str, str]:
     return resolved
 
 
+def _safetensors_fingerprint(path: Path, full_hash_limit: int = 8 * 1024 * 1024) -> dict:
+    """Hash small weights fully and sample large checkpoints without relying on mtime."""
+    checked(not path.is_symlink() and path.is_file(), f"Missing or linked weights: {path.name}")
+    size = path.stat().st_size
+    checked(size > 0, f"Empty weights: {path.name}")
+    if size <= full_hash_limit:
+        return {"size": size, "mode": "full", "sha256": file_digest(path)}
+
+    mib = 1024 * 1024
+    digest = hashlib.sha256(size.to_bytes(8, "little"))
+    with path.open("rb") as stream:
+        prefix = stream.read(8)
+        header_len = int.from_bytes(prefix, "little")
+        if 0 < header_len <= min(64 * mib, size - 8):
+            digest.update(prefix)
+            digest.update(stream.read(header_len))
+            digest.update(stream.read(mib))
+        else:
+            stream.seek(0)
+            digest.update(stream.read(2 * mib))
+        for offset in (size // 2, max(0, size - mib)):
+            stream.seek(offset)
+            digest.update(stream.read(mib))
+    return {"size": size, "mode": "header+sample", "sha256": digest.hexdigest()}
+
+
 def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
     """Compute deterministic provenance configSha256 for the selected backend and parameters."""
     payload: dict = {
@@ -653,6 +681,19 @@ def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
             adapter = model_dir / "adapter_config.json"
             if adapter.is_file():
                 payload["adapterConfigSha256"] = file_digest(adapter)
+            weights = model_dir / "model.safetensors"
+            index = model_dir / "model.safetensors.index.json"
+            if weights.exists() or weights.is_symlink():
+                payload["modelWeights"] = _safetensors_fingerprint(weights)
+            elif index.exists() or index.is_symlink():
+                payload["modelWeights"] = {
+                    "indexSha256": sha256_bytes(read_bounded(index, 16 * 1024 * 1024)),
+                    "shards": {p.name: _safetensors_fingerprint(p)
+                               for p in sorted(model_dir.glob("model-*.safetensors"))},
+                }
+            adapter_weights = model_dir / "adapter_model.safetensors"
+            if adapter_weights.exists() or adapter_weights.is_symlink():
+                payload["adapterWeights"] = _safetensors_fingerprint(adapter_weights)
         assets = gguf_assets(args)
         if assets:
             payload["llamaTtsSha256"], payload["modelSha256"], payload["mmprojSha256"] = map(file_digest, assets)
@@ -1013,7 +1054,11 @@ def _shift_envelope(x, rate, ratio):
 
 @cache
 def _has_rubberband(binary):
-    filters = subprocess.run([binary, "-hide_banner", "-filters"], capture_output=True, check=True)
+    try:
+        filters = subprocess.run([binary, "-hide_banner", "-filters"], capture_output=True,
+                                 check=True, timeout=FFMPEG_PROBE_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"ffmpeg filter probe timed out after {FFMPEG_PROBE_TIMEOUT_SEC}s") from exc
     return b" rubberband " in filters.stdout
 
 
@@ -1032,11 +1077,14 @@ def _ffmpeg_shift(x, rate, pitch, formant):
         with wave.open(str(source), "wb") as wav:
             wav.setparams((1, 2, rate, 0, "NONE", ""))
             wav.writeframes(pcm16(x).tobytes())
-        subprocess.run([
-            binary, "-nostdin", "-v", "error", "-i", str(source),
-            "-af", f"asetrate={new_rate},aresample={rate},{effect}",
-            "-ac", "1", "-ar", str(rate), "-c:a", "pcm_s16le", str(dest),
-        ], check=True)
+        try:
+            subprocess.run([
+                binary, "-nostdin", "-v", "error", "-i", str(source),
+                "-af", f"asetrate={new_rate},aresample={rate},{effect}",
+                "-ac", "1", "-ar", str(rate), "-c:a", "pcm_s16le", str(dest),
+            ], check=True, timeout=FFMPEG_SHIFT_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"ffmpeg DSP shift timed out after {FFMPEG_SHIFT_TIMEOUT_SEC}s") from exc
         y, _ = read_wav_float32(dest)
     if not rubberband and formant != ratio:
         y = _shift_envelope(y, rate, formant / ratio)
@@ -1263,7 +1311,12 @@ def run(args: argparse.Namespace) -> dict:
     if args.audit:
         summary = audit_workspace(work, getattr(args, "lufs_tolerance", 1.5))
         print(json.dumps(summary, ensure_ascii=False, allow_nan=False))
-        checked(not summary["outOfTolerance"], f"Audio out of tolerance: {summary['outOfTolerance']}")
+        issues = []
+        if summary["pending"] > 0:
+            issues.append(f"Incomplete workspace: {summary['pending']} of {summary['total']} takes pending")
+        if summary["outOfTolerance"]:
+            issues.append(f"Audio out of tolerance: {summary['outOfTolerance']}")
+        checked(not issues, "; ".join(issues))
         return summary
 
     rows = load_plan(work)

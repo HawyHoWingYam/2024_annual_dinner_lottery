@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unicodedata
 import wave
@@ -126,8 +127,55 @@ def english_to_visemes(text: str) -> list[str]:
     return visemes
 
 
+SINGLE_CJK = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]$")
+
+
+def build_jyutping_homophone_index(vocab: dict[str, int], blank_id: int = 0,
+                                   jyutping_fn=None) -> dict[str, dict[str, tuple[str, int]]]:
+    index = {"exact": {}, "base": {}}
+    if jyutping_fn is None:
+        try:
+            from pycantonese import characters_to_jyutping as jyutping_fn
+        except ImportError:
+            return index
+
+    candidates = ((ch, tid) for ch, tid in vocab.items()
+                  if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0
+                  and tid != blank_id and isinstance(ch, str) and SINGLE_CJK.fullmatch(ch))
+    for ch, tid in sorted(candidates, key=lambda kv: (kv[1], kv[0])):
+        # Even space-separated characters can be merged into words by pycantonese.
+        readings = jyutping_fn(ch)
+        if not readings or len(readings) != 1 or readings[0][0] != ch:
+            continue
+        syl = (readings[0][1] or "").lower()
+        if not re.fullmatch(r"[a-z]+[1-6]?", syl):
+            continue
+        base = re.sub(r"[0-9]+$", "", syl)
+        if syl != base:
+            index["exact"].setdefault(syl, (ch, int(tid)))
+        index["base"].setdefault(base, (ch, int(tid)))
+    return index
+
+
+def resolve_oov_homophone(syllable: str, vocab: dict[str, int], homophone_index: dict | None,
+                          blank_id: int = 0) -> tuple[int, str] | None:
+    syl = str(syllable or "").strip().lower()
+    base = re.sub(r"[0-9]+$", "", syl)
+    for kind, key in (("exact", syl), ("base", base)):
+        candidate = (homophone_index or {}).get(kind, {}).get(key)
+        if candidate:
+            ch, tid = candidate
+            if tid != blank_id and vocab.get(ch) == tid:
+                return int(tid), kind
+    return None
+
+
 def cantonese_to_visemes(text: str, jyutping_fn=None) -> list[tuple[str, str]]:
-    """Convert Cantonese text into [(unit_label, viseme), ...] using pycantonese when available."""
+    return [(ch, viseme) for ch, viseme, _ in cantonese_to_phonetic_units(text, jyutping_fn)]
+
+
+def cantonese_to_phonetic_units(text: str, jyutping_fn=None) -> list[tuple[str, str, str]]:
+    """Keep each contextual reading alongside its original character and viseme."""
     if jyutping_fn is None:
         try:
             import pycantonese
@@ -139,7 +187,7 @@ def cantonese_to_visemes(text: str, jyutping_fn=None) -> list[tuple[str, str]]:
     # unpronounced word. Isolate the Cantonese runs before segmentation.
     runs = re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]+", text)
     if not runs:
-        return chunk_to_viseme_units("en", text)
+        return [(ch, viseme, "") for ch, viseme in chunk_to_viseme_units("en", text)]
     if jyutping_fn is None:
         return []
     units = []
@@ -149,9 +197,9 @@ def cantonese_to_visemes(text: str, jyutping_fn=None) -> list[tuple[str, str]]:
         syllables = re.findall(r"[a-z]+[1-6]?", (jp or "").lower())
         if len(syllables) != len(chars):
             return []
-        units.extend((ch, jyutping_to_viseme(syl)) for ch, syl in zip(chars, syllables))
+        units.extend((ch, jyutping_to_viseme(syl), syl) for ch, syl in zip(chars, syllables))
     # Never silently lose an unknown Cantonese character.
-    return units if "".join(ch for ch, _ in units) == "".join(runs) else []
+    return units if "".join(ch for ch, _, _ in units) == "".join(runs) else []
 
 
 def chunk_to_viseme_units(lang: str, text: str, jyutping_fn=None) -> list[tuple[str, str]]:
@@ -316,6 +364,8 @@ class CtcCantoneseAligner:
         self.model.eval()
         self.vocab = self.processor.tokenizer.get_vocab()
         self.blank_id = int(getattr(self.processor.tokenizer, "pad_token_id", 0) or 0)
+        self.homophone_index = build_jyutping_homophone_index(
+            self.vocab, blank_id=self.blank_id, jyutping_fn=self.jyutping_fn)
 
     def align_take(self, samples: np.ndarray, rate: int, duration_ms: int, chunks: list[dict]) -> dict:
         # Resample to 16 kHz for wav2vec2/MMS CTC if needed
@@ -342,22 +392,42 @@ class CtcCantoneseAligner:
         n_frames = log_probs.shape[0]
         ms_per_frame = duration_ms / max(1, n_frames)
 
+        counts = {"exact": 0, "base": 0}
+
+        def diagnostics(*, include_zero=False):
+            total = sum(counts.values())
+            if total:
+                return {"oovSubstitutions": total, "oovMatchCounts": counts}
+            return {"oovSubstitutions": 0} if include_zero else {}
+
+        index = getattr(self, "homophone_index", None)
         all_units: list[tuple[int, str, int]] = []
         for seg_idx, chunk in enumerate(chunks):
-            units = chunk_to_viseme_units(chunk["lang"], chunk["text"], jyutping_fn=self.jyutping_fn)
+            if chunk["lang"] == "yue":
+                units = cantonese_to_phonetic_units(chunk["text"], self.jyutping_fn)
+            else:
+                units = [(ch, viseme, "") for ch, viseme in
+                         chunk_to_viseme_units(chunk["lang"], chunk["text"], self.jyutping_fn)]
             if not units:
-                return {"ok": False, "confidence": 0.0, "reason": f"no-phonetic-units:{chunk['lang']}"}
-            for ch, viseme in units:
+                return {"ok": False, "confidence": 0.0, "reason": f"no-phonetic-units:{chunk['lang']}",
+                        **diagnostics()}
+            for ch, viseme, syl in units:
                 tid = self.vocab.get(ch.lower())
                 if tid is None:
                     tid = self.vocab.get(ch)
                 if tid is None or tid == self.blank_id:
-                    return {"ok": False, "confidence": 0.0, "reason": "oov-token"}
+                    match = None
+                    if syl and index:
+                        match = resolve_oov_homophone(syl, self.vocab, index, self.blank_id)
+                    if match is None:
+                        return {"ok": False, "confidence": 0.0, "reason": "oov-token", **diagnostics()}
+                    tid, kind = match
+                    counts[kind] += 1
                 all_units.append((seg_idx, viseme, int(tid)))
 
         spans, mean_conf = viterbi_ctc_align(log_probs, [tid for _, _, tid in all_units], blank_id=self.blank_id)
         if not spans or not np.isfinite(mean_conf):
-            return {"ok": False, "confidence": 0.0, "reason": "ctc-alignment-failed"}
+            return {"ok": False, "confidence": 0.0, "reason": "ctc-alignment-failed", **diagnostics()}
 
         grouped = [[] for _ in chunks]
         for (index, viseme, _), (start, end, conf) in zip(all_units, spans):
@@ -389,10 +459,11 @@ class CtcCantoneseAligner:
             add_gap(marks, cursor, end)
             cursor = end
             if not any(mark["viseme"] != "REST" for mark in marks):
-                return {"ok": False, "confidence": 0.0, "reason": "no-vowel-marks"}
+                return {"ok": False, "confidence": 0.0, "reason": "no-vowel-marks", **diagnostics()}
             segments.append({"lang": chunk["lang"], "text": chunk["text"],
                              "startMs": ms(start), "endMs": ms(end), "visemes": marks})
-        return {"ok": True, "confidence": confidence, "segments": segments}
+        return {"ok": True, "confidence": confidence, "segments": segments,
+                **diagnostics(include_zero=True)}
 
 
 def load_aligner(args: argparse.Namespace):
@@ -448,16 +519,16 @@ def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
     checked(isinstance(rows, list) and len(rows) > 0, "Missing render.json entries")
 
     active_aligner = aligner
-    aligner_error = None
     if active_aligner is None:
         try:
             active_aligner = load_aligner(args)
-        except Exception as exc:
-            aligner_error = str(exc)
+        except Exception:
+            active_aligner = None
 
     results = []
     aligned_count = 0
     fallback_count = 0
+    total_oov_substitutions = 0
 
     for row in rows[:args.limit]:
         take_id = row["takeId"]
@@ -480,26 +551,37 @@ def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
         sidecar = wav_path.with_suffix(".segments.json")
         chunks = row.get("chunks") or [{"lang": "yue", "text": row["text"]}]
         if active_aligner is None:
-            outcome = {"ok": False, "reason": f"aligner-unavailable: {aligner_error}"}
+            outcome = {"ok": False, "reason": "aligner-unavailable"}
         else:
             try:
                 outcome = active_aligner.align_take(samples, rate, duration_ms, chunks)
-            except (OSError, RuntimeError, ValueError) as exc:
-                outcome = {"ok": False, "reason": f"alignment-failed: {type(exc).__name__}"}
+            except (OSError, RuntimeError, ValueError):
+                outcome = {"ok": False, "reason": "alignment-failed"}
+        oov_subs = int(outcome.get("oovSubstitutions", 0))
+        total_oov_substitutions += oov_subs
+        diagnostics = {"oovSubstitutions": oov_subs}
+        if oov_subs > 0:
+            counts = outcome.get("oovMatchCounts", {})
+            diagnostics["oovMatchCounts"] = {k: int(counts.get(k, 0)) for k in ("exact", "base")}
         conf = float(outcome.get("confidence", 0.0))
         if not np.isfinite(conf):
             conf = 0.0
         reason = None
         if not outcome.get("ok") or not float(args.min_confidence) <= conf <= 1:
             reason = outcome.get("reason") or "below-min-confidence"
+            if reason not in ("aligner-unavailable", "alignment-failed", "below-min-confidence",
+                              "oov-token", "ctc-alignment-failed", "no-vowel-marks",
+                              "no-phonetic-units:ja", "no-phonetic-units:yue", "no-phonetic-units:en"):
+                reason = "alignment-failed"
         else:
             try:
                 canonical_segments = canonicalize_aligned_segments(chunks, outcome["segments"], duration_ms)
-            except (ValueError, KeyError, TypeError, OverflowError) as exc:
-                reason = f"canonical-validation-failed: {exc}"
+            except (ValueError, KeyError, TypeError, OverflowError):
+                reason = "canonical-validation-failed"
         if reason:
             results.append({
                 "takeId": take_id, "status": "fallback-envelope", "reason": reason,
+                **(diagnostics if oov_subs else {}),
                 "confidence": round(conf, 4), **invalidate_stale(sidecar, args.dry_run),
             })
             fallback_count += 1
@@ -516,6 +598,7 @@ def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
         results.append({
             "takeId": take_id,
             "status": "aligned",
+            **diagnostics,
             "confidence": round(conf, 4),
             "visemeCount": sum(len(s["visemes"]) for s in canonical_segments),
         })
@@ -523,6 +606,8 @@ def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
     # Write non-PII diagnostic alignment report (no winner names or text!)
     report = {
         "format": "viseme-align-1",
+        "alignerAvailable": active_aligner is not None,
+        "oovSubstitutions": total_oov_substitutions,
         "minConfidence": float(args.min_confidence),
         "aligned": aligned_count,
         "fallbackEnvelope": fallback_count,
@@ -544,9 +629,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-confidence", type=float, default=0.65)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--require-all-aligned", action="store_true",
+                        help="Exit nonzero if the aligner is unavailable or any take fails alignment")
     return parser
 
 
-if __name__ == "__main__":
-    summary = align_workspace(build_parser().parse_args())
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    summary = align_workspace(args)
     print(json.dumps({k: v for k, v in summary.items() if k != "takes"}, ensure_ascii=False))
+    if args.require_all_aligned and (not summary.get("alignerAvailable", False)
+                                     or summary["fallbackEnvelope"] > 0
+                                     or summary["aligned"] < summary["total"]):
+        print("Required alignment unavailable or incomplete", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
