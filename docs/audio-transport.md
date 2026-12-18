@@ -57,7 +57,7 @@
 
 ## 本機重現
 
-現版有載入限制。`e2e/transport_probe.py` 直接送出原始 `mcAudio.js`，只替換即時輸入模組。播放器現以 `require("./cueBeats.cjs")` 載入動作分析，測試頁沒有提供 CommonJS 載入器，瀏覽器會在建立 `runProbe` 前中斷。以下保留原有量測命令，待探針支援現版模組後才可重測。
+在 Windows 本機 Edge 以 `--iterations 20` 實測通過的 `e2e/transport_probe.py` 版本已透過 `/cjs-shim.js` 提供 `require("./cueBeats.cjs")` 載入器，並同步核對 `speech` 口型分析器與 `mixed` 混音監測器。該版本的輸出 JSON 另附 `cueBeatsSha256`。
 
 重測時使用已備有 Python 3.12、Playwright 和 Edge 或 Chromium 的本機測試環境，在專案根目錄執行以下命令。測試不下載任何依賴，不建立音檔或連接外部服務。結束後關閉測試服務和瀏覽器，向終端輸出 JSON 摘要。
 
