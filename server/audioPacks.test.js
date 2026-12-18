@@ -295,8 +295,12 @@ function lockFile(t, target, code = "EBUSY", failures = Infinity, method = "read
     if (file === target && ++attempts <= failures) throw Object.assign(new Error(code), {code});
     return original(file, ...args);
   });
+  let restored = false;
   return () => {
-    spy.mock.restore();
+    if (!restored) {
+      restored = true;
+      spy.mock.restore();
+    }
     return attempts;
   };
 }
@@ -317,10 +321,18 @@ test("brief clip locks retry once during playback and inspection", async t => {
   const {store, req} = await installedRoles(t);
   const {filePath} = store.lookup(req);
   const unlockRead = lockFile(t, filePath, "EBUSY", 1);
-  assert.ok(store.lookup(req).verified);
+  try {
+    assert.ok(store.lookup(req).verified);
+  } finally {
+    unlockRead();
+  }
   assert.equal(unlockRead(), 2);
   const unlockScan = lockFile(t, filePath, "EBUSY", 1);
-  assert.equal(store.inspectAudio(false).counts.corruptFiles, 0);
+  try {
+    assert.equal(store.inspectAudio(false).counts.corruptFiles, 0);
+  } finally {
+    unlockScan();
+  }
   assert.equal(unlockScan(), 2);
   assert.equal(store.getPackStatus().error, null);
 });
@@ -334,11 +346,15 @@ test("locked clips block legacy playback without quarantine, missing clips stay 
   fs.writeFileSync(path.join(cache, req.voiceId, computeClipHash(req.voiceId, req.text)+".mp3"), mp3());
   for (const code of ["EBUSY", "EPERM", "EACCES", "EMFILE"]) {
     const unlock = lockFile(t, filePath, code);
-    assert.equal(store.lookup(req), null);
-    assert.ok(store.handles(req));
-    assert.ok(store.lookup(req, false));
-    assert.equal(store.getPackStatus().error, null);
-    assert.equal(svc.resolveCachedClip(req), null);
+    try {
+      assert.equal(store.lookup(req), null);
+      assert.ok(store.handles(req));
+      assert.ok(store.lookup(req, false));
+      assert.equal(store.getPackStatus().error, null);
+      assert.equal(svc.resolveCachedClip(req), null);
+    } finally {
+      unlock();
+    }
     assert.equal(unlock(), 6);
     assert.ok(store.lookup(req).verified);
     assert.ok(svc.resolveCachedClip(req).verified);
@@ -356,19 +372,28 @@ test("refresh retries metadata locks, retains verified packs and fails closed on
   const {store, cache, req, pointer} = await installedRoles(t);
   for (const target of [pointer, path.join(store.root, "roles-v1", "manifest.json")]) {
     const release = lockFile(t, target, "EBUSY", 1);
-    assert.equal(store.refreshPacks().error, null);
+    try {
+      assert.equal(store.refreshPacks().error, null);
+    } finally {
+      release();
+    }
     assert.equal(release(), 2);
   }
+  let cold;
   const unlock = lockFile(t, pointer, "EBUSY", Infinity, "lstatSync");
-  const cold = createPackStore(cache);
-  assert.ok(cold.handles(req));
-  assert.equal(cold.lookup(req), null);
-  assert.match(cold.getPackStatus().error, /鎖定/);
-  fs.writeFileSync(path.join(store.root, "edge.json"), "{");
-  assert.throws(() => store.refreshPacks(), {code:"EBUSY"});
-  assert.ok(store.getPackStatus().edgeError);
-  assert.equal(store.getPackStatus().rolesError, null);
-  assert.equal(store.lookup(req).version, "v1");
+  try {
+    cold = createPackStore(cache);
+    assert.ok(cold.handles(req));
+    assert.equal(cold.lookup(req), null);
+    assert.match(cold.getPackStatus().error, /鎖定/);
+    fs.writeFileSync(path.join(store.root, "edge.json"), "{");
+    assert.throws(() => store.refreshPacks(), {code:"EBUSY"});
+    assert.ok(store.getPackStatus().edgeError);
+    assert.equal(store.getPackStatus().rolesError, null);
+    assert.equal(store.lookup(req).version, "v1");
+  } finally {
+    unlock();
+  }
   assert.equal(unlock(), 6);
   fs.unlinkSync(path.join(store.root, "edge.json"));
   assert.equal(cold.refreshPacks().error, null);
@@ -388,7 +413,11 @@ test("imports preserve unreadable rollback pointers until explicit recovery", as
   const target = path.join(store.root, "roles-v3");
   const recover = {...data, recoverPointer:true};
   const unlock = lockFile(t, pointer);
-  await assert.rejects(store.importPack(three.pack, recover), {code:"EBUSY"});
+  try {
+    await assert.rejects(store.importPack(three.pack, recover), {code:"EBUSY"});
+  } finally {
+    unlock();
+  }
   assert.equal(unlock(), 3);
   assert.deepEqual(fs.readFileSync(pointer), original);
   assert.equal(fs.existsSync(target), false);
@@ -428,17 +457,21 @@ test("Windows locks retry both staged directory and pointer renames", async t =>
   const target = path.join(store.root, "roles-v2");
   const rename = fs.promises.rename;
   let staged = 0, switched = 0;
-  t.mock.method(fs.promises, "rename", async (src, dest) => {
+  const spy = t.mock.method(fs.promises, "rename", async (src, dest) => {
     if (dest === target && ++staged === 1) throw Object.assign(new Error(), {code:"EACCES"});
     if (dest === pointer && ++switched <= 2) {
       throw Object.assign(new Error(), {code:switched === 1 ? "EBUSY" : "EPERM"});
     }
     return rename(src, dest);
   });
-  assert.equal((await store.importPack(job.pack, data)).activeVersion, "v2");
-  assert.equal(staged, 2);
-  assert.equal(switched, 3);
-  assert.equal(load(pointer).active.version, "v2");
+  try {
+    assert.equal((await store.importPack(job.pack, data)).activeVersion, "v2");
+    assert.equal(staged, 2);
+    assert.equal(switched, 3);
+    assert.equal(load(pointer).active.version, "v2");
+  } finally {
+    spy.mock.restore();
+  }
 });
 
 test("failed pointer switches remove only newly staged versions and allow immediate retry", async t => {
@@ -454,9 +487,13 @@ test("failed pointer switches remove only newly staged versions and allow immedi
       attempts++;
       throw Object.assign(new Error("locked"), {code:"EPERM"});
     });
+    let restored = false;
     return () => {
-      spy.mock.restore();
-      assert.equal(attempts, 4);
+      if (!restored) {
+        restored = true;
+        spy.mock.restore();
+      }
+      return attempts;
     };
   }
   for (const version of ["v1", "v2"]) {
@@ -466,8 +503,12 @@ test("failed pointer switches remove only newly staged versions and allow immedi
     const req = {clipKey:cue.key, text:cue.text};
     const prior = fs.existsSync(pointer) ? fs.readFileSync(pointer) : null;
     const unblock = blockPointer();
-    await assert.rejects(store.importPack(job.pack, data), {code:"EPERM"});
-    unblock();
+    try {
+      await assert.rejects(store.importPack(job.pack, data), {code:"EPERM"});
+    } finally {
+      unblock();
+    }
+    assert.equal(unblock(), 4);
     assert.deepEqual(fs.readdirSync(store.root).sort(), prior ? ["roles-v1", "roles.json"] : []);
     if (prior) {
       assert.deepEqual(fs.readFileSync(pointer), prior);
@@ -478,8 +519,12 @@ test("failed pointer switches remove only newly staged versions and allow immedi
     assert.equal(store.lookup(req).version, version);
   }
   const unblock = blockPointer();
-  await assert.rejects(store.rollbackPack(data), {code:"EPERM"});
-  unblock();
+  try {
+    await assert.rejects(store.rollbackPack(data), {code:"EPERM"});
+  } finally {
+    unblock();
+  }
+  assert.equal(unblock(), 4);
   assert.deepEqual(fs.readdirSync(store.root).sort(), ["roles-v1", "roles-v2", "roles.json"]);
   assert.equal(load(pointer).active.version, "v2");
 });
@@ -489,7 +534,11 @@ test("a refresh error after pointer commit keeps the newly installed directory",
   await job.build();
   const store = createPackStore(job.cache);
   const unlock = lockFile(t, path.join(store.root, "roles-v1", "manifest.json"));
-  await assert.rejects(store.importPack(job.pack, fixture()), {code:"EBUSY"});
+  try {
+    await assert.rejects(store.importPack(job.pack, fixture()), {code:"EBUSY"});
+  } finally {
+    unlock();
+  }
   assert.equal(unlock(), 3);
   assert.equal(store.refreshPacks().activeVersion, "v1");
 });
