@@ -574,6 +574,82 @@ test('quiz import exposes only safe parser codes', async t => {
   assert.deepEqual(await upload('secret path'), invalid);
 });
 
+test('audio clip route uses readClipRange for GET, HEAD, 206, 416 and 404, falling back when absent', async t => {
+  const { app, base, root, request } = await http(t);
+  const audio = app.locals.audioService;
+  const url = base + 'audio/clip/start';
+  const bytes = Buffer.from([0, 255, 128, 1, 2, 3, 4, 5, 6, 7]);
+  const contentType = 'audio/wav';
+  const calls = [];
+  audio.resolveClip = () => assert.fail('unexpected file fallback');
+  audio.readClipRange = async (cueId, range) => {
+    calls.push([cueId, range]);
+    if (cueId !== 'start') return null;
+    if (range === 'bytes=99-100') return { status: 416, contentRange: 'bytes */10' };
+    if (range === 'bytes=0-3') {
+      return { status: 206, contentType, contentRange: 'bytes 0-3/10', length: 4, bytes: bytes.subarray(0, 4) };
+    }
+    return { status: 200, contentType, length: bytes.length, bytes };
+  };
+
+  for (const method of ['GET', 'HEAD']) {
+    const response = await fetch(url, { method });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('accept-ranges'), 'bytes');
+    assert.equal(response.headers.get('content-type'), contentType);
+    assert.equal(response.headers.get('content-length'), '10');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    if (method === 'HEAD') assert.equal(await response.text(), '');
+    else assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+  }
+
+  const partial = await fetch(url, { headers: { Range: 'bytes=0-3' } });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('accept-ranges'), 'bytes');
+  assert.equal(partial.headers.get('content-range'), 'bytes 0-3/10');
+  assert.equal(partial.headers.get('content-length'), '4');
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), bytes.subarray(0, 4));
+
+  const invalid = await fetch(url, { headers: { Range: 'bytes=99-100' } });
+  assert.equal(invalid.status, 416);
+  assert.equal(invalid.headers.get('content-range'), 'bytes */10');
+  assert.deepEqual(await invalid.json(), {
+    ok: false, error: 'RANGE_NOT_SATISFIABLE', code: 'RANGE_NOT_SATISFIABLE',
+  });
+  assert.equal((await request('audio/clip/countdown', undefined, 404)).code, 'CLIP_NOT_RECORDED');
+  assert.equal((await request('audio/clip/unknown', undefined, 404)).code, 'CLIP_NOT_FOUND');
+  assert.deepEqual(calls, [
+    ['start', undefined], ['start', undefined], ['start', 'bytes=0-3'], ['start', 'bytes=99-100'],
+    ['countdown', undefined], ['unknown', undefined],
+  ]);
+
+  delete audio.readClipRange;
+  const filePath = join(root, 'start.wav');
+  await writeFile(filePath, bytes);
+  audio.resolveClip = cueId => cueId === 'start' ? { filePath, contentType } : null;
+  const fallback = await fetch(url);
+  assert.equal(fallback.status, 200);
+  assert.deepEqual(Buffer.from(await fallback.arrayBuffer()), bytes);
+});
+
+test('quiz ranking lock forwards optional expectedPoolRevision on both aliases and preserves legacy 2-arg calls', async t => {
+  const { app, request } = await http(t);
+  const calls = [];
+  app.locals.quizService.lockRanking = async (...args) => {
+    calls.push(args);
+    return { ok: true };
+  };
+  for (const route of ['quiz/ranking/lock', 'quiz/lock-ranking']) {
+    await request(route, { expectedSha256: 'sha1', expectedPoolRevision: 'pool1' });
+    await request(route, { expectedSha256: 'sha1', expectedPoolRevision: null });
+    await request(route, { expectedSha256: 'sha1' });
+    assert.deepEqual(calls.splice(0), [
+      ['staff-only', 'sha1', 'pool1'], ['staff-only', 'sha1', null], ['staff-only', 'sha1'],
+    ]);
+  }
+});
+
 test('fallback forwards explicit round expectations and preserves legacy calls', async t => {
   const { app, request } = await http(t);
   const calls = [];

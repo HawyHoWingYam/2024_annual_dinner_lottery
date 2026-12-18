@@ -223,7 +223,9 @@ export function createInteractionApp({
     res.json(await quiz.importXlsx({ buffer: Buffer.from(data, 'base64'), fileName, actor }));
   });
   api.post(['/quiz/ranking/lock', '/quiz/lock-ranking'], async (req, res) => {
-    const result = await quiz.lockRanking(req.body.actor, req.body.expectedSha256);
+    const result = Object.hasOwn(req.body, 'expectedPoolRevision')
+      ? await quiz.lockRanking(req.body.actor, req.body.expectedSha256, req.body.expectedPoolRevision)
+      : await quiz.lockRanking(req.body.actor, req.body.expectedSha256);
     await watcher.stop();
     res.json({ ...result, watcherStatus: watcher.status() });
   });
@@ -247,13 +249,27 @@ export function createInteractionApp({
   api.put('/audio/settings', async (req, res) => res.json(await audio.updateSettings(req.body)));
   api.post('/audio/stop', async (req, res) => res.json(await audio.stopAll(req.body.actor, req.body.mute)));
   api.post('/audio/cue', async (req, res) => res.json(await audio.triggerCue(req.body)));
-  api.get('/audio/clip/:cueId', (req, res) => {
-    const clip = audio.resolveClip(req.params.cueId);
+  api.get('/audio/clip/:cueId', async (req, res) => {
+    const canReadRange = typeof audio.readClipRange === 'function';
+    const clip = canReadRange
+      ? await audio.readClipRange(req.params.cueId, req.get('range'))
+      : audio.resolveClip(req.params.cueId);
     if (!clip) {
       const known = audioManifest.some(cue => cue.id === req.params.cueId);
       throw problem(known ? 'CLIP_NOT_RECORDED' : 'CLIP_NOT_FOUND', 404);
     }
-    res.type(clip.contentType).sendFile(clip.filePath, { cacheControl: false });
+    if (!canReadRange) return res.type(clip.contentType).sendFile(clip.filePath, { cacheControl: false });
+    if (clip.status === 416) {
+      const code = clip.code || 'RANGE_NOT_SATISFIABLE';
+      res.set('Content-Range', clip.contentRange);
+      return res.status(416).json({ ok: false, error: code, code });
+    }
+    res.status(clip.status)
+      .set('Accept-Ranges', 'bytes')
+      .set('Content-Type', clip.contentType)
+      .set('Content-Length', String(clip.length));
+    if (clip.contentRange) res.set('Content-Range', clip.contentRange);
+    res.end(req.method === 'HEAD' ? undefined : clip.bytes);
   });
   api.get('/race/state', (req, res) => res.json(race.getAdminState()));
   api.put('/race/cloud-config', async (req, res) => res.json(await race.updateCloudConfig(req.body)));
