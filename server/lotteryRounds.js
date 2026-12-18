@@ -1,13 +1,13 @@
 const { randomUUID } = require("node:crypto");
 const { computeQuotaStats, drawForPrize, findNextPrizeId } = require("../product/src/lottery/lotteryEngine.cjs");
 const { identifier, digest, drawRequestHash, datasetDigest } = require("./lotteryState");
-const { sanitizeNonTieredText, sanitizeDepartment } = require("./speechPlan");
+const { sanitizeNonTieredText, sanitizeDepartment, sanitizePrizeItemName } = require("./speechPlan");
 
 function publicPrize(prize, isRedraw = prize.isRedraw) {
   return {
     prizeId: prize.prizeId,
     displayLabel: sanitizeNonTieredText(prize.label || ""),
-    itemName: sanitizeNonTieredText(prize.itemName),
+    itemName: sanitizePrizeItemName(prize.itemName),
     isRedraw: Boolean(isRedraw)
   };
 }

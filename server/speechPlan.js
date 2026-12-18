@@ -484,21 +484,21 @@ function buildColloquialText(item) {
       return sanitizeNonTieredText(item.text).replace(/^接下來/u, "跟住落嚟");
     }
     case "lottery-open": {
-      const m = /^屋頂打開喇！一齊睇下邊位好運同事帶走 (.+)！$/u.exec(item.text);
+      const m = /^屋頂打開喇！一齊睇下邊位好運同事帶走 (.*)！$/u.exec(item.text);
       return m
         ? `跟住落嚟開獎喇！睇下邊位咁幸運，帶走 ${lotteryName(m[1])} 返屋企！`
         : "跟住落嚟開獎喇！睇下邊位咁幸運！";
     }
     case "lottery-redraw": {
-      const m = /^補抽開始喇！睇下今次 (.+) 花落誰家！$/u.exec(item.text);
+      const m = /^補抽開始喇！睇下今次 (.*) 花落誰家！$/u.exec(item.text);
       return m
         ? `跟住落嚟補抽喇！睇下今次邊位咁幸運，帶走 ${lotteryName(m[1])} 返屋企！`
         : "跟住落嚟補抽喇！睇下今次邊位咁幸運！";
     }
     case "lottery-congrats": {
-      const single = /^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u.exec(item.text);
+      const single = /^結果出爐喇！恭喜晒抽中 (.*) 嘅好運同事！$/u.exec(item.text);
       if (single) return `恭喜晒呀！抽中 ${lotteryName(single[1])} 嘅好運同事，拎晒好禮返屋企啦！`;
-      const multi = /^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u.exec(item.text);
+      const multi = /^恭喜晒以上各位抽中 (.*) 嘅好運同事！$/u.exec(item.text);
       if (multi) return `恭喜晒以上各位好運同事呀！一齊帶走 ${lotteryName(multi[1])}，拎晒好禮返屋企啦！`;
       return sanitizeNonTieredText(item.text);
     }
@@ -547,8 +547,8 @@ function performance(item, options, mode = "roles", style = "expressive") {
       break;
     case "lottery-congrats":
       if (revision) spokenText = item.text
-        .replace(/^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u, (_, prize) => `恭喜晒！${lotteryName(prize)} 係你㗎喇！`)
-        .replace(/^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u, (_, prize) => `恭喜晒各位！一齊攞走 ${lotteryName(prize)}！`);
+        .replace(/^結果出爐喇！恭喜晒抽中 (.*) 嘅好運同事！$/u, (_, prize) => `恭喜晒！${lotteryName(prize)} 係你㗎喇！`)
+        .replace(/^恭喜晒以上各位抽中 (.*) 嘅好運同事！$/u, (_, prize) => `恭喜晒各位！一齊攞走 ${lotteryName(prize)}！`);
       else if (colloquial) spokenText = buildColloquialText(item);
       direction = "有笑意，重音落獎品名，真誠送上祝賀";
       motionPreset = "congrats_bow";
@@ -582,7 +582,7 @@ module.exports = {
   VOICE_PROFILES, SOUNDBOARD_PRESETS, COLLOQUIAL_SOUNDBOARD, RANKING_WORD_PATTERN,
   DEFAULT_VOICE_ID, DEFAULT_PERSONALITY, DEFAULT_EMOTION,
   PERSONALITIES, EMOTIONS, normalizeVoiceId, selectRole, listVoiceProfiles, digest, computeClipHash,
-  sanitizeWinnerName, sanitizePronunciation, buildColloquialText,
+  sanitizeWinnerName, sanitizePronunciation, sanitizePrizeItemName: lotteryName, buildColloquialText,
   sanitizeNonTieredText, sanitizeDepartment, publicCaption, splitMultilingualSegments, scriptHash, getPronunciation,
   buildAwardCoverKey, buildAwardWinnerKey, buildAwardCoverScript, buildAwardWinnerScript,
   buildLotteryOpenScript, buildLotteryCongratsScript, buildExpectedClipPlan, planSignature, performance

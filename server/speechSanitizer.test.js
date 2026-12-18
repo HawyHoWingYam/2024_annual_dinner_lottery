@@ -5,8 +5,11 @@ const assert = require("node:assert/strict");
 const {
   sanitizeNonTieredText: stage, sanitizeDepartment, sanitizeWinnerName, sanitizePronunciation,
   RANKING_WORD_PATTERN, buildAwardWinnerScript, getPronunciation, buildExpectedClipPlan,
-  buildLotteryOpenScript, buildLotteryCongratsScript, buildColloquialText, performance
+  buildLotteryOpenScript, buildLotteryCongratsScript, buildColloquialText, performance,
+  sanitizePrizeItemName, scriptHash, planSignature
 } = require("./speechPlan");
+const { publicPrize } = require("./lotteryRounds");
+const { formatNextDrawViewModel } = require("../product/src/lottery/stageStateMachine.cjs");
 const { phrases, publicText, automaticPhrase, colloquialChoreography, score } = require("./edgeScripts");
 
 test("role and field boundaries remove separators without joining words", () => {
@@ -131,6 +134,68 @@ test("planned captions and spoken aliases use separate screened values", () => {
   assert.equal(performance({...row, spokenText:"恭喜，Small Guest！"}).spokenText, "恭喜，Small Guest！");
   assert.equal(sanitizeWinnerName("陳大文 Grand_pool_1"), "陳大文");
   assert.equal(stage("tier=一等獎恭喜中獎！"), "恭喜中獎！");
+});
+
+test("#253 S10 prize names fall back after sanitization and preserve public names", () => {
+  for (const raw of ["FT_PT", "FT", "tier=Grand", "ticketNo:A01", "Guest", "", "   "]) {
+    assert.equal(sanitizePrizeItemName(raw), "幸運禮品", raw);
+  }
+  for (const raw of ["Grand Prize", "頭獎"]) assert.equal(sanitizePrizeItemName(raw), "精選禮品");
+  for (const raw of ["Grand Hyatt", "MacBook Pro 14 吋"]) assert.equal(sanitizePrizeItemName(raw), raw);
+});
+
+test("#253 S10 a drawable public prize keeps the Stage board visible", () => {
+  const prize = publicPrize({ prizeId: "P1", itemName: "FT_PT", label: "FT" });
+  assert.deepEqual(prize, { prizeId: "P1", displayLabel: "", itemName: "幸運禮品", isRedraw: false });
+  const board = formatNextDrawViewModel({ nextPrize: { ...prize, nextDrawCount: 1 } });
+  assert.equal(board.visible, true);
+  assert.equal(board.itemName, "幸運禮品");
+  assert.equal(board.drawDisabled, false);
+});
+
+test("#253 S10 planned lottery clips agree with runtime scripts across voice styles", () => {
+  const raw = { prizeId: "P1", itemName: "FT_PT" };
+  const pub = publicPrize(raw);
+  const plan = buildExpectedClipPlan({ prizes: [raw] });
+  const publicPlan = buildExpectedClipPlan({ prizes: [pub] });
+  assert.deepEqual(plan, publicPlan);
+  assert.equal(planSignature(plan), planSignature(publicPlan));
+  assert.deepEqual(buildExpectedClipPlan({ prizes: [{ ...raw, itemName: "   " }] }), buildExpectedClipPlan());
+  for (const [key, text] of [
+    ["lottery_open_P1", buildLotteryOpenScript(pub)],
+    ["lottery_redraw_P1", buildLotteryOpenScript({ ...pub, isRedraw: true })],
+    ["lottery_congrats_single_P1", buildLotteryCongratsScript(pub, 1)],
+    ["lottery_congrats_multi_P1", buildLotteryCongratsScript(pub, 5)]
+  ]) {
+    const clip = plan.find(item => item.key === key);
+    assert.ok(clip, key);
+    assert.equal(clip.text, text);
+    assert.equal(scriptHash(clip.text), scriptHash(text));
+    for (const style of ["expressive", "colloquial", "edge", "edge-beats"]) {
+      const mode = style.startsWith("edge") ? "edge" : "roles";
+      assert.deepEqual(performance(clip, {}, mode, style), performance({ ...clip, text }, {}, mode, style));
+    }
+  }
+});
+
+test("#253 S10 blank lottery templates perform like the fallback prize", () => {
+  for (const [category, text] of [
+    ["lottery-open", "屋頂打開喇！一齊睇下邊位好運同事帶走 ！"],
+    ["lottery-redraw", "補抽開始喇！睇下今次  花落誰家！"],
+    ["lottery-congrats", "結果出爐喇！恭喜晒抽中  嘅好運同事！"],
+    ["lottery-congrats", "恭喜晒以上各位抽中  嘅好運同事！"]
+  ]) {
+    const item = { category, text };
+    const fallback = { category, text: text.replace(" ", " 幸運禮品") };
+    assert.match(buildColloquialText(item), /幸運禮品/);
+    for (const style of ["expressive", "colloquial"]) {
+      const result = performance(item, {}, "roles", style);
+      assert.equal(result.spokenText, performance(fallback, {}, "roles", style).spokenText);
+      if (style === "colloquial" || category === "lottery-congrats") {
+        assert.match(result.spokenText, /幸運禮品/);
+      }
+    }
+  }
 });
 
 test("lottery fallback and re-screening apply to extracted fields and unrecognized scripts", () => {
