@@ -32,11 +32,45 @@ function assertNoForbiddenKeys(obj, pathPrefix = "$") {
   }
 }
 
-function createTempFixture({ copyDefaultData = true } = {}) {
+async function closeInOrder(closers) {
+  let firstErr;
+  for (const close of closers) {
+    try {
+      await close();
+    } catch (err) {
+      firstErr ??= err;
+    }
+  }
+  if (firstErr) throw firstErr;
+}
+
+function createTempFixture({ copyDefaultData = true, t = null } = {}) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-server-test-"));
   const dataDir = path.join(rootDir, "data");
   const cacheDir = path.join(rootDir, "cache");
   const staticDir = path.join(rootDir, "static");
+
+  const closers = [];
+  let cleaned = false;
+  const fixture = {
+    rootDir,
+    dataDir,
+    cacheDir,
+    staticDir,
+    cleanup() {
+      if (cleaned) return;
+      fs.rmSync(rootDir, { recursive: true, force: true });
+      cleaned = true;
+    },
+    track(resource) {
+      closers.push(typeof resource === "function" ? resource : () => resource.close());
+      return resource;
+    },
+    async teardown() {
+      await closeInOrder([...closers.splice(0).reverse(), fixture.cleanup]);
+    }
+  };
+  if (t && typeof t.after === "function") t.after(() => fixture.teardown());
 
   fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(cacheDir, { recursive: true });
@@ -50,35 +84,91 @@ function createTempFixture({ copyDefaultData = true } = {}) {
       fs.copyFileSync(path.join(REPO_DATA_DIR, filename), path.join(dataDir, filename));
     }
   }
+  return fixture;
+}
 
+function createStubAvatarBridge() {
+  const getCachedStatus = () => ({
+    online: false, studioUrl: null, characterId: null, expressions: [], props: [],
+    checkedAt: Date.now(), lastError: "stubbed in server.test.js"
+  });
   return {
-    rootDir,
-    dataDir,
-    cacheDir,
-    staticDir,
-    cleanup() {
-      fs.rmSync(rootDir, { recursive: true, force: true });
-    }
+    studioUrl: null,
+    getCachedStatus,
+    async checkStatus() { return getCachedStatus(); },
+    async setState() { return { ok: true }; },
+    async perform() { return { ok: true }; },
+    async interrupt() { return { ok: true }; }
   };
 }
 
-async function startTestServer(options) {
-  const app = createApp(options);
-  const server = await new Promise(resolve => {
-    const s = app.listen(0, "127.0.0.1", () => resolve(s));
-  });
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-
-  return {
+async function startTestServer(options = {}) {
+  const app = createApp(options.avatarBridge !== undefined || options.live2dStudioUrl !== undefined
+    ? options
+    : { ...options, avatarBridge: createStubAvatarBridge() });
+  let server;
+  try {
+    await new Promise((resolve, reject) => {
+      server = app.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+      server.once("error", reject);
+    });
+  } catch (err) {
+    await app.closeWatcher().catch(() => {});
+    throw err;
+  }
+  let closePromise;
+  const srv = {
     app,
     server,
-    baseUrl,
-    async close() {
-      await app.closeWatcher();
-      await new Promise((resolve, reject) => {
-        server.close(err => (err ? reject(err) : resolve()));
-      });
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    close() {
+      return closePromise ??= closeInOrder([
+        () => app.closeWatcher(),
+        () => server.closeIdleConnections?.(),
+        () => new Promise((resolve, reject) => {
+          server.close(err => (err ? reject(err) : resolve()));
+        })
+      ]);
+    }
+  };
+  const owner = options.fixture?.track ? options.fixture : options;
+  owner.track?.(srv);
+  return srv;
+}
+
+function createSseReader(reader, abort) {
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  return async function readSseEvent(predicate, label, timeoutMs = 5000) {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for SSE ${label}`));
+        abort.abort();
+        reader.cancel().catch(() => {});
+      }, timeoutMs);
+    });
+    async function readFrames() {
+      for (;;) {
+        const boundary = /\r?\n\r?\n/.exec(buffer);
+        if (boundary) {
+          const frame = buffer.slice(0, boundary.index);
+          buffer = buffer.slice(boundary.index + boundary[0].length);
+          if (predicate(frame)) return frame;
+          continue;
+        }
+        const { done, value } = await reader.read();
+        if (done) throw new Error(`Stream ended waiting for SSE ${label}`);
+        buffer += decoder.decode(value, { stream: true });
+      }
+    }
+    try {
+      return await Promise.race([readFrames(), deadline]);
+    } finally {
+      clearTimeout(timer);
     }
   };
 }
@@ -127,12 +217,8 @@ async function drawAndComplete(srv, prizeId) {
 }
 
 test("draw key lock protects both consoles without persisting changes or blocking panic and restore", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer(fixture);
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
-  });
   const get = async route => (await fetchJson(srv.baseUrl + "/api/" + route)).body;
   const post = (route, body) => fetchJson(srv.baseUrl + "/api/" + route, {
     method: "POST", body: JSON.stringify(body)
@@ -185,15 +271,12 @@ test("draw key lock protects both consoles without persisting changes or blockin
 });
 
 test("static routes return text/html, /admin redirects, and /api handles CORS cleanly", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   const indexRes = await fetch(`${srv.baseUrl}/`);
@@ -254,15 +337,12 @@ test("static routes return text/html, /admin redirects, and /api handles CORS cl
 });
 
 test("GET /api/state?view=stage leaks zero internal fields and view=admin returns full 700/250/7 health", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   // Default view (no query param) and explicit view=stage
@@ -307,6 +387,12 @@ test("GET /api/state?view=stage leaks zero internal fields and view=admin return
   assert.equal(adminBody.stats.ft.smallMediumCap, 148);
   assert.equal(adminBody.stats.ft.remainingLargeGrandSlots, 15);
   assert.deepEqual(adminBody.records, []);
+  assert.equal(adminBody.avatar.live2dHealth.online, false);
+  assert.equal(adminBody.avatar.live2dHealth.studioUrl, null);
+  const forced = await fetchJson(srv.baseUrl + "/api/admin/avatar/status?force=1");
+  assert.equal(forced.status, 200);
+  assert.equal(forced.body.live2dHealth.online, false);
+  assert.equal(forced.body.live2dHealth.studioUrl, null);
 });
 
 test("draw, prize selection, version bumps, and persistence reload across fresh createApp instance", async t => {
@@ -424,15 +510,12 @@ test("draw, prize selection, version bumps, and persistence reload across fresh 
 });
 
 test("voiding winners refunds pool quota, re-opens prize, supports selectForRedraw, and permanently excludes voided tickets", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   // Draw P32 (10 winners)
@@ -521,15 +604,12 @@ test("voiding winners refunds pool quota, re-opens prize, supports selectForRedr
 });
 
 test("GET /api/admin/csv/template/:kind returns UTF-8 BOM text/csv for all 3 kinds and 400 for unknown", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   const parsers = {
@@ -560,15 +640,12 @@ test("GET /api/admin/csv/template/:kind returns UTF-8 BOM text/csv for all 3 kin
 });
 
 test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and enforce mid-event protections", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   const originalParticipantsCsv = fs.readFileSync(path.join(fixture.dataDir, "participants.csv"), "utf8");
@@ -769,15 +846,12 @@ test("CSV validate & apply block invalid uploads, hot-reload valid uploads, and 
 });
 
 test("audit CSV and XLSX exports include UTF-8 BOM, exact 13 headers (A+B), and both VALID and VOIDED rows", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   // Draw P32 (10 winners), void 1 with selectForRedraw: true, redraw 1 replacement -> 10 VALID + 1 VOIDED = 11 rows
@@ -849,15 +923,12 @@ test("audit CSV and XLSX exports include UTF-8 BOM, exact 13 headers (A+B), and 
 });
 
 test("POST /api/admin/reset clears records, resets selectedPrizeId, rewrites empty audit CSV, and unlocks CSV uploads", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   await drawAndComplete(srv);
@@ -893,7 +964,7 @@ test("POST /api/admin/reset clears records, resets selectedPrizeId, rewrites emp
 });
 
 test("blank prize label stays empty string in stage displayLabel and completing all prizes yields allCompleted=true", async t => {
-  const fixture = createTempFixture({ copyDefaultData: false });
+  const fixture = createTempFixture({ t, copyDefaultData: false });
 
   fs.writeFileSync(
     path.join(fixture.dataDir, "participants.csv"),
@@ -927,13 +998,10 @@ test("blank prize label stays empty string in stage displayLabel and completing 
   );
 
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   const beforeDraw = await fetchJson(`${srv.baseUrl}/api/state?view=stage`);
@@ -960,15 +1028,12 @@ test("blank prize label stays empty string in stage displayLabel and completing 
 });
 
 test("POST /api/draw -> void -> redraw preserves exact subItem slot on P31 (旅遊享受類) with zero stage leaks", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   // Draw P31 (旅遊享受類: 5 distinct subItems)
@@ -1009,16 +1074,13 @@ test("POST /api/draw -> void -> redraw preserves exact subItem slot on P31 (旅�
 });
 
 test("awards CSV hot-reloads even with lottery history, interleaves cleanly with lottery state, and never leaks forbidden keys", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir,
     random: () => 0.1
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   // Perform a real lottery draw first so hasHistory === true
@@ -1114,47 +1176,44 @@ test("awards CSV hot-reloads even with lottery history, interleaves cleanly with
 });
 
 test("video streaming upload, HTTP Range 206 playback, transport controls, linked award shortcut, and SSE push work end-to-end", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
   });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
-  });
 
   // Connect SSE listener before mutating state
   const sseAbort = new AbortController();
-  const sseRes = await fetch(`${srv.baseUrl}/api/events`, { signal: sseAbort.signal });
-  assert.equal(sseRes.status, 200);
-  assert.ok((sseRes.headers.get("content-type") || "").includes("text/event-stream"));
-  const sseReader = sseRes.body.getReader();
-  const firstChunk = await sseReader.read();
-  const firstText = Buffer.from(firstChunk.value).toString("utf8");
-  assert.ok(firstText.includes("event: connected"));
+  let sseReader;
+  try {
+    const sseRes = await fetch(`${srv.baseUrl}/api/events`, { signal: sseAbort.signal });
+    assert.equal(sseRes.status, 200);
+    assert.ok((sseRes.headers.get("content-type") || "").includes("text/event-stream"));
+    sseReader = sseRes.body.getReader();
+    const readEvent = createSseReader(sseReader, sseAbort);
+    await readEvent(frame => /^event: connected\r?$/m.test(frame), "connected");
 
-  // Upload two sample video buffers via streaming upload
-  const fakeVideoA = Buffer.from("0123456789abcdef-video-a-payload");
-  const upA = await fetch(`${srv.baseUrl}/api/admin/videos/upload`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/octet-stream",
-      "X-File-Name": encodeURIComponent("01_開場介紹.mp4")
-    },
-    body: fakeVideoA
-  });
-  assert.equal(upA.status, 200);
-  const upAJson = await upA.json();
-  assert.equal(upAJson.ok, true);
-  assert.equal(upAJson.filename, "01_開場介紹.mp4");
+    const fakeVideoA = Buffer.from("0123456789abcdef-video-a-payload");
+    const upA = await fetch(`${srv.baseUrl}/api/admin/videos/upload`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": encodeURIComponent("01_開場介紹.mp4")
+      },
+      body: fakeVideoA
+    });
+    assert.equal(upA.status, 200);
+    const upAJson = await upA.json();
+    assert.equal(upAJson.ok, true);
+    assert.equal(upAJson.filename, "01_開場介紹.mp4");
 
-  // Verify SSE pushed an update event immediately
-  const secondChunk = await sseReader.read();
-  const secondText = Buffer.from(secondChunk.value).toString("utf8");
-  assert.ok(secondText.includes("event: update"));
-  sseAbort.abort();
+    await readEvent(frame => /^event: update\r?$/m.test(frame), "update");
+  } finally {
+    if (sseReader) await sseReader.cancel().catch(() => {});
+    sseAbort.abort();
+  }
 
   // Verify HTTP Range 206 streaming works on /server/data/videos/
   const rangeRes = await fetch(`${srv.baseUrl}/server/data/videos/${encodeURIComponent("01_開場介紹.mp4")}`, {
@@ -1229,35 +1288,30 @@ test("video streaming upload, HTTP Range 206 playback, transport controls, linke
   assert.equal(delRes.body.state.videos.items.length, 0);
 });
 
-async function attachProjection(t, srv) {
+async function attachProjection(t, srv, fixture = null) {
   const abort = new AbortController();
   const response = await fetch(srv.baseUrl + "/api/events", { signal: abort.signal });
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  t.after(() => abort.abort());
-  let buffer = "";
+  const reader = response.body.getReader();
+  const close = async () => {
+    abort.abort();
+    await reader.cancel().catch(() => {});
+  };
+  if (fixture?.track) fixture.track(close);
+  else t.after(close);
+  const readEvent = createSseReader(reader, abort);
   const stageId = randomUUID();
   const post = (url, data) => fetchJson(srv.baseUrl + url, {
     method: "POST", body: JSON.stringify({ stageId, ...data })
   });
   assert.equal((await post("/api/stage/presence", {})).body.primary, true);
   async function next(type) {
-    const guard = setTimeout(() => abort.abort(), 3500);
-    try {
-      for (;;) {
-        if (!buffer.includes("\n\n")) {
-          const data = await reader.read();
-          if (data.done) throw new Error("stream closed");
-          buffer += data.value;
-          continue;
-        }
-        const at = buffer.indexOf("\n\n");
-        const msg = buffer.slice(0, at);
-        buffer = buffer.slice(at + 2);
-        if (!msg.startsWith("event: mc\n")) continue;
-        const m = JSON.parse(msg.split("data: ")[1]);
-        if (m.stageId === stageId && m.type === type) return m;
-      }
-    } finally { clearTimeout(guard); }
+    let message;
+    await readEvent(frame => {
+      if (!/^event: mc\r?$/m.test(frame)) return false;
+      message = JSON.parse(frame.split("data: ")[1]);
+      return message.stageId === stageId && message.type === type;
+    }, `mc ${type}`, 3500);
+    return message;
   }
   return { next, post, ack: async (cue, event) => {
     const r = await post("/api/stage/mc", { seq: cue.seq, cueId: cue.cueId, event });
@@ -1266,7 +1320,7 @@ async function attachProjection(t, srv) {
 }
 
 test("AI MC award sequencer reads winners sequentially with card highlights and mutes immediately on video playback or PANIC HIDE", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   fs.writeFileSync(
     path.join(fixture.dataDir, "awards.csv"),
     "\uFEFFsection_id,section_title,subtitle,name,department,note,per_page,video_file\r\n" +
@@ -1307,6 +1361,7 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
   });
 
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir,
@@ -1314,12 +1369,8 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
     ttsService: fakeTts,
     awardInterWinnerPauseMs: 40
   });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
-  });
 
-  const screen = await attachProjection(t, srv);
+  const screen = await attachProjection(t, srv, fixture);
   // Switch voice to male_host & prebake
   const voiceSwitch = await fetchJson(`${srv.baseUrl}/api/admin/avatar/control`, {
     method: "POST",
@@ -1395,7 +1446,7 @@ test("AI MC award sequencer reads winners sequentially with card highlights and 
 });
 
 test("AI MC /speak rejects manual hidden slot (400), set-expression skips bridge calls during active video, /favicon.ico returns 204, and watchFiles canonicalizes temp dirs", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   fs.mkdirSync(path.join(fixture.dataDir, "videos"), { recursive: true });
   fs.writeFileSync(path.join(fixture.dataDir, "videos", "clip.mp4"), "0123456789abcdef", "utf8");
 
@@ -1429,6 +1480,7 @@ test("AI MC /speak rejects manual hidden slot (400), set-expression skips bridge
   });
 
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir,
@@ -1436,12 +1488,8 @@ test("AI MC /speak rejects manual hidden slot (400), set-expression skips bridge
     avatarBridge: fakeBridge,
     ttsService: fakeTts
   });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
-  });
 
-  const screen = await attachProjection(t, srv);
+  const screen = await attachProjection(t, srv, fixture);
   // P2-10: /favicon.ico returns 204 instead of 404
   const favRes = await fetch(`${srv.baseUrl}/favicon.ico`);
   assert.equal(favRes.status, 204);
@@ -1556,7 +1604,7 @@ test("AI MC /speak rejects manual hidden slot (400), set-expression skips bridge
 });
 
 test("video delete rejects same-filename replacement during async confirmation, watchFiles playlist cache invalidates cleanly, CSV preview never reuses live health, and mirror status stays admin-only", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const mirrorDir = path.join(fixture.rootDir, "usb-mirror");
 
   // Disjoint mirror path enforced at createApp startup
@@ -1580,15 +1628,12 @@ test("video delete rejects same-filename replacement during async confirmation, 
   });
 
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir,
     watchFiles: true,
     mirrorDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   // 1. Live health memoization must NEVER leak into CSV preview validation or vice-versa
@@ -1678,15 +1723,12 @@ test("video delete rejects same-filename replacement during async confirmation, 
 });
 
 test("Wave-2 integration: /api/sfx routes, set-sfx, set-preset, set-aec-ns, and GPU delegate presence work end-to-end", async t => {
-  const fixture = createTempFixture();
+  const fixture = createTempFixture({ t });
   const srv = await startTestServer({
+    fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
     staticDir: fixture.staticDir
-  });
-  t.after(async () => {
-    await srv.close();
-    fixture.cleanup();
   });
 
   // 1. /api/sfx catalog & bundled CC0 WAV serving
@@ -1797,4 +1839,52 @@ test("stage channel orders profile-only updates and clears invalid or released p
   beat(first.profileRevision);
   channel.presence({ stageId: "main", release: true });
   assert.equal(channel.view().profileRevision, undefined);
+});
+
+test("fixture closes in reverse order, isolates Studio, and reads buffered SSE with a deadline", async t => {
+  const fixture = createTempFixture({ t });
+  const order = [];
+  const record = name => {
+    assert.equal(fs.existsSync(fixture.rootDir), true);
+    order.push(name);
+  };
+  fixture.track(() => record("first"));
+  fixture.track({ close: async () => record("last") });
+  await fixture.teardown();
+  assert.deepEqual(order, ["last", "first"]);
+  assert.equal(fs.existsSync(fixture.rootDir), false);
+
+  const failing = createTempFixture({ t, copyDefaultData: false });
+  let remainingClosed = false;
+  failing.track(() => { remainingClosed = fs.existsSync(failing.rootDir); });
+  failing.track(() => { throw new Error("close failed"); });
+  await assert.rejects(failing.teardown(), /close failed/);
+  assert.equal(remainingClosed, true);
+  assert.equal(fs.existsSync(failing.rootDir), false);
+
+  const abort = new AbortController();
+  let cancelled = false;
+  const reader = new ReadableStream({
+    start(controller) {
+      const bytes = Buffer.from("data: \u958b\r\n\r\nevent: update\n\n");
+      controller.enqueue(bytes.subarray(0, 7));
+      controller.enqueue(bytes.subarray(7));
+    },
+    cancel() { cancelled = true; }
+  }).getReader();
+  const readEvent = createSseReader(reader, abort);
+  assert.equal(await readEvent(() => true, "data"), "data: \u958b");
+  assert.equal(await readEvent(() => true, "update"), "event: update");
+  await assert.rejects(readEvent(() => true, "missing", 25), /Timed out after 25ms waiting for SSE missing/);
+  assert.equal(abort.signal.aborted, true);
+  assert.equal(cancelled, true);
+
+  const live = createTempFixture({ t });
+  const srv = await startTestServer({ fixture: live, dataDir: live.dataDir, cacheDir: live.cacheDir, staticDir: live.staticDir });
+  const status = await fetchJson(srv.baseUrl + "/api/admin/avatar/status?force=1");
+  assert.equal(status.status, 200);
+  assert.equal(status.body.live2dHealth.online, false);
+  assert.equal(status.body.live2dHealth.studioUrl, null);
+  await live.teardown();
+  assert.equal(srv.server.listening, false);
 });
