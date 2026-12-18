@@ -77,7 +77,14 @@ foreach ($key in $paths.Keys) {
     if ($PSBoundParameters.ContainsKey($key)) {
         $value = $PSBoundParameters[$key]
         if ([string]::IsNullOrWhiteSpace($value)) { throw "Empty path: $key" }
-        $cli += @($paths[$key], $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($value))
+        if ($value.Contains('"')) { throw "Invalid path (embedded quote): $key" }
+        $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($value)
+        if ($resolved.Contains('"')) { throw "Invalid path (embedded quote): $key" }
+        # A final backslash can escape the closing native argument quote in PS 5.1.
+        $trimmed = $resolved.TrimEnd('\', '/')
+        if ($trimmed -match '^[A-Za-z]:$') { $resolved = $trimmed + '\' }
+        elseif ($trimmed.Length -gt 0) { $resolved = $trimmed }
+        $cli += @($paths[$key], $resolved)
     }
 }
 & $node $launcher @cli

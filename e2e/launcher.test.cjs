@@ -690,27 +690,186 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
 test("live PID leases protect old builds and Vite caches while dead and unleased builds are pruned", async t => {
   const root = fixture(t);
   const live = "0123456789abcdef-live", vite = "vite-6.1.0-live";
-  const { leaseBuild } = require(ENTRY);
+  const { leaseBuild, BUILD_OWNER_MARKER } = require(ENTRY);
   const lease = await leaseBuild(root, () => ({ dir: path.join(root, live, "dist") }), vite);
   t.after(lease.release);
   const leases = path.join(root, ".leases");
   const dead = "0123456789abcdef-dead", unused = "vite-6.2.0-unused";
   const old = new Date(Date.now() - 3600000);
-  for (const name of [live, vite, dead, unused, "other"]) {
-    fs.mkdirSync(path.join(root, name));
-    fs.utimesSync(path.join(root, name), old, old);
+  const build = "0123456789abcdef-";
+  const keep = [live, vite, "other", build + "unmarked", "vite-6.2.0-unmarked", build + "state",
+    "vite-6.2.0-data", build + "invalid"];
+  const remove = [dead, unused, build + "ready", build + "owned", "vite-6.2.0-dead"];
+  for (const name of [...keep, ...remove]) {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir);
+    if ([live, vite, unused, build + "owned", build + "state", "vite-6.2.0-data"].includes(name)) {
+      fs.writeFileSync(path.join(dir, BUILD_OWNER_MARKER), JSON.stringify({
+        managedBy: "startShow", kind: name.startsWith("vite-") ? "vite-cache" : "build"
+      }));
+    }
+    if (name === build + "ready") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k","output":"o"}');
+    if (name === build + "invalid") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k"}');
+    if (name === build + "state") fs.writeFileSync(path.join(dir, "state.json"), "{}");
+    if (name === "vite-6.2.0-data") fs.writeFileSync(path.join(dir, "participants.csv"), "");
+    fs.utimesSync(dir, old, old);
   }
   const exited = spawnSync(process.execPath, ["-e", ""]);
-  fs.writeFileSync(path.join(leases, "dead.json"), JSON.stringify({ pid: exited.pid, distName: dead }));
+  fs.writeFileSync(path.join(leases, "dead.json"), JSON.stringify({
+    pid: exited.pid, distName: dead, viteCacheName: "vite-6.2.0-dead"
+  }));
   const result = spawnSync(process.execPath, ["-e",
     "require(process.argv[1]).leaseBuild(process.argv[2], () => ({dir: process.cwd()})).then(l => l.release())",
     ENTRY, root], cwd);
   assert.equal(result.status, 0, String(result.stderr));
-  for (const name of [live, vite, "other"]) assert.ok(fs.existsSync(path.join(root, name)));
-  for (const name of [dead, unused]) assert.ok(!fs.existsSync(path.join(root, name)));
+  for (const name of keep) assert.ok(fs.existsSync(path.join(root, name)), name);
+  for (const name of remove) assert.ok(!fs.existsSync(path.join(root, name)), name);
   lease.release();
   assert.deepEqual(fs.readdirSync(leases), []);
 });
+
+
+test("event paths cannot overlap managed builds through CLI or direct verification", t => {
+  const { BUILDS, verifyData } = require(ENTRY);
+  const { data, cache, mirror } = eventFixture(t);
+  const alias = path.join(path.dirname(data), "repo");
+  fs.symlinkSync(ROOT, alias, "junction");
+  for (const name of ["data", "cache", "mirror"]) {
+    for (const dir of [BUILDS, path.dirname(BUILDS), path.join(BUILDS, "nested"), path.join(alias, "artifacts")]) {
+      const paths = { data, cache, mirror, [name]: dir };
+      const args = Object.entries(paths).flatMap(([key, value]) => ["--" + key + "-dir", value]);
+      const expected = /disjoint from the managed build directory/;
+      assert.match(invoke([...offline, "--offline", "--check-only", ...args]).reason, expected);
+      assert.throws(() => verifyData({ dataDir: paths.data, cacheDir: paths.cache, mirrorDir: paths.mirror }), expected);
+    }
+  }
+});
+
+const windowsOnly = { skip: process.platform !== "win32" };
+test("PowerShell preserves spaced event paths and drive roots in native argv", windowsOnly, async t => {
+  const { data, cache, mirror } = eventFixture(t);
+  const dirs = [data, cache, mirror].map(dir => dir + " space");
+  fs.renameSync(data, dirs[0]);
+  fs.renameSync(cache, dirs[1]);
+  const stub = path.join(fixture(t), "argv.cjs");
+  fs.writeFileSync(stub, "console.log(JSON.stringify(process.argv.slice(2))); process.exit(0)");
+  const root = path.parse(ROOT).root;
+  for (const suffix of ["\\", "/"]) {
+    const args = ["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice", "-LotteryPort", String((await available())[0]),
+      "-DataDir", dirs[0] + suffix, "-CacheDir", dirs[1] + suffix, "-MirrorDir", dirs[2] + suffix];
+    const info = invoke(args, 0, true);
+    assert.equal(info.mirror.path, dirs[2]);
+    assert.equal(info.eventData.participants, 2);
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-File", PS, ...args, "-DistDir", root],
+      { ...cwd, encoding: "utf8", env: { ...process.env, NODE_OPTIONS: "--require=" + JSON.stringify(stub) } });
+    assert.equal(result.status, 0, result.stderr);
+    const argv = JSON.parse(result.stdout);
+    for (const [i, name] of ["data", "cache", "mirror", "dist"].entries()) {
+      assert.equal(argv[argv.indexOf("--" + name + "-dir") + 1], [...dirs, root][i]);
+    }
+  }
+});
+
+test("PowerShell rejects embedded quotes", windowsOnly, () => {
+  const result = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+    "& ./start-show.ps1 -Offline -CheckOnly -NoStudio -NoVoice -DataDir ('a' + [char]34 + 'b')"],
+  { ...cwd, encoding: "utf8" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /embedded quote/i);
+});
+
+test("verifyData compares audit bytes and distinguishes absent audits with and without records", t => {
+  const { data, cache } = eventFixture(t);
+  const help = require("../server/help");
+  const audit = path.join(cache, help.AUDIT_CSV_FILENAME);
+  function verify(...expected) {
+    const { auditPresent, auditMatches, auditPending } = require(ENTRY).verifyData({ dataDir: data, cacheDir: cache });
+    assert.deepEqual([auditPresent, auditMatches, auditPending], expected);
+  }
+  verify(false, null, false);
+  const records = [{ recordId: "R1", prizeId: "P1", itemName: "BOX", ticketNo: "T1", participantId: "TEST1",
+    name: "TEST-ALPHA", pool: "Demo", tier: "Grand", drawnAt: new Date().toISOString(), status: "VALID" }];
+  fs.writeFileSync(path.join(cache, help.STATE_FILENAME), JSON.stringify({ version: 1, selectedPrizeId: null, records }));
+  verify(false, null, true);
+  fs.writeFileSync(audit, help.buildAuditCsv(records));
+  verify(true, true, false);
+  fs.appendFileSync(audit, "stale");
+  verify(true, false, true);
+});
+
+test("LLVC requires CPU inference and reports optional CUDA independently", t => {
+  const profiles = path.join(fixture(t), "profiles.json");
+  const file = path.join(path.dirname(profiles), "dummy.onnx");
+  fs.writeFileSync(file, "model");
+  const sha256 = require("node:crypto").createHash("sha256").update("model").digest("hex");
+  fs.writeFileSync(profiles, JSON.stringify({ male_host: { file, sha256 } }));
+  const versions = Object.fromEntries(fs.readFileSync(path.join(path.dirname(ENTRY), "requirements-voice.txt"), "utf8")
+    .split(/\r?\n/).filter(line => line.includes("==")).map(line => line.split("==")));
+  const cpu = "CPUExecutionProvider", cuda = "CUDAExecutionProvider";
+  function run(inference, cpuOk, cudaOk) {
+    return require(ENTRY).voiceInfo({ profiles, python: process.execPath, voiceEngine: "llvc", inference }, (_, args) => {
+      const provider = args.at(-1);
+      const value = [cpu, cuda].includes(provider) ? { ok: provider === cpu ? cpuOk : cudaOk, providers: [provider] }
+        : { importsOk: true, versions, providers: [cuda, cpu] };
+      return { status: 0, stdout: JSON.stringify(value) };
+    });
+  }
+  for (const mode of ["cpu", "auto"]) assert.throws(() => run(mode, false, true), /LLVC CPU inference probe failed/);
+  for (const ok of [false, true]) {
+    const info = run("auto", true, ok);
+    assert.equal(info.inferenceProbeOk, true);
+    assert.equal(info.inferenceProbe.provider, cpu);
+    assert.equal(info.gpuProbe.provider, cuda);
+    assert.equal(info.gpuProbe.ok, ok);
+    assert.equal(info.cudaProbeOk, ok);
+  }
+});
+
+test("voice startup budgets and service timeout are enforced", async t => {
+  const { service, voiceStartupTimeoutMs } = require(ENTRY);
+  assert.equal(voiceStartupTimeoutMs("llvc"), 45000);
+  assert.equal(voiceStartupTimeoutMs("meanvc2-cuda"), 120000);
+  assert.equal(voiceStartupTimeoutMs("rvc-cuda"), 120000);
+  const children = [];
+  const ready = service("silent", process.execPath, ["-e", "process.stdin.resume()"], ROOT, children,
+    { startupTimeoutMs: 100 });
+  t.after(() => children[0].close());
+  await assert.rejects(ready, /startup timed out/);
+  const closing = children[0].close();
+  assert.equal(children[0].close(), closing);
+  await closing;
+});
+
+for (const orphan of [false, true]) {
+  test(orphan ? "service bounds shutdown with orphaned pipes" : "service kills the Windows process tree",
+    { skip: !orphan && process.platform !== "win32", timeout: 10000 }, async t => {
+      const children = [];
+      const script = [
+        'const child = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(()=>{}, 15000)"],',
+        '  { windowsHide: true, stdio: ["ignore", "inherit", "inherit"] });',
+        'child.unref();',
+        'console.log(JSON.stringify({ ready: true, pid: process.pid, grandchild: child.pid }));',
+        orphan ? '' : 'setTimeout(()=>{}, 15000);'
+      ].join("\n");
+      const ready = require(ENTRY).service("tree", process.execPath, ["-e", script], ROOT, children, {
+        startupTimeoutMs: 3000, closeGraceMs: 100, closeForceMs: orphan ? 200 : 2500,
+        ...(orphan ? { killTree() {} } : {})
+      });
+      t.after(() => children[0].close());
+      const { pid, grandchild } = await ready;
+      t.after(() => {
+        for (const id of [pid, grandchild]) {
+          try { process.kill(id, "SIGKILL"); } catch { /* Already gone. */ }
+        }
+      });
+      if (orphan) await new Promise(resolve => setTimeout(resolve, 200));
+      const start = Date.now();
+      await children[0].close();
+      assert.ok(Date.now() - start < (orphan ? 1200 : 4000));
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      if (!orphan) assert.throws(() => process.kill(grandchild, 0), { code: "ESRCH" });
+    });
+}
 
 test("primitive JSON leases suspend pruning without blocking a new launcher", async t => {
   const { leaseBuild } = require(ENTRY);
@@ -883,10 +1042,13 @@ test("torch-only preflight reports CUDA and cuDNN only after a successful probe"
   const { gpuProfiles } = require(ENTRY);
   const config = { voiceEngine: "rvc-cuda" };
   const stdout = JSON.stringify({ blockSizes: { male_host: 640 }, tuning: { male_host: { format: "rvc-pth-v2" } } });
-  const probe = status => (_, args) => {
+  const probe = status => (_, args, opts) => {
     if (args[4].includes("torch.cuda.is_available")) {
       assert.match(args[4], /from rvc import load_cuda_synthesizer/);
-      return { status };
+      assert.ok(args[4].includes('(torch.ones((2, 2), device="cuda") @ torch.ones((2, 2), device="cuda")).sum().item()'));
+      assert.equal(opts.timeout, 90000);
+      assert.equal(opts.env.CUDA_CACHE_DISABLE, process.env.CUDA_CACHE_DISABLE);
+      return { status, stderr: status ? "sm_120: no kernel image" : "" };
     }
     return { status: 0, stdout };
   };
