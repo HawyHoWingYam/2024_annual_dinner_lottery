@@ -116,7 +116,7 @@ def run_resync(show):
     events = show.get_log()
     assert sum(e.get("sse") and e["type"]=="live-start" or False for e in events) == 1
     assert sum(e.get("event")=="live-started" and not e.get("retry") for e in events) == 1
-    assert not any(e.get("event") in ("failed","live-failed") for e in events)
+    assert not any(e.get("event") in ("failed", "live-error") for e in events)
     assert media == show.get_log("media")
     assert not rig.evaluate("captureLog.length")
     for page in [show.admin, show.assistant, show.preview]:
