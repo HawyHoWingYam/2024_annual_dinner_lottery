@@ -1,7 +1,11 @@
 """Offline production helper for the VoxCPM2 Python API. No downloads or playback."""
 
 import argparse
+import errno
 import hashlib
+import tempfile
+import time
+from contextlib import redirect_stderr, redirect_stdout, suppress
 import json
 import os
 import re
@@ -37,9 +41,61 @@ def audio_sha(path):
     return sha(read(path, 16 * 1024**2))
 
 
+def _replace_with_retry(src: Path, dst: Path, retries: int = 8, delay: float = 0.02):
+    try:
+        for attempt in range(retries + 1):
+            try:
+                return os.replace(src, dst)
+            except OSError as exc:
+                transient = (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                             or exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY))
+                if not transient or attempt == retries:
+                    raise
+                time.sleep(delay * (attempt + 1))
+    finally:
+        src.unlink(missing_ok=True)
+
+
+def _require_absent(dst):
+    if dst.exists() or dst.is_symlink():
+        raise FileExistsError(dst)
+
+
+def _publish_exclusive(tmp: Path, dst: Path):
+    try:
+        _require_absent(dst)
+        try:
+            os.link(tmp, dst)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOSYS, errno.EXDEV, errno.EOPNOTSUPP):
+                raise
+            _require_absent(dst)
+            _replace_with_retry(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _write_json(path, record, publish):
+    out = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                      dir=path.parent, suffix=".tmp", delete=False)
+    tmp = Path(out.name)
+    try:
+        with out:
+            json.dump(record, out, ensure_ascii=False, allow_nan=False)
+            out.flush()
+            os.fsync(out.fileno())
+        publish(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write_json(path, record):
-    with path.open("x", encoding="utf-8", newline="\n") as out:
-        json.dump(record, out, ensure_ascii=False, allow_nan=False)
+    _require_absent(path)
+    _write_json(path, record, _publish_exclusive)
+
+
+def write_json_atomic(path, record):
+    _write_json(path, record, _replace_with_retry)
 
 
 def plan(work):
@@ -47,9 +103,14 @@ def plan(work):
     checked(isinstance(rows, list) and rows, "Missing rendering jobs")
     seen = set()
     for row in rows:
-        if (not ID.fullmatch(row["takeId"]) or row["takeId"] in seen
-                or row["voiceId"] not in ANCHORS or not row["text"].strip()):
-            raise ValueError("Invalid rendering job")
+        checked(isinstance(row, dict) and all(isinstance(row.get(k), str) for k in
+                ("takeId", "voiceId", "personality", "emotion", "instruction", "text"))
+                and ID.fullmatch(row["takeId"]) and row["takeId"] not in seen
+                and row["voiceId"] in ANCHORS and row["text"].strip()
+                and isinstance(row.get("chunks"), list)
+                and all(isinstance(c, dict) and isinstance(c.get("text"), str)
+                        and c.get("lang") in ("yue", "ja", "en") for c in row["chunks"]),
+                "Invalid rendering job")
         seen.add(row["takeId"])
     return rows
 
@@ -57,9 +118,10 @@ def plan(work):
 def origin(work):
     """Check the pair produced by prepare, without parsing the underlying roster."""
     doc = json.loads(read(work/"render-origin.json", 32768))
-    checked(doc["format"] == "voice-render-1" and re.fullmatch("[0-9a-f]{32}", doc["renderId"])
-            and doc["jobsSha256"] == sha(read(work/"jobs.json", 64 * 1024**2))
-            and doc["renderSha256"] == sha(read(work/"render.json", 64 * 1024**2)),
+    checked(isinstance(doc, dict) and "batch" in doc and isinstance(doc.get("batch"), (dict, type(None)))
+            and isinstance(doc.get("renderId"), str) and doc.get("format") == "voice-render-1" and re.fullmatch("[0-9a-f]{32}", doc["renderId"])
+            and doc.get("jobsSha256") == sha(read(work/"jobs.json", 64 * 1024**2))
+            and doc.get("renderSha256") == sha(read(work/"render.json", 64 * 1024**2)),
             "Work or rendering plan changed. Prepare a new workspace.")
     return doc
 
@@ -86,37 +148,67 @@ def pending_rows(work, rows, batch):
     for row in rows:
         file = work/"takes"/(row["takeId"]+".wav")
         proof = receipts/(row["takeId"]+".json")
-        checked(not file.with_suffix(".mp3").exists() and not file.is_symlink() and not proof.is_symlink(),
+        sidecar = file.with_suffix(".segments.json")
+        checked(not sidecar.is_symlink() and not file.with_suffix(".mp3").exists() and not file.is_symlink() and not proof.is_symlink(),
                 "Use an independent workspace for external audio")
-        if not file.exists() and not proof.exists() and not file.with_suffix(".segments.json").exists():
+        if not file.exists() and not proof.exists() and not sidecar.exists():
             pending.append(row)
             continue
         try:
-            valid = batch and json.loads(read(proof,4096)) == receipt(
-                batch_sha, row, batch["anchors"][row["voiceId"]], audio_sha(file))
-        except (ValueError, OSError):
+            wav_sha = audio_sha(file)
+            valid = batch and json.loads(read(proof, 4096)) == receipt(
+                batch_sha, row, batch["anchors"][row["voiceId"]], wav_sha)
+            if valid and sidecar.exists():
+                metadata = json.loads(read(sidecar, 16 * 1024**2))
+                valid = isinstance(metadata, dict) and metadata.get("sha256") == wav_sha
+        except (ValueError, OSError, KeyError, TypeError):
             valid = False
         checked(valid, "Unverified or changed WAV. Check the original take and its receipt: "+row["takeId"])
     return pending
 
 
-def load_engine(args):
-    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
-    import numpy as np
-    import soundfile as sf
-    from voxcpm import VoxCPM
+REMOTE_PATH_RE = re.compile(r"^(?:[\\/]{2}|[a-zA-Z][\w+.-]+:)")
 
-    model = VoxCPM.from_pretrained(str(args.model_dir.resolve()), device=args.device, optimize=False,
-                                   local_files_only=True, load_denoiser=False)
-    rate = model.tts_model.sample_rate
+
+def local_model_dir(value):
+    checked(value and not REMOTE_PATH_RE.match(str(value)), "Offline --model-dir requires a local path, not URL or UNC")
+    directory = Path(value)
+    checked(directory.is_dir(), "Offline --model-dir directory does not exist")
+    checked((directory/"config.json").is_file(), "Offline --model-dir is missing config.json")
+    return directory.resolve()
+
+
+def load_engine(args):
+    os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
+                      MODELSCOPE_CACHE=os.environ.get("MODELSCOPE_CACHE", ""))
+    directory = local_model_dir(args.model_dir)
+    try:
+        import numpy as np
+        import soundfile as sf
+        from voxcpm import VoxCPM
+    except (ImportError, OSError) as exc:
+        package = getattr(exc, "name", None) or "numpy, soundfile or voxcpm"
+        raise RuntimeError(f"Install or repair the offline Python dependency: {package}") from None
+
+    try:
+        model = VoxCPM.from_pretrained(str(directory), device=args.device, optimize=False,
+                                       local_files_only=True, load_denoiser=False)
+        rate = model.tts_model.sample_rate
+    except Exception:
+        raise RuntimeError("Offline VoxCPM load failed. Check local assets in --model-dir, package version and device.") from None
 
     def synthesize(text, instruction, key, ref=None):
         seed = int(hashlib.sha256(key.encode()).hexdigest()[:7], 16)
-        audio = model.generate(
-            text=f"({instruction}){text}",
-            reference_wav_path=str(ref) if ref else None,
-            cfg_value=2.0, inference_timesteps=10, normalize=False, denoise=False, seed=seed,
-        )
+        try:
+            # Some model versions echo the prompt in progress or error output.
+            with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+                audio = model.generate(
+                    text=f"({instruction}){text}",
+                    reference_wav_path=str(ref) if ref else None,
+                    cfg_value=2.0, inference_timesteps=10, normalize=False, denoise=False, seed=seed,
+                )
+        except Exception:
+            raise RuntimeError("Offline VoxCPM generation failed. Check local assets and device.") from None
         signal = np.asarray(audio, dtype=np.float32).reshape(-1)
         if len(signal) < 0.08 * rate or len(signal) > 120 * rate or not np.all(np.isfinite(signal)):
             raise ValueError("Check generated duration or samples")
@@ -126,8 +218,15 @@ def load_engine(args):
         return signal * min(1.0, 0.95 / peak)
 
     def write_wav(file, signal):
-        with sf.SoundFile(file, mode="x", samplerate=rate, channels=1, subtype="PCM_16", format="WAV") as target:
-            target.write(signal)
+        _require_absent(file)
+        with tempfile.NamedTemporaryFile(dir=file.parent, suffix=".tmp", delete=False) as out:
+            tmp = Path(out.name)
+        try:
+            with sf.SoundFile(tmp, mode="w", samplerate=rate, channels=1, subtype="PCM_16", format="WAV") as target:
+                target.write(signal)
+            _publish_exclusive(tmp, file)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     return SimpleNamespace(rate=rate, synthesize=synthesize, write_wav=write_wav, concatenate=np.concatenate)
 
@@ -149,7 +248,7 @@ def run(args):
     doc = origin(work)
     batch = doc["batch"]
     if batch is not None:
-        checked(batch and batch["anchors"] == anchors_for(work, voices),
+        checked(batch and batch.get("anchors") == anchors_for(work, voices),
                 "Voice references changed. Prepare a new workspace.")
     pending = pending_rows(work, rows, batch)
     print(f"{len(rows)} takes, {len(pending)} pending, {len(voices)} voices")
@@ -157,11 +256,11 @@ def run(args):
         return
     checked(args.model_dir, "Supply --model-dir with already downloaded VoxCPM2 assets")
     # A locally cached model snapshot may link to its own configuration blob.
-    config = (args.model_dir/"config.json").resolve()
+    config = (local_model_dir(args.model_dir)/"config.json").resolve()
     settings = dict(seed=args.seed, splitLanguages=args.split_languages,
                     configSha256=sha(read(config, 4*1024**2)))
     if batch is not None:
-        checked(all(batch[k] == v for k,v in settings.items()), "Model configuration, seed or language mode changed")
+        checked(all(batch.get(k) == v for k,v in settings.items()), "Model configuration, seed or language mode changed")
         if args.anchors_only or not pending:
             return
     if args.dry_run:
@@ -175,15 +274,19 @@ def run(args):
             if not ref.is_file() or ref.is_symlink():
                 raise ValueError("Invalid reference audio")
         else:
-            write_wav(ref, synthesize(ANCHOR_LINE, ANCHORS[voice], voice + str(args.seed)))
+            write_wav(ref, synthesize(ANCHOR_LINE, ANCHORS[voice], f"{voice}:{args.seed}"))
     if batch is None:
         # Claim this new batch once, before creating any take. A competing
         # renderer cannot replace an existing active ledger or individual files.
+        batch_data = dict(**settings, anchors=anchors_for(work, voices))
         receipts.mkdir()
-        batch = doc["batch"] = dict(**settings, anchors=anchors_for(work, voices))
-        tmp = receipts/"origin.tmp"
-        write_json(tmp, doc)
-        tmp.replace(work/"render-origin.json")
+        batch = doc["batch"] = batch_data
+        try:
+            write_json_atomic(work/"render-origin.json", doc)
+        except BaseException:
+            with suppress(OSError):
+                receipts.rmdir()
+            raise
     if args.anchors_only:
         return
 
@@ -204,30 +307,34 @@ def run(args):
             for index, chunk in enumerate(chunks):
                 language = {"yue": "香港粵語", "en": "English", "ja": "日本語"}[chunk["lang"]]
                 instruction = row["instruction"].replace("香港粵語", language, 1)
-                signal = synthesize(chunk["text"], instruction, row["takeId"] + str(index), ref)
+                signal = synthesize(chunk["text"], instruction, f"{row['takeId']}:{index}:{args.seed}", ref)
                 start = round(1000 * samples / rate)
                 samples += len(signal)
-                segments.append({**chunk, "startMs": start, "endMs": round(1000 * samples / rate)})
+                segments.append({**chunk, "startMs": start, "endMs": max(start + 1, round(1000 * samples / rate))})
                 signals.append(signal)
             write_wav(file, engine.concatenate(signals))
-            metadata = {"sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
-                        "timingSource": "measured", "segments": segments}
-            write_json(file.with_suffix(".segments.json"), metadata)
         else:
-            write_wav(file, synthesize(row["text"], row["instruction"], row["takeId"], ref))
+            write_wav(file, synthesize(row["text"], row["instruction"], f"{row['takeId']}:{args.seed}", ref))
+        wav_sha = audio_sha(file)
+        if measured:
+            metadata = {"sha256": wav_sha, "timingSource": "measured", "segments": segments}
+            write_json(file.with_suffix(".segments.json"), metadata)
         checked(audio_sha(ref) == anchor_sha, "Voice reference changed during rendering")
-        write_json(receipts/(row["takeId"]+".json"), receipt(batch_sha,row,anchor_sha,audio_sha(file)))
+        write_json(receipts/(row["takeId"]+".json"), receipt(batch_sha,row,anchor_sha,wav_sha))
         print("Completed", row["takeId"][:12])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--model-dir")
     parser.add_argument("--device", default="cpu", choices=["cpu", "cuda", "mps"])
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--anchors-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--split-languages", action="store_true")
     parser.add_argument("--limit", type=int)
-    run(parser.parse_args())
+    try:
+        run(parser.parse_args())
+    except (ValueError, RuntimeError) as exc:
+        parser.exit(1, f"{exc}\n")
