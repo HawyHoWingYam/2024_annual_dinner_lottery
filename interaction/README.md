@@ -1,101 +1,227 @@
-# 年會互動｜知識王與飯糰大暴走
+# Isolated Interaction Subsystem
 
-本機控台負責名單、雙面卡、知識王計分及遊戲聲音。手機連點由雲端處理。
-付印前先通過 P0A 及 P0B。雲端未放行時，撤下個人入口及競速 QR，改用共用 Menti 入口。
+Interaction runs the quiz, participant cards, race and game audio independently of the lottery.
+The native ESM Express 5 server listens only on `127.0.0.1`, port `18890` by default
+(`INTERACTION_PORT`). Open both windows on the control PC.
 
-## 系統邊界
+| Window | Default URL | Role |
+| --- | --- | --- |
+| A3 | `http://127.0.0.1:18890/` | Private operator console |
+| B3 | `http://127.0.0.1:18890/projection.html` | Independent audience projection and audio, synced by SSE at `/api/interaction/events` |
 
-- `interaction/` 使用 Express 5，只監聽 `127.0.0.1:18890`。A3 控台開 `/`，B3 投影開 `/projection.html`。
-- 不讀寫抽獎的 `server/cache/state.json` 或 `lottery_results.csv`。只有明確指定 `useFormalSnapshot: true` 才唯讀匯入 `server/data/participants.csv`。
-- 資料存於倉庫外的 `%LOCALAPPDATA%\HanaMusubiInteractionData`，可用 `$env:INTERACTION_DATA_DIR` 指定。綵排與正式場分開存放。
-- `interaction/cloud/` 在 Cloudflare Workers Free 使用單一 SQLite Durable Object（`RaceRoom`）。六隊共用同一房間及封盤時間。
-- 手機以 HMAC-SHA-256 簽署的假名化席位憑證（`teamId.seatNonce.ver`）入場。競賽不向雲端傳送個人資料，勿記錄完整憑證或連線網址。
-- 靜態資產由 `interaction/cloud/public/_headers` 設定 CSP、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff` 及 `Referrer-Policy: no-referrer`。
+Keep A3 off the projector. The server accepts only loopback `Host` values and requires an
+exact match to the HTTP origin when `Origin` is supplied. Violations return `403 LOCAL_ONLY`.
+Responses use CSP, `no-store`, `no-referrer` and `nosniff`.
 
-## Windows PowerShell 5.1 快速開始
+Persistent local data stays outside Git in `%LOCALAPPDATA%\HanaMusubiInteractionData` or
+`$env:INTERACTION_DATA_DIR`. `outsideRepo()` checks canonical paths and symlinks. Before first
+use, restrict data and backup directories with Windows NTFS `icacls` to the operator, SYSTEM
+and Administrators as described in the [operator runbook](docs/operator-interaction-runbook.md).
 
-在倉庫根目錄執行，先把尖括號連內容換成實際值。兩個套件均列明 `engines.node >=22.0.0`。
-測試用內置 `node:sqlite`，建議 Node 24 或 22.13+。
+There is no runtime dependency on the lottery server and no read or write access to
+`server/cache/state.json`. The only optional input from the lottery is an operator-triggered,
+read-only UTF-8 snapshot of `server/data/participants.csv` via `useFormalSnapshot: true`.
+See [ADR-0004](../docs/adr/0004-isolated-interaction-and-cloud-race.md).
 
-```powershell
-npm --prefix interaction ci
-npm --prefix interaction/cloud ci
-npm --prefix interaction test
-npm --prefix interaction/cloud test
-```
+## Prerequisites and rehearsal commands
 
-在第一個視窗指定全新綵排資料夾。按[開機及分窗](docs/operator-interaction-runbook.md#開機及分窗)第 4 步用 `icacls` 收緊 NTFS ACL，核對後才啟動及填入密鑰。
-
-```powershell
-$env:INTERACTION_DATA_DIR = '<綵排互動目錄>'
-```
-
-```powershell
-npm --prefix interaction start
-```
-
-如需本機 Worker，在另一視窗按 P0B 手冊準備獨立測試密鑰，再啟動開發服務（連接埠 `8787`）。
+Run each block from the repository root in Windows PowerShell 5.1. Use Node.js **>=22.13.0**
+(prefer Node 24). Both packages declare `engines.node` as `>=22.0.0`, but the tests need
+unflagged built-in `node:sqlite`. Allow Wrangler's `workerd` and `esbuild` postinstall scripts.
 
 ```powershell
-npm --prefix interaction/cloud run dev
+npm.cmd --prefix interaction ci --ignore-scripts --no-audit --no-fund
+npm.cmd --prefix interaction/cloud ci --no-audit --no-fund
+npm.cmd --prefix interaction test
+npm.cmd --prefix interaction/cloud test
 ```
 
-### 單機遮擋及抽獎鍵盤鎖
-
-只在隔離綵排執行。依[單機三道閘](docs/operator-interaction-runbook.md#單機三道閘)先驗鍵盤鎖及十次切換，再解鎖、關閉原 B1，讓測試接管投影。
+Start A3 and B3 with a dedicated rehearsal directory. Keep this terminal for shutdown.
 
 ```powershell
-npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+$env:INTERACTION_DATA_DIR = Join-Path $env:LOCALAPPDATA 'HanaMusubiInteractionRehearsal'
+npm.cmd --prefix interaction start
 ```
 
-要求 `leaseDrops=0`、`renderStalled=0`、急停有效、抽獎紀錄不變。六窗實機再驗，失敗改用雙機。
-
-## 付印、試聲與匯入
-
-- **雙面卡**　鎖名單（`ROSTER_LOCK`）前先凍結並核對 HTTPS Worker Portal 入口、Menti 網址、簽卡 HMAC 及管理密鑰。印後不可更換入口或簽卡密鑰。
-  所有參加者及現場補登的上卡欄位均須通過 `cardSafety.mjs`，遇 `422 UNSAFE_CARD_OUTPUT` 即停印。
-  卡面、投影及口播禁用內部資格組別、層級、抽獎票號、員工編號及分級字眼，見 [ADR-0001](../docs/adr/0001-separate-display-label-from-eligibility-tier.md)。
-  `GET /api/interaction/cards/print` 要求先鎖定名單（`ROSTER_LOCK`），未鎖定時回覆 `409 ROSTER_NOT_LOCKED`。
-- **B3 粵語聲帶**　依 `interaction/audio/manifest.json` 備齊 **13 / 13** 段無分級字眼的提示（離線 CC0 `hk-qwen3-tts` 或自錄）。
-  單聲道 WAV／MP3 逐段配平至 **`-16.0 LUFS / -1.0 dBTP`**，確認零削波後放入 `$env:INTERACTION_DATA_DIR\audio`，備援為 `interaction/audio/`。
-  在 A3「重新檢查」核對 `13 / 13`，逐段試播，以 `setSinkId` 選輸出並完成[PA 試聲](docs/operator-interaction-runbook.md#b3-試聲及交接)。
-- **Mentimeter XLSX**　上載及下載資料夾監看均檢查 ZIP 檔頭，並在實際解壓 Deflate 串流時限制解壓大小（64 MiB）及壓縮比（100:1）。遇偽報大小的 Deflate 炸彈或超限檔案即拒收，上載回 HTTP `422 XLSX_UNSAFE_ARCHIVE`，期間 A3「立即靜音」維持暢通。
-
-## 700 席雲端預算與復原
-
-本機純 Node SQLite DO 壓測基線涵蓋 700 席， `race`、`charge`、`coop` 各一局。
-
-- 總寫入 **`252` 行**（`135` 次 SQLite 寫入 ＋ `117` 次 Alarm 寫入），佔 Free 每日 100,000 行的 **`0.252%`**、P0B 5,000 行門檻的 `5.04%`。
-- DO 計費請求 **`2,899` 次**（每日 100,000 次的 `2.899%`）。WebSocket 收批期間 **0 次 SQLite 寫入**，**0 個次級索引**。
-- Alarm 中位耗時 `0.869 ms`，封盤 `6.9–8.1 ms`。正式上線前仍須在獨立測試帳戶完成遠端 P0B 及 08:00 HKT Dashboard 核數。
-
-DO 從 SQLite 檢查點冷重啟後，`RaceCore` 依各隊鎖定分母、單批及單局上限與未撤銷席位，以整數精確計算遺失批次的最大分數波動。
-若可能改變名次、同分或合作解鎖，回合自動進入 `ABORTED`，標記 `abortReason: "RECOVERY_SCORE_SWING_UNSAFE"`。
-發布會被拒（HTTP `409`）。保留稽核，切勿宣布臨時勝方，另開新局或轉後備玩法。
-
-## 停機備份及 PDPO 三處清理
-
-在 A3 原視窗停機，核對 `$env:INTERACTION_DATA_DIR`，備份到倉庫外的空白受限目錄並驗證。
+For P0A, place a three-question Mentimeter export in the indicated temporary location.
+Inspect the redacted report and verify question mapping before locking the quiz.
 
 ```powershell
-node interaction/scripts/interactionBackup.mjs create --out "<受限備份目錄>\Backup01"
-node interaction/scripts/interactionBackup.mjs verify --from "<受限備份目錄>\Backup01"
+npm.cmd --prefix interaction run p0a -- "$env:TEMP\basic.xlsx" --questions 3 --out "$env:TEMP\p0a.json"
 ```
 
-完場停用憑證。依 PICS 在會後 **14–30 日** 內逐處清理並簽記日期、範圍及負責人。
-
-1. **本機及副本**　停機並由兩人核對路徑及負責人後才執行下方不可復原的清理。保留簽署收據，另清備份、匯出、還原副本及印件。
-2. **Mentimeter**　刪除簡報、場次、回應及匯出，核對保留安排。
-3. **Cloudflare**　撤銷密鑰，清除 DO 狀態及可識別日誌。`reset` 不會清除撤銷紀錄。
+For P0B, prepare two distinct local test secrets in untracked `interaction/cloud/.dev.vars`
+per the [P0B runbook](docs/p0b-runbook.md). Clear conflicting environment values.
+Start Wrangler in another terminal at `http://127.0.0.1:8787`.
 
 ```powershell
-node interaction/scripts/interactionBackup.mjs purge --data-dir "$env:INTERACTION_DATA_DIR" --confirm-owner "<實際負責人>" --out-receipt "<受限目錄>\purge-receipt.json"
+npm.cmd --prefix interaction/cloud run dev
 ```
 
-## 相關文件
+With Wrangler running, use a separate terminal for the local 700-player test.
 
-- [控台及影音綵排操作卡](docs/operator-interaction-runbook.md)
-- [P0B 飯糰大暴走壓測手冊](docs/p0b-runbook.md)
-- [P0A 知識王 XLSX 核對表](docs/p0a-test-checklist.md)
-- [ADR-0004 獨立互動與雲端競賽架構](../docs/adr/0004-isolated-interaction-and-cloud-race.md)
-- [主抽獎現場操作卡](../docs/operator-card.md)、[Windows 啟動指引](../docs/start-show.md)、[場次備份與還原](../docs/event-backup.md)
+```powershell
+node --env-file=interaction/cloud/.dev.vars interaction/scripts/p0b-loadtest.mjs --url http://127.0.0.1:8787 --players 700 --rounds 3 --mode race --zero-team
+```
+
+Run the single-PC occlusion drill separately. Review the report before relying on window switching.
+
+```powershell
+npm.cmd --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+```
+
+## Core subsystems and hardened wire contracts
+
+**Version scope.** Paragraphs marked **Target** describe hardening absent from `1d202c5`.
+Verify both ends of each contract before relying on it in a deployed build.
+
+### Quiz scoring and deterministic pool lock
+
+ExcelJS imports Mentimeter `.xlsx` files with SHA-256 deduplication. For correct count `C`,
+raw score `S` and speed weight `W`, rank by the integer
+`Score500 = (50000 - 1000W) * C + W * S`. Display `Score500 / 500` to two decimals.
+Competition ranking keeps everyone tied at the Top N cutoff. The draw samples without
+replacement using a partial Fisher–Yates shuffle driven by `crypto.randomInt`.
+
+`quizService.mjs` caches the sanitized public projection in memory to avoid disk reads
+every 500 ms during races. At the baseline, `lockRanking` checks the supplied `expectedSha256`
+and the imported roster hash. Review eligibility again after edits before locking.
+
+**Target.** Bind the reviewed pool to a deterministic `poolRevision`. Callers forward it as
+`expectedPoolRevision` alongside `expectedSha256` so `lockRanking` rejects a stale preview
+after roster or eligibility changes even when the workbook is unchanged.
+
+### Participant cards and reissue safety
+
+Sample five-digit bases from `10000–99999` without replacement and append a Damm check
+digit. This yields 90,000 valid six-digit codes printed in groups of three (format `123 456`).
+Double-sided printable HTML cards use SVG QR codes. `cardSafety.mjs` screens public content
+under [ADR-0001](../docs/adr/0001-separate-display-label-from-eligibility-tier.md).
+
+`reissueCard()` locks to save intent, unlocks for remote revocation, then locks to finalize.
+No network I/O runs inside `store.withLock`. Retry with the same `opId` after interruption.
+Completed IDs in `reissueOpIds` prevent duplicate issuance. **Hand over the replacement only
+after a successful revoke ACK** with matching `opId` and integer `minVer >= targetVer`.
+
+**Target.** Bind pending reissues to the active cloud origin and HMAC secret fingerprint.
+Abort with `409 REISSUE_CONFIG_CHANGED` if either changes mid-reissue. At the baseline,
+freeze configuration until completion. If it changes, withhold the card and verify revocation.
+
+### A3 time and B3 projection resilience
+
+**Target.** Pin A3 timestamps to `Asia/Hong_Kong` (HKT, UTC+8) regardless of host locale.
+The baseline formats times with `zh-HK` using the host time zone. Check the PC is on HKT
+before comparing console times with operator logs.
+
+B3 `raceRenderer.js` derives charge checkpoint seconds from `batchIntervalMs / 1000`,
+falling back to `5`. On SSE reconnect, the baseline resets cue sequence tracking so a
+lower sequence after a restart or backward clock jump can advance without replaying old cues.
+
+### B3 audio, byte ranges and emergency mute
+
+`GET /api/interaction/audio/clip/:cueId` uses `resolveClip()` and Express `sendFile` at
+the baseline. Clip lookup rejects symlinks and paths outside canonical audio directories.
+
+**Target.** Stream via `audioService.readClipRange()` with `Accept-Ranges: bytes` and
+`Content-Length`. Return `200 OK` for a full clip, `206 Partial Content` with `Content-Range`
+for a valid range, or `416 RANGE_NOT_SATISFIABLE` for an invalid range. Support `HEAD`
+with the corresponding headers and no body.
+
+**Target.** In `audioService.mjs`, stamp every audio mutation with a monotonic
+`audioRevision` and preempt in-flight broadcasts on `stopAll()`. B3 `gameAudio.js` must
+discard snapshots when `rev < lastAudioRevision` or `incomingStopSeq < lastStopSeq`
+so delayed SSE frames cannot unmute or replay cues. The baseline uses `stopSeq` alone.
+For an emergency, mute the physical PA first, mute B3 from A3 and confirm silence.
+The lottery stage panic control does not silence B3.
+
+#### CC0 B3 audio pack staging
+
+1. Prepare all 13 Cantonese cues using the filenames in the [manifest](audio/manifest.json).
+   Verify CC0 provenance separately. For an offline render, use `HF_HUB_OFFLINE=1` with
+   `render_voice_gpu.py --backend hk-qwen3-tts`. Target mono 24 kHz PCM16 WAV,
+   `-16.0 LUFS` and `-1.0 dBTP`.
+2. Stage the pack in `$env:INTERACTION_DATA_DIR\audio`. `audioService.mjs` searches the
+   data directory's audio folder first, then bundled `interaction/audio/`, preferring
+   `.wav` over `.mp3` within each directory.
+3. Unlock audio in B3. Authorize PA device enumeration in A3 if needed, select the output
+   via `setSinkId` and play a test cue. Recheck routing and audible PA output after every
+   USB replug or `devicechange`.
+
+## Cloudflare Workers race and offline fallbacks
+
+**Cloud production remains No-Go** pending [remote 700-player acceptance](docs/p0b-runbook.md).
+Local load tests alone cannot clear this gate.
+
+[Wrangler](cloud/wrangler.toml) binds `RACE_ROOM` to one named SQLite Durable Object,
+`RaceRoom`, with `ROOM_NAME="annual-dinner"`. All six teams (red, orange, yellow, green,
+blue and purple) share one settlement in `race`, `charge` or `coop` mode. Phones batch taps
+every five seconds. [Static asset headers](cloud/public/_headers) enforce
+`Content-Security-Policy`, `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`.
+
+`PLAYER_HMAC_SECRET` signs pseudonymous `teamId.seatNonce.ver` payloads with a 96-bit
+HMAC-SHA-256 tag. Keep `ADMIN_BEARER_SECRET` separate and keep token URLs out of logs.
+`raceService` clears the previous bearer when the `cloudBaseUrl` origin changes unless
+a replacement is supplied. It stages the next snapshot before switching source and state
+atomically. Recovery uses exact `BigInt` comparisons and aborts with
+`RECOVERY_SCORE_SWING_UNSAFE` if missing taps could change the result.
+
+Use `local-sim` for rehearsal. If cloud play fails, withhold provisional results and use
+`menti-100-points` while internet access remains available. Offline, select
+`offline-easter-egg` or run human-led questions. The main lottery stage continues independently.
+
+## Backups, restore and 14–30 day PDPO purge
+
+Mute B3, stop the watcher and round, then press Ctrl+C in the Interaction terminal.
+Confirm `$env:INTERACTION_DATA_DIR` points to the intended data. For the default installation,
+set it to `Join-Path $env:LOCALAPPDATA 'HanaMusubiInteractionData'` first. Use a fresh backup
+destination under the restricted backup directory.
+
+```powershell
+$backupRoot = Join-Path $env:LOCALAPPDATA 'HanaMusubiBackups'
+$backup = Join-Path $backupRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
+node interaction/scripts/interactionBackup.mjs create --data-dir "$env:INTERACTION_DATA_DIR" --out "$backup"
+if ($LASTEXITCODE -ne 0) { throw 'Backup creation failed' }
+node interaction/scripts/interactionBackup.mjs verify --from "$backup"
+if ($LASTEXITCODE -ne 0) { throw 'Backup verification failed' }
+```
+
+After verification, copy only the files listed in `manifest.json` to a new isolated directory,
+preserving relative paths. Leave the manifest and original data in place. Disconnect external
+network access, point a separate terminal's `INTERACTION_DATA_DIR` at the restore and restart.
+Check roster, locked rankings, claims, rounds, audio settings and audit history.
+
+Disable credentials after the event. On the scheduled cleanup date **14–30 days after the
+event**, follow the [operator runbook](docs/operator-interaction-runbook.md). **Purge is
+irreversible.** Stop the service and have two people verify the actual directory and owner
+before running this block. The CLI records one owner. The second check is procedural.
+
+```powershell
+if (-not $env:INTERACTION_DATA_DIR) { throw 'Set and verify the data directory first' }
+$backupRoot = Join-Path $env:LOCALAPPDATA 'HanaMusubiBackups'
+$receipt = Join-Path $backupRoot (Get-Date -Format "'purge-'yyyyMMdd-HHmmss'.json'")
+$owner = Read-Host 'Enter the confirmed data owner'
+node interaction/scripts/interactionBackup.mjs purge --data-dir "$env:INTERACTION_DATA_DIR" --confirm-owner "$owner" --out-receipt "$receipt"
+```
+
+Record scope, time, exceptions and sign-off separately for all three locations.
+
+1. **Local host and copies.** Verify the signed receipt covers the intended local files.
+   Separately clear downloads, exports, print jobs, paper cards, backups and restored copies.
+   Preserve lottery records under their own retention procedure.
+2. **Mentimeter.** Remove presentations, sessions, responses and exports. Check provider retention.
+3. **Cloudflare.** Revoke secrets and clear Durable Object state and identifiable logs.
+   Round reset retains revocations. Confirm provider retention separately.
+
+## Related documentation
+
+- [Operator interaction runbook](docs/operator-interaction-runbook.md)
+- [P0A Menti XLSX checklist](docs/p0a-test-checklist.md)
+- [P0B cloud race runbook](docs/p0b-runbook.md)
+- [B3 audio manifest](audio/manifest.json)
+- [ADR-0004](../docs/adr/0004-isolated-interaction-and-cloud-race.md)
+- [ADR-0001](../docs/adr/0001-separate-display-label-from-eligibility-tier.md)
+- [Main lottery operator card](../docs/operator-card.md)
+- [Windows show start guide](../docs/start-show.md)
+- [Event backup and restore](../docs/event-backup.md)
+- [Root README](../README.MD)
+- [GLOSSARY](../GLOSSARY.md)
