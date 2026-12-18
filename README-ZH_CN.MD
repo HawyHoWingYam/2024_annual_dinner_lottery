@@ -1,6 +1,6 @@
 # 年会抽奖与粤语主持
 
-[English](README.MD) · [繁中现场操作卡](docs/operator-card.md) · [Windows 启动说明](docs/start-show.md) · [CI 检查](docs/ci.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) · [GLOSSARY](GLOSSARY.md)
+[English](README.MD) · [文档索引](docs/INDEX.md) · [演出日总核对表](docs/show-day-checklist.md) · [繁中现场操作卡](docs/operator-card.md) · [Windows 启动说明](docs/start-show.md) · [CI 检查](docs/ci.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [GLOSSARY](GLOSSARY.md)
 
 一台 Windows 电脑可以运行抽奖、固定名单颁奖、影片及饭团主持。主投影负责主持音频和角色画面，操作员可使用一个或两个控制台。第一次请用隔离彩排，测试抽奖记录会保存在临时目录。
 
@@ -48,7 +48,16 @@ npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
 
 ### 可选的本机即时变声
 
-安装 64 位 Python 3.12 和 Windows Python 启动器，先确认模型使用权限。Blackwell（`sm_120`，例如 RTX 5060 Ti 16GB）请将即时 ONNX 推理与离线合成分开。即时变声环境 `artifacts\mc-onnx` **只选一套**依赖。CPU 版固定 `onnxruntime==1.23.2`，使用 MeanVC2 或 RVC 时改选 GPU 版（`onnxruntime-gpu==1.23.2` 及 CUDA 12 / cuDNN 9 DLL）。`--install` 只负责按需下载、校验和准备 LLVC 参考模型。
+安装 64 位 Python 3.12 和 Windows Python 启动器，先确认模型使用权限。以下四个 Python 3.12 虚拟环境相互隔离，均放在 Git 忽略的 `artifacts\` 目录下，按需创建即可。
+
+| 环境 | 用途和依赖 |
+| --- | --- |
+| `artifacts\mc-onnx` | ONNX 即时变声。运行时**二选一**：`requirements-voice.txt`（CPU，`onnxruntime==1.23.2`）或 `requirements-voice-gpu.txt`（GPU，`onnxruntime-gpu==1.23.2` 及 CUDA 12 / cuDNN 9 DLL）。切勿在此安装 PyTorch。 |
+| `artifacts\voice-gpu-py312` | 非 Qwen 的离线 GPU 语音合成（`render_voice_gpu.py`）、粤语口型对齐（`align_visemes.py --backend ctc`）、Python 单元测试及 PyTorch `rvc-pth-v2`。Blackwell（`sm_120`）须全新安装 PyTorch 2.7+（`cu128`），切勿复制 CUDA 12.4 环境。 |
+| `artifacts\qwen-tts-py312` | 使用 PyTorch `cu128` 和 `qwen-tts` 离线制作 CC0 粤语主持音包和 13 条 B3 PA 提示音。将 `qwen-tts` 固定的 `transformers` 版本与 `artifacts\voice-gpu-py312` 隔离。 |
+| `artifacts\e2e-pw` | 安装 `playwright==1.58.0` 和 `server\scripts\requirements-audition.txt` 中的依赖，用 Windows 已安装的 Edge 或 Chrome 运行本机 `e2e/` 浏览器测试。无需下载 Chromium 或修改 `artifacts\mc-onnx`。 |
+
+以下命令配置 ONNX 即时变声并创建独立的 PyTorch 环境。`live_voice.py --install` 仅用于下载、校验和准备 LLVC 参考模型。
 
 ```powershell
 py -3.12 -m venv .\artifacts\mc-onnx
@@ -62,13 +71,13 @@ py -3.12 -m venv .\artifacts\voice-gpu-py312
 $gpu = (Resolve-Path .\artifacts\voice-gpu-py312\Scripts\python.exe).Path
 ```
 
-建议将 `artifacts\voice-gpu-py312` 留给非 Qwen 的离线 GPU 批量合成（`render_voice_gpu.py`）、粤语 CTC 口型对齐（`align_visemes.py`）及 PyTorch `rvc-pth-v2`。另行安装 PyTorch 2.7+（`cu128`）及各后端依赖。两份依赖清单都不会安装 PyTorch。不要把它装进 `mc-onnx`，也不要把旧的 CUDA 12.4 环境复制到 Blackwell。用 PyTorch 即时变声时，在此环境另装 GPU 清单依赖及 RVC 运行程序，并在 RVC 命令后加 `-VoicePython $gpu`。详见[语音制作指南](docs/voice-production.md)。
+在 `artifacts\voice-gpu-py312` 中另行安装 PyTorch 和所需的后端依赖。用 PyTorch RVC 即时变声时，还须在此环境安装 GPU 清单中的依赖和 RVC 运行程序，并在 RVC 命令后加 `-VoicePython $gpu`。详见[语音制作指南](docs/voice-production.md)。
 
-LLVC 始终使用 `CPUExecutionProvider`。`-Inference` 只接受 `auto` 或 `cpu`。CUDA 探测为 Blackwell PTX 即时编译预留 90 秒（冷启动约 30 秒，命中 NVIDIA ComputeCache 后通常不到 1 秒）。
+**RTX 5060 Ti 16GB（`sm_120` / `cu128`）资格检验**
 
-在 RTX 5060 Ti（`sm_120`）上，`-VoiceEngine meanvc2-cuda` 默认使用[混合推理](server/scripts/meanvc_engine.py)。动态 INT8 编码器 `content_80ms.onnx` 用 `CPUExecutionProvider`（最多 4 个线程），`dit_40ms.onnx` 和 `vocoder.onnx` 用 `CUDAExecutionProvider`。内置 RMS 静音门抑制底噪。每个模型仅读取一次，校验 SHA-256 后直接加载同一份字节，避免校验与加载之间文件被替换。
-
-混合推理每帧平均约 14 ms，P95 约 16 ms，低于 40 ms 预算（约 0.36× RTF，显存约 281 MiB）。PA 端到端延迟估计仍有 230 ms，**MeanVC2 仅限后台无返听操作**，须在[场地实测延迟](docs/pa-latency.md)。
+- **预检**：`-Inference auto` 和 `-Inference cpu` 均通过 `-Offline -CheckOnly`。Blackwell 冷启动时为 PTX JIT 探测预留 90 秒，命中 NVIDIA ComputeCache 后不到 1 秒。LLVC 始终使用 `CPUExecutionProvider`。
+- **即时变声**：`-VoiceEngine meanvc2-cuda` 默认的[混合推理](server/scripts/meanvc_engine.py)已通过实时资格检验。CPU 最多用 4 个线程运行 `content_80ms.onnx`，CUDA 运行 `dit_40ms.onnx` 和 `vocoder.onnx`。RMS 静音门抑制底噪。每个模型仅读取一次，校验 SHA-256 后加载同一份字节。
+- **延迟**：每个 40 ms 帧平均耗时约 14 ms，P95 约 16 ms（约 0.36× RTF，显存约 281 MiB）。PA 端到端延迟估计仍有约 230 ms，**MeanVC2 仅限后台无返听操作**，须在[场地实测延迟](docs/pa-latency.md)。
 
 默认变声配置共用一个参考音色。如有独立模型，请参阅[启动说明](docs/start-show.md)中的 `-Profiles`。要试用本机镜头或麦克风，先停止上一场，再运行 `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices`。没有示范包时省略 `-DemoVoices`。操作员仍需手动启用设备。
 
@@ -84,9 +93,12 @@ LLVC 始终使用 `CPUExecutionProvider`。`-Inference` 只接受 `auto` 或 `cp
 
 ### 离线制作 CC0 粤语音包
 
-用独立的 Python 3.12 虚拟环境（`artifacts\qwen-tts-py312`，PyTorch `cu128`）运行 `render_voice_gpu.py --backend hk-qwen3-tts` 或改用 `--backend qwen3-tts`。这样 `qwen-tts` 固定的 `transformers` 版本不会影响 `artifacts\voice-gpu-py312` 中的 `align_visemes.py --backend ctc`，后者用本地粤语 wav2vec2 CTC 对齐口型。
+备好本地模型后，设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`（`local_files_only=True`）。RTX 5060 Ti 16GB 已通过以下两项离线检查。
 
-备好本地模型后，设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`（`local_files_only=True`）。将 CC0 粤语素材合成为单声道 24 kHz PCM16 WAV，目标为 `-16.0 LUFS` / `-1.0 dBTP`。主持音包（`voice_pack.js`）和[互动清单](interaction/audio/manifest.json)中全部 13 条 B3 离线 PA 提示音均须保留 `render-origin.json` 及 `render-receipts/`，供追溯来源。
+- **合成**：在 `artifacts\qwen-tts-py312`（`cu128`）中运行 `render_voice_gpu.py --backend hk-qwen3-tts`，输出单声道 24 kHz PCM16 WAV（目标为 `-16.0 LUFS` / `-1.0 dBTP`），涵盖[互动清单](interaction/audio/manifest.json)中全部 13 条 B3 离线 PA 提示音。**正式上台前仍须操作员试听签收**。同一环境也支持 `--backend qwen3-tts`。
+- **粤语 CTC 口型对齐**：在 `artifacts\voice-gpu-py312` 中用 CUDA 运行 `scottykwok/wav2vec2-large-xlsr-cantonese`，峰值显存约 1.4 GiB，稳态下每条约 43–74 ms。
+
+主持音包（`voice_pack.js`）和 B3 提示音均须保留 `render-origin.json` 及 `render-receipts/`，供追溯来源。
 
 ## 正式活动，使用离线语音
 
@@ -119,7 +131,7 @@ LLVC 始终使用 `CPUExecutionProvider`。`-Inference` 只接受 `auto` 或 `cp
 
 ## 独立互动与云端竞赛
 
-`interaction/` 使用 Node.js ≥ 22 和 Express 5，只监听 `127.0.0.1:18890`。数据保存在 Git 仓库外的 `%LOCALAPPDATA%\HanaMusubiInteractionData` 或 `$env:INTERACTION_DATA_DIR`。服务从不读写 `server/cache/state.json`，操作员可手动只读导入 `server/data/participants.csv`。
+`interaction/` 使用 Node.js ≥ 22 和 Express 5，只监听 `127.0.0.1:18890`。数据保存在 Git 仓库外的 `%LOCALAPPDATA%\HanaMusubiInteractionData` 或 `$env:INTERACTION_DATA_DIR`。服务从不读写 `server/cache/state.json`，操作员可手动只读导入 `server/data/participants.csv`。隔离设计详见 [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md)。
 
 - [A3 控台](http://127.0.0.1:18890/)用整数 `Score500` 计算 Mentimeter `.xlsx` 问答积分，生成带 SVG 二维码和六位 Damm 检核码的双面 HTML 打印卡。`cardSafety.mjs` 按 ADR-0001 检查卡面。
 - [B3 独立投影](http://127.0.0.1:18890/projection.html)通过 SSE 同步。先在 B3 解锁声音，再由 A3 开关游戏音频并选择 PA 输出（`setSinkId`）。
@@ -153,13 +165,15 @@ node interaction/scripts/interactionBackup.mjs verify --from "$env:LOCALAPPDATA\
 
 ## 其他核对
 
-[操作卡](docs/operator-card.md) · [启动指南](docs/start-show.md) · [备份](docs/event-backup.md) · [抽奖恢复](docs/lottery-recovery.md) · [音频恢复](docs/audio-recovery.md) · [手机桥接](scripts/start-xiaomi-bridge.ps1) · [语音制作](docs/voice-production.md) · [PA 延迟](docs/pa-latency.md) · [长时间测试](docs/soak-test.md)
+[演出日总核对表](docs/show-day-checklist.md) · [操作卡](docs/operator-card.md) · [启动指南](docs/start-show.md) · [备份](docs/event-backup.md) · [抽奖恢复](docs/lottery-recovery.md) · [音频恢复](docs/audio-recovery.md) · [手机桥接](scripts/start-xiaomi-bridge.ps1) · [语音制作](docs/voice-production.md) · [PA 延迟](docs/pa-latency.md) · [长时间测试](docs/soak-test.md)
 
 [互动操作手册](interaction/docs/operator-interaction-runbook.md) · [P0A 核对表](interaction/docs/p0a-test-checklist.md) · [P0B 云端竞赛验收](interaction/docs/p0b-runbook.md)
 
 [完整测试矩阵](docs/e2e-matrix.md) · [演出电脑对比](docs/machine-report.md) · [两种变声模型试听](docs/meanvc-trial.md) · [快捷键测试](docs/shortcut-tests.md) · [角色恢复](docs/rig-recovery.md) · [完整彩排](docs/dress.md) · [隔离 CI 检查](docs/ci.md) · [容器彩排](docs/container-rehearsal.md)
 
-[ADR-0001](docs/adr/0001-separate-display-label-from-eligibility-tier.md) · [ADR-0002](docs/adr/0002-uniform-ticket-draw-with-quota-caps-and-void-redraw.md) · [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) · [GLOSSARY](GLOSSARY.md)
+[文档索引](docs/INDEX.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [GLOSSARY](GLOSSARY.md)
+
+[ADR-0001](docs/adr/0001-separate-display-label-from-eligibility-tier.md) · [ADR-0002](docs/adr/0002-uniform-ticket-draw-with-quota-caps-and-void-redraw.md) · [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md)
 
 ## 来源与授权
 
