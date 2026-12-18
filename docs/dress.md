@@ -4,7 +4,9 @@
 
 ## 執行
 
-在抽獎專案根目錄使用 PowerShell。先備妥 Python、Playwright、Edge 或 Chromium、相鄰 Studio 專案、[本機變聲器](live-voice-blocks.md) 和 [示範粵語音庫](demo-speech.md)。每次執行都會建立全新臨時場次。程式會核對臨時場次標記、虛構名單規模及示範音檔摘要，再開始計時。
+在抽獎專案根目錄使用 PowerShell。先備妥 Python 3.12、Playwright、本機 Edge 或 Chromium、相鄰 Studio 專案、[本機變聲器](live-voice-blocks.md) 和 [示範粵語音庫](demo-speech.md)。每次執行都會建立全新臨時場次。程式會核對臨時場次標記、虛構名單規模及示範音檔摘要，再開始計時。
+
+可用獨立的 `artifacts\e2e-pw` 跑 Playwright 配 Windows 內置 Edge。即時變聲環境 `artifacts\mc-onnx` 維持鎖定（ONNX Runtime，無 PyTorch），Blackwell 離線 TTS 及對齊另用 `artifacts\voice-gpu-py312`（PyTorch `cu128`），見[Windows 本機演出啟動](start-show.md)。
 
 ```powershell
 # 離線單元測試
@@ -22,6 +24,8 @@ python -B e2e/rehearsal.py --suite dress --normal --seconds 1800 --mic-wav $mic 
 
 `--seconds` 指整場最短時間。改為 `60` 可先核對主流程。即使已過一分鐘，程式仍會完成所有核心環節。長測到時也會等當前環節完成才收尾。啟動、核對音庫和關閉服務另計。省略 `--mic-wav` 時瀏覽器會送入測試音，不能代表粵語變聲表現。省略 `--normal` 時會要求減少動態效果。
 
+自訂前端建置目錄可加 `--dist` 指定路徑（預設 `artifacts/e2e-static`）。`e2e/rehearsal.py` 預設 `--inference cpu`，投影追蹤偵測用 CPU。改用 `--inference auto` 則沿用 Studio 優先使用 WebGL 的設定。
+
 ## 節目次序
 
 | 環節 | 操作及核對 |
@@ -32,7 +36,7 @@ python -B e2e/rehearsal.py --suite dress --normal --seconds 1800 --mic-wav $mic 
 | 讀名及交接 | A1 第一頁十人。第三個名字播放期間由第二個後台要求接手，等讀完才轉即時變聲。首個後台交回後由第四人接續。第二個後台翻頁，再讀兩人。每次讀名核對游標位置及唯一亮起的名牌。 |
 | 片段及即時演出 | 按掣播放合照提示。先以即時變聲配自動動作，再依次開面部、上身、全身模式，共用同一條合成影像串流。交回後咪及鏡頭須已釋放。 |
 | 無角色應急 | 播本機生成的有聲 WebM，預覽保持靜音。切到純聲音播放 B2 兩位，再切真人獨立主持展示 B1，確認系統拒絕接通變聲。純聲音備援為 440 Hz 測試音，此步只能核對聲路和名牌。 |
-| 急停復原 | 播放歡迎詞期間由第二個後台急停。確認總增益後已靜音，首個後台按恢復後須仍然暫停。另行選擇女聲及播放倒數，證明可再次出聲。 |
+| 急停復原 | 播放歡迎詞期間由第二個後台按 `Shift+X` 急停。確認總增益後已靜音，首個後台按恢復後須仍然暫停。另行選擇女聲及播放倒數，證明可再次出聲。 |
 | 餘下時間 | 循環五人、兩人、十加二人頒獎，輪換聲線、性格和情緒，穿插預製對白、變聲、鏡頭模式及插片。只重演頒獎和表演，保留原有抽獎結果。 |
 
 ## 專測即時變聲中途開鏡
@@ -62,4 +66,14 @@ python -B -X utf8 e2e/live_switch.py --dist artifacts/e2e-static --out artifacts
 - `output` 中的 `clip`、`name`、`live`、`panic` 分別代表一般對白、讀名、即時變聲、被急停止聲的對白。每段要有播放回報及總增益後訊號，聲路終止後才可開下一條。影片使用獨立播放器。
 - `graph.peak` 在主持發聲時應為 1。變聲段落會保留每次緩衝回報。若 `maxReportedGlitches` 非零、有回傳佇列丟段、錄得空隙或缺少變聲回報，綵排會跑完，`status` 標為 `review`。`null` 代表未有該項回報，純檔案播報不要求有變聲回報。另可查看 `stage-events.json`、各後台事件、`browser.log` 和失敗截圖。
 
+主投影按 `Shift+X` 時，即使伺服器延遲或失聯，本機亦會同步將 Web Audio 的播報、即時變聲及舞台音效三路增益歸零，自動靜音並暫停 `<video>`（`stageVideo`），立即隱藏 Live2D 飯糰及對白氣泡。後台按急停會即時停止該台的鏡頭預覽。影片急停時收到過期回覆及本機急停請求失敗的情況另由 `--suite video --normal` 驗證，見[操作卡](operator-card.md)。
+
 要追查流暢度及資源趨勢，可跑[六模式長測](soak-test.md)。同一個綵排入口另有 `--suite latency` 量度虛擬輸入延遲、`--suite lipsync` 核對口型時差、`--suite safety` 重複量度急停。這些軟件結果仍需配合真人動作、粵語聽感、現場咪及喇叭、實體投影和操作人員的場地驗收。
+
+## 轉用實機綵排
+
+用 `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices` 開隔離場次。Blackwell 可加 `-Inference auto`，後台無返聽變聲可再加 `-VoiceEngine meanvc2-cuda`。先用相同選項加 `-CheckOnly` 預熱 PTX JIT 快取，冷啟動 GPU 探針最多等 90 秒。
+
+桌面缺 USB 咪或鏡頭時，可用 Xiaomi 13 Ultra 配 [start-xiaomi-bridge.ps1](../scripts/start-xiaomi-bridge.ps1)。先跑 `.\scripts\start-xiaomi-bridge.ps1 -CheckOnly`，要收音就加 `-WithMic`，通過後先靜音 PA、戴上密封式有線耳機，再移除 `-CheckOnly` 啟動。收音時在 Windows 音量混音程式（Volume Mixer）單獨將 `scrcpy 5.x` 輸出指定到 `CABLE Input`，VB-Cable 兩端均設 `48000 Hz, 24-bit`。只供桌測，演出當日用近講式有線耳麥，見[音訊復原](audio-recovery.md)。
+
+單機 B1／B2／B3 交場前，按[年會互動控台及影音綵排操作卡](../interaction/docs/operator-interaction-runbook.md)練習「鎖定舞台鍵盤」，用 `npm --prefix interaction run drill:occlusion` 驗證遮擋及急停。

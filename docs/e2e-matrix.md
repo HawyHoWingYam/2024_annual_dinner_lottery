@@ -30,7 +30,9 @@ python -B -X utf8 e2e/programme.py --full
 
 換機前先用 `--check-only` 檢查同一組參數。`--dry-run` 只列出命令。兩者互斥，均不開啟瀏覽器或產生結果目錄。檢查通過回傳 0，缺項回傳 1，參數或路徑錯誤回傳 2。檢查結果的 `missing` 列出各項問題及受影響的案例，`blocked` 列出有缺項的全部案例。通過預檢後，實際執行仍會在各項開始時重新檢查。請保留完整的 [41 項比較](machine-report.md)。
 
-- 實跑沿用 [CI 所列環境](ci.md) 的 Node.js、Python、Playwright 和本機 Edge 或已安裝 Chromium。套件須事先備妥。要單獨測試這個入口，可用 `python -B -X utf8 e2e/programme_test.py`。這項只使用假執行器，不會啟動瀏覽器、服務或模型。
+- 實跑沿用 [CI 所列環境](ci.md) 的 Node.js、Python 3.12 及 `playwright==1.58.0`。本機可用獨立環境 `artifacts\e2e-pw` 配 Windows 本機 Edge，毋須另下載 Chromium。套件須事先備妥。要單獨測試這個入口，可用 `python -B -X utf8 e2e/programme_test.py`。這項只使用假執行器，不會啟動瀏覽器、服務或模型。
+- `artifacts\mc-onnx\Scripts\python.exe` 只用鎖定的 ONNX Runtime 環境跑即時變聲，不裝 PyTorch。RTX 5060 Ti（Blackwell `sm_120`）離線 TTS 及對齊另用 `artifacts\voice-gpu-py312`（PyTorch `cu128`）。兩者均用 Python 3.12。
+- 演出機先跑 `.\start-show.ps1 -Offline -Inference auto -CheckOnly` 預熱 PTX JIT 快取（冷啟動 GPU 探針上限 90 秒，CPU 15 秒）。按實際配置加 `-VoiceEngine` 選引擎及 `-MirrorDir` 指定鏡像目錄，見[Windows 本機演出啟動](start-show.md)。
 - 投影測試須先安裝伺服器依賴及備妥 `artifacts/e2e-static/` 內的 `index.html`、`admin.html` 和 `mc-voice-worklet.js`。程式只檢查必要前端檔是否存在，不會判斷建置是否最新。前端改動後請先自行建置，例子使用全新輸出路徑，再以 `--dist` 指向該路徑。
 - 需要 Studio 的項目預設使用相鄰的 `../langcore-live2d-studio`，須備妥 Vite、設定及飯糰角色素材。可用 `--studio` 指定本機專案。瀏覽器預設 `--gpu default`，投影偵測預設 `--inference cpu`。可明確選 `--gpu software`、`--gpu d3d11` 或 `--inference auto`，比較效能時應沿用相同設定。
 - 需要變聲的項目預設使用 `artifacts/mc-onnx/Scripts/python.exe`，可用 `--voice-python` 指定其他已備妥依賴的本機 Python。請預先準備 [LLVC 原檔及 416 點副本](live-voice-blocks.md)。預檢同時核對前端的 `mc-voice-worker.js` 及 `server/scripts/` 內的 `live_voice.py`、`llvc_blocks.py`、`llvc_state.py`。缺檔便會列為 `blocked`，避免綵排時建立衍生模型。
@@ -57,14 +59,14 @@ python -B -X utf8 e2e/programme.py --case latency resync --mic-wav $mic
 | 名稱 | 核對重點 | Studio | 變聲 |
 | --- | --- | --- | --- |
 | `stage` | 首次解鎖、十人抽獎揭曉和頒獎 | 無 | 無 |
-| `video` | 影片跟隨、手控、缺片及版面 | 無 | 無 |
+| `video` | 影片跟隨、手控、缺片、版面、`Shift+X` 靜音停片及斷線時本機急停 | 無 | 無 |
 | `recovery` | 回應遺失、投影重載、重開後結果一致 | 無 | 無 |
 | `concurrency` | 兩個後台操作同一虛構場次 | 無 | 無 |
 | `listening_test` | 24 段測試音、五份假票和重複匯入 | 無 | 無 |
 | `review_browser` | 逐句核音、篩選、續審及舊用途失效 | 無 | 無 |
 | `races` | 雙台翻頁、接手中開抽、延誤聲卡及換角、交還、過期重試和 3A 轉回自動 | 有 | 有 |
 | `continuity`、`resync` | 延遲操作、補讀、變聲中斷後口型重接 | 有 | 有 |
-| `introduce`、`shortcuts`、`rig` | 介紹方向、熱鍵、姿勢和渲染復原 | 有 | 無 |
+| `introduce`、`shortcuts`、`rig` | 介紹方向、[聲卡、手勢及急停快捷鍵](shortcut-tests.md)、姿勢和渲染復原 | 有 | 無 |
 | `show` | 抽獎、補抽、變聲接手和連續頒獎 | 有 | 有 |
 | `demo` | 示範音庫、兩聲線及虛構讀名 | 有 | 無 |
 | `modes` | 六模式互換、攝影機訊號消失及手動接管 | 有 | 有 |
@@ -139,6 +141,8 @@ python -B -X utf8 e2e/programme.py --local-show --dist artifacts/e2e-static --ro
 
 兩項均使用隔離主投影，不需 Studio、實體咪或相機。第一項模擬耗時超過心跳租約的量度，另故意阻塞測試端請求驗證投影切斷輸出。第二項測試操作欄位擁有焦點時的保護、兩台同步和本機草稿。視窗前後切換另見[焦點測試](console-load.md)。
 
+`control_focus.py` 驗證編輯時鍵盤急停受阻、按 Tab 到按鈕後 `Shift+X` 有效。另手動核對非文字 `<input>`（勾選框、滑桿）不擋快捷鍵，已安裝角色組合時切換聲線、性格或情緒應送 `set-preset`。`drawKeyLocked` 防誤抽及鎖定時急停另跑下方遮擋測試。
+
 ~~~powershell
 python -B -X utf8 e2e/meter_continuity.py --dist artifacts/e2e-static --out artifacts/meter-01
 python -B -X utf8 e2e/control_focus.py --dist artifacts/e2e-static --out artifacts/focus-01
@@ -169,6 +173,40 @@ python -B -X utf8 e2e/plan2_draws.py --demo-voices --dist artifacts/e2e-static -
 ```
 
 使用 `demo-speech-v1`、已核對的合成咪高峰 WAV 及本機 LLVC。若只想單獨重測一種分工，可加 `--operators solo` 或 `--operators dual` 並改用新輸出目錄。檢查 `plan2.json` 及各場 `summary.json`，核對每場三輪、12 筆結果、六次讀名、交接、聲音來源、待切角色和重送開抽。退出碼 3 表示要查看該場音訊量度。
+
+## 啟動器、裝置橋接、互動與單機遮擋驗證
+
+以下各組獨立執行，不計入 `programme.py` 的 6 項快速測試、`--full` 27 項、`--extended` 33 項或 `--local-show` 41 項。
+
+先驗核心服務、前端、啟動器和橋接腳本。
+
+```powershell
+npm --prefix server test
+npm --prefix product test
+node --test e2e/launcher.test.cjs e2e/xiaomi_bridge.test.cjs
+```
+
+Xiaomi 13 Ultra [橋接腳本](../scripts/start-xiaomi-bridge.ps1)唯讀預檢只供桌測。要驗咪路加 `-WithMic`，按[音訊復原](audio-recovery.md)設定 Windows 個別程式路由及 VB-Cable 格式。演出用近講式有線耳麥。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-xiaomi-bridge.ps1 -CheckOnly
+```
+
+互動及雲端套件分開測。最後一行須先按[互動操作卡](../interaction/docs/operator-interaction-runbook.md)備妥閒置的 `-Rehearsal` 場次（未上鎖、無主投影）。Node 22+ 經 CDP 控制有畫面的 Chrome 或 Edge，核對舞台鍵盤鎖、單機遮擋及 `Shift+X` 急停。
+
+```powershell
+npm --prefix interaction test
+npm --prefix interaction/cloud test
+npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+```
+
+Python 單元測試按 [CI](ci.md) 分組執行。
+
+```powershell
+python -B -X utf8 -m unittest discover -s e2e -p "*_test.py"
+python -B -X utf8 -m unittest discover -s server/scripts -p "test_*.py"
+python -B -X utf8 -m unittest discover -s scripts -p "test_*.py"
+```
 
 ## 如何讀取結果
 

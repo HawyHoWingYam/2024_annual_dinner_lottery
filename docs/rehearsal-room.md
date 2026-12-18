@@ -5,7 +5,7 @@
 ## 新版先試三個位置
 
 1. 看[投影示範](showcase.md)。有四個選片鍵時，可揀「即時變聲」聽兩次合成接咪，或對調女聲和男聲的開獎次序。揀片會停播，再按播放。另按「睇 10 句粵語 A/B 試演」，試聽女聲加碼的「嘩」和男聲補抽由失望轉為鼓勵的語氣。合照及補抽也可在[整句比較](expressive-comparison.md)分開聽兩種情緒的節奏版和全句版。
-2. 選「聽同一句經兩款模型變聲」，比較[兩種變聲](meanvc-trial.md)及合成預製聲。實際接手仍用 LLVC。五人獨立盲聽另用 `listening-whole` 六句核心對白，不混合舊評審輪次。
+2. 選「聽同一句經兩款模型變聲」，比較[兩種變聲](meanvc-trial.md)及合成預製聲。接手預設用 LLVC（CPU，每批 26 ms／416 個樣本）。五人獨立盲聽另用 `listening-whole` 六句核心對白，不混合舊評審輪次。
 3. 如果已有 `delivery-lab-02/index.html`，按「盲聽 22 組同稿演繹」。新增自動開獎、單人及多人祝賀、補抽和頒獎開場各兩把聲。女聲和男聲各有三組比較 VoxCPM2 和 CosyVoice 3，另有粵日雙語、英文長獎名、虛構部門及姓名三組比較原版和全句演繹。每組兩段都聽完才可睇稿及揭曉。這些合成試音未經核音，沒有評分或匯出，重開即清空進度。五席盲評要獨立進行，完成前請勿向評審展示比較頁。
 
 十句版的動作盲測使用 `pose-panel-admin-01`。三個動作均由實際後台選取，沒有額外獎盃等辨識提示。建立入口前請按[姿勢盲測](pose-panel.md)的 `--require-controls` 步驟用同一輪九段片建頁。舊六句版保留原有的 `pose-panel-01`。
@@ -14,7 +14,14 @@
 
 「揀主持聲卡」可選節奏版、六句或十句。十句會加入 `-DemoWhole -DemoExtra`。新版同稿比較齊備時可選 [20 句全句](automatic-host.md)，指令會加 `-DemoAuto`，需另備 `demo-whole-v3`。選項只更新下方的 PowerShell 指令。要換啟動選項，請先完成或停止播報，按[啟動器指引](start-show.md)關閉舊場次，再開新綵排。
 
-- **普通綵排**預設鎖住咪及鏡頭。開放裝置後，先戴耳機、關閉原咪直通及確認輸出。預載追蹤模型後，用 `Shift+1`、`Shift+2`、`Shift+3` 分別要求開鏡做面捕、上半身、全身。用 `Shift+M` 要求接咪。若用 `Shift+4` 切到無鏡頭變聲，已經直接要求接咪，毋須再按 M。等後台顯示「可以講嘢」才開口。
+[啟動器](start-show.md)預設 `-Inference auto`，強制 CPU 用 `-Inference cpu`。兩款 GPU 引擎都要用 `auto`，Blackwell 先加 `-CheckOnly` 預熱 PTX JIT 快取（探針上限 90 秒）。
+
+- `-VoiceEngine meanvc2-cuda` 每批 40 ms／640 個樣本，限後台無返聽模式（約 230 ms，勿開耳機返聽）。可設 `-MeanvcModels`、`-MeanvcAnchors`、`-MeanvcSteps`。
+- `-VoiceEngine rvc-cuda` 必須用 `-Profiles` 指定以 SHA-256 鎖定模型的 JSON。`rvc-onnx-v1` 沿用預設 GPU ONNX 環境（`artifacts\mc-onnx`），`rvc-pth-v2` 才須以 `-VoicePython` 指定相應的 PyTorch CUDA 環境（如 `artifacts\voice-gpu-py312\Scripts\python.exe`）。
+
+- **普通綵排**預設鎖住咪及鏡頭。加 `-EnableDevices` 開放裝置後，先戴耳機、關閉原咪直通及確認輸出。預載追蹤模型後，用 `Shift+1`、`Shift+2`、`Shift+3` 分別要求開鏡做面捕、上半身、全身。用 `Shift+M` 要求接咪。若用 `Shift+4` 切到無鏡頭變聲，已經直接要求接咪，毋須再按 M。等後台顯示「可以講嘢」才開口。
+- 後台「現場變聲引導」依次按「授權並列出耳麥」→「套用並自檢」→「接手講嘢 (Shift+M)」。需要時才開「鏡頭監察 · 只限後台」，見[操作卡](operator-card.md)。
+- 桌面缺 USB 咪或鏡頭時，可用 Xiaomi 13 Ultra 配 [start-xiaomi-bridge.ps1](../scripts/start-xiaomi-bridge.ps1)。先跑 `.\scripts\start-xiaomi-bridge.ps1 -CheckOnly`，要收音就加 `-WithMic`，通過後先靜音 PA、戴上密封式有線耳機，再移除 `-CheckOnly` 啟動。收音時在 Windows 音量混音程式（Volume Mixer）單獨將 `scrcpy 5.x` 輸出指定到 `CABLE Input`，VB-Cable 兩端均設 `48000 Hz, 24-bit`。只供桌測，演出當日用近講式有線耳麥，見[音訊復原](audio-recovery.md)。
 - **新版十句入口的「只練應急」**會清除全句及裝置選項，指令加入 `-NoStudio -NoVoice -DemoVideo`。選 `Shift+7` 練 3A 備播，`Shift+8` 進入 3B 影片待選，再到後台手動選播 `3B-practice.webm`。核對六秒字卡、進度及輕聲提示音。用 `Shift+9` 練 3C 真人主持。這個選項不會自動開咪或開鏡。普通綵排和早期入口不會加入該短片。
 
 製作入口時若已有 `voice-match-01/index.html` 和 `report-live-03/index.html`，會分別連到試音和[電腦比較](machine-report.md)。就算在同一台電腦測了兩次，前後結果也不能當作已驗另一台電腦。
@@ -87,7 +94,7 @@ python -B -X utf8 e2e/preview_archive.py --source artifacts/onigiri-preview-03.z
 
 ## 離線端到端測試
 
-需要已安裝的 Python 3.11、Playwright 和本機 Edge 或 Chromium。在專案根目錄執行，輸入頁須符合目前的綵排模板、這批的整句對照以及預設評審目錄。輸出指定 `artifacts` 下全新的 `room-check` 開頭目錄。
+需要已安裝的 Python 3.12、Playwright 和本機 Edge 或 Chromium。在專案根目錄執行，輸入頁須符合目前的綵排模板、這批的整句對照以及預設評審目錄。輸出指定 `artifacts` 下全新的 `room-check` 開頭目錄。
 
 ```powershell
 python -B -X utf8 e2e/room_browser.py --page artifacts/rehearsal-room-02.html --out artifacts/room-check-01

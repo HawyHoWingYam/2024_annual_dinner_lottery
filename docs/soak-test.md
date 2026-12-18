@@ -8,7 +8,11 @@ Windows 的虛擬環境啟動器及其變聲子程序一起納入 `vcCpu`。`res
 
 ## 重現
 
-在抽獎專案根目錄開啟 PowerShell。沿用 [rehearsal.py](../e2e/rehearsal.py) 的 Python、Playwright、Edge 或 Chromium、相鄰 Studio 專案及本機 LLVC 環境。預設變聲器使用 `artifacts/mc-onnx/Scripts/python.exe`。三個專案的依賴須預先裝好。
+在抽獎專案根目錄開啟 PowerShell。先備妥三個專案的依賴、相鄰 Studio 及本機 LLVC。[rehearsal.py](../e2e/rehearsal.py) 可在獨立 Python 3.12 環境 `artifacts\e2e-pw` 用 Playwright 配 Windows 本機 Edge 或已安裝的 Chromium。變聲器預設用 `artifacts\mc-onnx\Scripts\python.exe`（Python 3.12、ONNX Runtime，按 GPU 或 CPU 鎖定 `requirements-voice-gpu.txt` 或 `requirements-voice.txt`，不裝 PyTorch）。
+
+`e2e/rehearsal.py` 預設 `--inference cpu`，投影追蹤偵測用 CPU。改用 `--inference auto` 則沿用 Studio 優先使用 WebGL 的設定。
+
+RTX 5060 Ti（Blackwell `sm_120`）離線 TTS 及對齊另用 `artifacts\voice-gpu-py312`（PyTorch `cu128`）。長測或開場前跑 `.\start-show.ps1 -Offline -Inference auto -CheckOnly` 預熱 PTX JIT 快取（GPU 冷啟動探針上限 90 秒）。啟動器的 `-Inference auto`、`-Inference cpu` 及 `-VoiceEngine` 配搭見[Windows 本機演出啟動](start-show.md)。
 
 ```powershell
 # 選用，安裝在這個專案的綵排輸出目錄
@@ -38,6 +42,16 @@ python -B e2e/rehearsal.py --suite soak --normal --seconds 300 --out "artifacts/
 ## 先核對量度干擾
 
 同步 Playwright 需要持續處理隔離場次的本機請求。Windows 的系統效能計數器有機會等候數秒。測量時改用獨立執行緒讀取計數器，主執行緒在等候期間繼續處理請求，保留原有的 5.2 秒輸出租約。每行的 `load.counterReadMs` 記錄等候時間。若遺失角色畫面，會保留主投影可讀到的最後樣本，再嘗試關閉當前音路。量度中斷仍會判定失敗。用[心跳對照](e2e-matrix.md#心跳快捷鍵及第二個後台)核對這條路徑。
+
+### Windows 單機遮擋測試
+
+另開閒置的 `-Rehearsal` 場次（`http://127.0.0.1:18888`），確認可抽、角色已開、未上鎖且無主投影、影片或直播。[遮擋腳本](../interaction/scripts/single-pc-occlusion-drill.mjs)用 Node 22+ 經 CDP 直接控制有畫面的本機 Chrome 或 Edge，毋須 Playwright，保留 Chromium 背景節流。腳本切換舞台鍵盤鎖，600 秒內每 60 秒輪換 B2／B3 全屏模擬窗遮住 B1，最後在鎖定期間試 `Shift+X`。
+
+```powershell
+npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+```
+
+核對 `leaseDrops=0`（`stageChannel` 租約 5.2 秒）、`renderStalled=0`、`panic=true`（JSON 內為 `panicVerified`）及零誤抽。按[互動操作卡](../interaction/docs/operator-interaction-runbook.md)再用真實視窗覆驗。
 
 ## 判讀結果
 

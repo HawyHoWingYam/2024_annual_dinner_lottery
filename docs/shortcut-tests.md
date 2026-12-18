@@ -1,6 +1,6 @@
 # 主持快捷鍵綵排
 
-在主專案根目錄用 PowerShell 執行以下指令。需要已安裝相依套件的主專案及同層的 langcore-live2d-studio、Python Playwright 及本機 Edge 或 Playwright Chromium。
+在主專案根目錄用 PowerShell 執行以下指令。需要已安裝相依套件的主專案及同層的 langcore-live2d-studio、Python 3.12、Playwright（可獨立裝在 `artifacts\e2e-pw`）及 Windows 本機 Edge 或 Playwright Chromium。
 
 ~~~powershell
 npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
@@ -11,7 +11,9 @@ python e2e/rehearsal.py --suite shortcuts --gpu software --out artifacts/shortcu
 
 ## 操作對照
 
-在控制台或主投影按住 Shift，再按下表的實體字母鍵。先把焦點移出輸入欄。預覽頁沒有操作權。
+在控制台或主投影按住 Shift，再按下表的實體字母鍵。預覽頁沒有操作權。
+
+就焦點而言，`mcKeys.cjs` 的 `isEditableTarget` 只在文字輸入欄（`text`、`search`、`email`、`password`、`url`、`tel`、`number`）、`textarea`、`select` 或 `contentEditable` 擋下 `Shift+*`。輸入法組字期間（`isComposing` 或 `keyCode === 229`）亦不觸發。按鈕、AEC／NS 勾選框及舞台音效 0–100% 滑桿（`range`）有焦點時，快捷鍵仍有效，包括 `Shift+X` 急停。
 
 | 按鍵 | 用途 | 測試辨認的指令 |
 | --- | --- | --- |
@@ -31,10 +33,12 @@ python e2e/rehearsal.py --suite shortcuts --gpu software --out artifacts/shortcu
 ## 檢查流程
 
 1. 在單控台、第二控台及主投影各試六張聲卡。每組首四段播放期間依次觸發四個手勢，核對伺服器收到的表情和道具、內嵌 Studio 收到的動作關鍵幀，以及投影回報的同一句播音編號。
-2. 在兩個控制台及主投影分別檢查文字欄、長文字欄、選單、可編輯內容、輸入法合成、鍵碼 229、重複按鍵、欠 Shift、額外 Ctrl、Alt、Meta 和已攔截的按鍵。另在預覽頁試全部快捷鍵。這些操作都不應發出主持命令。
+2. 在兩個控制台及主投影分別檢查文字欄、長文字欄、選單、可編輯內容、輸入法合成、鍵碼 229、重複按鍵、欠 Shift、額外 Ctrl、Alt、Meta 和已攔截的按鍵。另在預覽頁試全部快捷鍵。這些操作都不應發出主持命令。另手動把焦點移到按鈕、勾選框及滑桿，逐項確認 `Shift+X` 可急停。
 3. 長按及連按歡迎鍵，另一控制台亦按同一鍵，再雙擊倒數聲卡按鈕。每組只應播一次。重複請求可以被伺服器拒絕，不能形成另一段播放。
 4. 自動讀兩個虛構名字。第一個名字播放期間按合照手勢，從第二控制台排入上台提示，再從投影重按同一聲卡。必須先完整讀完第一人，再插播一次，最後讀完第二人。插播不會改動讀名位置。
 5. 全屏影片或純舞台期間，聲卡和手勢都應停用。返回手動模式播放加碼聲卡，再由第二控台按 Shift+X。主投影須確認停聲，按快捷鍵不能自行恢復。操作員在控制台按「恢復至待命」後仍應靜音，直至另按恭喜聲卡。
+
+   主投影按 `Shift+X` 時，即使伺服器延遲或失聯，本機亦會同步將 Web Audio 的播報、即時變聲及舞台音效三路增益歸零，自動靜音並暫停 `<video>`（`stageVideo`），立即隱藏 Live2D 飯糰及對白氣泡。後台按急停會即時停止該台的鏡頭預覽。詳見[操作卡](operator-card.md)。
 
 ## 驗證引導方向及雙人交接
 
@@ -47,6 +51,18 @@ python -B -X utf8 e2e/programme.py --case shortcuts introduce races --dist artif
 - 在姓名或聲卡播放途中要求接手或手動聲卡。兩台及主投影不能靠翻頁或開抽跳過當句。已接通咪高峰後可以正常開抽。
 - 將舊聲卡及接手要求延遲至急停及恢復後才送達。舊操作不可播音、開咪、交回另一個工作階段或取消較新的聲線選擇。
 - 在 3A 備播連讀兩人期間，主投影誤按接手，另一台重選備播，再要求切回自動。當句結束前翻頁會被擋。兩個名字各播一次，待操作員核對後再繼續。
+
+## 正式抽獎鍵盤鎖
+
+交場前在後台按「鎖定舞台鍵盤」（`drawKeyLocked`），確認後台顯示「鍵盤已鎖 · 防誤抽」，主投影左下角顯示「舞台鍵盤已鎖」。主投影按 `Space`、`Enter`、方向鍵、`Shift+D` 或點獎品牌都不可開抽或轉獎項。後台「開抽」及選獎（`select-prize`）亦停用。`Shift+X` 仍可急停，含 `Ctrl`、`Alt` 或 `Meta` 的瀏覽器及系統組合鍵照常使用。交回主投影並核對紀錄後，才按「解除舞台鍵盤鎖」。
+
+首行跑 `mcKeys.test.cjs`、`stageStateMachine.test.cjs`、`directorStatus.test.cjs` 等單元測試，毋須瀏覽器。第二行核對文字欄保護及按 Tab 移到按鈕後急停。最後一行按[互動操作卡](../interaction/docs/operator-interaction-runbook.md)在閒置隔離綵排用有畫面的瀏覽器試鎖鍵、遮擋及急停。
+
+```powershell
+npm --prefix product test
+python -B -X utf8 e2e/control_focus.py --dist artifacts/e2e-static --out artifacts/focus-01
+npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+```
 
 ## 查看報告
 
