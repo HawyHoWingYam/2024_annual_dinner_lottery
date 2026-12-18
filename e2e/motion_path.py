@@ -7,12 +7,6 @@ from pathlib import Path
 import tempfile
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import sync_playwright
-from landmarks import CAPTURE
-from programme import backend_gpu_issues, inspect_backend, programme_output
-from rehearsal import ROOT, Show
-
-
 TARGET = 200
 # stageAppearance.armTravel caps the visible palm and microphone independently.
 ARM_UP = {"L": .68, "R": .32}
@@ -27,6 +21,8 @@ SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 
 def install(show, rig):
     """Serve a test-only module on the isolated origin. Original worker imports stay intact."""
+    from landmarks import CAPTURE
+
     origin = f"http://127.0.0.1:{show.studio_port}"
     endpoint = origin + "/__mc_motion_probe.mjs"
     assert rig.url.startswith(origin + "/") and not rig.evaluate("captureLog.length")
@@ -272,8 +268,10 @@ def dropout(show, rig):
 
 
 def exercise(show):
+    from programme import backend_gpu_issues, inspect_backend
+
     assert show.args.suite == "modes" and not show.args.default_camera
-    assert (show.temp / "synthetic.only").read_text() == "isolated"
+    assert (show.temp / "synthetic.only").read_text(encoding="utf-8") == "isolated"
     assert not show.api()["records"] and not show.api()["round"]
     show.note("Injected detector outputs only. No MediaPipe recognition or physical latency measurement.")
     rig = show.rig()
@@ -330,6 +328,10 @@ def exercise(show):
 
 
 def main():
+    from playwright.sync_api import sync_playwright
+    from programme import programme_output
+    from rehearsal import ROOT, Show
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")

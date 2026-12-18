@@ -7,6 +7,7 @@ The only recorded audio is the stage's final MC mix.
 
 import argparse
 import base64
+import json
 from hashlib import sha256
 from pathlib import Path
 import shutil
@@ -15,14 +16,12 @@ import tempfile
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright
+if __package__:
+    from .demo import AUDIO, VOICES, select_role
+else:
+    from demo import AUDIO, VOICES, select_role
 
-from demo import AUDIO, VOICES, select_role
-from dress import PROBE, check_output, check_routes, read_audio
-from rehearsal import ROOT, Show
-from showcase import encode, record_projection
-from whole import library, selection, version
-
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "server/scripts"))
 try:
     import whole_handoff as data
@@ -94,6 +93,8 @@ FIXTURE = r"""async clips => {
 
 
 def demonstrate(show):
+    from dress import check_output, check_routes, read_audio
+
     page = show.stage
     results = show.measurements["handoffs"]
     show.fake_mic()
@@ -153,6 +154,10 @@ def demonstrate(show):
 
 
 def capture(show, output):
+    from dress import PROBE
+    from showcase import record_projection
+    from whole import library, selection, version
+
     initial = show.api()
     assert not initial["records"] and show.args.suite == "whole-extra"
     assert initial["director"]["rehearsal"] == dict(demoVoices=True, demoWhole=True, demoExtra=True,
@@ -183,7 +188,62 @@ def capture(show, output):
     assert len(show.measurements["handoffs"]["segments"]) == 2
 
 
+def verify_recording(output):
+    metadata = output / "recording.json"
+    mp4 = output / "onigiri-rehearsal.mp4"
+    try:
+        for path in (metadata, mp4):
+            if not path.is_file() or not path.stat().st_size:
+                raise RuntimeError(f"Missing or empty {path.name}")
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("synthetic") is not True:
+            raise RuntimeError("Expected a synthetic recording")
+        frames, seconds = data.get("encodedFrames"), data.get("seconds")
+        if type(frames) is not int or frames <= 0:
+            raise RuntimeError("Invalid encodedFrames")
+        if type(seconds) not in (int, float) or not 0 < seconds < float("inf"):
+            raise RuntimeError("Invalid recording duration")
+        if data.get("sha256") != sha256(mp4.read_bytes()).hexdigest():
+            raise RuntimeError("Recording SHA-256 mismatch")
+        return data
+    except (OSError, ValueError) as err:
+        raise RuntimeError("Cannot read recording") from err
+
+
+def write_summary_atomic(output, summary):
+    temp = output / "summary.json.tmp"
+    temp.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(output / "summary.json")
+
+
+def finalize_handoff(output, ffmpeg, encode_fn=None):
+    summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    handoffs = summary.setdefault("metrics", {}).setdefault("handoffs", {})
+    try:
+        if (summary.get("success") is not False or handoffs.get("captureSuccess") is not True
+                or handoffs.get("encodeSuccess") is not False):
+            raise RuntimeError("Expected a completed capture awaiting encoding")
+        if encode_fn is None:
+            from showcase import encode as encode_fn
+        encode_fn(output, ffmpeg)
+        recording = verify_recording(output)
+        handoffs.update(encodeSuccess=True, recordingSha256=recording["sha256"],
+                        encodedFrames=recording["encodedFrames"])
+        summary["success"] = True
+        write_summary_atomic(output, summary)
+        return recording
+    except Exception as err:
+        summary["success"] = False
+        handoffs["encodeSuccess"] = False
+        summary.setdefault("errors", []).append(repr(err)[:1200])
+        write_summary_atomic(output, summary)
+        raise
+
+
 def main():
+    from playwright.sync_api import sync_playwright
+    from rehearsal import Show
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
@@ -203,19 +263,23 @@ def main():
     output.mkdir(exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(options, temp)
-        done = False
+        capture_ok = False
         try:
             show.launch(pw, with_rig=True, voice=True)
             capture(show, output)
-            done = True
+            show.measurements["handoffs"].update(captureSuccess=True, encodeSuccess=False)
+            capture_ok = True
         finally:
             try:
-                show.report(done)
-                if hasattr(show, "browser"):
-                    show.browser.close()
+                show.report(False)
             finally:
-                show.close()
-    encode(output, ffmpeg)
+                try:
+                    if hasattr(show, "browser"):
+                        show.browser.close()
+                finally:
+                    show.close()
+    if capture_ok:
+        finalize_handoff(output, ffmpeg)
 
 
 if __name__ == "__main__":

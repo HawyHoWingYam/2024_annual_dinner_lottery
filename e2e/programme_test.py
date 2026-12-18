@@ -1,4 +1,4 @@
-"""Standard-library checks for the serial runner, with no subprocess or device access."""
+"""Standard-library checks for the serial runner, including a Node landmark probe without device access."""
 import ast
 import contextlib
 import hashlib
@@ -14,9 +14,133 @@ from unittest.mock import MagicMock, patch
 import wave
 
 if __package__:
-    from . import programme as matrix
+    from . import handoff_video, motion_path, programme as matrix
 else:
-    import programme as matrix
+    import handoff_video, motion_path, programme as matrix
+
+
+def complete_dress():
+    return dict(status="passed", full30Minutes=True, elapsedSeconds=1800, rounds=["first"],
+                milestones=[dict(scene="camera", elapsed=130, output=["clip"], graph={})])
+
+
+class QualificationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.output = Path(temp.name)
+        self.summary = self.output / "summary.json"
+
+    def test_incomplete_dress(self):
+        cases = [None, {}, dict(status="passed", full30Minutes=True)]
+        for field, values in (("elapsedSeconds", [0, -1, True, "1800"]), ("rounds", [[], "round"]),
+                              ("milestones", [[], {}, [None], [{}]])):
+            partial = complete_dress()
+            del partial[field]
+            cases.append(partial)
+            cases.extend({**partial, field: value} for value in values)
+        for field, value in (("scene", " "), ("graph", []), ("output", "live")):
+            report = complete_dress()
+            report["milestones"][0][field] = value
+            cases.append(report)
+        for dress in cases:
+            with self.subTest(dress=dress):
+                self.summary.write_text(json.dumps(dict(success=True, metrics=dict(dress=dress))), encoding="utf-8")
+                self.assertEqual(matrix.assess_measurements("dress", self.output, None)[0], "failed")
+
+    def pending(self):
+        handoffs = dict(captureSuccess=True, encodeSuccess=False)
+        handoff_video.write_summary_atomic(self.output, dict(success=False, metrics=dict(handoffs=handoffs)))
+
+    def encode(self, output, ffmpeg):
+        self.assertFalse(json.loads(self.summary.read_text(encoding="utf-8"))["success"])
+        (output / "onigiri-rehearsal.mp4").write_bytes(b"movie")
+        recording = dict(synthetic=True, encodedFrames=60, seconds=2, sha256=hashlib.sha256(b"movie").hexdigest())
+        (output / "recording.json").write_text(json.dumps(recording), encoding="utf-8")
+
+    def test_verified_handoff(self):
+        self.pending()
+        recording = handoff_video.finalize_handoff(self.output, "ffmpeg", self.encode)
+        summary = json.loads(self.summary.read_text(encoding="utf-8"))
+        self.assertIs(summary["success"], True)
+        self.assertEqual(summary["metrics"]["handoffs"], dict(captureSuccess=True, encodeSuccess=True,
+                                                             encodedFrames=60, recordingSha256=recording["sha256"]))
+        self.assertFalse((self.output / "summary.json.tmp").exists())
+
+    def test_failed_handoff(self):
+        def fail(output, ffmpeg):
+            raise RuntimeError("encoder failed")
+
+        def corrupt(output, ffmpeg):
+            self.encode(output, ffmpeg)
+            (output / "recording.json").write_text("{", encoding="utf-8")
+
+        def mismatch(output, ffmpeg):
+            self.encode(output, ffmpeg)
+            (output / "onigiri-rehearsal.mp4").write_bytes(b"changed")
+
+        def missing(output, ffmpeg):
+            self.encode(output, ffmpeg)
+            (output / "recording.json").unlink()
+
+        for encode in (fail, missing, corrupt, mismatch):
+            with self.subTest(encode=encode):
+                self.pending()
+                with self.assertRaises(RuntimeError) as error:
+                    handoff_video.finalize_handoff(self.output, "ffmpeg", encode)
+                summary = json.loads(self.summary.read_text(encoding="utf-8"))
+                self.assertIs(summary["success"], False)
+                self.assertIs(summary["metrics"]["handoffs"]["encodeSuccess"], False)
+                self.assertIn(repr(error.exception), summary["errors"])
+
+    def test_invalid_recording_fields(self):
+        self.pending()
+        path = self.output / "recording.json"
+        for field, value in (("synthetic", 1), ("seconds", True), ("seconds", 0),
+                             ("encodedFrames", True), ("encodedFrames", -1), ("sha256", "bad")):
+            with self.subTest(field=field, value=value):
+                self.encode(self.output, "ffmpeg")
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data[field] = value
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    handoff_video.verify_recording(self.output)
+
+    def test_pixel_space_motion(self):
+        subprocess.run(["node", "--input-type=module", "-e", """
+import assert from 'node:assert/strict';
+import {buildPoseLandmarks, buildHandLandmarks} from './motion_path.js';
+const clamp = (x, low, high) => Math.min(high, Math.max(low, x));
+for (const [w, h] of [[1280,720], [640,480], [720,1280]]) {
+  const rest = buildPoseLandmarks('rest', w, h);
+  const mid = p => (p[11].y + p[12].y) / 2;
+  for (const name of ['rest','armL','armR','maskedL','stepL','stepR','feet','limbs','return','rise','noL','blank']) {
+    const p = buildPoseLandmarks(name, w, h);
+    const hands = buildHandLandmarks(name, w, h);
+    for (const {x,y} of [...p, ...hands.landmarks.flat()])
+      assert.ok(x >= 0 && x <= 1 && y >= 0 && y <= 1);
+    hands.landmarks.forEach((hand, i) => {
+      const wrist = hands.handedness[i][0].categoryName === 'Left' ? 16 : 15;
+      for (const point of hand) assert.deepEqual(point, p[wrist]);
+    });
+    const span = Math.max(.08 * Math.min(w,h),
+      Math.hypot((p[11].x-p[12].x)*w, (p[11].y-p[12].y)*h));
+    assert.ok(Math.abs(span - .20 * Math.min(w,h)) < 1e-9);
+    assert.ok(Math.abs(((mid(p)-p[0].y)*h/span - .72)*35) < 1e-9);
+    const arm = i => clamp((p[i-4].y-p[i].y)*h/(span*1.25), -1, 1);
+    const leg = i => clamp((rest[i].y-p[i].y)*h/(span*.36), 0, 1);
+    if (['armL','maskedL','limbs','return'].includes(name)) assert.ok(arm(16) >= .95);
+    if (['armR','limbs'].includes(name)) assert.ok(arm(15) >= .95);
+    if (['stepL','feet','limbs','return'].includes(name)) assert.ok(leg(28) >= .95);
+    if (['stepR','feet','limbs'].includes(name)) assert.ok(leg(27) >= .95);
+    if (name === 'rise') {
+      const dy = (mid(rest)-mid(p))*h;
+      assert.ok(clamp(dy/(span*.48), -1, 1) > .60);
+      assert.ok(clamp(dy/(span*.36), -.9, .9) > .60);
+    }
+  }
+}
+"""], cwd=Path(motion_path.__file__).parent, check=True)
 
 
 class ProgrammeTests(unittest.TestCase):
@@ -890,7 +1014,7 @@ class ProgrammeTests(unittest.TestCase):
         self.actions.update(latency=dict(voices=dict(female_lively=ok, male_host=dict(status="review", review=["p95"]))),
                             lipsync=dict(status="review", review=["timing"]),
                             soak=dict.fromkeys(("face", "upper", "full", "live", "manual", "auto"), ok),
-                            dress=dict(status="passed", full30Minutes=True))
+                            dress=complete_dress())
         self.assertEqual(self.invoke("--case", "latency", "lipsync", "soak", "dress", "--mic-wav", mic), 3)
         self.assertEqual([r["status"] for r in self.report()["cases"]], ["review", "review", "passed", "passed"])
         self.assertIn("male_host", self.text)
@@ -918,8 +1042,8 @@ class ProgrammeTests(unittest.TestCase):
 
     def test_complete_dress_with_one_audio_stall_requires_review_including_legacy_report(self):
         self.full()
-        self.actions["dress"] = dict(status="passed",full30Minutes=True,milestones=[
-            dict(scene="camera",elapsed=130,output=["live"],graph=dict(maxReportedGlitches=1))])
+        self.actions["dress"] = complete_dress()
+        self.actions["dress"]["milestones"][0].update(output=["live"], graph=dict(maxReportedGlitches=1))
         self.assertEqual(self.invoke("--case","dress","--mic-wav",self.synthetic()),3)
         self.assertEqual(self.report()["cases"][0]["status"],"review")
 

@@ -38,7 +38,7 @@ resync.py introduce.py shortcuts.py rig_recovery.py console_status.py handoffs.p
 vc_latency.py vc_latency_probe.js dress.py demo.py soak.py soak_metrics.py soak_metrics.js soak_gpu.py
 landmarks.py tracked_soak.py motion_path.py motion_path.js voice_trim.py crew.py console_load.py
 console_load_server.cjs local_page.py listening_test.py review_browser.py pose_browser.py offline_preview.py
-demo_listening_browser.py room_browser.py whole.py whole_preview.py whole_handoff_browser.py
+demo_listening_browser.py room_browser.py whole.py whole_preview.py whole_handoff_browser.py handoff_video.py showcase.py
 """.split()
 # These runners import the local renderers and check HTML against their
 # templates. A copied preview alone does not establish which code ran.
@@ -52,9 +52,11 @@ src/types/live2d.ts src/types/petBridge.ts src/engine/agentTimeline.ts src/engin
 src/engine/bezierWarp.ts src/engine/eyeGazeConfig.ts src/engine/eyeLayerOpacity.ts src/engine/fullBodyMocap.ts
 src/engine/gestureStateMachine.ts src/engine/petFaceCompensation.ts src/engine/physics.ts src/engine/projectionHead.ts
 src/engine/projectionInference.ts src/engine/stageAppearance.ts src/engine/stageCamera.ts
+src/engine/stageOrigin.ts src/engine/stageRegistration.ts src/engine/stageCameraPreview.ts src/engine/petEmbedGuard.ts
 src/engine/stageInference.worker.ts src/engine/stagePerformance.ts src/engine/stageSpeech.ts src/engine/webglRenderer.ts
 """.split()
 VOICE = "live_voice.py llvc_blocks.py llvc_state.py requirements-voice.txt".split()
+VOICE += ["meanvc_engine.py", "rvc_engine.py", "requirements-voice-gpu.txt"]
 DIST = """index.html admin.html lottery.js admin.js mc-voice-worker.js mc-voice-worklet.js
 img/onigiri-shopfront.webp img/onigiri-rain.svg img/onigiri-shelf-empty.svg img/onigiri-plain.svg img/onigiri-winner.svg
 """.split() + [f"worker/{actor}-{motion}-{n:02d}.webp" for actor in ("male", "female")
