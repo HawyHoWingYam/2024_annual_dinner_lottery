@@ -79,6 +79,28 @@ $show = @{
 
 **核對同名同事。** 同一部分內，顯示部門及姓名相同的兩行，請各自填入不同的 `winner_id`。如外部改動令頒獎名單有誤，後台暫停顯示音檔覆蓋率，修正及再核對位置後才可繼續。操作步驟見[現場操作卡](operator-card.md)。
 
+### 演出前整合預檢與 Xiaomi A08 橋接驗證
+
+開場前用 `scripts/show-day-preflight.ps1` 唯讀檢查 Node.js、Python、GPU、磁碟空間、快取及互動資料。加 `-CheckVoicePacks` 核對主音庫及 3A 備援音庫（`--edge`）。用小米手機接駁 OBS 時，加 `-IncludeXiaomi` 一併檢查橋接。下例按需要選一行，`-Format` 預設為 `both`，同時顯示 JSON 及 Markdown。
+
+```powershell
+.\scripts\show-day-preflight.ps1 -CheckOnly -CheckVoicePacks -Format both
+.\scripts\show-day-preflight.ps1 -CheckOnly -CheckVoicePacks -Format json
+.\scripts\show-day-preflight.ps1 -CheckOnly -CheckVoicePacks -IncludeXiaomi -Format markdown
+```
+
+另用 `scripts/qualify-xiaomi-a08.ps1` 驗證橋接。第一行只做唯讀檢查。**切勿在同一條命令把 `-CheckOnly` 與 `-SoakSeconds`（大於 0）、`-JsonOut` 或 `-MarkdownOut` 合用。**
+
+```powershell
+.\scripts\qualify-xiaomi-a08.ps1 -CheckOnly
+```
+
+要連續監測手機溫度及電量，另行執行下例測試 30 分鐘。`-SoakSeconds` 可設 0 至 7200 秒，`-OutputFormat` 可選 `json`、`markdown` 或 `both`。音訊有問題時請看[復原指引](audio-recovery.md)。
+
+```powershell
+.\scripts\qualify-xiaomi-a08.ps1 -SoakSeconds 1800 -OutputFormat both
+```
+
 ## 必要環境及選項
 
 - Node.js 22 或以上，預先安裝抽獎 `server` 依賴。從原始碼建置時需要 `product` 鎖定版本的依賴。
