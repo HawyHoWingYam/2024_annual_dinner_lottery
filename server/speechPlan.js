@@ -2,9 +2,10 @@ const crypto = require("node:crypto");
 const { publicText, colloquialChoreography } = require("./edgeScripts");
 
 // ADR-0001: forbid tier/rank words in stage speech (preserving proper nouns like "Grand Hyatt" or "Small World").
-const PUBLIC_NAMES = /\b(?:Grand[ \t]+(?:Hyatt|Seiko|Cinema|Plaza|Lisboa)|Small[ \t]+World|Large[ \t]+Bag|Medium[ \t]+Roast)\b/i;
-const CHINESE_RANK = /(?:特\s*別\s*大|特\s*大|特\s*等|頭|头|[一二三四五六七八九十Ａ-ＥA-E1-9]\s*等|大|小)\s*[獎奖]|特等|(?<!等)[一二三]等/;
-const ENGLISH_RANK = /(?<![a-z0-9])(?:grand|first|second|third|fourth|fifth|small|medium|large)(?![a-z0-9])(?:[ \t_]+prize(?![a-z0-9]))?/;
+const PUBLIC_NAMES = /(?<![a-z0-9])(?:Grand[ \t]+(?:Hyatt|Seiko|Cinema|Plaza|Lisboa)|Small[ \t]+World|Large[ \t]+Bag|Medium[ \t]+Roast)(?![a-z0-9])/i;
+const CHINESE_RANK = /(?:特[\s_-]*[別别][\s_-]*大|特[\s_-]*大|特[\s_-]*等|頭|头|(?:[一二三四五六七八九十Ａ-Ｅａ-ｅA-E１-９1-9]|I{1,3}|IV|V)[\s_-]*等|大|小)[\s_-]*[獎奖]|特[\s_-]*等|(?<!等)[一二三][\s_-]*等/i;
+const RANK_WORD = /(?<![a-z0-9])(?:grand|first|second|third|fourth|fifth|small|medium|large)/;
+const ENGLISH_RANK = new RegExp(RANK_WORD.source + "(?:[ \\t_-]*prize)?(?![a-z0-9])");
 // Exempt only the known phrase at the current position, never arbitrary English suffixes.
 const RANKING_WORD_PATTERN = new RegExp(CHINESE_RANK.source + "|(?!" + PUBLIC_NAMES.source + ")" + ENGLISH_RANK.source, "i");
 const ALL_RANKS = new RegExp(CHINESE_RANK.source + "|" + ENGLISH_RANK.source, "gi");
@@ -128,25 +129,97 @@ function listVoiceProfiles() {
   return Object.values(VOICE_PROFILES);
 }
 
-// Only call this on stage copy. A person's original name is a separate display field.
-function sanitizeNonTieredText(rawText) {
-  const tier = "精選禮品";
-  const names = [];
-  const cleaned = String(rawText ?? "").trim()
-    .replace(PROTECTED_TEXT, name => "\uE000" + (names.push(name) - 1) + "\uE000")
-    .replace(/(?:\bticket\b|票券|券號|票號|抽獎券)\s*[#＃]\s*[\w./-]+/gi, "")
-    .replace(/(?:\b(?:ticket[\s_-]*(?:no|id|number)|participant[\s_-]*id|winner[\s_-]*quota|allowed[\s_-]*tiers?|pool[\s_-]*id)\b|票(?:號|号)|抽獎券編號|抽獎券號碼|抽獎券號)\s*[:：=#-]?\s*[\w./-]+/gi, "")
-    .replace(/\b(?:group|role|tier|pool)\s*[:：=#]\s*[a-z0-9_|./-]+/gi, "")
-    .replace(/(?:\b(?:FT|PT|Guest|grand|small|medium|large)[_-])+(?:FT|PT|Guest|grand|small|medium|large|pool|tier)\b/gi, "")
-    .replace(/\b(?:quota|ticket|pool)\s*[:：=#-]?\s*\d[\w./-]*/gi, "")
-    .replace(/\b(?:FT|PT|Guest|tier|pool|quota|ticket[_ -]?no|participant[_ -]?id)\b/gi, "")
-    .replace(ALL_RANKS, tier)
-    .replace(/精選禮品_+/g, tier + " ")
-    .replace(/\uE000(\d+)\uE000/g, (_, index) => names[index])
+function normalizeForSanitizer(raw) {
+  return String(raw ?? "")
+    .replace(/[\u00AD\u034F\u200B-\u200D\u2060\uFEFF]/g, "")
+    .replace(/[^！，？：；（）～]+/g, segment => segment.normalize("NFKC"))
+    .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+}
+
+const FIELD = /(?:ticket[\s_-]*(?:no|id|number)|participant[\s_-]*id|winner[\s_-]*quota|allowed[\s_-]*tiers?|pool[\s_-]*id)/;
+const INTERNAL = new RegExp("(?<![a-z0-9])(?:" + FIELD.source + "|FT|PT|tier|pool|quota)(?![a-z0-9])", "i");
+const ROLE = /(?<![a-z0-9])Guest(?![a-z0-9])/i;
+function withSeparators(rule) {
+  return new RegExp("[_-]*(?:" + rule.source + ")[_-]*", "gi");
+}
+const BARE_FIELDS = withSeparators(INTERNAL);
+const GUEST_TOKEN = withSeparators(ROLE);
+const CJK_ONLY = new RegExp(CHINESE_RANK.source, "gi");
+const METADATA = [
+  /(?:(?<![a-z0-9])ticket|票券|券[號号]|票[號号]|抽[獎奖]券)[\s_-]*[:：=]?#+\s*[\w./-]+/gi,
+  new RegExp("(?:(?<![a-z0-9])" + FIELD.source + "(?![a-z0-9])|票[號号]|抽[獎奖]券(?:編號|编号|號碼|号码|號|号))\\s*(?:[:：=#_-]\\s*)*[a-z0-9][\\w./-]*", "gi"),
+  new RegExp("(?<![a-z0-9])(?:group|role|tier|pool)\\s*[:：=#]+\\s*(?:" + CHINESE_RANK.source + "|\uE000\\d+\uE000|[a-z0-9_|./-]+)", "gi"),
+  /(?<![a-z0-9])(?:quota|ticket|pool)\s*(?:[:：=#_-]\s*)*\d[\w./-]*/gi
+];
+const NAME_WORD = "(?:" + ENGLISH_RANK.source + "|" + ROLE.source + ")";
+const NAME_LABEL = new RegExp([
+  RANK_WORD.source + "[\\s_-]*(?:prize|tier|pool|award|draw|rank|winners?)(?![a-z0-9])",
+  "\\[(JA|EN|YUE)\\]\\s*" + NAME_WORD + "\\s*\\[\\/\\1\\]",
+  "(?<=[_-]|[/|]\\s*)" + NAME_WORD, NAME_WORD + "(?=[_-]|\\s*[/|])"
+].join("|"), "gi");
+const ANNOTATION_WORD = new RegExp(NAME_WORD, "gi");
+const SINGLE_LABEL = new RegExp("^" + NAME_WORD + "$", "i");
+const RESIDUAL_METADATA = new RegExp(METADATA.map(rule => rule.source).join("|"), "i");
+
+function cleanWinnerAnnotations(text) {
+  // Closing language tags contain a meaningful slash. Public names are still masked here.
+  return text.replace(/([（(【\[])([^（()）【】[\]]*)([）)】\]])/g, (span, open, body, close) => {
+    if (/^\[\/(?:JA|EN|YUE)\]$/i.test(span)) return span;
+    const labels = body.replace(ANNOTATION_WORD, " ")
+      .replace(/^[\s,，、/|_-]+|[\s,，、/|_-]+$/g, "")
+      .replace(/([,，、/|_-])(?:\s*[,，、/|_-])+/g, "$1");
+    return open + labels + close;
+  });
+}
+
+function cleanSeams(text) {
+  return text.replace(/[(\[（【][\s,，、/|_-]*[)\]）】]/g, " ")
+    .replace(/\[(JA|EN|YUE)\][\s,，、|_-]*\[\/\1\]/gi, " ")
+    .replace(/[_-]+(?=精選禮品)|(?<=精選禮品)[_-]+/g, " ")
     .replace(/[ \t]{2,}/g, " ")
-    .replace(/\s+([，。！？、,.!?])/g, "$1")
-    .replace(/^[\s|/、,，]+|[\s|/、,，]+$/g, "").trim();
-  return RANKING_WORD_PATTERN.test(cleaned) ? tier : cleaned;
+    .replace(/\s+([，。！？、：；）,!?])/g, "$1")
+    .replace(/^[\s|/、,，_-]+|[\s|/、,，_-]+$/g, "");
+}
+
+function sanitizeSpeech(raw, mode) {
+  const personal = mode === "name";
+  const replacement = mode === "stage" ? "精選禮品" : " ";
+  const protectedText = [];
+  // Mask once. A later pass must never grant protection to a newly joined phrase.
+  let text = normalizeForSanitizer(raw).replace(PROTECTED_TEXT,
+    span => "\uE000" + (protectedText.push(span) - 1) + "\uE000");
+  for (let pass = 0; pass < 4; pass++) {
+    const previous = text;
+    for (const rule of METADATA) text = text.replace(rule, " ");
+    if (personal) text = text.replace(NAME_LABEL, " ").replace(/[_/|-]+ +[_/|-]+/g, " ");
+    text = text.replace(BARE_FIELDS, " ");
+    if (!personal) text = text.replace(GUEST_TOKEN, " ");
+    text = text.replace(personal ? CJK_ONLY : ALL_RANKS, replacement);
+    if (personal) text = cleanWinnerAnnotations(text);
+    text = cleanSeams(text.replace(/_+ +| +_+|(?<![\s-])-+ +| +-+(?![\s-])/g, " "));
+    if (previous === text) break;
+  }
+  if (personal && (SINGLE_LABEL.test(text) || PUBLIC_NAMES.test(text) || text.search(NAME_LABEL) !== -1)) return "";
+  const cleaned = text.replace(/\uE000(\d+)\uE000/g, (_, index) => protectedText[index]);
+  const check = normalizeForSanitizer(cleaned).replace(PROTECTED_TEXT, " ");
+  if (RESIDUAL_METADATA.test(check) || INTERNAL.test(check) || (personal
+    ? CHINESE_RANK.test(check)
+    : ROLE.test(check) || RANKING_WORD_PATTERN.test(cleaned) || RANKING_WORD_PATTERN.test(check))) {
+    return replacement.trim();
+  }
+  return cleaned;
+}
+
+function sanitizeNonTieredText(rawText) {
+  return sanitizeSpeech(rawText, "stage");
+}
+
+function sanitizeWinnerName(raw) {
+  return sanitizeSpeech(raw, "name");
+}
+
+function sanitizePronunciation(raw) {
+  return sanitizeSpeech(raw, "pronunciation");
 }
 
 function publicCaption(text) {
@@ -154,9 +227,7 @@ function publicCaption(text) {
 }
 
 function sanitizeDepartment(raw) {
-  const text = String(raw ?? "").trim();
-  if (/^(?:FT|PT|Guest|Small|Medium|Large|Grand|[A-E]等獎)$/i.test(text)) return "";
-  return sanitizeNonTieredText(text).replace(/精選禮品/g, "").trim();
+  return cleanSeams(sanitizeNonTieredText(raw).replace(/精選禮品/g, " "));
 }
 
 function hasKana(str) {
@@ -265,15 +336,22 @@ function buildAwardCoverScript(section) {
 }
 
 function buildAwardWinnerScript(winner) {
-  const name = String(winner?.name || "").trim();
+  const name = sanitizeWinnerName(winner?.name);
   const dept = sanitizeDepartment(winner?.department);
   if (dept && name) return dept + "，" + name + "！";
   return "恭喜，" + (name || "得獎同事") + "！";
 }
 
+// Recheck imported winner scripts with department and personal-name rules separately.
+function sanitizeWinnerScript(text) {
+  const match = /^([^，]+)，(.+)！$/u.exec(text);
+  if (!match) return sanitizeWinnerName(text);
+  return buildAwardWinnerScript({department: match[1], name: match[2]});
+}
+
 function getPronunciation(winner) {
-  const original = String(winner?.name || "").trim();
-  const alias = String(winner?.pronunciation || "").trim();
+  const original = sanitizeWinnerName(winner?.name);
+  const alias = sanitizePronunciation(winner?.pronunciation);
   return alias && alias !== original ? alias : "";
 }
 
@@ -281,8 +359,12 @@ function scriptHash(text, pronunciation = "") {
   return digest(JSON.stringify([String(text).trim(), pronunciation]));
 }
 
+function lotteryName(raw) {
+  return sanitizeNonTieredText(raw) || "幸運禮品";
+}
+
 function buildLotteryOpenScript(prize) {
-  const itemName = sanitizeNonTieredText(prize?.itemName || "幸運禮品");
+  const itemName = lotteryName(prize?.itemName);
   if (prize?.isRedraw) {
     return `補抽開始喇！睇下今次 ${itemName} 花落誰家！`;
   }
@@ -290,7 +372,7 @@ function buildLotteryOpenScript(prize) {
 }
 
 function buildLotteryCongratsScript(prize, winnerCount = 1) {
-  const itemName = sanitizeNonTieredText(prize?.itemName || "幸運禮品");
+  const itemName = lotteryName(prize?.itemName);
   if (winnerCount === 1) {
     return `結果出爐喇！恭喜晒抽中 ${itemName} 嘅好運同事！`;
   }
@@ -319,13 +401,14 @@ function buildExpectedClipPlan({ awardsSections = [], prizes = [] } = {}) {
     });
     const winners = Array.isArray(section.winners) ? section.winners : [];
     winners.forEach((winner, idx) => {
+      const pronunciation = getPronunciation(winner);
       clips.push({
         key: buildAwardWinnerKey(section.sectionId, idx, winner),
         category: "award-winner",
         sectionId: section.sectionId,
         winnerIndex: idx,
-        pronunciation: getPronunciation(winner),
-        spokenText: buildAwardWinnerScript({ ...winner, name: getPronunciation(winner) || winner.name }),
+        pronunciation,
+        spokenText: buildAwardWinnerScript({ ...winner, name: pronunciation || winner.name }),
         text: buildAwardWinnerScript(winner),
         expression: "happy"
       });
@@ -388,38 +471,41 @@ const COLLOQUIAL_SOUNDBOARD = Object.freeze({
 function buildColloquialText(item) {
   switch (item.category) {
     case "soundboard":
-      return Object.hasOwn(COLLOQUIAL_SOUNDBOARD, item.key) ? COLLOQUIAL_SOUNDBOARD[item.key] : item.text;
+      return Object.hasOwn(COLLOQUIAL_SOUNDBOARD, item.key) ? COLLOQUIAL_SOUNDBOARD[item.key] : sanitizeNonTieredText(item.text);
     case "award-cover": {
       const m = /^接下來係頒獎環節，(.+?)！(恭喜晒各位得獎同事！|(.+?)，請大家掌聲鼓勵！)$/u.exec(item.text);
       if (m) {
-        const [, title, , subtitle] = m;
+        const title = sanitizeNonTieredText(m[1]);
+        const subtitle = sanitizeNonTieredText(m[3]);
         return subtitle
           ? `跟住落嚟到頒獎環節喇，${title}！${subtitle}，大家畀啲熱烈掌聲鼓勵下佢哋啦！`
           : `跟住落嚟到頒獎環節喇，${title}！恭喜晒各位得獎同事呀！`;
       }
-      return item.text.replace(/^接下來/u, "跟住落嚟");
+      return sanitizeNonTieredText(item.text).replace(/^接下來/u, "跟住落嚟");
     }
     case "lottery-open": {
       const m = /^屋頂打開喇！一齊睇下邊位好運同事帶走 (.+)！$/u.exec(item.text);
       return m
-        ? `跟住落嚟開獎喇！睇下邊位咁幸運，帶走 ${sanitizeNonTieredText(m[1])} 返屋企！`
+        ? `跟住落嚟開獎喇！睇下邊位咁幸運，帶走 ${lotteryName(m[1])} 返屋企！`
         : "跟住落嚟開獎喇！睇下邊位咁幸運！";
     }
     case "lottery-redraw": {
       const m = /^補抽開始喇！睇下今次 (.+) 花落誰家！$/u.exec(item.text);
       return m
-        ? `跟住落嚟補抽喇！睇下今次邊位咁幸運，帶走 ${sanitizeNonTieredText(m[1])} 返屋企！`
+        ? `跟住落嚟補抽喇！睇下今次邊位咁幸運，帶走 ${lotteryName(m[1])} 返屋企！`
         : "跟住落嚟補抽喇！睇下今次邊位咁幸運！";
     }
     case "lottery-congrats": {
       const single = /^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u.exec(item.text);
-      if (single) return `恭喜晒呀！抽中 ${sanitizeNonTieredText(single[1])} 嘅好運同事，拎晒好禮返屋企啦！`;
+      if (single) return `恭喜晒呀！抽中 ${lotteryName(single[1])} 嘅好運同事，拎晒好禮返屋企啦！`;
       const multi = /^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u.exec(item.text);
-      if (multi) return `恭喜晒以上各位好運同事呀！一齊帶走 ${sanitizeNonTieredText(multi[1])}，拎晒好禮返屋企啦！`;
-      return item.text;
+      if (multi) return `恭喜晒以上各位好運同事呀！一齊帶走 ${lotteryName(multi[1])}，拎晒好禮返屋企啦！`;
+      return sanitizeNonTieredText(item.text);
     }
+    case "award-winner":
+      return sanitizeWinnerScript(item.spokenText || item.text);
     default:
-      return item.spokenText || item.text;
+      return sanitizeNonTieredText(item.spokenText || item.text);
   }
 }
 
@@ -461,8 +547,8 @@ function performance(item, options, mode = "roles", style = "expressive") {
       break;
     case "lottery-congrats":
       if (revision) spokenText = item.text
-        .replace(/^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u, "恭喜晒！$1 係你㗎喇！")
-        .replace(/^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u, "恭喜晒各位！一齊攞走 $1！");
+        .replace(/^結果出爐喇！恭喜晒抽中 (.+) 嘅好運同事！$/u, (_, prize) => `恭喜晒！${lotteryName(prize)} 係你㗎喇！`)
+        .replace(/^恭喜晒以上各位抽中 (.+) 嘅好運同事！$/u, (_, prize) => `恭喜晒各位！一齊攞走 ${lotteryName(prize)}！`);
       else if (colloquial) spokenText = buildColloquialText(item);
       direction = "有笑意，重音落獎品名，真誠送上祝賀";
       motionPreset = "congrats_bow";
@@ -482,6 +568,7 @@ function performance(item, options, mode = "roles", style = "expressive") {
       break;
   }
   if (!name && style === "edge-beats") spokenText = publicText(item);
+  spokenText = name ? sanitizeWinnerScript(spokenText) : sanitizeNonTieredText(spokenText);
   const personality = PERSONALITIES.find(p => p.id === role.personality);
   const emotion = EMOTIONS.find(e => e.id === role.emotion);
   const gender = VOICE_PROFILES[role.voiceId].gender === "male" ? "男聲" : "女聲";
@@ -495,6 +582,7 @@ module.exports = {
   VOICE_PROFILES, SOUNDBOARD_PRESETS, COLLOQUIAL_SOUNDBOARD, RANKING_WORD_PATTERN,
   DEFAULT_VOICE_ID, DEFAULT_PERSONALITY, DEFAULT_EMOTION,
   PERSONALITIES, EMOTIONS, normalizeVoiceId, selectRole, listVoiceProfiles, digest, computeClipHash,
+  sanitizeWinnerName, sanitizePronunciation, buildColloquialText,
   sanitizeNonTieredText, sanitizeDepartment, publicCaption, splitMultilingualSegments, scriptHash, getPronunciation,
   buildAwardCoverKey, buildAwardWinnerKey, buildAwardCoverScript, buildAwardWinnerScript,
   buildLotteryOpenScript, buildLotteryCongratsScript, buildExpectedClipPlan, planSignature, performance

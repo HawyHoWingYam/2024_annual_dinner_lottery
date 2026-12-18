@@ -20,7 +20,7 @@ const phrases = {
 };
 
 
-const publicPhrases = {
+const soundboardPhrases = {
   ...phrases,
   welcome: [
     ["哈囉！各位同事、嘉賓朋友，晚上好！", "+5%", "+4Hz", 0, 220],
@@ -35,6 +35,10 @@ const publicPhrases = {
     ["哎呀，得獎同事暫時唔喺現場？", "+1%", "+3Hz", 0, 260],
     ["機會留俾下一位好運同事，準備補抽！", "+6%", "+4Hz", 1, 0]
   ],
+};
+
+const publicPhrases = {
+  ...soundboardPhrases,
   "lottery-open": [
     ["開獎喇！", "+6%", "+6Hz", 1, 230],
     ["邊位咁好彩呢？", "+2%", "+4Hz", 0, 0]
@@ -57,34 +61,54 @@ const publicPhrases = {
   ]
 };
 
-function partsFor({category, key}) {
-  if (category === "award-winner") return null;
-  let code = category;
-  if (category === "soundboard") code = key.slice("soundboard_".length);
-  if (category === "lottery-congrats") {
-    code = key.startsWith("lottery_congrats_single_") ? "lottery-single" : "lottery-multi";
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
   }
-  if (!Object.hasOwn(publicPhrases, code)) throw new Error("沒有對應的公開預設句。");
+  return value;
+}
+deepFreeze(phrases);
+deepFreeze(soundboardPhrases);
+deepFreeze(publicPhrases);
+
+const CUES = deepFreeze([
+  ["lottery-open", "lottery_open_", "lottery-open", "opening", "auto_open"],
+  ["lottery-redraw", "lottery_redraw_", "lottery-redraw", "opening", "auto_redraw"],
+  ["lottery-congrats", "lottery_congrats_single_", "lottery-single", "congrats", "auto_single"],
+  ["lottery-congrats", "lottery_congrats_multi_", "lottery-multi", "congrats", "auto_multi"],
+  ["award-cover", "award_cover_", "award-cover", "cover", "auto_cover"]
+]);
+
+function hasSuffix(key, prefix) {
+  return key.startsWith(prefix) && key.slice(prefix.length).trim().length > 0;
+}
+
+function resolvePublicCode(item) {
+  if (!item || typeof item !== "object") return null;
+  const { category, key } = item;
+  if (typeof category !== "string" || typeof key !== "string") return null;
+  if (category === "soundboard" && hasSuffix(key, "soundboard_")) {
+    const code = key.slice("soundboard_".length);
+    return Object.hasOwn(soundboardPhrases, code) ? code : null;
+  }
+  return CUES.find(([type, prefix]) => type === category && hasSuffix(key, prefix))?.[2] ?? null;
+}
+
+function partsFor(item) {
+  if (item?.category === "award-winner") return null;
+  const code = resolvePublicCode(item);
+  if (!code) throw new Error("沒有對應的公開預設句。");
   return publicPhrases[code];
 }
 
 // A rhythm identifier can only leave the server for a complete fixed line.
-// Never expose the prize key, uploaded text or a participant in this hint.
 function automaticPhrase(item, spokenText) {
-  if (!spokenText || item.silent || typeof item.clipKey !== "string") return;
-  const {kind,clipKey:key} = item;
-  let code, category;
-  if (kind === "opening" && key.startsWith("lottery_open_")) {
-    code = "auto_open"; category = "lottery-open";
-  } else if (kind === "opening" && key.startsWith("lottery_redraw_")) {
-    code = "auto_redraw"; category = "lottery-redraw";
-  } else if (kind === "congrats" && /^lottery_congrats_(single|multi)_/.test(key)) {
-    code = key.startsWith("lottery_congrats_single_") ? "auto_single" : "auto_multi";
-    category = "lottery-congrats";
-  } else if (kind === "cover" && key.startsWith("award_cover_")) {
-    code = "auto_cover"; category = "award-cover";
+  if (!item || typeof spokenText !== "string" || !spokenText || item.silent || typeof item.clipKey !== "string") return;
+  const key = item.clipKey;
+  for (const [category, prefix, , kind, code] of CUES) {
+    if (item.kind === kind && hasSuffix(key, prefix) && spokenText === publicText({category, key})) return code;
   }
-  if (code && spokenText === publicText({category,key})) return code;
 }
 
 function publicText(item) {
@@ -92,17 +116,25 @@ function publicText(item) {
   return parts && parts.map(([text,,,,,lang]) => lang === "ja" ? "[JA]" + text + "[/JA]" : text).join("");
 }
 
+const PERSONALITY_TUNING = deepFreeze({
+  lively: [0,0,1], playful: [2,2,0.92], warm: [-4,-1,1.1],
+  calm: [-6,-2,1.15], formal: [-2,0,1.06]
+});
+const EMOTION_TUNING = deepFreeze({
+  neutral: [0,0,1], happy: [2,2,1], excited: [5,4,0.94], surprised: [1,5,1.15],
+  tense: [-3,-1,1.25], touched: [-4,-2,1.18], playful: [3,3,1.05]
+});
+
 function score(row) {
+  if (!row || typeof row !== "object" ||
+      typeof row.personality !== "string" || !Object.hasOwn(PERSONALITY_TUNING, row.personality) ||
+      typeof row.emotion !== "string" || !Object.hasOwn(EMOTION_TUNING, row.emotion)) {
+    throw new Error("未知性格或情緒，請重新選擇。");
+  }
   const parts = partsFor(row);
   if (!parts || publicText(row) !== row.spokenText) throw new Error("只可合成指定公開句。");
-  const [pace, pitch, gap] = {
-    lively: [0,0,1], playful: [2,2,0.92], warm: [-4,-1,1.1],
-    calm: [-6,-2,1.15], formal: [-2,0,1.06]
-  }[row.personality];
-  const [rateDelta, pitchDelta, stretch] = {
-    neutral: [0,0,1], happy: [2,2,1], excited: [5,4,0.94], surprised: [1,5,1.15],
-    tense: [-3,-1,1.25], touched: [-4,-2,1.18], playful: [3,3,1.05]
-  }[row.emotion];
+  const [pace, pitch, gap] = PERSONALITY_TUNING[row.personality];
+  const [rateDelta, pitchDelta, stretch] = EMOTION_TUNING[row.emotion];
   function format(n, unit) {
     n = Math.max(-14, Math.min(14, n));
     return (n >= 0 ? "+" : "") + n + unit;
@@ -164,14 +196,9 @@ const COLLOQUIAL_CHOREOGRAPHY = Object.freeze({
   })
 });
 
-function colloquialChoreography({category, key} = {}) {
-  if (!category || category === "award-winner") return null;
-  let code = category;
-  if (category === "soundboard") code = String(key || "").slice("soundboard_".length);
-  if (category === "lottery-congrats") {
-    code = String(key || "").startsWith("lottery_congrats_single_") ? "lottery-single" : "lottery-multi";
-  }
-  if (!Object.hasOwn(COLLOQUIAL_CHOREOGRAPHY, code)) return null;
+function colloquialChoreography(item = {}) {
+  const code = resolvePublicCode(item);
+  if (!code) return null;
   const spec = COLLOQUIAL_CHOREOGRAPHY[code];
   return {
     scene: spec.scene,
