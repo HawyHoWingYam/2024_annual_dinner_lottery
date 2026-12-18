@@ -18,12 +18,18 @@ export function computeDammDigit(digits) {
     throw new TypeError('Expected a non-empty ASCII digit string');
   }
   let state = 0;
-  for (const digit of digits) state = damm[state][digit];
+  for (let i = 0; i < digits.length; i++) state = damm[state][digits.charCodeAt(i) - 48];
   return String(state);
 }
 
-export function normalizeGameCode(raw, { stripSpaces = true } = {}) {
-  const input = String(raw ?? '');
+export function normalizeGameCode(raw, opts = {}) {
+  const { stripSpaces = true } = opts ?? {};
+  let input;
+  try {
+    input = String(raw ?? '');
+  } catch {
+    return { raw, normalized: '', valid: false, reason: 'NON_DIGITS' };
+  }
   // Remove grouping spaces before NFKC so other Unicode spaces cannot disappear.
   const normalized = (stripSpaces ? input.replace(/[ 　]/g, '') : input).normalize('NFKC');
   let reason = 'OK';
@@ -45,7 +51,8 @@ export function formatGroupedCode(code) {
   return normalized.slice(0, 3) + ' ' + normalized.slice(3);
 }
 
-export function generateUniqueCodes(count, { existingCodes = new Set(), randomInt = crypto.randomInt } = {}) {
+export function generateUniqueCodes(count, opts = {}) {
+  const { existingCodes = new Set(), randomInt = crypto.randomInt } = opts ?? {};
   if (!Number.isSafeInteger(count) || count < 0 || count > 90000) {
     throw new RangeError('count must be an integer from 0 to 90000');
   }
@@ -62,7 +69,12 @@ export function generateUniqueCodes(count, { existingCodes = new Set(), randomIn
   }
   const codes = [];
   for (let i = 0; i < count; i++) {
-    const j = i + randomInt(0, pool.length - i);
+    const remaining = pool.length - i;
+    const offset = randomInt(0, remaining);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset >= remaining) {
+      throw new RangeError('randomInt must return an integer in [0, remaining)');
+    }
+    const j = i + offset;
     [pool[i], pool[j]] = [pool[j], pool[i]];
     const payload = String(pool[i]);
     codes.push(payload + computeDammDigit(payload));
