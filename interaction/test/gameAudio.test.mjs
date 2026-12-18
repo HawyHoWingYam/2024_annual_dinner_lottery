@@ -55,7 +55,7 @@ function wav() {
   return bytes;
 }
 
-const defaults = { enabled: false, volume: 0.9, sinkId: '', stopSeq: 0, manualCue: null };
+const defaults = { enabled: false, volume: 0.9, sinkId: '', stopSeq: 0, manualCue: null, audioRevision: 0 };
 test('13 unique ADR-0001-safe offline slots, empty default state and strict partial updates', async t => {
   const { store, service, events } = await setup(t);
   const { clips, totalCount } = service.getAdminState();
@@ -81,7 +81,7 @@ test('13 unique ADR-0001-safe offline slots, empty default state and strict part
   await service.updateSettings({ volume: 1 });
   await service.updateSettings({ enabled: false });
   await service.updateSettings({ enabled: false });
-  assert.deepEqual(events.at(-1), { ...defaults, volume: 1, stopSeq: 1, sinkId: 'x'.repeat(200) });
+  assert.deepEqual(events.at(-1), { ...defaults, volume: 1, stopSeq: 1, sinkId: 'x'.repeat(200), audioRevision: 4 });
   assert.equal((await store.read('audio')).stopSeq, 1);
 });
 
@@ -93,11 +93,11 @@ test('concurrent commands serialize and survive restarts without leaking audit o
     service.triggerCue({ cueId: 'prize_poll_intro' }), service.stopAll('AV'),
   ]);
   assert.equal(events[2].enabled, true);
-  assert.deepEqual(events[3], { ...defaults, enabled: true, stopSeq: 1, sinkId: 'PA1',
+  assert.deepEqual(events[3], { ...defaults, enabled: true, stopSeq: 1, sinkId: 'PA1', audioRevision: 4,
     manualCue: { seq: 2, id: 'prize_poll_intro', at: 123 } });
   const restart = createAudioService({ store });
   await restart.ready;
-  assert.deepEqual(restart.getPublicAudioView(), { ...events[3], enabled: false, stopSeq: 2 });
+  assert.deepEqual(restart.getPublicAudioView(), { ...events[3], enabled: false, stopSeq: 2, audioRevision: 0 });
   const audit = (await readFile(path.join(store.dir, 'audit.ndjson'), 'utf8')).trim().split('\n').map(JSON.parse);
   assert.deepEqual(audit.map(a => a.action), ['AUDIO_SETTINGS', 'AUDIO_CUE', 'AUDIO_STOP', 'AUDIO_CUE', 'AUDIO_STOP']);
   assert.equal(audit[0].actor, 'Private');
@@ -228,17 +228,17 @@ test('HTTP clip bytes, CSP, invalid commands, sanitized initial and live SSE for
   }
   assert.deepEqual(await next(), defaults);
   await request('audio/settings', { enabled: true, volume: 0.4, sinkId: 'pa' });
-  const enabled = { ...defaults, enabled: true, volume: 0.4, sinkId: 'pa' };
+  const enabled = { ...defaults, enabled: true, volume: 0.4, sinkId: 'pa', audioRevision: 1 };
   assert.deepEqual(await next(), enabled);
   await request('quiz/stage', { view: 'race' });
   assert.deepEqual(await next(), enabled);
   await request('race/round', {});
   assert.deepEqual(await next(), enabled);
   const { lastManualCue } = await request('audio/cue', { cueId: 'soundcheck' });
-  assert.deepEqual(await next(), { ...enabled, manualCue: lastManualCue });
+  assert.deepEqual(await next(), { ...enabled, manualCue: lastManualCue, audioRevision: 2 });
   await request('audio/stop', {});
   const stopped = await next();
-  assert.deepEqual(stopped, { ...enabled, manualCue: lastManualCue, enabled: false, stopSeq: 1 });
+  assert.deepEqual(stopped, { ...enabled, manualCue: lastManualCue, enabled: false, stopSeq: 1, audioRevision: 3 });
   assert.deepEqual((await request('public/projection')).audio, stopped);
   await reader.cancel();
 });

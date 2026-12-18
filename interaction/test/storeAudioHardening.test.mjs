@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createStore, outsideRepo, writeJsonAtomic } from '../server/store.mjs';
 import { createAudioService, MAX_CLIP_BYTES, parseByteRange } from '../server/audioService.mjs';
+import { createGameAudioController } from '../web/gameAudio.js';
 
 async function fixture(t, fsOps) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'store-audio-'));
@@ -225,12 +226,20 @@ test('a pending projection adds no delay to mute with immediate storage', async 
   }
 });
 
-for (const stall of ['projection', 'write']) {
+for (const stall of ['projection', 'write', 'audit']) {
   test('emergency mute bypasses stalled ' + stall, { timeout: 5000 }, async t => {
     const { store } = await fixture(t);
     const entered = Promise.withResolvers();
     const release = Promise.withResolvers();
     const events = [];
+    const audit = store.audit;
+    store.audit = async (...args) => {
+      if (stall === 'audit' && args[0] === 'AUDIO_SETTINGS') {
+        entered.resolve();
+        await release.promise;
+      }
+      return audit(...args);
+    };
     const write = store.write;
     store.write = async (name, value) => {
       if (stall === 'write' && value.enabled) {
@@ -252,12 +261,15 @@ for (const stall of ['projection', 'write']) {
     await service.ready;
     const change = service.updateSettings({ enabled: true });
     await entered.promise;
+    const before = service.getPublicAudioView();
     const start = performance.now();
     const stop = service.stopAll('AV', true);
     try {
       if (stall === 'projection') await stop;
       else assert.ok(performance.now() - start < 100);
-      assert.equal(service.getPublicAudioView().enabled, false);
+      assert.deepEqual(service.getPublicAudioView(), {
+        ...before, enabled: false, stopSeq: 1, audioRevision: before.audioRevision + 1,
+      });
       assert.equal(events.at(-1), false);
     } finally {
       release.resolve();
@@ -269,6 +281,113 @@ for (const stall of ['projection', 'write']) {
     assert.match(await fs.readFile(path.join(store.dir, 'audit.ndjson'), 'utf8'), /AUDIO_STOP/);
   });
 }
+
+test('mute during audit cancels queued changes and detaches the pending projection', { timeout: 5000 }, async t => {
+  const { store } = await fixture(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const projection = Promise.withResolvers();
+  const writes = [], audits = [], views = [];
+  const service = createAudioService({
+    store: {
+      ...store,
+      write(name, value) { writes.push(value); return store.write(name, value); },
+      async audit(action, ...args) {
+        audits.push(action);
+        if (action === 'AUDIO_SETTINGS') {
+          entered.resolve();
+          await release.promise;
+        }
+        return store.audit(action, ...args);
+      },
+    },
+    onProjection(view) { views.push(view); return projection.promise; },
+    onStop() {},
+  });
+  const first = service.updateSettings({ enabled: true });
+  await entered.promise;
+  const queued = service.updateSettings({ enabled: true, volume: 0.2 });
+  const cue = service.triggerCue({ cueId: 'start' });
+  const stop = service.stopAll('AV');
+  release.resolve();
+  try {
+    const results = await Promise.all([first, queued, cue, stop]);
+    for (const result of results) assert.equal(result.audioRevision, 2);
+    assert.deepEqual(views.map(v => v.audioRevision), [1]);
+    assert.deepEqual(writes.map(v => v.enabled), [true, false]);
+    assert.deepEqual(audits, ['AUDIO_SETTINGS', 'AUDIO_STOP']);
+    assert.deepEqual(service.getPublicAudioView(), { ...views[0], enabled: false, stopSeq: 1, audioRevision: 2 });
+    assert.equal('audioRevision' in await store.read('audio'), false);
+  } finally {
+    projection.reject(Error('superseded projection'));
+  }
+});
+
+test('B3 ignores delayed enables after mute and re-anchors revisions on reconnect', { timeout: 5000 }, async t => {
+  const { store } = await fixture(t);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const delivered = Promise.withResolvers();
+  const button = {}, played = [];
+  let raceCue, loads = 0;
+  const audioEl = { pause() {}, load() { loads++; }, play() { played.push(this.src); } };
+  const game = createGameAudioController({
+    audioEl,
+    documentObj: { getElementById: id => id === 'audioUnlockBtn' ? button : {} },
+    windowObj: { addEventListener(name, fn) { if (name === 'interaction:race-cue') raceCue = fn; } },
+  });
+  const service = createAudioService({
+    store,
+    async onProjection(view) {
+      if (view.audioRevision === 1) {
+        entered.resolve(view);
+        await release.promise;
+        game.sync(view);
+        delivered.resolve();
+      } else game.sync(view);
+    },
+    onStop(view) { game.sync(view); },
+  });
+  const change = service.updateSettings({ enabled: true });
+  const early = await entered.promise;
+  assert.deepEqual([early.audioRevision, early.enabled, early.stopSeq], [1, true, 0]);
+  await service.stopAll('AV', true);
+  const muted = service.getPublicAudioView();
+  assert.deepEqual([muted.audioRevision, muted.enabled, muted.stopSeq], [2, false, 1]);
+  release.resolve();
+  await Promise.all([change, delivered.promise]);
+  const manualCue = { id: 'start', seq: 1 };
+  async function assertMuted() {
+    assert.equal(button.hidden, true);
+    assert.equal(audioEl.volume, muted.volume);
+    await game.unlock();
+    assert.equal(loads, 0);
+  }
+  await assertMuted();
+  game.sync({ ...early, stopSeq: 1, volume: 0.1, manualCue });
+  await assertMuted();
+  game.sync({ enabled: true, stopSeq: 0, volume: 0.2, sinkId: '', manualCue });
+  await assertMuted();
+  raceCue({ detail: { id: 'countdown', seq: 1 } });
+  assert.deepEqual(played, []);
+  const current = await service.updateSettings({ enabled: true });
+  assert.deepEqual([current.audioRevision, current.enabled, current.stopSeq], [3, true, 1]);
+  assert.equal(button.hidden, false);
+  await game.unlock();
+  game.sync({ ...service.getPublicAudioView(), manualCue });
+  assert.deepEqual(played, ['/api/interaction/audio/clip/start']);
+
+  // With an unlocked PA, stale snapshots must still leave both cue paths silent.
+  game.sync({ ...muted, stopSeq: 2, audioRevision: 4 });
+  game.sync({ ...early, stopSeq: 2, manualCue: { ...manualCue, seq: 2 } });
+  raceCue({ detail: { id: 'countdown', seq: 2 } });
+  assert.equal(played.length, 1);
+  game.sync({ ...muted, audioRevision: 0 }, true, 0);
+  game.sync({ ...early, stopSeq: 1, manualCue });
+  assert.equal(played.length, 1);
+  game.sync({ ...early, stopSeq: 2, manualCue });
+  assert.equal(played.length, 2);
+});
 
 test('stop persists and audits before propagating broadcast failure', async t => {
   const { store } = await fixture(t);

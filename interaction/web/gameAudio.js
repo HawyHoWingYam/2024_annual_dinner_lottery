@@ -9,6 +9,7 @@ export function createGameAudioController({
   const badge = documentObj.getElementById('audioStatus');
   let enabled = false, unlocked = false, busy = false, pending = null;
   let lastStopSeq = 0, lastManualCueSeq = 0, lastRaceCueSeq = 0;
+  let lastAudioRevision = -1;
   let context, destination, oscillator, gain, generation = 0;
   let recheckRouting = false;
   let sinkId = '', routed = true, routingInFlight = false, routing = Promise.resolve();
@@ -177,22 +178,34 @@ export function createGameAudioController({
     enqueue(cue.id === 'leader_change' ? 'leader_' + cue.teamId : cue.id);
   }
 
-  const validSeq = seq => Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
+  const hasValidSeq = seq => Number.isSafeInteger(seq) && seq >= 0;
+  const validSeq = seq => hasValidSeq(seq) ? seq : 0;
   function sync(audio, baseline = false, raceCueSeq = 0) {
     const cue = audio?.manualCue;
+    const rev = hasValidSeq(audio?.audioRevision) ? audio.audioRevision : null;
+    const incomingStopSeq = validSeq(audio?.stopSeq);
+    if (audio && !baseline && ((rev !== null && lastAudioRevision >= 0 && rev < lastAudioRevision) ||
+        incomingStopSeq < lastStopSeq)) return;
     if (baseline) {
       const seq = validSeq(raceCueSeq);
       lastRaceCueSeq = seq;
       lastManualCueSeq = validSeq(cue?.seq);
+      lastAudioRevision = rev ?? -1;
       if (typeof CustomEvent === 'function') {
         windowObj.dispatchEvent?.(new CustomEvent('interaction:race-baseline', { detail: { seq } }));
       }
+    } else if (rev !== null) {
+      lastAudioRevision = Math.max(lastAudioRevision, rev);
     }
-    enabled = audio?.enabled === true;
-    const stopped = !enabled || audio.stopSeq > lastStopSeq;
+    if (!audio) {
+      enabled = false;
+      stopNow();
+      return status();
+    }
+    enabled = audio.enabled === true;
+    const stopped = !enabled || incomingStopSeq > lastStopSeq;
     if (stopped) stopNow();
-    if (!audio) return status();
-    lastStopSeq = audio.stopSeq;
+    lastStopSeq = Math.max(lastStopSeq, incomingStopSeq);
     audioEl.volume = audio.volume;
     route(audio.sinkId);
     unlockBtn.hidden = !enabled || unlocked;

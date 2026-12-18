@@ -52,10 +52,15 @@ export function createAudioService({ store, onProjection = () => {}, onStop, now
   const ready = store.ready.then(async () => { state = loadState(await store.read('audio')); });
 
   let tail = ready;
+  let inFlightSerialize = false;
+  let audioRevision = 0;
+  let lastBroadcastRevision = 0;
   function serialize(fn) {
     const task = tail.then(async () => {
       await ready;
-      return fn();
+      inFlightSerialize = true;
+      try { return await fn(); }
+      finally { inFlightSerialize = false; }
     });
     tail = task.catch(() => {});
     return task;
@@ -116,21 +121,24 @@ export function createAudioService({ store, onProjection = () => {}, onStop, now
   function getPublicAudioView() {
     const { enabled, volume, sinkId, stopSeq, lastManualCue } = state;
     const manualCue = lastManualCue && { ...lastManualCue };
-    return { enabled, volume, sinkId, stopSeq, manualCue };
+    return { enabled, volume, sinkId, stopSeq, manualCue, audioRevision };
   }
 
   function getAdminState() {
     const clips = manifest.map(c => ({ ...c, available: Boolean(resolveClip(c.id)) }));
-    return { ...structuredClone(state), clips, availableCount: clips.filter(c => c.available).length, totalCount: clips.length };
+    return { ...structuredClone(state), audioRevision, clips, availableCount: clips.filter(c => c.available).length, totalCount: clips.length };
   }
 
-  let inFlightChange = false;
   let stopGen = 0;
 
   // Invoke listeners in order, but observe failures immediately while persistence runs.
-  function broadcast(listener) {
+  function broadcast(listener, view = getPublicAudioView(), myGen = stopGen) {
+    if (view.audioRevision < audioRevision || view.audioRevision <= lastBroadcastRevision || myGen !== stopGen) {
+      return Promise.resolve();
+    }
+    lastBroadcastRevision = view.audioRevision;
     let projection;
-    try { projection = Promise.resolve(listener(getPublicAudioView())); }
+    try { projection = Promise.resolve(listener(view)); }
     catch (err) { projection = Promise.reject(err); }
     projection.catch(() => {});
     return projection;
@@ -140,19 +148,19 @@ export function createAudioService({ store, onProjection = () => {}, onStop, now
     const myGen = stopGen;
     let projection;
     const result = await serialize(async () => {
+      if (myGen !== stopGen) return getAdminState();
       const next = { ...state };
       const details = apply(next);
       if (myGen !== stopGen) return getAdminState();
-      inFlightChange = true;
-      try { await store.write('audio', next); }
-      finally { inFlightChange = false; }
+      await store.write('audio', next);
       if (myGen !== stopGen) return getAdminState();
       state = next;
-      projection = broadcast(onProjection);
+      audioRevision++;
+      projection = broadcast(onProjection, getPublicAudioView(), myGen);
       await store.audit(action, actor, details);
       return getAdminState();
     });
-    await projection;
+    if (projection && myGen === stopGen) await projection;
     return result;
   }
 
@@ -177,13 +185,14 @@ export function createAudioService({ store, onProjection = () => {}, onStop, now
 
   async function stopAll(actor, mute = true) {
     if (typeof mute !== 'boolean') throw problem('INVALID_AUDIO_MUTE');
-    const preempt = mute && inFlightChange;
+    const preempt = mute && inFlightSerialize;
     let projection;
     let next;
     function stop() {
       next = { ...state, stopSeq: state.stopSeq + 1 };
       if (mute) next.enabled = false;
       state = next;
+      audioRevision++;
       projection = broadcast(onStop ?? onProjection);
     }
     if (preempt) {
