@@ -1134,6 +1134,22 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   const eventPaths = require("./scripts/eventPaths.cjs");
   const lotteryState = require("./lotteryState");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-"));
+  let unplugged = false;
+  let releaseGate;
+  let store = null;
+  t.after(async () => {
+    try {
+      unplugged = true;
+      releaseGate?.();
+      if (store) {
+        await store.closeMirror(200);
+        await store._mirrorInFlight;
+      }
+    } finally {
+      t.mock.reset();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
   const mirrorDir = path.join(root, "usb-mirror");
@@ -1150,7 +1166,6 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   assert.equal(eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: mirrorDir }).mirror, eventPaths.canonicalPath(mirrorDir));
 
   const data = csvData.loadDataFiles(dataDir);
-  let unplugged = false;
   let blockNextWrite = null;
   let renameCount = 0;
   const fsp = fs.promises;
@@ -1177,15 +1192,7 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
     unlink: p => fsp.unlink(p)
   };
 
-  const store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 120, mirrorFs });
-  let releaseGate;
-  t.after(async () => {
-    unplugged = true;
-    releaseGate?.();
-    await store.closeMirror(200);
-    await store._mirrorInFlight;
-    fs.rmSync(root, { recursive: true, force: true });
-  });
+  store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 120, mirrorFs });
 
   // 1. Initial regular commit writes immutable bytes + SHA-256 digest atomically to mirrorDir
   store.commit({ selectedPrizeId: "P01" }, data);
@@ -1333,7 +1340,18 @@ test("USB mirror keeps active waits alive and allows idle retry to exit", async 
 for (const swapAt of ["before open", "before rename", "state link"]) {
   test("USB mirror preserves the last snapshot after a junction swap " + swapAt, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-swap-"));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    let store = null;
+    t.after(async () => {
+      try {
+        if (store) {
+          await store.closeMirror();
+          await store._mirrorInFlight;
+        }
+      } finally {
+        t.mock.reset();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
     const dataDir = path.join(root, "data");
     const cacheDir = path.join(root, "cache");
     const mirrorDir = path.join(root, "mirror");
@@ -1363,8 +1381,7 @@ for (const swapAt of ["before open", "before rename", "state link"]) {
       }
     };
     const data = csvData.loadDataFiles(dataDir);
-    const store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorFs });
-    t.after(() => store.closeMirror());
+    store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorFs });
     store.commit({ selectedPrizeId: "P01" }, data);
     const first = (await store.flushMirror()).status;
     assert.equal(first.status, "synced");
@@ -1393,7 +1410,18 @@ for (const swapAt of ["before open", "before rename", "state link"]) {
 test("USB mirror recovers across spare-stick replug (changed dev/ino and ENOENT) while rejecting backup markers", async t => {
   const lotteryState = require("./lotteryState");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-replug-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let store = null;
+  t.after(async () => {
+    try {
+      if (store) {
+        await store.closeMirror(200);
+        await store._mirrorInFlight;
+      }
+    } finally {
+      t.mock.reset();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
   const mirrorDir = path.join(root, "usb-mirror");
@@ -1404,8 +1432,7 @@ test("USB mirror recovers across spare-stick replug (changed dev/ino and ENOENT)
     fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
   }
   const data = csvData.loadDataFiles(dataDir);
-  const store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorRetryMs: 120 });
-  t.after(() => store.closeMirror(200));
+  store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorRetryMs: 120 });
 
   // Initial sync pins directory identity.
   store.commit({ selectedPrizeId: "P01" }, data);
@@ -1457,6 +1484,20 @@ test("USB mirror recovers across spare-stick replug (changed dev/ino and ENOENT)
 
 test("createApp defaults staticDir away from process.cwd() and protects external dataDir during mirror swaps", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-static-default-"));
+  let app = null;
+  let server = null;
+  t.after(async () => {
+    try {
+      if (app) await app.closeWatcher();
+      if (server) {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+      }
+    } finally {
+      t.mock.reset();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
   const mirrorDir = path.join(root, "mirror");
@@ -1466,7 +1507,7 @@ test("createApp defaults staticDir away from process.cwd() and protects external
     fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
   }
   const offline = () => ({ online: false, checkedAt: Date.now(), studioUrl: "http://127.0.0.1:5173" });
-  const app = createApp({
+  app = createApp({
     dataDir, cacheDir, mirrorDir, mirrorRetryMs: 500,
     avatarBridge: {
       studioUrl: offline().studioUrl, getCachedStatus: offline, checkStatus: async () => offline(),
@@ -1474,20 +1515,28 @@ test("createApp defaults staticDir away from process.cwd() and protects external
       interrupt: async () => ({ ok: true })
     }
   });
-  const server = await new Promise(resolve => {
+  server = await new Promise(resolve => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
   });
-  t.after(async () => {
-    await app.closeWatcher();
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
-  });
   const base = "http://127.0.0.1:" + server.address().port;
-  for (const leakPath of ["/server/package.json", "/package-lock.json", "/README.MD"]) {
+  const repoRoot = path.resolve(__dirname, "..");
+  const serverPkg = path.join(repoRoot, "server", "package.json");
+  assert.equal(fs.existsSync(serverPkg), true, "sentinel server/package.json must exist on disk");
+  const leakPaths = new Set(["/server/package.json", "/package-lock.json", "/README.MD"]);
+  const relativePkg = path.relative(process.cwd(), serverPkg);
+  if (!path.isAbsolute(relativePkg) && !relativePkg.startsWith(".." + path.sep)) {
+    leakPaths.add("/" + relativePkg.split(path.sep).join("/"));
+  }
+  let existingProbed = 0;
+  for (const leakPath of leakPaths) {
+    const file = leakPath.slice(1);
+    if (fs.existsSync(path.resolve(process.cwd(), file)) || fs.existsSync(path.join(repoRoot, file))) {
+      existingProbed += 1;
+    }
     const res = await fetch(base + leakPath);
     assert.equal(res.status, 404, `default staticDir must not serve repo file ${leakPath}`);
   }
+  assert.ok(existingProbed >= 1, "must probe at least one existing file outside staticDir");
   const initialAdmin = await (await fetch(base + "/api/state?view=admin")).json();
   const sel1 = await fetch(base + "/api/admin/select-prize", {
     method: "POST",
