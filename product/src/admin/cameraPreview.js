@@ -48,35 +48,44 @@ export function createCameraPreviewController({
     epoch++;
     decoding = false;
     lastFrame = undefined;
-    canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+    try { canvas?.getContext?.("2d")?.clearRect(0, 0, canvas.width, canvas.height); } catch {}
   }
   function waiting(reason) {
     clear();
     onStatus({ enabled: true, receiving: false, reason });
   }
-  function heartbeat(enabled = true) {
-    channel.postMessage({ type: "preview-heartbeat", enabled, token });
+  function heartbeat() {
+    channel.postMessage({ type: "preview-heartbeat", enabled: true, token });
   }
-  function unsubscribe() {
-    if (!token) return;
+  function unsubscribe(target = channel) {
+    const activeToken = token;
+    token = "";
     clearInterval(heartbeatTimer);
     clearInterval(staleTimer);
-    heartbeat(false);
-    token = "";
+    heartbeatTimer = staleTimer = undefined;
+    if (activeToken && target) {
+      try {
+        target.postMessage({ type: "preview-heartbeat", enabled: false, token: activeToken });
+      } catch {}
+    }
   }
   function subscribe() {
     token = createToken();
     heartbeat();
-    heartbeatTimer = setInterval(heartbeat, 900);
+    heartbeatTimer = setInterval(() => {
+      try { heartbeat(); } catch { stop("unsupported"); }
+    }, 900);
     staleTimer = setInterval(() => {
       if (lastFrame !== undefined && now() - lastFrame >= 2500) waiting("waiting");
     }, 250);
   }
   function stop(reason = "closed") {
     if (!channel) return;
-    unsubscribe();
-    channel.close();
+    const activeChannel = channel;
     channel = null;
+    unsubscribe(activeChannel);
+    try { activeChannel.onmessage = null; } catch {}
+    try { activeChannel.close(); } catch {}
     clear();
     onStatus({ enabled: false, receiving: false, reason });
   }
@@ -96,7 +105,9 @@ export function createCameraPreviewController({
     try {
       bitmap = await decodeBitmap(new Blob([msg.bytes], { type: "image/jpeg" }));
       if (session !== epoch || now() - receivedAt >= 2500) return;
-      canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const context = canvas?.getContext?.("2d");
+      if (!context) throw new Error("Canvas unavailable");
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       lastFrame = receivedAt;
       onStatus({ enabled: true, receiving: true, tracking: msg.tracking });
     } catch {
@@ -124,8 +135,9 @@ export function createCameraPreviewController({
     cameraActive = active;
     if (!available) return stop("stopped");
     if (!channel || !changed) return;
-    if (active) subscribe();
-    else unsubscribe();
+    if (active) {
+      try { subscribe(); } catch { return stop("unsupported"); }
+    } else unsubscribe();
     waiting(active ? "waiting" : "inactive");
   }
   return { start, stop, syncContext };

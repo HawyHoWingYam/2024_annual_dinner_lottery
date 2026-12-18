@@ -100,11 +100,23 @@ function roleNotice(d, a) {
   if (mode === "audio") {
     return pack.edgeRoles?.some(r => r.voiceId === voiceId) ? "" : warning + "未有已核音 Edge 備援，唔會改播其他聲線";
   }
+  if (pack.rolesError) return "角色音庫異常，已停聲保護（不會回退原有聲線），請核對版本後恢復";
   if (!pack.activeVersion) return "使用原有聲線，性格及情緒控制表演。分句演繹音庫待核音及安裝";
   const found = pack.roles?.some(r => r.voiceId === voiceId && r.personality === personality && r.emotion === emotion);
   return found ? "" : warning + "嘅聲線、性格及情緒未有完整錄音。缺句會停聲，請先核對音庫";
 }
 
+
+function formatPackInfo({ pack = {}, rehearsal }) {
+  const roles = pack.rolesError
+    ? (pack.activeVersion || "") + "異常（已停聲保護，請核對恢復）"
+    : pack.activeVersion || "原有快取";
+  const edge = pack.edgeError
+    ? (pack.edgeVersion || "") + "異常（請重新驗證）"
+    : pack.edgeVersion || "未匯入";
+  return "角色音庫　" + roles + (rehearsal ? "　·　合成示範組合 " : "　·　已核音組合 ") +
+    (pack.roles?.length || 0) + "　·　Edge 備援 " + edge + "　·　上一版 " + (pack.previousVersion || "—");
+}
 
 // The selected prize already advances when a draw is saved. It cannot tell us
 // which result is still on the screen, especially after an interrupted reveal.
@@ -152,8 +164,35 @@ function roleChoices() {
         if (pending.get(id) === edit) pending.delete(id);
       };
     },
+    beginAll(entries) {
+      const finishes = entries.map(([id, value]) => this.begin(id, value));
+      return () => finishes.forEach(finish => finish());
+    },
     value(id, confirmed) { return pending.get(id)?.value ?? confirmed; },
     waiting(id) { return pending.has(id); }
+  };
+}
+
+function effectiveRole(d, a, choices) {
+  const role = { voiceId: a.voiceId, personality: d.personality, emotion: d.emotion, ...d.pendingRole };
+  return {
+    voiceId: choices.value("aimc-voice-select", role.voiceId),
+    personality: choices.value("mc-personality", role.personality),
+    emotion: choices.value("mc-emotion", role.emotion)
+  };
+}
+
+function guideActionGuard() {
+  let armed = null;
+  return {
+    arm(action, disabled = false) { armed = disabled ? "" : (action || ""); },
+    cancel() { armed = null; },
+    consume(liveAction, buttonAction, disabled = false) {
+      const expected = armed !== null ? armed : (buttonAction || "");
+      armed = null;
+      return !disabled && expected && liveAction && liveAction === expected && liveAction === (buttonAction || "")
+        ? liveAction : null;
+    }
   };
 }
 
@@ -195,15 +234,15 @@ function liveVoiceGuide(state, draft = {}) {
   const selectedOutput = st.selected?.output || "";
   const input = draft.input ?? selectedInput;
   const output = draft.output ?? selectedOutput;
-  if (!selectedInput && !input) {
+  if (!input) {
     return guide("setup", "步驟 1 / 3", "先授權並選擇你的耳麥（記得去主投影分頁按「允許」）",
       "refresh-devices", "授權並列出耳麥", busy);
   }
-  if (input && (input !== selectedInput || output !== selectedOutput)) {
+  if (input !== selectedInput || output !== selectedOutput) {
     return guide("setup", "步驟 2 / 3", "已選好裝置，按右邊一鍵套用並檢查變聲連線",
       "apply-and-check", "套用並自檢", busy);
   }
-  if (selectedInput && !st.liveReady) {
+  if (!st.liveReady) {
     return guide("setup", "步驟 2 / 3", "已綁定咪高峰，按右邊測試變聲器與咪高峰連線",
       "sound-check", "執行變聲自檢", busy);
   }
@@ -212,7 +251,7 @@ function liveVoiceGuide(state, draft = {}) {
 }
 
 module.exports = {
-  liveVoiceGuide, voiceLatencyNotice,
+  liveVoiceGuide, guideActionGuard, effectiveRole, formatPackInfo, voiceLatencyNotice,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 };

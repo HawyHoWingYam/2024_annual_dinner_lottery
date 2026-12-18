@@ -2,6 +2,7 @@ const {test} = require("node:test");
 const assert = require("node:assert/strict");
 const {
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
+  effectiveRole, guideActionGuard, formatPackInfo,
   liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 } = require("../admin/directorStatus.cjs");
 const {mcShortcut} = require("./mcKeys.cjs");
@@ -197,6 +198,71 @@ test("voiceLatencyNotice warns only for MeanVC2", () => {
   }
 });
 
+test("installed edits preserve the pending voice and release only their own selections", () => {
+  const a = { voiceId: "A", personality: "playful", emotion: "playful" };
+  const b = { voiceId: "B", personality: "lively", emotion: "neutral" };
+  const excited = { ...b, emotion: "excited" };
+  const roles = [a, b, excited];
+  const choices = roleChoices();
+  const d = { ...a };
+  const current = () => effectiveRole(d, a, choices);
+  const ids = ["aimc-voice-select", "mc-personality", "mc-emotion"];
+  const edit = (field, value) => {
+    const role = selectInstalledRole(roles, current(), field, value);
+    return choices.beginAll([[ids[0], role.voiceId], [ids[1], role.personality], [ids[2], role.emotion]]);
+  };
+  const first = edit("voiceId", "B");
+  assert.deepEqual(current(), b);
+  const second = edit("emotion", "excited");
+  assert.deepEqual(current(), excited);
+  d.pendingRole = b;
+  first();
+  assert.ok(ids.every(id => choices.waiting(id)));
+  assert.deepEqual(current(), excited);
+  second(); // Rejected edit rolls back to the latest server snapshot.
+  assert.ok(ids.every(id => !choices.waiting(id)));
+  assert.deepEqual(current(), b);
+  delete d.pendingRole;
+  assert.deepEqual(current(), a);
+});
+
+test("pack errors describe recovery without promising fallback or missing imports", () => {
+  for (const activeVersion of [null, "v2"]) {
+    const d = { pack: { rolesError: true, activeVersion, edgeError: true } };
+    for (const message of [roleNotice(d, {}), formatPackInfo(d)]) {
+      assert.match(message, /異常.*停聲保護.*核對/);
+      assert.doesNotMatch(message, /使用原有聲線|原有快取|未匯入/);
+    }
+    assert.match(formatPackInfo(d), /Edge 備援 異常.*重新驗證/);
+    if (activeVersion) assert.match(formatPackInfo(d), /v2/);
+    assert.equal(roleNotice({ ...d, mode: "video" }, {}), "");
+    assert.match(roleNotice({ ...d, mode: "audio" }, {}), /Edge/);
+  }
+  assert.equal(formatPackInfo({}), "角色音庫　原有快取　·　已核音組合 0　·　Edge 備援 未匯入　·　上一版 —");
+  const pack = { activeVersion: "v2", roles: [{}], edgeVersion: "e1", previousVersion: "v1" };
+  assert.equal(formatPackInfo({ pack, rehearsal: {} }), "角色音庫　v2　·　合成示範組合 1　·　Edge 備援 e1　·　上一版 v1");
+  assert.match(formatPackInfo({ pack: { ...pack, edgeError: true } }), /e1.*異常.*重新驗證/);
+});
+
+test("guide clicks cannot escalate an armed sound check into a live takeover", () => {
+  const guard = guideActionGuard();
+  guard.arm("sound-check");
+  assert.equal(guard.consume("takeover", "takeover"), null);
+  guard.arm("takeover");
+  assert.equal(guard.consume("takeover", "takeover"), "takeover");
+  guard.arm("takeover", true);
+  assert.equal(guard.consume("takeover", "takeover"), null);
+  assert.equal(guard.consume("takeover", "takeover"), "takeover");
+  guard.arm("sound-check");
+  guard.cancel();
+  assert.equal(guard.consume("takeover", "takeover"), "takeover");
+  assert.equal(guard.consume("takeover", "sound-check"), null);
+  assert.equal(guard.consume("", ""), null);
+  guard.arm("takeover");
+  assert.equal(guard.consume("takeover", "sound-check"), null);
+  assert.equal(guard.consume("takeover", "takeover", true), null);
+});
+
 function guideState(director = {}, stage = {}) {
   return {
     avatar: { enabled: true },
@@ -234,7 +300,9 @@ test("live guide requires confirmation of both routes, a check and a separate ta
     [checked, { input: "headset" }, 2, "apply-and-check", "套用並自檢"],
     [checked, { output: "" }, 2, "apply-and-check", "套用並自檢"],
     [{ selected }, undefined, 2, "sound-check", "執行變聲自檢"],
-    [{ selected }, { input: "" }, 2, "sound-check", "執行變聲自檢"]
+    [{ selected }, { input: "" }, 1, "refresh-devices", "授權並列出耳麥"],
+    [checked, { input: "" }, 1, "refresh-devices", "授權並列出耳麥"],
+    [checked, { input: "", output: "other" }, 1, "refresh-devices", "授權並列出耳麥"]
   ]) {
     for (const active of [null, { status: "playing" }]) {
       const guide = liveVoiceGuide(guideState({ active }, stage), draft);
