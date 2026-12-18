@@ -259,106 +259,202 @@ function mapLogicalExpressionToStudio(expression) {
   }
 }
 
+function parseLoopbackUrl(raw) {
+  if (typeof raw !== "string" || /[\\\x00-\x1f\x7f]/.test(raw) ||
+      !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    return url.port === "0" || url.username || url.password ? null : url;
+  } catch { return null; }
+}
+
+function parseStudioOrigin(raw) {
+  const url = parseLoopbackUrl(raw);
+  return url && /^https?:\/\/[^/?#]+\/?$/i.test(raw) ? url.origin : null;
+}
+
+function localAudio(raw) {
+  return typeof raw === "string" && !/[\\\x00-\x1f\x7f]/.test(raw) &&
+    ((raw.startsWith("/") && !raw.startsWith("//")) || Boolean(parseLoopbackUrl(raw)));
+}
+
+function boundedMs(value, fallback) {
+  return Number.isFinite(value) && value > 0 ? Math.max(1, Math.min(60000, value)) : fallback;
+}
+
+function studioError(message, isOffline = true, status) {
+  return Object.assign(new Error(message), { isOffline, status });
+}
+
 function createAvatarBridge({
   studioUrl = DEFAULT_STUDIO_URL,
   fetchImpl = globalThis.fetch,
   autoSelect = true,
-  statusTtlMs = 2500
+  statusTtlMs = 2500,
+  timeoutMs
 } = {}) {
-  const baseUrl = String(studioUrl || DEFAULT_STUDIO_URL).replace(/\/+$/, "");
-  let cachedHealth = {
-    online: false,
-    studioUrl: baseUrl,
-    characterId: null,
-    expressions: [],
-    props: [],
-    checkedAt: 0,
-    lastError: null
-  };
+  const baseUrl = parseStudioOrigin(studioUrl);
+  const ttl = boundedMs(statusTtlMs, 2500);
+  const disconnected = { characterId: null, expressions: [], props: [], clientReady: false, connectedClients: 0 };
+  let cachedHealth = { ...disconnected, online: false, studioUrl: baseUrl, checkedAt: 0, lastError: null };
+  let statusVerifiedAt = 0;
+  let offlineCheckedAt = 0;
+  let stateSeq = 0;
+  let inFlightProbe;
 
-  async function requestJson(pathname, { method = "GET", body = undefined, timeoutMs = 1800 } = {}) {
-    if (typeof fetchImpl !== "function") {
-      throw new Error("Global fetch is unavailable");
-    }
+  function getCachedStatus() {
+    return Object.freeze({
+      ...cachedHealth,
+      expressions: Object.freeze([...cachedHealth.expressions]),
+      props: Object.freeze([...cachedHealth.props])
+    });
+  }
+
+  async function requestJson(pathname, { body, timeoutMs: limit = 1800 } = {}) {
+    if (!baseUrl) throw studioError("Studio URL 僅限本機根網址");
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-      const response = await fetchImpl(`${baseUrl}${pathname}`, {
-        method,
-        headers: body !== undefined ? { "Content-Type": "application/json", Accept: "application/json" } : { Accept: "application/json" },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: controller.signal
+    const timedOut = () => studioError("連線逾時");
+    const aborted = err => controller.signal.aborted || ["AbortError", "TimeoutError"].includes(err?.name);
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        reject(timedOut());
+        controller.abort();
+      }, boundedMs(limit, 1800));
+      timer.unref?.();
+    });
+    async function send() {
+      const response = await fetchImpl(baseUrl + pathname, {
+        method: body === undefined ? "GET" : "POST",
+        headers: body === undefined ? { Accept: "application/json" } :
+          { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+        redirect: "error"
       });
-      const data = await response.json().catch(() => null);
-      if (!data || typeof data !== "object" || Array.isArray(data)) {
-        throw new Error("Studio 未回傳有效 JSON");
+      if (controller.signal.aborted) throw timedOut();
+      let data;
+      try { data = await response.json(); }
+      catch (err) { if (aborted(err)) throw timedOut(); }
+      if (controller.signal.aborted) throw timedOut();
+      const { status } = response;
+      if (!response.ok || data?.ok === false) {
+        throw studioError(data?.error || "HTTP " + status, !response.ok && !(status >= 400 && status < 500), status);
       }
-      if (!response.ok || data.ok === false) {
-        throw new Error(data?.error || `HTTP ${response.status}`);
-      }
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw studioError("Studio 未回傳有效 JSON");
       return data;
+    }
+    try {
+      return await Promise.race([send(), deadline]);
+    } catch (err) {
+      if (aborted(err)) throw timedOut();
+      if (err?.isOffline !== undefined) throw err;
+      throw studioError(err?.message || String(err));
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async function checkStatus({ force = false, timeoutMs = 1200 } = {}) {
-    const now = Date.now();
-    if (!force && cachedHealth.checkedAt > 0 && now - cachedHealth.checkedAt < statusTtlMs) {
-      return cachedHealth;
+  function record(seq, error, { fromProbe = false, metadata } = {}) {
+    if (seq !== stateSeq) return;
+    // A rejected command cannot establish reachability. A valid status
+    // response can, even when the subsequent character selection is denied.
+    let online = cachedHealth.online;
+    if (!error) online = true;
+    else if (error.isOffline) online = false;
+    else if (metadata) online = true;
+    const checkedAt = Date.now();
+    if (online) {
+      offlineCheckedAt = 0;
+      if (fromProbe) statusVerifiedAt = checkedAt;
+    } else {
+      statusVerifiedAt = 0;
+      if (fromProbe) offlineCheckedAt = checkedAt;
     }
-    try {
-      const data = await requestJson("/api/agent/status", { method: "GET", timeoutMs });
-      if (!Array.isArray(data.clients) && !data.primary && !data.characterId) {
-        throw new Error("此服務並非 Studio Agent");
-      }
-      const primary =
-        (Array.isArray(data?.clients)
-          ? data.clients.find(
-              c =>
-                c &&
-                ((data.primaryClientId != null &&
-                  (c.clientId === data.primaryClientId || c.id === data.primaryClientId)) ||
-                  Boolean(c.primary))
-            ) || data.clients[0]
-          : null) ||
-        data?.primary ||
-        data ||
-        {};
-      const available = Array.isArray(primary.availableCharacters) ? primary.availableCharacters : [];
-      const activeChar = primary.characterId || null;
-
-      if (autoSelect && activeChar && activeChar !== TARGET_CHARACTER_ID && available.includes(TARGET_CHARACTER_ID)) {
-        await requestJson("/api/agent/state", {
-          method: "POST",
-          body: { characterId: TARGET_CHARACTER_ID },
-          timeoutMs
-        }).catch(() => {});
-      }
-
-      cachedHealth = {
-        online: true,
-        studioUrl: baseUrl,
-        characterId: autoSelect && available.includes(TARGET_CHARACTER_ID) ? TARGET_CHARACTER_ID : activeChar,
-        expressions: Array.isArray(primary.expressions) ? primary.expressions : [],
-        props: Array.isArray(primary.props) ? primary.props : [],
-        checkedAt: now,
-        lastError: null
-      };
-    } catch (err) {
-      cachedHealth = {
-        ...cachedHealth,
-        online: false,
-        studioUrl: baseUrl,
-        checkedAt: now,
-        lastError: err.name === "AbortError" ? "連線逾時" : (err.message || String(err))
-      };
-    }
-    return cachedHealth;
+    cachedHealth = {
+      ...cachedHealth, ...(online ? metadata : disconnected),
+      online, checkedAt, lastError: error?.message ?? null
+    };
   }
 
-  function getCachedStatus() {
-    return cachedHealth;
+  async function probe(seq, limit) {
+    try {
+      const data = await requestJson("/api/agent/status", { timeoutMs: limit });
+      if (seq !== stateSeq) return getCachedStatus();
+      const clients = Array.isArray(data.clients) ? data.clients : null;
+      let primary;
+      if (clients) {
+        if (clients.some(c => !c || typeof c !== "object" || Array.isArray(c))) {
+          throw studioError("此服務並非 Studio Agent");
+        }
+        const id = data.primaryClientId;
+        primary = (id != null && clients.find(c => c?.clientId === id || c?.id === id)) ||
+          clients.find(c => c?.primary) || clients[0];
+      } else {
+        const legacy = data.primary && typeof data.primary === "object" && !Array.isArray(data.primary);
+        if (!legacy && !data.characterId) {
+          throw studioError("此服務並非 Studio Agent");
+        }
+        primary = legacy ? data.primary : data;
+      }
+      let characterId = primary?.characterId || null;
+      const available = primary?.availableCharacters;
+      let selectionError;
+      if (autoSelect && primary && characterId !== TARGET_CHARACTER_ID &&
+          Array.isArray(available) && available.includes(TARGET_CHARACTER_ID)) {
+        try {
+          await requestJson("/api/agent/state", { body: { characterId: TARGET_CHARACTER_ID }, timeoutMs: limit });
+          characterId = TARGET_CHARACTER_ID;
+        } catch (err) { selectionError = err; }
+      }
+      const clientReady = clients ? Boolean(primary) : Boolean(characterId);
+      const metadata = {
+        characterId, clientReady, connectedClients: clients?.length ?? Number(clientReady),
+        expressions: Array.isArray(primary?.expressions) ? [...primary.expressions] : [],
+        props: Array.isArray(primary?.props) ? [...primary.props] : []
+      };
+      record(seq, selectionError, { fromProbe: true, metadata });
+    } catch (err) {
+      record(seq, studioError(err.message, true, err.status), { fromProbe: true });
+    }
+    return getCachedStatus();
+  }
+
+  function checkStatus({ force = false, timeoutMs: limit = timeoutMs ?? 1200 } = {}) {
+    if (!force && inFlightProbe) return inFlightProbe;
+    if (!force) {
+      const now = Date.now();
+      if ((statusVerifiedAt && now - statusVerifiedAt < ttl) ||
+          (offlineCheckedAt && now - offlineCheckedAt < Math.min(ttl, 1000))) {
+        return Promise.resolve(getCachedStatus());
+      }
+    }
+    const pending = probe(++stateSeq, limit).finally(() => {
+      if (inFlightProbe === pending) inFlightProbe = null;
+    });
+    inFlightProbe = pending;
+    return pending;
+  }
+
+  function beginCommand() {
+    inFlightProbe = null;
+    return ++stateSeq;
+  }
+
+  function failure(err) {
+    return { ok: false, offline: err.isOffline, status: err.status, error: err.message };
+  }
+
+  async function command(pathname, body, limit) {
+    const seq = beginCommand();
+    try {
+      const response = await requestJson(pathname, { body, timeoutMs: timeoutMs ?? limit });
+      record(seq);
+      return { ok: true, response };
+    } catch (err) {
+      record(seq, err);
+      return failure(err);
+    }
   }
 
   async function setState({ state, expression, props, characterId, character } = {}) {
@@ -368,23 +464,7 @@ function createAvatarBridge({
     if (props && typeof props === "object") payload.props = props;
     const resolvedCharacterId = characterId || character;
     if (resolvedCharacterId) payload.characterId = resolvedCharacterId;
-    try {
-      const res = await requestJson("/api/agent/state", {
-        method: "POST",
-        body: payload,
-        timeoutMs: 1500
-      });
-      cachedHealth = { ...cachedHealth, online: true, checkedAt: Date.now(), lastError: null };
-      return { ok: true, response: res };
-    } catch (err) {
-      cachedHealth = {
-        ...cachedHealth,
-        online: false,
-        checkedAt: Date.now(),
-        lastError: err.message || String(err)
-      };
-      return { ok: false, offline: true, error: cachedHealth.lastError };
-    }
+    return command("/api/agent/state", payload, 1500);
   }
 
   async function perform({
@@ -410,6 +490,9 @@ function createAvatarBridge({
       keyframes: resolvedKeyframes
     };
 
+    if (audioUrl != null && !localAudio(audioUrl)) {
+      return { ok: false, offline: false, error: "audioUrl 僅限本機或相對路徑" };
+    }
     if (audioUrl) {
       payload.speech = { text: String(text || ""), audioUrl };
     } else if (Buffer.isBuffer(audioBuffer) && audioBuffer.length > 0) {
@@ -425,54 +508,44 @@ function createAvatarBridge({
       };
     }
 
-    try {
-      const res = await requestJson("/api/agent/perform", {
-        method: "POST",
-        body: payload,
-        timeoutMs: 2500
-      });
-      cachedHealth = { ...cachedHealth, online: true, checkedAt: Date.now(), lastError: null };
-      return { ok: true, response: res };
-    } catch (err) {
-      cachedHealth = {
-        ...cachedHealth,
-        online: false,
-        checkedAt: Date.now(),
-        lastError: err.message || String(err)
-      };
-      return { ok: false, offline: true, error: cachedHealth.lastError };
-    }
+    return command("/api/agent/perform", payload, 2500);
   }
 
   async function interrupt({ resetState = true, clearProps = true } = {}) {
+    const seq = beginCommand();
+    const limit = boundedMs(timeoutMs, 1200);
+    let response, interruptError, resetError;
     try {
-      const res = await requestJson("/api/agent/interrupt", {
-        method: "POST",
-        body: { resetState: Boolean(resetState) },
-        timeoutMs: 1200
+      response = await requestJson("/api/agent/interrupt", {
+        body: { resetState: Boolean(resetState) }, timeoutMs: limit
       });
-      if (clearProps) {
+    } catch (err) {
+      interruptError = err;
+    }
+    if (clearProps && !interruptError?.isOffline) {
+      try {
         await requestJson("/api/agent/state", {
-          method: "POST",
           body: {
             state: "idle",
             expression: mapLogicalExpressionToStudio("neutral"),
             props: buildAvatarPartsPatch(["arm_R", "arm_L", "headdress_top_hat"])
           },
-          timeoutMs: 1200
-        }).catch(() => {});
-      }
-      cachedHealth = { ...cachedHealth, online: true, checkedAt: Date.now(), lastError: null };
-      return { ok: true, response: res };
-    } catch (err) {
-      cachedHealth = {
-        ...cachedHealth,
-        online: false,
-        checkedAt: Date.now(),
-        lastError: err.message || String(err)
-      };
-      return { ok: false, offline: true, error: cachedHealth.lastError };
+          timeoutMs: limit
+        });
+      } catch (err) { resetError = err; }
     }
+    record(seq, resetError || interruptError);
+    if (interruptError) {
+      return {
+        ...failure(interruptError), interrupted: false,
+        propsCleared: Boolean(clearProps && !interruptError.isOffline && !resetError),
+        ...(resetError && { offline: resetError.isOffline, resetError: resetError.message })
+      };
+    }
+    if (resetError) {
+      return { ...failure(resetError), partial: true, interrupted: true, propsCleared: false, response };
+    }
+    return { ok: true, interrupted: true, propsCleared: Boolean(clearProps), response };
   }
 
   return {

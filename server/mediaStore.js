@@ -31,10 +31,28 @@ function defaultTitleFromFilename(filename) {
   return stem.trim() || base;
 }
 
+function isReservedWindowsDeviceName(filename) {
+  return typeof filename === "string" &&
+    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(filename.split(".", 1)[0].replace(/ +$/, ""));
+}
+
+function validateExistingVideoFilename(name) {
+  if (typeof name !== "string" || !name.trim() || /[\u0000-\u001f\u007f\\/<>:"|?*]/.test(name) ||
+      name.includes("..") || path.basename(name) !== name || name.startsWith(".") || /[. ]$/.test(name)) {
+    return { ok: false, error: "無效的影片檔名" };
+  }
+  if (isReservedWindowsDeviceName(name) || isReservedWindowsDeviceName(name.trim())) {
+    return { ok: false, error: "Windows 保留裝置名稱" };
+  }
+  const ext = path.extname(name).toLowerCase();
+  if (!ALLOWED_VIDEO_EXTENSIONS.has(ext) || !name.slice(0, -ext.length).trim()) {
+    return { ok: false, error: "影片檔名或格式無效" };
+  }
+  return { ok: true, filename: name };
+}
+
 function isAllowedVideoFilename(filename) {
-  if (!filename || typeof filename !== "string") return false;
-  const ext = path.extname(filename).toLowerCase();
-  return ALLOWED_VIDEO_EXTENSIONS.has(ext);
+  return validateExistingVideoFilename(filename).ok;
 }
 
 /**
@@ -65,7 +83,7 @@ function sanitizeVideoFilename(rawName) {
 
   // Replace Windows-illegal characters & control chars
   const cleaned = base
-    .replace(/[\u0000-\u001f<>:"|?*]/g, "_")
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, "_")
     .replace(/\s+/g, " ")
     .trim();
 
@@ -73,6 +91,9 @@ function sanitizeVideoFilename(rawName) {
     return { ok: false, error: "影片檔名格式無效" };
   }
 
+  if (isReservedWindowsDeviceName(cleaned)) {
+    return { ok: false, error: "Windows 保留裝置名稱" };
+  }
   const ext = path.extname(cleaned).toLowerCase();
   if (!ALLOWED_VIDEO_EXTENSIONS.has(ext)) {
     return {
@@ -86,8 +107,11 @@ function sanitizeVideoFilename(rawName) {
     return { ok: false, error: "影片檔名不可僅包含副檔名" };
   }
 
-  const safeName = `${stem.slice(0, 140)}${ext}`;
-  return { ok: true, filename: safeName };
+  const safeStem = stem.slice(0, 140).trim().replace(/[. ]+$/, "");
+  if (!safeStem || isReservedWindowsDeviceName(safeStem)) {
+    return { ok: false, error: "Windows 保留裝置名稱" };
+  }
+  return validateExistingVideoFilename(safeStem + ext);
 }
 
 function scanVideoFiles(videosDir) {
@@ -128,9 +152,8 @@ function scanVideoFiles(videosDir) {
 }
 
 function normalizeConfigEntry(entry) {
-  const filename = String(entry?.filename || "").trim();
-  if (!filename || !isAllowedVideoFilename(filename)) return null;
-  if (/[\\/\0]/.test(filename) || filename.includes("..")) return null;
+  const filename = entry?.filename;
+  if (!isAllowedVideoFilename(filename)) return null;
   const title = String(entry?.title ?? "").trim() || defaultTitleFromFilename(filename);
   return {
     filename,
@@ -289,6 +312,8 @@ module.exports = {
   normalizeVideoMode,
   normalizeEndBehavior,
   defaultTitleFromFilename,
+  isReservedWindowsDeviceName,
+  validateExistingVideoFilename,
   isAllowedVideoFilename,
   sanitizeVideoFilename,
   scanVideoFiles,
