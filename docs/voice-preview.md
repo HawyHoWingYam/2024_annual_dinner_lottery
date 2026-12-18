@@ -8,11 +8,13 @@
 2. 改一項再聽，例如只改性格為沉穩，或者只換男聲。要比較其他組合，先按「將所選設為參考」。更換場景時兩邊會同步換稿。
 3. 按 `Esc` 停止、`A` 聽參考。焦點在空白處時空格鍵播所選。每次只播一個檔，轉場、換設定及離開分頁均會停止。需要匿名比較原稿和新版請用[盲聽工具](listening.md)。
 
-新版在倒數、祝賀及加碼的基礎上，為合照及補抽加入停頓後的手勢和抬頭回應。歡迎詞仍分開處理粵語和日語。`artifacts/onigiri-voice.html` 保留舊版示範。此處的 420 種組合採用節奏版音檔。要聽 AI 全句演繹和同稿節奏版連播，請用[十句及六句全句試演](demo-whole.md)。
+新版在倒數、祝賀及加碼的基礎上，為合照及補抽加入停頓後的手勢和抬頭回應。歡迎詞仍分開處理粵語和日語。`artifacts/onigiri-voice.html` 保留舊版示範。此處的 420 種組合採用節奏版音檔。要聽 AI 全句演繹和同稿節奏版連播，請用[十句及六句全句試演](demo-whole.md)。要另製整套聲庫，請按[GPU 離線批量製作](voice-production.md#gpu-離線批量製作)用 `voice_pack.js` 開工作及核音，配合 `render_voice_gpu.py` 的 CC0 香港粵語 `hk-qwen3-tts` 等後端。
 
 ## 私人重建
 
-在主庫根目錄執行。需備有[示範人聲](demo-speech.md)及配對 Studio 的依賴。建置器來自 Studio，並使用該庫的角色貼圖、WebGL 渲染器、物理與演出引擎。主庫提供固定聲卡、實際關鍵幀和道具。所有生成品均留在私人目錄。
+在主庫根目錄執行。需備有[示範人聲](demo-speech.md)及配對 Studio 的依賴。建置器來自 Studio，並使用該庫的角色貼圖、WebGL 渲染器、物理與演出引擎。主庫提供固定聲卡、實際關鍵幀和道具。角色沿用 `schema: 2`、`id: "onigiri_mc"`。建置器留在獨立 Studio，勿將 AGPL 原始碼複製到主庫。所有生成品均留在私人目錄。
+
+`e2e/offline_preview.py` 用 Python 3.12 Playwright 環境（例如 `artifacts\e2e-pw`）核對現成試音頁，毋須 `mc-onnx` 或 TTS 權重。
 
 ```powershell
 $build = "..\langcore-live2d-studio\scripts\build-stage-rehearsal.mjs"

@@ -4,17 +4,19 @@
 
 ## 執行
 
-需要已安裝相依套件的主專案及同層的 langcore-live2d-studio、Python Playwright 和本機 Edge 或 Playwright Chromium。從主專案根目錄執行下列 PowerShell 指令。測試用的靜態檔和報告各自放在 artifacts 下。
+需要已安裝相依套件的主專案及同層的 langcore-live2d-studio、Python 3.12 Playwright 環境（例如先啟用 `artifacts\e2e-pw`） 和本機 Edge 或 Playwright Chromium。從主專案根目錄執行下列 PowerShell 指令。測試用的靜態檔和報告各自放在 artifacts 下。
+
+角色沿用 `schema: 2`、`id: "onigiri_mc"`，素材核對見[飯糰主持離線重製演練](rig-rehearsal.md)。Studio 維持獨立，請勿將其 AGPL 程式碼複製到主庫。
 
 ~~~powershell
 npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
-python e2e/rehearsal.py --suite rig --gpu software --out artifacts/rig-check
+python -B -X utf8 e2e/rehearsal.py --suite rig --gpu software --out artifacts/rig-check
 ~~~
 
 軟件渲染用於可重複觸發 WebGL 故障。在正式電腦綵排時可另跑一次，保留第二份報告。
 
 ~~~powershell
-python e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifacts/rig-check-d3d11
+python -B -X utf8 e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifacts/rig-check-d3d11
 ~~~
 
 測試使用臨時目錄內帶有 synthetic.only 標記的虛構活動、測試音及即場產生的短 WebM。所有服務均在本機回環位址，瀏覽器使用獨立設定、假媒體及靜音輸出。這輪不啟動即時變聲服務，也不呼叫相機或咪高峰。測試結束會清理臨時活動。報告及截圖保留在指定輸出目錄。
@@ -44,14 +46,14 @@ python e2e/rehearsal.py --suite rig --gpu d3d11 --normal --out artifacts/rig-che
 
 ## 正在變聲時重接嘴形
 
-要驗證比倒數更長的持續音路，另用一條有實際發音與停頓的公開合成 WAV，經虛擬咪送到本機 LLVC。準備電腦須另裝[本機變聲服務](live-voice-blocks.md)。範例用本地先前產生的匿名試聽片段。
+要驗證比倒數更長的持續音路，另用一條有實際發音與停頓的公開合成 WAV，經虛擬咪送到本機 LLVC。準備電腦須另裝[本機變聲服務](live-voice-blocks.md)。`resync`、`continuity` 和 `races` 仍由 Playwright 環境執行，`--voice-python` 預設另用 `artifacts\mc-onnx` 的 Python 3.12 跑 `live_voice.py`，與 PyTorch 製作環境 `artifacts\voice-gpu-py312` 分開。範例用本地先前產生的匿名試聽片段。
 
 ~~~powershell
 $sample = Get-ChildItem artifacts/voice-pilot-v1/matched -File -Filter '*.wav' | Sort-Object Name | Select-Object -First 1
-python -B e2e/rehearsal.py --suite resync --normal --mic-wav $sample.FullName --out artifacts/rig-resync
-python -B e2e/rehearsal.py --suite continuity --normal --mic-wav $sample.FullName --out artifacts/console-continuity
-python -B e2e/rehearsal.py --suite races --normal --mic-wav $sample.FullName --out artifacts/console-races
-python -B e2e/rehearsal.py --suite introduce --normal --out artifacts/rig-direction
+python -B -X utf8 e2e/rehearsal.py --suite resync --normal --mic-wav $sample.FullName --out artifacts/rig-resync
+python -B -X utf8 e2e/rehearsal.py --suite continuity --normal --mic-wav $sample.FullName --out artifacts/console-continuity
+python -B -X utf8 e2e/rehearsal.py --suite races --normal --mic-wav $sample.FullName --out artifacts/console-races
+python -B -X utf8 e2e/rehearsal.py --suite introduce --normal --out artifacts/rig-direction
 ~~~
 
 `resync` 先在變聲中中斷 WebGL，再單獨攔截送往角色的聲畫同步資料，直至 Studio 回報遺失資料超時。兩次都以新視覺序號重接同一音路，傳入當前時間和振幅。測試核對實際送往 WebGL 的開口透明度有升有降、語音只啟動一次、沒有取用新裝置。訊息中斷期間手動換扇，口型重接時要保留扇和新表情，不能重演舊動作。最後一次中斷期間交回控制，恢復畫面後須保持靜音。

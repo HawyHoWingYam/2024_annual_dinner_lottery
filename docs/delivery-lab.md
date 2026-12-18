@@ -40,7 +40,9 @@
 
 ### 比較兩個合成器
 
-使用已有的 Python 3.11 CPU 環境、ONNX Runtime、NumPy、SoundFile 和 `tokenizers==0.21.4`。另備 `artifacts/demo-whole-v1/` 及[指定的社群 ONNX 版本](https://huggingface.co/moonbox-dev/Fun-CosyVoice3-0.5B-2512-ONNX/tree/a5117fc99f951945b756191b7400727a48ba8392/int8)。模型和對應推理程式不隨專案或試演 ZIP 提供。請先核對來源、程式碼和演出使用條件。
+這 22 組歷史試音中，倒數、祝賀和加碼共六組比較 CPU VoxCPM2 與 ONNX CosyVoice 3。其餘十六組比較原版和全句演繹。RTX 5060 Ti 離線製作另見[GPU 離線批量製作](voice-production.md#gpu-離線批量製作)，可用 `voice_pack.js` 配合 `render_voice_gpu.py` 製作 CC0 香港粵語 `hk-qwen3-tts` 聲庫。
+
+現用 Python 3.12。即場變聲和本節 `cosy_pilot.py` 使用 `artifacts\mc-onnx` 的 ONNX Runtime，試製另需 NumPy、SoundFile 和 `tokenizers==0.21.4`。音訊工具和 PyTorch GPU 合成另用 `artifacts\voice-gpu-py312`，Qwen 後端獨立用 `artifacts\qwen-tts-py312`。切勿把 PyTorch 裝進 `mc-onnx`。另備 `artifacts/demo-whole-v1/` 及[指定的社群 ONNX 版本](https://huggingface.co/moonbox-dev/Fun-CosyVoice3-0.5B-2512-ONNX/tree/a5117fc99f951945b756191b7400727a48ba8392/int8)。模型和對應推理程式不隨專案或試演 ZIP 提供。請先核對來源、程式碼和演出使用條件。
 
 ~~~powershell
 $mc = "artifacts/mc-onnx/Scripts/python.exe"
