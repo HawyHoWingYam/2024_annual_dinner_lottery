@@ -8,6 +8,23 @@ const { findNextPrizeId } = require("../product/src/lottery/lotteryEngine.cjs");
 
 const DEFAULT_MIRROR_RETRY_MS = 5000;
 
+function detectMirrorDivergence(existing, local) {
+  const prefix = "Divergent USB mirror: ";
+  if (existing.version > local.version) return prefix + "newer version";
+  if (existing.records.length > local.records.length) return prefix + "more winner records";
+  if (!existing.records.length) return null;
+  if (existing.datasetDigest && local.datasetDigest && existing.datasetDigest !== local.datasetDigest) {
+    return prefix + "winner records belong to a different dataset";
+  }
+  const ids = new Set(local.records.map(record => record.recordId));
+  return existing.records.some(record => !ids.has(record.recordId)) ?
+    prefix + "winner records missing from local state" : null;
+}
+
+function decodeMirror(bytes) {
+  try { return lottery.decode(bytes); } catch { return null; } // Allow repair of corrupt copies.
+}
+
 function sleepMs(ms) {
   return new Promise(resolve => {
     const timer = setTimeout(resolve, ms);
@@ -118,6 +135,25 @@ class LotteryStore {
       }
     }
 
+    if (!this.error && this.mirrorDir && !initialRawBytes) {
+      const dest = path.join(this.mirrorDir, help.STATE_FILENAME);
+      let reason;
+      try {
+        const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
+        if (stat?.isFile() && !stat.isSymbolicLink()) {
+          const existing = decodeMirror(fs.readFileSync(dest));
+          if (existing) reason = detectMirrorDivergence(existing, this.state);
+        }
+      } catch (err) {
+        if (err.code !== "ENOENT") reason = "Unable to inspect USB mirror";
+      }
+      if (reason) {
+        Object.assign(this.mirrorStatus, {
+          status: "error", error: reason, lastError: reason,
+          lastAttemptAt: new Date().toISOString(), consecutiveFailures: 1
+        });
+      }
+    }
     if (!this.error && this.mirrorDir && initialRawBytes && this.hash) {
       this.commitSeq = 1;
       this._enqueueMirror({
@@ -203,6 +239,21 @@ class LotteryStore {
       this.mirrorIdentity = writeIdentity;
     };
     const destPath = path.join(this.mirrorDir, help.STATE_FILENAME);
+    let existingBytes;
+    try {
+      existingBytes = await (typeof fsp.readFile === "function" ? fsp : fs.promises).readFile(destPath);
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
+    }
+    if (existingBytes) {
+      const existingDigest = lottery.digest(existingBytes);
+      // Only a known copy from this session may be cleared by a local reset.
+      if (existingDigest !== job.digest && existingDigest !== this.mirrorStatus.lastSyncedDigest) {
+        const existing = decodeMirror(existingBytes);
+        const reason = existing && detectMirrorDivergence(existing, lottery.decode(job.bytes));
+        if (reason) throw Object.assign(new Error("MIRROR_DIVERGENT"), { code: "MIRROR_DIVERGENT", reason });
+      }
+    }
     const suffix = `${process.pid}.${job.seq}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
     const tmpPath = path.join(this.mirrorDir, `.${help.STATE_FILENAME}.${suffix}.tmp`);
     let handle = null;
@@ -293,7 +344,7 @@ class LotteryStore {
     }
     if (!this._mirrorInFlight) {
       return {
-        flushed: this.mirrorStatus.lagCommits === 0,
+        flushed: this.mirrorStatus.lagCommits === 0 && this.mirrorStatus.status !== "error",
         timedOut: false,
         status: this.getMirrorStatus()
       };
@@ -315,21 +366,28 @@ class LotteryStore {
       if (timer) clearTimeout(timer);
     }
     return {
-      flushed: !timedOut && this.mirrorStatus.lagCommits === 0 && !this._mirrorInFlight,
+      flushed: !timedOut && this.mirrorStatus.lagCommits === 0 && this.mirrorStatus.status !== "error" && !this._mirrorInFlight,
       timedOut,
       status: this.getMirrorStatus()
     };
   }
 
   async closeMirror(timeoutMs = 2500) {
-    this._clearMirrorRetryTimer();
-    let result = { flushed: true, timedOut: false, status: this.getMirrorStatus() };
-    if (this.mirrorDir && !this._mirrorClosed && (this._mirrorInFlight || (this._pendingMirror && this.mirrorStatus.status !== "error"))) {
-      result = await this.flushMirror(timeoutMs);
+    const wasClosed = this._mirrorClosed;
+    let timedOut = false;
+    if (this.mirrorDir && !wasClosed && (this._mirrorInFlight || (this._pendingMirror && this.mirrorStatus.status !== "error"))) {
+      ({ timedOut } = await this.flushMirror(timeoutMs));
     }
     this._mirrorClosed = true;
     this._clearMirrorRetryTimer();
-    return result;
+    const status = this.getMirrorStatus();
+    const flushed = !this.mirrorDir || (!timedOut && status.lagCommits === 0 && status.status !== "error" && !this._mirrorInFlight);
+    if (!wasClosed && this.mirrorDir && !flushed) {
+      console.warn("[lottery] Shutdown completed with unsynced USB mirror state", {
+        status: status.status, lagCommits: status.lagCommits, timedOut, lastError: status.lastError
+      });
+    }
+    return { flushed, timedOut, status };
   }
 
   latest() {

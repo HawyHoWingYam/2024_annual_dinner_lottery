@@ -10,6 +10,187 @@ const recovery = require("./scripts/recover-lottery");
 const { LotteryStore } = require("./lotteryStore");
 const { createRoundClient } = require("../product/src/lottery/roundClient.cjs");
 
+const lottery = require("./lotteryState");
+const net = require("node:net");
+
+test("recovery validates hashes before accessing cache paths", async () => {
+  const hash = "af09".repeat(16);
+  assert.equal(recovery.parseCliArgs(["--restore", hash]).expectedHash, hash);
+  for (const value of ["", hash.slice(1), hash + "a", hash.toUpperCase(), "z".repeat(64), "--status", " " + hash]) {
+    const invalid = { code: "INVALID_HASH" };
+    assert.throws(() => recovery.parseCliArgs(["--restore", value]), invalid);
+    assert.throws(() => recovery.parseCliArgs(["--restore=" + value]), invalid);
+    assert.throws(() => recovery.restore(null, null, value), invalid);
+    await assert.rejects(recovery.restoreLocked(null, null, value), invalid);
+  }
+});
+
+function damagedFixture(t) {
+  const f = fixture(t);
+  const data = csvData.loadDataFiles(f.dataDir);
+  new LotteryStore(f.cacheDir, data).commit({}, data, { audit: true });
+  const original = fs.readFileSync(f.stateFile);
+  fs.writeFileSync(f.stateFile, "damaged");
+  return { ...f, original, hash: lottery.digest(original) };
+}
+
+test("recovery respects a live show lock and releases its own lock", async t => {
+  const f = damagedFixture(t);
+  const args = [f.cacheDir, f.dataDir, f.hash];
+  const lock = net.createServer(socket => socket.destroy());
+  await new Promise((resolve, reject) => lock.once("error", reject).listen(recovery.cacheLockPath(f.cacheDir), resolve));
+  try {
+    const status = recovery.inspect(f.cacheDir, f.dataDir);
+    assert.equal(status.cacheLocked, true);
+    assert.equal(status.canRestore, false);
+    assert.throws(() => recovery.restore(...args), { code: "CACHE_LOCKED" });
+    await assert.rejects(recovery.restoreLocked(...args), { code: "CACHE_LOCKED" });
+    assert.equal(fs.readFileSync(f.stateFile, "utf8"), "damaged");
+  } finally {
+    await new Promise(resolve => lock.close(resolve));
+  }
+  assert.equal((await recovery.restoreLocked(...args)).primary, "valid");
+  assert.deepEqual(fs.readFileSync(f.stateFile), f.original);
+  await assert.rejects(recovery.restoreLocked(...args));
+  assert.equal(recovery.isCacheLockedSync(f.cacheDir), false);
+});
+
+test("recovery rechecks the audit before saving damaged bytes", t => {
+  const f = damagedFixture(t);
+  const audit = path.join(f.cacheDir, help.AUDIT_CSV_FILENAME);
+  const read = help.readOptional;
+  let reads = 0;
+  t.mock.method(help, "readOptional", file => {
+    if (file === audit && ++reads === 2) fs.writeFileSync(file, "changed");
+    return read(file);
+  });
+  assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), /Audit changed/);
+  assert.equal(fs.readFileSync(f.stateFile, "utf8"), "damaged");
+  assert.equal(fs.readdirSync(f.cacheDir).some(name => name.startsWith("state.damaged-")), false);
+});
+
+for (const phase of ["after inspection", "during damaged copy", "changed corrupt bytes"]) {
+  test("recovery preserves a replacement primary " + phase, t => {
+    const f = damagedFixture(t);
+    const replacement = phase === "changed corrupt bytes" ? "other damage" :
+      lottery.encode({ ...lottery.decode(f.original), datasetDigest: "b".repeat(64) });
+    const read = help.readOptional;
+    let reads = 0;
+    t.mock.method(help, "readOptional", file => {
+      if (file === f.stateFile && ++reads === (phase === "during damaged copy" ? 4 : 3)) {
+        fs.writeFileSync(file, replacement);
+      }
+      return read(file);
+    });
+    assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), { code: "PRIMARY_CHANGED" });
+    assert.equal(fs.readFileSync(f.stateFile, "utf8"), replacement);
+  });
+}
+
+function mirrorFixture(t) {
+  const f = fixture(t);
+  const data = csvData.loadDataFiles(f.dataDir);
+  const { drawForPrize } = require("../product/src/lottery/lotteryEngine.cjs");
+  const draw = drawForPrize({ ...data, prizeId: "P02", random: () => 0 });
+  assert.equal(draw.records.length, 10);
+  new LotteryStore(f.cacheDir, data).commit({ records: draw.records, legacyRecords: draw.records.length }, data);
+  const state = lottery.decode(fs.readFileSync(f.stateFile));
+  assert.equal(state.version, 2);
+  const mirrorDir = path.join(f.cacheDir, "..", "usb");
+  fs.mkdirSync(mirrorDir);
+  const dest = path.join(mirrorDir, help.STATE_FILENAME);
+  function open(cache = f.cacheDir) {
+    return new LotteryStore(cache, data, { dataDir: f.dataDir, mirrorDir });
+  }
+  return { ...f, state, data, dest, mirrorDir, open };
+}
+
+test("startup preserves newer USB and warns once on unsynced shutdown", async t => {
+  const f = mirrorFixture(t);
+  const bytes = lottery.encode({ ...f.state, version: 5 });
+  fs.writeFileSync(f.dest, bytes);
+  const warn = t.mock.method(console, "warn", () => {});
+  const store = f.open();
+  const result = await store.flushMirror();
+  assert.equal(result.flushed, false);
+  assert.equal(result.status.status, "error");
+  assert.match(result.status.error, /divergent.*newer/i);
+  assert.ok(result.status.lagCommits > 0);
+  assert.equal((await store.closeMirror()).flushed, false);
+  assert.equal((await store.closeMirror()).flushed, false);
+  assert.equal(warn.mock.callCount(), 1);
+  const warning = JSON.stringify(warn.mock.calls[0].arguments);
+  assert.match(warning, /unsynced USB mirror/);
+  assert.doesNotMatch(warning, /PERSON-|T-\d|示例|Small/);
+  assert.equal(fs.readFileSync(f.dest, "utf8"), bytes);
+});
+
+test("empty failover cache reports USB winners immediately and protects them on commit", async t => {
+  const f = mirrorFixture(t);
+  const bytes = lottery.encode(f.state);
+  fs.writeFileSync(f.dest, bytes);
+  const cache = path.join(f.cacheDir, "..", "fresh");
+  fs.mkdirSync(cache);
+  const store = f.open(cache);
+  const status = store.getMirrorStatus();
+  assert.equal(status.status, "error");
+  assert.equal(status.consecutiveFailures, 1);
+  assert.ok(status.lastAttemptAt);
+  assert.equal((await store.flushMirror()).flushed, false);
+  store.commit({}, f.data);
+  assert.match((await store.flushMirror()).status.lastError, /more winner records/);
+  assert.equal((await store.closeMirror()).flushed, false);
+  assert.equal(fs.readFileSync(f.dest, "utf8"), bytes);
+});
+
+test("USB swap rejects newer, different dataset and split winner history until reconciled", async t => {
+  const f = mirrorFixture(t);
+  const store = f.open();
+  assert.equal((await store.flushMirror()).flushed, true);
+  const records = structuredClone(f.state.records);
+  records[0].recordId = "other-record";
+  const split = { ...f.state, records, rounds: [], legacyRecords: records.length };
+  const extra = { ...records[0], recordId: "extra", participantId: "PERSON-99", ticketNo: "T-99", slotIndex: 10 };
+  const more = { ...f.state, records: [...f.state.records, extra], legacyRecords: 11 };
+  for (const [state, reason] of [
+    [{ ...f.state, version: 10 }, /newer/],
+    [more, /more winner records/],
+    [{ ...f.state, datasetDigest: "a".repeat(64) }, /different dataset/],
+    [split, /missing from local/]
+  ]) {
+    const bytes = lottery.encode(state);
+    fs.writeFileSync(f.dest, bytes);
+    store.commit({}, f.data);
+    const { status } = await store.flushMirror();
+    assert.equal(status.status, "error");
+    assert.match(status.error, reason);
+    assert.equal(fs.readFileSync(f.dest, "utf8"), bytes);
+    assert.deepEqual(fs.readdirSync(f.mirrorDir), [help.STATE_FILENAME]);
+  }
+  fs.writeFileSync(f.dest, "corrupt");
+  assert.equal((await store.flushMirror()).flushed, true);
+  assert.deepEqual(fs.readFileSync(f.dest), fs.readFileSync(f.stateFile));
+  await store.closeMirror();
+});
+
+test("older USB subset catches up and an in-session reset syncs without shutdown warning", async t => {
+  const f = mirrorFixture(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  const older = { ...f.state, version: 1, records: f.state.records.slice(0, 1), rounds: [], legacyRecords: 1 };
+  fs.writeFileSync(f.dest, lottery.encode(older));
+  const store = f.open();
+  assert.equal((await store.flushMirror()).status.status, "synced");
+  assert.deepEqual(fs.readFileSync(f.dest), fs.readFileSync(f.stateFile));
+  store.commit({ records: [], rounds: [], legacyRecords: 0 }, f.data);
+  const result = await store.closeMirror();
+  assert.equal(result.flushed, true);
+  assert.equal(result.status.status, "synced");
+  assert.equal(result.status.lagCommits, 0);
+  assert.deepEqual(lottery.decode(fs.readFileSync(f.dest)).records, []);
+  assert.equal(warn.mock.callCount(), 0);
+});
+
+
 const participants = [
   "ticket_no,participant_id,name,department,group,role,eligible",
   ...Array.from({ length: 18 }, (_, i) =>
