@@ -48,7 +48,7 @@ npm.cmd --prefix product ci --ignore-scripts --no-audit --no-fund
 
 ### 可选的本机即时变声
 
-安装 64 位 Python 3.12 和 Windows Python 启动器，先确认模型使用权限。Blackwell（`sm_120`，例如 RTX 5060 Ti 16GB）使用两个独立环境。即时变声环境 `artifacts\mc-onnx` **只选一套**依赖。CPU 版固定 `onnxruntime==1.23.2`，使用 MeanVC2 或 RVC 时改选 GPU 版（`onnxruntime-gpu==1.23.2` 及 CUDA 12 / cuDNN 9 DLL）。`--install` 只负责按需下载、校验和准备 LLVC 参考模型。
+安装 64 位 Python 3.12 和 Windows Python 启动器，先确认模型使用权限。Blackwell（`sm_120`，例如 RTX 5060 Ti 16GB）请将即时 ONNX 推理与离线合成分开。即时变声环境 `artifacts\mc-onnx` **只选一套**依赖。CPU 版固定 `onnxruntime==1.23.2`，使用 MeanVC2 或 RVC 时改选 GPU 版（`onnxruntime-gpu==1.23.2` 及 CUDA 12 / cuDNN 9 DLL）。`--install` 只负责按需下载、校验和准备 LLVC 参考模型。
 
 ```powershell
 py -3.12 -m venv .\artifacts\mc-onnx
@@ -62,13 +62,31 @@ py -3.12 -m venv .\artifacts\voice-gpu-py312
 $gpu = (Resolve-Path .\artifacts\voice-gpu-py312\Scripts\python.exe).Path
 ```
 
-建议将 `artifacts\voice-gpu-py312` 留给离线 GPU 批量合成（`render_voice_gpu.py`）、粤语 CTC 口型对齐（`align_visemes.py`）及 PyTorch `rvc-pth-v2`。另行安装 PyTorch 2.7+（`cu128`）及各后端依赖。两份依赖清单都不会安装 PyTorch。不要把它装进 `mc-onnx`，也不要把旧的 CUDA 12.4 环境复制到 Blackwell。用 PyTorch 即时变声时，在此环境另装 GPU 清单依赖及 RVC 运行程序，并在 RVC 命令后加 `-VoicePython $gpu`。详见[语音制作指南](docs/voice-production.md)。
+建议将 `artifacts\voice-gpu-py312` 留给非 Qwen 的离线 GPU 批量合成（`render_voice_gpu.py`）、粤语 CTC 口型对齐（`align_visemes.py`）及 PyTorch `rvc-pth-v2`。另行安装 PyTorch 2.7+（`cu128`）及各后端依赖。两份依赖清单都不会安装 PyTorch。不要把它装进 `mc-onnx`，也不要把旧的 CUDA 12.4 环境复制到 Blackwell。用 PyTorch 即时变声时，在此环境另装 GPU 清单依赖及 RVC 运行程序，并在 RVC 命令后加 `-VoicePython $gpu`。详见[语音制作指南](docs/voice-production.md)。
 
 LLVC 始终使用 `CPUExecutionProvider`。`-Inference` 只接受 `auto` 或 `cpu`。CUDA 探测为 Blackwell PTX 即时编译预留 90 秒（冷启动约 30 秒，命中 NVIDIA ComputeCache 后通常不到 1 秒）。
+
+在 RTX 5060 Ti（`sm_120`）上，`-VoiceEngine meanvc2-cuda` 默认使用[混合推理](server/scripts/meanvc_engine.py)。动态 INT8 编码器 `content_80ms.onnx` 用 `CPUExecutionProvider`（最多 4 个线程），`dit_40ms.onnx` 和 `vocoder.onnx` 用 `CUDAExecutionProvider`。内置 RMS 静音门抑制底噪。每个模型仅读取一次，校验 SHA-256 后直接加载同一份字节，避免校验与加载之间文件被替换。
+
+混合推理每帧平均约 14 ms，P95 约 16 ms，低于 40 ms 预算（约 0.36× RTF，显存约 281 MiB）。PA 端到端延迟估计仍有 230 ms，**MeanVC2 仅限后台无返听操作**，须在[场地实测延迟](docs/pa-latency.md)。
 
 默认变声配置共用一个参考音色。如有独立模型，请参阅[启动说明](docs/start-show.md)中的 `-Profiles`。要试用本机镜头或麦克风，先停止上一场，再运行 `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices`。没有示范包时省略 `-DemoVoices`。操作员仍需手动启用设备。
 
 接好耳机，在投影解锁声音后到控制台选择并应用输入和输出，按「變聲自檢」。用 `Shift+M` 接手，看到「可以講嘢」才开始讲话。用 `Shift+B` 交回。固定环节可用 `Shift+6` 自动主持。其他模式、双人分工和镜头故障处理见[现场操作卡](docs/operator-card.md)。
+
+### Xiaomi 13 Ultra 桌面彩排
+
+**正式演出必须使用近讲式有线耳麦，严禁手机桥接或蓝牙 HFP。**
+
+1. 在 Windows PowerShell 5.1 运行[桥接脚本](scripts/start-xiaomi-bridge.ps1)的只读预检 `.\scripts\start-xiaomi-bridge.ps1 -CheckOnly`。去掉 `-CheckOnly` 即可启动。用 OBS 捕获 `scrcpy 5.0.1` 窗口（`--window-title=Xiaomi-13U-Cam`），再启动 OBS Virtual Camera。
+2. 如需手机麦克风，将 `CABLE Input` 和 `CABLE Output` 均设为 **48000 Hz, 24-bit**。先将 PA 静音，戴好封闭式耳机，再加 `-WithMic` 启动。
+3. **必须按应用设置一次输出。** 此版本的 `SDL3.dll` 会忽略 `SDL_AUDIODEVICE`，且不报错。在 Windows 设置 → 系统 → 声音 → 音量合成器（Volume mixer）→ 应用 → `scrcpy.exe` 中选择 `CABLE Input (VB-Audio Virtual Cable)`。麦克风选 `CABLE Output`，再[核对音频路由](docs/audio-recovery.md)。
+
+### 离线制作 CC0 粤语音包
+
+用独立的 Python 3.12 虚拟环境（`artifacts\qwen-tts-py312`，PyTorch `cu128`）运行 `render_voice_gpu.py --backend hk-qwen3-tts` 或改用 `--backend qwen3-tts`。这样 `qwen-tts` 固定的 `transformers` 版本不会影响 `artifacts\voice-gpu-py312` 中的 `align_visemes.py --backend ctc`，后者用本地粤语 wav2vec2 CTC 对齐口型。
+
+备好本地模型后，设置 `HF_HUB_OFFLINE=1` 和 `TRANSFORMERS_OFFLINE=1`（`local_files_only=True`）。将 CC0 粤语素材合成为单声道 24 kHz PCM16 WAV，目标为 `-16.0 LUFS` / `-1.0 dBTP`。主持音包（`voice_pack.js`）和[互动清单](interaction/audio/manifest.json)中全部 13 条 B3 离线 PA 提示音均须保留 `render-origin.json` 及 `render-receipts/`，供追溯来源。
 
 ## 正式活动，使用离线语音
 
@@ -90,7 +108,7 @@ LLVC 始终使用 `CPUExecutionProvider`。`-Inference` 只接受 `auto` 或 `cp
 .\start-show.ps1 -Offline -Inference auto
 .\start-show.ps1 -Offline -Inference cpu
 .\start-show.ps1 -Offline -Inference auto -VoiceEngine meanvc2-cuda
-.\start-show.ps1 -Offline -Inference auto -VoiceEngine rvc-cuda -Profiles D:\models\rvc\profiles.json
+.\start-show.ps1 -Offline -Inference auto -VoiceEngine rvc-cuda -Profiles .\artifacts\rvc\profiles.json
 ```
 
 进入控制台后确认「語音 · 限本機」及活动信息，画面应没有「隔離綵排」标记。此时 `Shift+D` 会写入正式抽奖记录。`Shift+V` 只播重抽提示，作废必须在控制台单独确认。
@@ -121,13 +139,23 @@ npm.cmd --prefix interaction/cloud run dev
 node --env-file=interaction/cloud/.dev.vars interaction/scripts/p0b-loadtest.mjs --url http://127.0.0.1:8787 --players 700 --rounds 3 --mode race --zero-team --fast
 npm.cmd --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
 
-node interaction/scripts/interactionBackup.mjs create --out "D:\Restricted\Backup01"
-node interaction/scripts/interactionBackup.mjs verify --from "D:\Restricted\Backup01"
+node interaction/scripts/interactionBackup.mjs create --out "$env:LOCALAPPDATA\HanaMusubiBackups\Backup01"
+node interaction/scripts/interactionBackup.mjs verify --from "$env:LOCALAPPDATA\HanaMusubiBackups\Backup01"
 ```
 
-[互动操作手册](interaction/docs/operator-interaction-runbook.md) · [P0B 云端竞赛验收](interaction/docs/p0b-runbook.md)
+## 第一至三轮安全与运行加固
+
+- **本机访问。** 抽奖（`:18888`）、Studio（`:5173`）、即时变声（`:19982`）和互动（`:18890`）均绑定 `127.0.0.1`。互动服务拒绝非回环地址的 `Host` 或 `Origin`（`403 LOCAL_ONLY`），发送 CSP、`nosniff` 和 `no-referrer`，并用 `outsideRepo()` 检查规范化路径。`mediaStore.js` 拒绝 `CON`、`PRN`、`NUL` 等 Windows 保留设备名。
+- **舞台与抽奖。** 即使断线，`Shift+X` 也会在本机立即停声、隐藏 Live2D 和对白气泡，将 `<video>` 静音并暂停。急停前单按 `Shift` 不会解除自动播放静音。视频控制命令检查急停状态和版本号。休息时启用「鎖定舞台鍵盤」。FT Safeguard 只计入有资格抽 Large 或 Grand 的 FT 池。
+- **恢复。** USB `-MirrorDir` 检查状态分歧，拒绝静默覆盖较新记录。`recover-lottery.js` 检查活动缓存锁和 64 位十六进制 SHA-256 摘要。`eventBackup.cjs` 在 Windows 上匹配允许列表时忽略大小写。
+- **卡片与竞赛。** `cardSafety.mjs` 按 ADR-0001 检查印刷卡。`reissueCard()` 在 `store.withLock` 外撤销旧卡，核对回执的 `opId` 和 `minVer >= targetVer`，记录已完成的 `reissueOpIds`。`cloudBaseUrl` 的源改变时，`raceService` 清除保留的持有者令牌，并支持原子切换数据源。`RaceRoom` 用 `BigInt` 精确结算恢复分数，拒绝不安全的分差（`RECOVERY_SCORE_SWING_UNSAFE`）。
+- **云端页面。** [静态响应头](interaction/cloud/public/_headers)设置 CSP（`'self'`，连接另允许 `ws:`/`wss:`）、`X-Frame-Options: DENY`、`nosniff` 和 `Referrer-Policy: no-referrer`。
 
 ## 其他核对
+
+[操作卡](docs/operator-card.md) · [启动指南](docs/start-show.md) · [备份](docs/event-backup.md) · [抽奖恢复](docs/lottery-recovery.md) · [音频恢复](docs/audio-recovery.md) · [手机桥接](scripts/start-xiaomi-bridge.ps1) · [语音制作](docs/voice-production.md) · [PA 延迟](docs/pa-latency.md) · [长时间测试](docs/soak-test.md)
+
+[互动操作手册](interaction/docs/operator-interaction-runbook.md) · [P0A 核对表](interaction/docs/p0a-test-checklist.md) · [P0B 云端竞赛验收](interaction/docs/p0b-runbook.md)
 
 [完整测试矩阵](docs/e2e-matrix.md) · [演出电脑对比](docs/machine-report.md) · [两种变声模型试听](docs/meanvc-trial.md) · [快捷键测试](docs/shortcut-tests.md) · [角色恢复](docs/rig-recovery.md) · [完整彩排](docs/dress.md) · [隔离 CI 检查](docs/ci.md) · [容器彩排](docs/container-rehearsal.md)
 

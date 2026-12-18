@@ -38,3 +38,10 @@ status: accepted
 - 操作員須分開備份、還原及試音，按[互動操作卡](../../interaction/docs/operator-interaction-runbook.md)演練單機遮擋、實體 PA 靜音及返回 B1 後核對再解鎖。
 - 假名憑證仍可關聯連線及遊戲活動。`/ws/player` 查詢字串含憑證，禁止保留完整網址或原始請求日誌。限制名單、卡片、密鑰及備份的讀取權，按期清理。
 - 維護時須同步測試本機模擬與雲端規則、重試、補卡、重啟及中止。正式雲端部署維持 **No-Go**，直至按 [P0B 手冊](../../interaction/docs/p0b-runbook.md)在獨立測試帳戶完成遠端單房 700 人三模式及重賽，通過故障演練、延遲及帳戶用量驗收。
+
+## 實作補充與強化（2026 綵排前加固）
+
+- **補卡。** `reissueCard()` 分三步處理。先在 `store.withLock` 內記錄待辦，解鎖後向雲端撤銷舊卡，再上鎖核對回執並提交。鎖內沒有網絡 I/O。回執須符合原 `opId` 且 `minVer >= targetVer`。已完成的 `reissueOpIds` 保留作重試去重。
+- **切換與排名。** `cloudBaseUrl` 來源改變時，`raceService` 清除沿用的 `adminBearerSecret`，本機與雲端資料源以原子方式切換。`RaceRoom` 以 `BigInt` 精確處理恢復結算，拒絕不安全的分差（`RECOVERY_SCORE_SWING_UNSAFE`）。問答投影在記憶體快取，鎖定排名時綁定名冊參賽資格。
+- **雲端靜態頁。** [interaction/cloud/public/_headers](../../interaction/cloud/public/_headers) 設定 CSP、`X-Frame-Options: DENY`、`nosniff` 及 `Referrer-Policy: no-referrer`。
+- **B3 聲帶。** 設定 `HF_HUB_OFFLINE=1` 後，可用 `hk-qwen3-tts` 及 CC0 粵語素材離線製作[清單](../../interaction/audio/manifest.json)內全部 13 段 PA 提示音。`audioService.mjs` 逐項檢查檔案是否可用。B3 以 `setSinkId` 選擇輸出，裝置重新插拔後經 `devicechange` 重新偵測，須核實實體 PA 出聲。
