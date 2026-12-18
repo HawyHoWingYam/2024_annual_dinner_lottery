@@ -1,5 +1,5 @@
 import { createHash, randomInt } from 'node:crypto';
-import { mkdir, readFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rm } from 'node:fs/promises';
 import { safeWatchDir } from './downloadsWatcher.mjs';
 import path from 'node:path';
 import { formatGroupedCode, normalizeGameCode } from '../src/scoring/codeCheck.js';
@@ -123,11 +123,18 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
     invalidateProjectionCache,
     getCachedProjectionState() { return cachedProjection === null ? null : structuredClone(cachedProjection); },
     async getPublicProjectionState() {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (cachedProjection !== null) return structuredClone(cachedProjection);
+        const version = cacheVersion;
+        const snapshot = projection(await read());
+        if (version === cacheVersion) {
+          cachedProjection = snapshot;
+          return structuredClone(snapshot);
+        }
+      }
       if (cachedProjection !== null) return structuredClone(cachedProjection);
-      const version = cacheVersion;
-      const snapshot = projection(await read());
-      if (version === cacheVersion) cachedProjection = snapshot;
-      return structuredClone(snapshot);
+      const latest = await read();
+      return structuredClone(cachedProjection ?? projection(latest));
     },
 
     async updateSettings(patch, actor) {
@@ -197,7 +204,9 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
           : state.importedHashes.includes(sha256);
         if (duplicate) return { result: { ok: true, duplicateFile: true, state: await admin(state, snapshot) } };
         const config = parseConfig(state.settings);
-        return { snapshot, config, key: JSON.stringify(config) };
+        const importMarker = JSON.stringify([state.importSeq ?? 0, state.lastImport?.sha256 ?? null,
+          state.lastImport?.importedAt ?? null]);
+        return { snapshot, config, key: JSON.stringify(config), importMarker };
       };
 
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -213,12 +222,28 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
         const result = await change(async state => {
           const current = await inspect(state);
           if (current.result) return current.result;
+          if (current.importMarker !== plan.importMarker) throw problem('QUIZ_IMPORT_CHANGED', 409);
           if (current.key !== plan.key) return null;
-          await store.saveImport(savedFile, bytes);
-          const receipt = { fileName: original, savedFile, sha256, source, importedAt: now() };
-          const audit = scoreWorkbook(state, receipt, parsed, current.snapshot);
-          if (!state.importedHashes.includes(sha256)) state.importedHashes.push(sha256);
-          await commit(state, 'QUIZ_IMPORT', actor, audit);
+          const existed = await access(targetPath).then(() => true, err => {
+            if (err.code !== 'ENOENT') throw err;
+            return false;
+          });
+          try {
+            await store.saveImport(savedFile, bytes);
+            const receipt = { fileName: original, savedFile, sha256, source, importedAt: now() };
+            const audit = scoreWorkbook(state, receipt, parsed, current.snapshot);
+            if (!state.importedHashes.includes(sha256)) state.importedHashes.push(sha256);
+            state.importSeq = (state.importSeq ?? 0) + 1;
+            await commit(state, 'QUIZ_IMPORT', actor, audit);
+          } catch (err) {
+            if (!existed) {
+              const persisted = await read().catch(() => null);
+              if (persisted && persisted.lastImport?.savedFile !== savedFile) {
+                await rm(targetPath, { force: true }).catch(() => {});
+              }
+            }
+            throw err;
+          }
           return { ok: true, duplicateFile: false, state: await admin(state, current.snapshot) };
         });
         if (result) return result;

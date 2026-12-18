@@ -166,14 +166,14 @@ async function http(t, quizOptions) {
   return { ...f, url, base, app, request };
 }
 
-async function quizWorkbook() {
+async function quizWorkbook(score = 4000) {
   const participants = ['10000', '10001'].map(prefix => ({
     gameCode: prefix + computeDammDigit(prefix), isGuest: false, eligible: true,
   }));
   const book = new ExcelJS.Workbook();
   const sheet = book.addWorksheet('Scores');
   sheet.addRow(['Voter ID', 'Nickname', 'Score', 'Correct answers']);
-  participants.forEach((p, i) => sheet.addRow(['v' + i, p.gameCode, 4000 - i, 5]));
+  participants.forEach((p, i) => sheet.addRow(['v' + i, p.gameCode, score - i, 5]));
   return { participants, buffer: await book.xlsx.writeBuffer() };
 }
 
@@ -345,8 +345,99 @@ test('a delayed cold read during a quiz write cannot replace the committed proje
   };
   await quiz.setStageView('race', 'staff');
   gate.resolve();
-  assert.equal((await pending).stageView, 'standby');
+  assert.equal((await pending).stageView, 'race');
   assert.equal((await quiz.getPublicProjectionState()).stageView, 'race');
+});
+
+test('invalidating a delayed cold projection retries against disk', async t => {
+  const { app, store } = await http(t);
+  const quiz = app.locals.quizService;
+  const { read } = store;
+  const previous = await read('quiz');
+  const started = Promise.withResolvers(), gate = Promise.withResolvers();
+  store.read = name => {
+    if (name !== 'quiz') return read(name);
+    store.read = read;
+    started.resolve();
+    return gate.promise;
+  };
+  quiz.invalidateProjectionCache();
+  const pending = quiz.getPublicProjectionState();
+  await started.promise;
+  await store.write('quiz', { ...previous, stageView: 'race' });
+  quiz.invalidateProjectionCache();
+  gate.resolve(previous);
+  assert.equal((await pending).stageView, 'race');
+  assert.equal(quiz.getCachedProjectionState().stageView, 'race');
+});
+
+test('a slower import cannot overwrite a newer workbook after parsing', async t => {
+  const slow = await quizWorkbook(), fast = await quizWorkbook(3500);
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const { app, store } = await http(t, {
+    async extractQuizRowsImpl(bytes, config) {
+      if (bytes === slow.buffer) {
+        started.resolve();
+        await resume.promise;
+      }
+      return extractQuizRows(bytes, config);
+    },
+  });
+  await store.write('roster', { locked: true, participants: fast.participants });
+  const quiz = app.locals.quizService;
+  const pending = quiz.importXlsx({ buffer: slow.buffer });
+  await started.promise;
+  await quiz.importXlsx({ buffer: fast.buffer });
+  const committed = await store.read('quiz');
+  assert.equal(committed.ranked.length, 2);
+  assert.equal(committed.importSeq, 1);
+  resume.resolve();
+  await assert.rejects(pending, { code: 'QUIZ_IMPORT_CHANGED', status: 409 });
+  assert.deepEqual(await store.read('quiz'), committed);
+});
+
+test('failed quiz write removes the new unreferenced workbook', async t => {
+  const { app, store } = await http(t);
+  const { participants, buffer } = await quizWorkbook();
+  await store.write('roster', { locked: true, participants });
+  const { write } = store;
+  const imports = join(store.dir, 'imports');
+  store.write = async (key, state) => {
+    if (key !== 'quiz') return write(key, state);
+    assert.deepEqual(await readdir(imports), [state.lastImport.savedFile]);
+    throw Error('quiz write failed');
+  };
+  await assert.rejects(app.locals.quizService.importXlsx({ buffer }), /quiz write failed/);
+  assert.deepEqual(await readdir(imports), []);
+});
+
+test('quiz import exposes only safe parser codes', async t => {
+  const { request } = await http(t, {
+    async extractQuizRowsImpl(bytes) {
+      throw Object.assign(Error('secret path'), { code: bytes.toString() });
+    },
+  });
+  const upload = code => request('quiz/import', { base64: Buffer.from(code).toString('base64') }, 422);
+  const invalid = { ok: false, error: 'QUIZ_XLSX_INVALID', code: 'QUIZ_XLSX_INVALID' };
+  assert.deepEqual(await upload('XLSX_UNSAFE_ARCHIVE'), { ...invalid, reason: 'XLSX_UNSAFE_ARCHIVE' });
+  assert.deepEqual(await upload('secret path'), invalid);
+});
+
+test('fallback forwards explicit round expectations and preserves legacy calls', async t => {
+  const { app, request } = await http(t);
+  const calls = [];
+  app.locals.raceService.setFallbackMode = async (...args) => {
+    calls.push(args);
+    return { ok: true };
+  };
+  const body = { fallbackMode: 'menti-100-points', abortActive: true };
+  for (const options of [{ expectedRoundId: null, expectedPendingRoundId: 'r-pending' },
+    { expectedRoundId: 'r-live' }, { expectedPendingRoundId: null }, {}]) {
+    await request('race/fallback', { ...body, ...options });
+    const expected = [body.fallbackMode, 'staff-only', true];
+    if (Object.keys(options).length) expected.push(options);
+    assert.deepEqual(calls.shift(), expected);
+  }
 });
 
 test('HTTP controls validate options and credentials, GSAP serves locally, projection and SSE share a safe view', async t => {
@@ -546,9 +637,7 @@ test('untrusted snapshot fields stay private and confirmed leader changes thrott
   assert.equal(race.getPublicRaceView().sealedResult.ranking[0].teamId, 'green');
 });
 
-test('A3 disables countdown for empty teams and only permits publication after sealing', async t => {
-  const { service, tick } = await fixture(t);
-  const race = await service();
+async function consoleFixture() {
   const elements = new Map();
   const make = () => ({
     children: [], dataset: {}, style: { setProperty() {} },
@@ -561,12 +650,60 @@ test('A3 disables countdown for empty teams and only permits publication after s
   }
   get('quizRules').elements = { rankMode: {} };
   get('roundForm').elements = { namedItem: get, allowEmptyTeams: {} };
+  const fallback = make();
+  fallback.dataset.fallback = 'menti-100-points';
   const context = {
-    document: { getElementById: get, createElement: make, querySelectorAll: () => [] },
+    document: { getElementById: get, createElement: make,
+      querySelectorAll: selector => selector === '[data-fallback]' ? [fallback] : [] },
     EventSource: class { addEventListener() {} }, setInterval() {},
     fetch: () => new Promise(() => {}),
   };
   runInNewContext(await readFile(new URL('../web/console.js', import.meta.url), 'utf8'), context);
+  return { context, get, fallback };
+}
+
+test('A3 confirms pending cloud creation and binds fallback to the displayed round', async t => {
+  const { service } = await fixture(t);
+  const state = { ...(await service()).getAdminState(), sourceMode: 'cloud', connected: false,
+    state: 'IDLE', roundId: null, pendingCloudRoundId: 'r-pending' };
+  const { context, get, fallback } = await consoleFixture();
+  const prompts = [], calls = [];
+  let accept = false;
+  context.confirm = message => { prompts.push(message); return accept; };
+  context.fetch = async (url, options) => {
+    calls.push([url.split('/').pop(), JSON.parse(options.body)]);
+    return { ok: true, json: async () => state };
+  };
+  context.displayRace(state);
+  assert.match(get('raceConnection').textContent, /待確認建房/);
+  const source = get('sourceMode');
+  source.value = 'local-sim';
+  await source.onchange();
+  assert.equal(source.value, 'cloud');
+  await fallback.onclick();
+  assert.equal(calls.length, 0);
+  accept = true;
+  source.value = 'local-sim';
+  await source.onchange();
+  assert.deepEqual(calls.shift(), ['source-mode', { sourceMode: 'local-sim', force: true, actor: 'A3' }]);
+  await fallback.onclick();
+  const common = { fallbackMode: fallback.dataset.fallback, expectedRoundId: null, actor: 'A3' };
+  assert.deepEqual(calls.shift(), ['fallback', { ...common, abortActive: true, expectedPendingRoundId: 'r-pending' }]);
+  state.pendingCloudRoundId = null;
+  context.displayRace(state);
+  await fallback.onclick();
+  assert.deepEqual(calls.shift(), ['fallback', { ...common, abortActive: false, expectedPendingRoundId: null }]);
+  assert.equal(prompts.length, 4);
+  for (const message of prompts) assert.match(message, /建房.*待中止.*不可發布/);
+  context.fetch = async () => ({ ok: false, json: async () =>
+    ({ error: 'QUIZ_XLSX_INVALID', reason: 'XLSX_UNSAFE_ARCHIVE' }) });
+  await assert.rejects(context.api('/quiz/import', {}), /壓縮結構/);
+});
+
+test('A3 disables countdown for empty teams and only permits publication after sealing', async t => {
+  const { service, tick } = await fixture(t);
+  const race = await service();
+  const { context, get } = await consoleFixture();
   const display = () => context.displayRace(race.getAdminState());
   await race.createRound();
   display();

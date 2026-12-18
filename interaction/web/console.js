@@ -28,7 +28,10 @@ const messages = {
   WATCH_DIR_INVALID: '請選用專案以外已存在的下載資料夾。',
   QUIZ_SETTINGS_INVALID: '請檢查題數、權重、答對下限及欄位對照。',
   QUIZ_SETTINGS_LOCKED: '賽前規則已鎖定。', QUIZ_RANKING_LOCKED: '排名已鎖定。',
-  ROSTER_NOT_LOCKED: '請先鎖定參加者名單，再鎖定問答排名。',
+  ROSTER_NOT_LOCKED: '請先鎖定參加者名單，再列印卡片或鎖定問答排名。',
+  PENDING_CLOUD_ABORT: '舊回合待中止，請先恢復雲端連線。',
+  PENDING_CLOUD_ROUND: '雲端建房待確認，請先恢復雲端連線。',
+  XLSX_UNSAFE_ARCHIVE: 'Excel 檔案壓縮結構異常或超出安全上限，已拒絕匯入。',
   QUIZ_ROSTER_CHANGED: '參加者名單資格已變更，請重新匯入成績並核對後再鎖榜。',
   QUIZ_IMPORT_CHANGED: '已匯入另一個檔案，請重新核對成績後再鎖榜。',
   QUIZ_ALREADY_DRAWN: '已完成抽籤。', ALREADY_CLAIMED: '得獎者已簽領。',
@@ -52,7 +55,7 @@ async function api(path, body, method = 'POST') {
     body: JSON.stringify({ ...body, actor: $('actor').value || 'A3' }),
   } : {});
   const data = await response.json();
-  if (!response.ok) throw new Error(messages[data.error] || data.error);
+  if (!response.ok) throw new Error(messages[data.reason] || messages[data.error] || data.error);
   return data;
 }
 function action(fn) {
@@ -511,7 +514,8 @@ function displayRace(state) {
   $('sourceMode').value = sourceMode;
   disable('sourceMode', active && !(sourceMode === 'cloud' && !connected));
   $('raceConnection').textContent = local ? '綵排 · 不接收手機點擊' : connected ? '● 已連線' :
-    '○ 雲端連線中斷' + (state.pendingCloudAbortRoundId ? '（待中止舊回合）' : '');
+    '○ 雲端連線中斷' + (state.pendingCloudAbortRoundId ? '（待中止舊回合）' :
+      state.pendingCloudRoundId ? '（待確認建房）' : '');
   $('roundFields').disabled = active || !connected;
   if (active) {
     const form = $('roundForm').elements;
@@ -587,9 +591,12 @@ $('cloudForm').onsubmit = action(async () => {
 });
 $('sourceMode').onchange = action(() => {
   const nextMode = $('sourceMode').value;
+  const hasPendingRound = Boolean(raceState?.pendingCloudRoundId);
   const force = Boolean(raceState && raceState.sourceMode === 'cloud' && nextMode === 'local-sim' &&
-    !raceState.connected && !['IDLE', 'PUBLISHED', 'ABORTED'].includes(raceState.state));
-  if (force && !confirm('雲端連線已中斷，確定強制切至本機離線模擬？原本未完成的雲端回合會標記為待中止，不可發布。')) {
+    !raceState.connected && (!['IDLE', 'PUBLISHED', 'ABORTED'].includes(raceState.state) || hasPendingRound));
+  if (force && !confirm(hasPendingRound
+    ? '雲端建房尚未確認，強制切至本機離線模擬會將該回合標記為待中止，不可發布。確定繼續？'
+    : '雲端連線已中斷，確定強制切至本機離線模擬？原本未完成的雲端回合會標記為待中止，不可發布。')) {
     $('sourceMode').value = raceState.sourceMode;
     return;
   }
@@ -615,12 +622,19 @@ for (const id of ['countdown', 'publish', 'reset', 'abort']) {
 for (const button of document.querySelectorAll('[data-fallback]')) {
   button.onclick = action(() => {
     const fallbackMode = button.dataset.fallback;
-    const unfinished = Boolean(raceState && !['IDLE', 'PUBLISHED', 'ABORTED'].includes(raceState.state));
-    if (fallbackMode !== 'none' && unfinished &&
-        !confirm('目前有未發布的回合，啟用後備畫面將中止本回合且不能發布結果。確定繼續？')) {
+    const hasPendingRound = Boolean(raceState?.pendingCloudRoundId);
+    const unfinished = Boolean(raceState && (!['IDLE', 'PUBLISHED', 'ABORTED'].includes(raceState.state) || hasPendingRound));
+    if (fallbackMode !== 'none' && unfinished && !confirm(hasPendingRound
+      ? '雲端建房尚未確認，啟用後備畫面會將該回合標記為待中止，不可發布。確定繼續？'
+      : '目前有未發布的回合，啟用後備畫面將中止本回合且不能發布結果。確定繼續？')) {
       return;
     }
-    return raceAction('fallback', { fallbackMode, abortActive: fallbackMode !== 'none' });
+    const body = { fallbackMode, abortActive: fallbackMode !== 'none' && unfinished };
+    if (raceState) {
+      body.expectedRoundId = raceState.roundId ?? null;
+      body.expectedPendingRoundId = raceState.pendingCloudRoundId ?? null;
+    }
+    return raceAction('fallback', body);
   });
 }
 setInterval(async () => {

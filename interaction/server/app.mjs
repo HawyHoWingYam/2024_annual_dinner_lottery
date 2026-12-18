@@ -166,6 +166,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.get('/cards/print', async (req, res) => {
     const { team, table, pageSize } = req.query;
     const roster = await store.read('roster');
+    if (roster.locked !== true) throw problem('ROSTER_NOT_LOCKED', 409);
     const participants = roster.participants.filter(p => (!team || p.teamId === team) && (!table || p.tableNo === table));
     participants.sort((a, b) => a.tableNo.localeCompare(b.tableNo, 'en', { numeric: true }));
     res.send(await renderPrintSheetHtml(participants, await store.read('config'),
@@ -236,7 +237,12 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   });
   api.post('/race/fallback', async (req, res) => {
     const { fallbackMode, actor, abortActive } = req.body;
-    const result = await race.setFallbackMode(fallbackMode, actor, abortActive);
+    const options = {};
+    if (Object.hasOwn(req.body, 'expectedRoundId')) options.expectedRoundId = req.body.expectedRoundId;
+    if (Object.hasOwn(req.body, 'expectedPendingRoundId')) options.expectedPendingRoundId = req.body.expectedPendingRoundId;
+    const result = Object.keys(options).length
+      ? await race.setFallbackMode(fallbackMode, actor, abortActive, options)
+      : await race.setFallbackMode(fallbackMode, actor, abortActive);
     if (fallbackMode !== 'none') await quiz.setStageView('race', actor);
     res.json(result);
   });
@@ -263,7 +269,9 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     const status = err.status || 500;
     const error = status === 413 ? 'BODY_TOO_LARGE' : status >= 500 ? 'INTERNAL_ERROR' :
       err.expose || !err.code ? 'INVALID_REQUEST' : err.code;
-    res.status(status).json({ ok: false, error, code: error });
+    const reason = status >= 400 && status < 500 && status !== 413 && !err.expose &&
+      typeof err.reason === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(err.reason) && err.reason;
+    res.status(status).json({ ok: false, error, code: error, ...(reason && { reason }) });
   });
   return app;
 }
