@@ -22,8 +22,143 @@ export function cellToCleanString(cell) {
   return String(value);
 }
 
-export async function readBuffer(buffer) {
-  const workbook = new ExcelJS.Workbook();
+export const XLSX_ARCHIVE_LIMITS = Object.freeze({
+  maxEntries: 500,
+  maxUncompressedBytes: 64 * 1024 * 1024,
+  ratioThresholdBytes: 5 * 1024 * 1024,
+  maxCompressionRatio: 100,
+});
+
+function unsafeArchive() {
+  throw Object.assign(new Error('XLSX_UNSAFE_ARCHIVE'), { code: 'XLSX_UNSAFE_ARCHIVE', status: 422 });
+}
+
+function directory(buf) {
+  const min = Math.max(0, buf.length - 22 - 65535);
+  let end = buf.length - 22;
+  while (end >= min && (buf.readUInt32LE(end) !== 0x06054b50 ||
+      end + 22 + buf.readUInt16LE(end + 20) !== buf.length)) end--;
+  if (end < min) unsafeArchive();
+
+  const fields = [2, 2, 2, 2, 4, 4];
+  let cursor = end + 4;
+  const values = fields.map(width => {
+    const value = buf.readUIntLE(cursor, width);
+    cursor += width;
+    return value === (width === 2 ? 0xffff : 0xffffffff) ? null : BigInt(value);
+  });
+  let boundary = BigInt(end);
+  if (values.includes(null)) {
+    const locator = end - 20;
+    if (locator < 0 || buf.readUInt32LE(locator) !== 0x07064b50 ||
+        buf.readUInt32LE(locator + 4) !== 0 || buf.readUInt32LE(locator + 16) !== 1) unsafeArchive();
+    boundary = buf.readBigUInt64LE(locator + 8);
+    if (boundary + 56n > BigInt(locator)) unsafeArchive();
+    const pos = Number(boundary);
+    if (buf.readUInt32LE(pos) !== 0x06064b50 ||
+        boundary + 12n + buf.readBigUInt64LE(pos + 4) !== BigInt(locator)) unsafeArchive();
+    // ZIP64 repeats both disk numbers, both counts, directory size and offset.
+    cursor = pos + 16;
+    for (let i = 0; i < values.length; i++) {
+      const value = i < 2 ? BigInt(buf.readUInt32LE(cursor)) : buf.readBigUInt64LE(cursor);
+      cursor += i < 2 ? 4 : 8;
+      if (values[i] !== null && values[i] !== value) unsafeArchive();
+      values[i] = value;
+    }
+  }
+  const [disk, startDisk, onDisk, count, size, offset] = values;
+  if (disk || startDisk || onDisk !== count || !count || offset + size > boundary) unsafeArchive();
+  return { count, offset, end: Number(offset + size) };
+}
+
+function entrySizes(buf, pos, extra, end) {
+  // Only sentinel fields consume space in the ZIP64 extra, in APPNOTE order.
+  const values = [24, 20, 42, 34].map((delta, i) => {
+    const value = buf.readUIntLE(pos + delta, i === 3 ? 2 : 4);
+    return value === (i === 3 ? 0xffff : 0xffffffff) ? null : BigInt(value);
+  });
+  while (values.includes(null)) {
+    if (extra + 4 > end) unsafeArchive();
+    const id = buf.readUInt16LE(extra);
+    const next = extra + 4 + buf.readUInt16LE(extra + 2);
+    if (next > end) unsafeArchive();
+    extra += 4;
+    if (id === 1) {
+      for (let i = 0; i < values.length; i++) {
+        if (values[i] !== null) continue;
+        const width = i === 3 ? 4 : 8;
+        if (extra + width > next) unsafeArchive();
+        values[i] = width === 4 ? BigInt(buf.readUInt32LE(extra)) : buf.readBigUInt64LE(extra);
+        extra += width;
+      }
+    }
+    extra = next;
+  }
+  const [raw, compressed, local, disk] = values;
+  if (disk) unsafeArchive();
+  return { raw, compressed, local };
+}
+
+function checkLocal(buf, cdOffset, { local, compressed, raw }, method) {
+  if (local + 30n > cdOffset) unsafeArchive();
+  const pos = Number(local);
+  const flags = buf.readUInt16LE(pos + 6);
+  const localMethod = buf.readUInt16LE(pos + 8);
+  if (buf.readUInt32LE(pos) !== 0x04034b50 || (flags & 0x0041) ||
+      localMethod === 99 || localMethod !== method) unsafeArchive();
+  const data = local + 30n + BigInt(buf.readUInt16LE(pos + 26) + buf.readUInt16LE(pos + 28));
+  if (data + compressed > cdOffset) unsafeArchive();
+  if (!(flags & 8)) {
+    const storedCompressed = buf.readUInt32LE(pos + 18);
+    const storedRaw = buf.readUInt32LE(pos + 22);
+    if ((storedCompressed !== 0xffffffff && BigInt(storedCompressed) !== compressed) ||
+        (storedRaw !== 0xffffffff && BigInt(storedRaw) !== raw)) unsafeArchive();
+  }
+}
+
+export function validateXlsxArchive(input, limits = {}) {
+  if (!(input instanceof Uint8Array) || input.byteLength < 22) unsafeArchive();
+  const buf = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  if (buf.readUInt32LE(0) !== 0x04034b50) unsafeArchive();
+  const config = { ...XLSX_ARCHIVE_LIMITS, ...limits };
+  for (const key of Object.keys(XLSX_ARCHIVE_LIMITS)) {
+    if (!Number.isSafeInteger(config[key]) || config[key] < 0) unsafeArchive();
+  }
+  const max = BigInt(config.maxUncompressedBytes);
+  const threshold = BigInt(config.ratioThresholdBytes);
+  const ratio = BigInt(config.maxCompressionRatio);
+  const { count, offset, end } = directory(buf);
+  if (count > BigInt(config.maxEntries)) unsafeArchive();
+  let pos = Number(offset), totalRaw = 0n, totalCompressed = 0n;
+  for (let i = 0n; i < count; i++) {
+    if (pos + 46 > end || buf.readUInt32LE(pos) !== 0x02014b50) unsafeArchive();
+    const method = buf.readUInt16LE(pos + 10);
+    if ((buf.readUInt16LE(pos + 8) & 0x0041) || method === 99) unsafeArchive();
+    const extra = pos + 46 + buf.readUInt16LE(pos + 28);
+    const extraEnd = extra + buf.readUInt16LE(pos + 30);
+    const next = extraEnd + buf.readUInt16LE(pos + 32);
+    if (next > end) unsafeArchive();
+    const entry = entrySizes(buf, pos, extra, extraEnd);
+    checkLocal(buf, offset, entry, method);
+    const { raw, compressed } = entry;
+    if (method === 0 && compressed !== raw) unsafeArchive();
+    totalRaw += raw;
+    totalCompressed += compressed;
+    if (raw > max || totalRaw > max || (raw > threshold && raw > compressed * ratio)) unsafeArchive();
+    pos = next;
+  }
+  if (pos !== end) unsafeArchive();
+  // Cap overlapping ranges at physical length and exclude unreferenced padding.
+  const effective = totalCompressed < BigInt(buf.length) ? totalCompressed : BigInt(buf.length);
+  if (totalRaw > threshold && totalRaw > effective * ratio) unsafeArchive();
+  return { entryCount: Number(count), totalCompressedBytes: Number(totalCompressed),
+    totalUncompressedBytes: Number(totalRaw) };
+}
+
+export async function readBuffer(buffer, options = {}) {
+  validateXlsxArchive(buffer, options);
+  const createWorkbook = options.createWorkbook ?? (() => new ExcelJS.Workbook());
+  const workbook = createWorkbook();
   await workbook.xlsx.load(buffer);
   return workbook;
 }
