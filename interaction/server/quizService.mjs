@@ -24,6 +24,30 @@ const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype']);
 const mappingStrings = new Set(['scoreSheet', 'answersSheet', 'voterKeyColumn', 'answersVoterKeyColumn',
   'nicknameColumn', 'rawScoreColumn', 'correctCountColumn']);
 
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (!isObject(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort()
+    .filter(key => value[key] !== undefined)
+    .map(key => [key, canonicalize(value[key])]));
+}
+
+export function computePoolRevision(state) {
+  if (!isObject(state) || !isObject(state.lastImport) ||
+      typeof state.lastImport.sha256 !== 'string' || !state.lastImport.sha256) return null;
+  const { questionCount, sessionBlocks, speedWeight, rankMode, topN, prizeCount, minCorrect,
+    allowGuests, allowIneligible, mapping, answerKey } = state.settings ?? {};
+  const settings = canonicalize({ questionCount, sessionBlocks, speedWeight, rankMode, topN,
+    prizeCount, minCorrect, allowGuests, allowIneligible, mapping, answerKey });
+  const rosterSha256 = state.lastImport.rosterSha256 ?? state.rankingRosterSha256 ?? null;
+  const qualifiedTopN = (Array.isArray(state.qualifiedTopN) ? state.qualifiedTopN : [])
+    .map(({ code, rank, displayScore, correctCount, rawScore }) =>
+      ({ code, rank, displayScore, correctCount, rawScore }));
+  return createHash('sha256').update(JSON.stringify({
+    workbookSha256: state.lastImport.sha256, settings, rosterSha256, qualifiedTopN,
+  })).digest('hex');
+}
+
 function plainRecord(value) {
   return isObject(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
     Reflect.ownKeys(value).every(key => typeof key === 'string' && !forbiddenKeys.has(key));
@@ -176,12 +200,13 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
     return { roster, byCode, sha256 };
   }
   async function admin(state, snapshot) {
+    const poolRevision = computePoolRevision(state);
     const { byCode: roster } = snapshot ?? await readRosterSnapshot();
     function enrich(row) {
       const { name, department, tableNo, teamId, isGuest, eligible } = roster.get(row.code) || {};
       return { ...row, name, department, tableNo, teamId, isGuest, eligible };
     }
-    return { ...state, validation: validateScoringConfig(state.settings), watcherStatus: watcherStatus(),
+    return { ...state, poolRevision, validation: validateScoringConfig(state.settings), watcherStatus: watcherStatus(),
       ranked: state.ranked.map(enrich), qualifiedTopN: state.qualifiedTopN.map(enrich),
       winners: state.winners.map(enrich) };
   }
@@ -242,7 +267,7 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
       }
       async function save(state, { fields, validation }, recalculated = null) {
         await commit(state, 'QUIZ_SETTINGS', actor, { fields, recalculated });
-        return { settings: state.settings, validation };
+        return { settings: state.settings, validation, poolRevision: computePoolRevision(state) };
       }
       for (let attempt = 0; attempt < 3; attempt++) {
         const plan = await change(async state => {
@@ -344,17 +369,26 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
       throw problem('QUIZ_IMPORT_CHANGED', 409);
     },
 
-    lockRanking(actor, expectedSha256) {
+    lockRanking(actor, expectedSha256, expectedPoolRevision) {
+      const options = plainRecord(expectedSha256) &&
+        ('expectedSha256' in expectedSha256 || 'expectedPoolRevision' in expectedSha256);
+      const sha = options ? expectedSha256.expectedSha256 : expectedSha256;
+      const poolRev = options ? expectedSha256.expectedPoolRevision : expectedPoolRevision;
       return change(async state => {
         if (!state.lastImport) throw problem('QUIZ_IMPORT_REQUIRED', 409);
-        if (expectedSha256 !== undefined && (typeof expectedSha256 !== 'string' || expectedSha256 !== state.lastImport.sha256)) {
+        if (sha !== undefined && (typeof sha !== 'string' || sha !== state.lastImport.sha256)) {
           throw problem('QUIZ_IMPORT_CHANGED', 409);
+        }
+        const currentPoolRevision = computePoolRevision(state);
+        if (poolRev !== undefined && (typeof poolRev !== 'string' || !currentPoolRevision || poolRev !== currentPoolRevision)) {
+          throw problem('QUIZ_POOL_CHANGED', 409);
         }
         if (!state.rankingLocked) {
           const snapshot = await readRosterSnapshot();
           if (snapshot.roster?.locked === false) throw problem('ROSTER_NOT_LOCKED', 409);
           if (state.lastImport.rosterSha256 !== snapshot.sha256) throw problem('QUIZ_ROSTER_CHANGED', 409);
           state.rankingRosterSha256 = snapshot.sha256;
+          state.rankingPoolRevision = currentPoolRevision;
           state.rankingLocked = true;
           state.rankingLockedAt = now();
           const autoLockedSettings = !state.settingsLocked;
@@ -363,7 +397,7 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
             state.settingsLockedAt = state.rankingLockedAt;
           }
           await commit(state, 'QUIZ_LOCK_RANKING', actor, { sha256: state.lastImport.sha256,
-            rosterSha256: snapshot.sha256, qualifiedCount: state.qualifiedTopN.length }, {
+            rosterSha256: snapshot.sha256, poolRevision: currentPoolRevision, qualifiedCount: state.qualifiedTopN.length }, {
             extraAudits: autoLockedSettings ? [['QUIZ_LOCK_SETTINGS', state.settings]] : [],
           });
         }

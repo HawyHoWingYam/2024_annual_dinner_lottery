@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createStore } from '../server/store.mjs';
-import { createQuizService } from '../server/quizService.mjs';
+import { computePoolRevision, createQuizService } from '../server/quizService.mjs';
 import { createDownloadsWatcher } from '../server/downloadsWatcher.mjs';
 import { computeDammDigit } from '../src/scoring/codeCheck.js';
 
@@ -34,7 +34,8 @@ async function fixture(t) {
     calls: 0,
   };
   const quiz = createQuizService({ store, onProjection: event => events.push(event),
-    extractQuizRowsImpl: async bytes => {
+    extractQuizRowsImpl: async source => {
+      const bytes = typeof source === 'string' ? await fs.readFile(source) : source;
       parser.calls++;
       return { sha256: hash(bytes), usedCorrectCountColumn: true, entries: parser.entries };
     } });
@@ -100,6 +101,92 @@ test('imports check metadata, bytes and disk sizes before parsing, then bound ro
   assert.equal(state.lastImport.savedFile, hash(buffer).slice(0, 12) + '-quiz.xlsx');
   assert.deepEqual(await fs.readFile(store.importPath(state.lastImport.savedFile)), buffer);
   assert.deepEqual(state.importedHashes, [...importedHashes.slice(-499), hash(buffer)]);
+});
+
+test('pool revision tracks scoring inputs and ordered qualification independently of admin metadata', async t => {
+  const { quiz, store, root } = await fixture(t);
+  assert.equal((await quiz.getAdminState()).poolRevision, null);
+  assert.equal(computePoolRevision(await store.read('quiz')), null);
+  const mapping = { scoreSheet: 'Scores', questionColumns: ['Q1', 'Q2'] };
+  const answerKey = { Q1: 'A', Q2: 'B' };
+  assert.equal((await quiz.updateSettings({ questionCount: 2, mapping, answerKey })).poolRevision, null);
+  const { state } = await quiz.importXlsx({ buffer });
+  const revision = state.poolRevision;
+  assert.match(revision, /^[a-f0-9]{64}$/);
+  assert.equal((await quiz.getAdminState()).poolRevision, revision);
+  assert.equal(computePoolRevision(state), revision);
+  const stored = await store.read('quiz');
+  assert.equal(computePoolRevision(stored), revision);
+  assert.equal((await quiz.importXlsx({ buffer })).state.poolRevision, revision);
+  assert.equal((await quiz.updateSettings({ downloadsDir: root })).poolRevision, revision);
+  assert.equal((await quiz.updateSettings({
+    mapping: { questionColumns: ['Q1', 'Q2'], scoreSheet: 'Scores' }, answerKey: { Q2: 'B', Q1: 'A' },
+  })).poolRevision, revision);
+
+  for (const patch of [{ topN: 1 }, { speedWeight: 30 }, { rankMode: 'lexicographic' }, { prizeCount: 1 },
+    { mapping: { ...mapping, questionColumns: ['Q2', 'Q1'] } }, { answerKey: { ...answerKey, Q1: 'C' } }]) {
+    assert.notEqual(computePoolRevision({ ...stored, settings: { ...stored.settings, ...patch } }), revision);
+  }
+  for (const field of ['code', 'rank', 'displayScore', 'correctCount', 'rawScore']) {
+    const changed = structuredClone(stored);
+    changed.qualifiedTopN[0][field] = field === 'code' ? codes[3] : 9999;
+    assert.notEqual(computePoolRevision(changed), revision, field);
+  }
+  const roster = await store.read('roster');
+  roster.participants[0].eligible = false;
+  await store.write('roster', roster);
+  const rescored = (await quiz.importXlsx({ buffer })).state;
+  assert.notEqual(rescored.lastImport.rosterSha256, state.lastImport.rosterSha256);
+  assert.notEqual(rescored.poolRevision, revision);
+  const other = await quiz.importXlsx({ buffer: Buffer.from('other workbook') });
+  assert.notEqual(other.state.poolRevision, rescored.poolRevision);
+});
+
+test('A-F07 rejects stale pool locks before and after another console locks the same workbook', async t => {
+  const { quiz, snapshot } = await fixture(t);
+  await reject(quiz.lockRanking('A', undefined, 'bad'), 'QUIZ_IMPORT_REQUIRED', 409);
+  const { state } = await quiz.importXlsx({ buffer });
+  const { lastImport: { sha256: sha }, poolRevision: stale } = state;
+  const { poolRevision: fresh } = await quiz.updateSettings({ topN: 1 }, 'console-B');
+  const before = await snapshot();
+  assert.equal(before.state.lastImport.sha256, sha);
+  assert.equal(before.state.rankingLocked, false);
+  assert.notEqual(fresh, stale);
+  assert.equal(fresh, computePoolRevision(before.state));
+  for (const args of [[sha, stale], [undefined, stale], [{ expectedPoolRevision: stale }],
+    [{ expectedSha256: sha, expectedPoolRevision: stale }], [sha, null], [sha, 123], [sha, ''], [sha, 'bad']]) {
+    await reject(quiz.lockRanking('console-A', ...args), 'QUIZ_POOL_CHANGED', 409);
+  }
+  for (const invalidSha of [null, 123, {}, 'wrong']) {
+    await reject(quiz.lockRanking('console-A', invalidSha, stale), 'QUIZ_IMPORT_CHANGED', 409);
+  }
+  assert.deepEqual(await snapshot(), before);
+
+  const locked = await quiz.lockRanking('console-B', { expectedSha256: sha, expectedPoolRevision: fresh });
+  assert.equal(locked.poolRevision, fresh);
+  const after = await snapshot();
+  assert.equal(after.state.rankingLocked, true);
+  assert.equal(after.state.rankingPoolRevision, fresh);
+  const locks = after.lines.trim().split('\n').map(line => JSON.parse(line))
+    .filter(entry => entry.action === 'QUIZ_LOCK_RANKING');
+  assert.equal(locks.length, 1);
+  assert.equal(locks[0].details.poolRevision, fresh);
+  await reject(quiz.lockRanking('console-A', sha, stale), 'QUIZ_POOL_CHANGED', 409);
+  await quiz.lockRanking('console-B', sha, fresh);
+  await quiz.lockRanking('console-A', sha);
+  assert.deepEqual(await snapshot(), after);
+  const view = await quiz.getPublicProjectionState();
+  assert.deepEqual(Object.keys(view), ['stageView', 'rankingLocked', 'settingsSummary', 'stats', 'top10', 'winners']);
+  assert.doesNotMatch(JSON.stringify(view), /poolRevision|sha256|Private|Secret|answerKey|downloadsDir/i);
+});
+
+test('SHA-only lock still accepts the same workbook after a settings change', async t => {
+  const { quiz } = await fixture(t);
+  const { state } = await quiz.importXlsx({ buffer });
+  const { poolRevision } = await quiz.updateSettings({ speedWeight: 30 });
+  assert.notEqual(poolRevision, state.poolRevision);
+  const locked = await quiz.lockRanking('console-A', state.lastImport.sha256);
+  assert.equal(locked.rankingPoolRevision, poolRevision);
 });
 
 test('locks, tied qualification, corrupt pools, unique draw and claims preserve persisted transitions', async t => {
