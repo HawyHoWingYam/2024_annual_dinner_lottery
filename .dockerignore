@@ -27,7 +27,10 @@ server/*
 server/assets/*
 !server/assets/sfx/
 server/assets/sfx/*
-!server/assets/sfx/*.wav
+!server/assets/sfx/roof_open.wav
+!server/assets/sfx/rain_swoosh.wav
+!server/assets/sfx/winner_reveal.wav
+!server/assets/sfx/award_chime.wav
 !server/scripts/
 server/scripts/*
 !server/scripts/container-health.js
