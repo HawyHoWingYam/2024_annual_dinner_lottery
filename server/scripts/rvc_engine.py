@@ -157,6 +157,11 @@ class RvcOnnxModel:
             self.hubert = get_session(spec["hubert"])
             self.rmvpe = get_session(spec["rmvpe"])
         self.synth = get_session(spec)
+        input_names = {node.name for node in self.synth.get_inputs()}
+        if self.hubert is not None:
+            self.formant_applied = bool({"formant_shift", "formant_scale"} & input_names)
+        else:
+            self.formant_applied = "formant_shift" in input_names
 
     def open_stream(self):
         return RvcOnnxStream(self)
@@ -217,6 +222,7 @@ def _scalar(node, value, dtype=np.float32):
 class RvcOnnxStream:
     def __init__(self, model):
         self.model = model
+        self.formant_applied = model.formant_applied
         self.spec = spec = model.spec
         self.profile_revision = spec["profile_revision"]
         self.n = spec["blockSize"]
@@ -312,7 +318,10 @@ class RvcOnnxStream:
         if fade:
             search = min(64, len(audio) - n - fade)
             chunk = audio[-(n+fade+search):]
-            if self.tail is not None:
+            if self.tail is None:
+                # Center the first tail so the next block can align in either direction.
+                chunk = chunk[search // 2:]
+            else:
                 chunk = sola_crossfade(self.tail, chunk, fade, search)
             self.tail = chunk[n:n+fade].copy()
             audio = chunk[:n]
@@ -368,7 +377,13 @@ def load_pth_profile(spec, runner_factory=None):
         except ImportError as exc:
             raise RuntimeError("Install the rvc runtime with rvc.load_cuda_synthesizer for rvc-pth-v2") from exc
     model = runner_factory(checkpoint, spec, device="cuda")
-    return lambda: _PthStream(model.open_stream(), spec)
+
+    def open_stream():
+        return _PthStream(model.open_stream(), spec)
+
+    if isinstance(getattr(model, "formant_applied", None), bool):
+        open_stream.formant_applied = model.formant_applied
+    return open_stream
 
 
 def warmup(open_stream, blocks=6):

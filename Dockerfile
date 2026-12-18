@@ -8,10 +8,17 @@ COPY server/*.js ./
 COPY server/assets/sfx/*.wav ./assets/sfx/
 COPY server/scripts/container-health.js server/scripts/eventPaths.cjs ./scripts/
 COPY product/src/lottery/lotteryEngine.cjs /app/product/src/lottery/
-RUN node -e "require('./server.js')"
+USER node
+RUN node -e "require('./server.js'); require('./scripts/container-health.js'); \
+    const fs = require('node:fs'); \
+    const { SFX_CATALOG, resolveSfxFile } = require('./sfxStore.js'); \
+    for (const name of SFX_CATALOG) { \
+      const asset = resolveSfxFile(name); \
+      if (!asset.ok) throw new Error('Missing or invalid SFX: ' + name); \
+      fs.accessSync(asset.filePath, fs.constants.R_OK); \
+    }"
 
 WORKDIR /app/product/dist
-USER node
 EXPOSE 18888
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
   CMD ["node", "../../server/scripts/container-health.js"]

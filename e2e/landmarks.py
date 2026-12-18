@@ -14,9 +14,7 @@ import tempfile
 from types import SimpleNamespace
 from urllib.request import urlopen
 
-from playwright.sync_api import sync_playwright
-
-from rehearsal import ROOT, Show
+ROOT = Path(__file__).resolve().parents[1]
 
 
 ASSETS = ROOT/"artifacts/detector-fixtures"
@@ -283,6 +281,9 @@ def main():
         return
     if not __debug__ or not a.out or (ROOT/"artifacts").resolve() not in a.out.resolve().parents or a.out.resolve()!=a.out.absolute():
         parser.error("Use --out with a new child of artifacts, and normal Python checks")
+    from playwright.sync_api import sync_playwright
+    from rehearsal import Show
+
     a.out.mkdir(exist_ok=False)
     for mode in [a.mode] if a.mode else CASES:
         with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp,sync_playwright() as pw:

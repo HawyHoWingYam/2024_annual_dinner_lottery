@@ -437,3 +437,23 @@ test('public projection rejects malformed stored fields even outside the roster'
     await assert.rejects(quiz.getPublicProjectionState(), { code: 'UNSAFE_PROJECTION' });
   }
 });
+
+test('manual re-import recovers an earlier workbook before lock while watcher keeps hash dedupe and auto-detected questionCount is enforced', async t => {
+  const { quiz, book } = await setup(t);
+  const realFile = await book([[code(1), 900, 1]]);
+  const accidentalFile = await book([[code(2), 500, 1]]);
+  assert.equal((await quiz.importXlsx({ ...realFile, source: 'manual' })).duplicateFile, false);
+  assert.equal((await quiz.importXlsx({ ...accidentalFile, source: 'watcher' })).duplicateFile, false);
+  assert.equal((await quiz.getAdminState()).ranked[0].code, code(2));
+  // Watcher still deduplicates realFile, while manual upload restores realFile before rankingLocked.
+  assert.equal((await quiz.importXlsx({ ...realFile, source: 'watcher' })).duplicateFile, true);
+  const restored = await quiz.importXlsx({ ...realFile, source: 'manual' });
+  assert.equal(restored.duplicateFile, false);
+  assert.equal(restored.state.ranked[0].code, code(1));
+  assert.equal((await quiz.importXlsx({ ...realFile, source: 'manual' })).duplicateFile, true);
+
+  // Auto-detected questionColumns length must match questionCount (default 6).
+  await quiz.updateSettings({ answerKey: { Q1: 'A', Q2: 'B' }, questionCount: 6 });
+  const twoQuestionBook = await book([[code(1), 800, 'A', 'B']], ['Voter ID', 'Nickname', 'Score', 'Q1', 'Q2']);
+  await assert.rejects(quiz.importXlsx(twoQuestionBook), { code: 'QUIZ_XLSX_INVALID', status: 422 });
+});

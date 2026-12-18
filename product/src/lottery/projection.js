@@ -220,7 +220,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (status !== "started" && status !== "playing") activeVisual = null;
   }
   function stopVisual(stopCamera) {
-    stopPreview("stopped");
+    if (stopCamera) stopPreview("stopped");
     activeVisual = null;
     rejoinCue = null;
     cameraConfig = null;
@@ -707,8 +707,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     isPanicked = true;
     confirmPanic(showSeq);
     audio.panicCut();
-    onPanic?.();
     stopVisual(true);
+    onPanic?.();
   }
 
   async function panic(submit) {

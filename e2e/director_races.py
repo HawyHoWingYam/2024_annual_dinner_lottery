@@ -237,17 +237,18 @@ def exercise(show):
     stage.wait_for_function("document.querySelectorAll('#awardGrid .winner-card').length===2")
 
     show.note("A04 a late cancellation cannot erase the other console's new role")
-    _, first_role = posted(a, CONTROL, lambda: a.locator("#mc-personality").select_option("calm"))
+    _, first_role = posted(a, CONTROL, lambda: a.locator("#mc-personality").select_option("warm"))
     role_id = first_role["state"]["director"]["pendingRoleId"]
     assert role_id
-    b.wait_for_function("document.getElementById('mc-personality').value==='calm'")
+    b.wait_for_function("document.getElementById('mc-personality').value==='warm'")
     defer_key(b, action="cancel-role", click="#mc-cancel-role")
-    _, newer_role = posted(a, CONTROL, lambda: a.locator("#mc-personality").select_option("warm"))
+    _, newer_role = posted(a, CONTROL, lambda: a.locator("#mc-emotion").select_option("happy"))
     current_id = newer_role["state"]["director"]["pendingRoleId"]
     cancelled, reason = reject_key(b, "cancel-role")
     assert cancelled["expectedRoleId"] == role_id != current_id and "待切角色" in reason
     held = show.api()["director"]
-    assert held["pendingRoleId"] == current_id and held["pendingRole"]["personality"] == "warm"
+    assert held["pendingRoleId"] == current_id
+    assert held["pendingRole"]["personality"] == "warm" and held["pendingRole"]["emotion"] == "happy"
     undo, reply = posted(a, CONTROL, lambda: a.locator("#mc-cancel-role").click())
     assert undo["expectedRoleId"] == current_id and reply["state"]["director"]["pendingRole"] is None
     stats["staleCancelRejected"] = True

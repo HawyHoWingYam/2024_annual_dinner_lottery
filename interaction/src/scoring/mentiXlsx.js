@@ -79,14 +79,10 @@ function describeSheet(sheet) {
 
 async function load(source) {
   const start = performance.now();
-  let workbook, bytes;
-  if (Buffer.isBuffer(source) || source instanceof Uint8Array) {
-    bytes = source;
-    workbook = await readBuffer(bytes);
-  } else {
-    workbook = new ExcelJS.Workbook();
-    [bytes] = await Promise.all([readFile(source), workbook.xlsx.readFile(source)]);
-  }
+  const bytes = (Buffer.isBuffer(source) || source instanceof Uint8Array)
+    ? source
+    : await readFile(source);
+  const workbook = await readBuffer(bytes);
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const sheets = workbook.worksheets.map(describeSheet);
   return { sha256, parseMs: performance.now() - start, sheets };
@@ -138,6 +134,7 @@ function keyOf(sheet, row, key) {
 function pairRows(score, answers, mapping) {
   const key = column(score, mapping.voterKeyColumn);
   if (!score.rows.length) throw failure('EMPTY_SHEET', score.name + ': no score rows');
+  const seenScore = new Set();
   const otherRows = new Map();
   if (answers !== score) {
     const otherKey = column(answers, mapping.answersVoterKeyColumn ?? mapping.voterKeyColumn);
@@ -149,6 +146,8 @@ function pairRows(score, answers, mapping) {
   }
   const pairs = score.rows.map(row => {
     const voterKey = keyOf(score, row, key);
+    if (seenScore.has(voterKey)) throw failure('DUPLICATE_KEY', `${score.name}: repeated voter key at row ${row.number}`);
+    seenScore.add(voterKey);
     const answerRow = score === answers ? row : otherRows.get(voterKey);
     if (!answerRow) throw failure('JOIN_FAILED', `${score.name}: missing or reused voter key at row ${row.number}`);
     otherRows.delete(voterKey);
@@ -272,7 +271,7 @@ function canonicalAnswer(value) {
   return String(value).trim().toLowerCase();
 }
 
-export async function extractQuizRows(filePath, { mapping, answerKey } = {}) {
+export async function extractQuizRows(filePath, { mapping, answerKey, questionCount } = {}) {
   const { sha256, parseMs, sheets } = await load(filePath);
   if (!mapping) {
     const result = detect(sheets);
@@ -302,6 +301,9 @@ export async function extractQuizRows(filePath, { mapping, answerKey } = {}) {
     !key || !Object.hasOwn(key, name) || typeof key[name] !== 'string' || !key[name].trim()))) {
     throw failure('MISSING_ANSWER_KEY', 'Provide correctCountColumn or questionColumns with a complete answerKey');
   }
+  if (!correct && questionCount !== undefined && questions.length !== questionCount) {
+    throw failure('QUESTION_COUNT_MISMATCH', `Expected ${questionCount} question columns, found ${questions.length}`);
+  }
   const getters = questions.map(name => {
     const sheet = answers.headers.includes(name) ? answers : score;
     const get = column(sheet, name);
@@ -322,5 +324,10 @@ export async function extractQuizRows(filePath, { mapping, answerKey } = {}) {
     if (questions.length) entry.answers = responses;
     return entry;
   });
-  return { sha256, parseMs, entries, warnings, sheetsUsed: [...new Set([score.name, answers.name])] };
+  return {
+    sha256, parseMs, entries, warnings,
+    sheetsUsed: [...new Set([score.name, answers.name])],
+    questionColumns: questions,
+    usedCorrectCountColumn: Boolean(correct),
+  };
 }

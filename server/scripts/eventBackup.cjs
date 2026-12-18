@@ -83,17 +83,25 @@ function inventory(roots, scope, strict = false) {
   const entries = [];
   function visit(dir, relative, accept) {
     const seen = new Set();
-    for (const name of fs.readdirSync(dir).sort()) {
-      if (accept && !accept.includes(name)) {
+    const allowed = accept && process.platform === "win32" ?
+      new Map(accept.map(name => [name.toLowerCase(), name])) : null;
+    const matched = [];
+    for (const name of fs.readdirSync(dir)) {
+      const canonicalName = allowed ? allowed.get(name.toLowerCase()) : name;
+      if (accept && !accept.includes(canonicalName)) {
         requireSafe(!strict, "UNEXPECTED_FILE");
         continue;
       }
+      matched.push({ name, canonicalName });
+    }
+    matched.sort((a, b) => a.canonicalName < b.canonicalName ? -1 : a.canonicalName > b.canonicalName ? 1 : 0);
+    for (const { name, canonicalName } of matched) {
       portable(name);
       const folded = name.normalize("NFC").toLowerCase();
       requireSafe(!seen.has(folded), "NONPORTABLE_FILENAME");
       seen.add(folded);
       const file = path.join(dir, name);
-      const key = relative + "/" + name;
+      const key = relative + "/" + canonicalName;
       const tree = !accept || key === "data/audio_cache" || key === "data/videos";
       const info = fs.lstatSync(file);
       if (tree && info.isDirectory()) {
@@ -169,6 +177,10 @@ function compatibility() {
   return hash.digest("hex");
 }
 
+function isRecoveryReady(event) {
+  return Boolean(event && (event.initial || (event.mirror === "matched" && event.audit === "matched")));
+}
+
 function describe(roots) {
   const data = loadDataFiles(roots.data);
   const awards = loadAwardsFile(roots.data);
@@ -187,13 +199,15 @@ function describe(roots) {
   requireSafe(initial || result.primary === "valid", "INVALID_PRIMARY");
   const state = initial ? null : help.loadState(roots.cache);
   const latest = state?.rounds.at(-1);
-  return {
+  const event = {
+    awardsPresent: Boolean(awards.exists), awardsCount: awards.rows.length,
     initial, version: state?.version ?? null, records: state?.records.length ?? 0,
     roundId: latest?.roundId ?? null, attempt: latest?.attempt ?? null, status: latest?.status ?? null,
     audit: result.audit, mirror: result.backup === "valid"
       ? (result.backupHash === digest(fs.readFileSync(path.join(roots.cache, help.STATE_FILENAME))) ? "matched" : "stale")
       : result.backup
   };
+  return { ...event, recoveryReady: isRecoveryReady(event) };
 }
 
 function status(options) {
@@ -226,7 +240,8 @@ function payload(root) {
 
 function summarize(manifest, sha256) {
   return {
-    ok: true, format: FORMAT, snapshot: manifest.snapshot, createdAt: manifest.createdAt, sha256,
+    ok: true, recoveryReady: isRecoveryReady(manifest.event),
+    format: FORMAT, snapshot: manifest.snapshot, createdAt: manifest.createdAt, sha256,
     node: manifest.node, sameDataCode: manifest.dataCode === compatibility(),
     scope: manifest.scope, event: manifest.event,
     files: manifest.files.filter(f => !f.folder).length,

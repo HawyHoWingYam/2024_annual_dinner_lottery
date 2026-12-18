@@ -216,6 +216,16 @@ test('empty, reused, missing and whitespace-mismatched keys stop joins', async (
     assert.equal(report.verdict, 'NO_GO');
     await assert.rejects(extractQuizRows(bytes, { mapping: report.mappingTemplate, answerKey }), /voter key/);
   }
+  // Single-sheet exports must also reject duplicate voterKey unconditionally.
+  const singleDup = await fixture({
+    Quiz: [headers, ['same-key', valid, 800, 1], ['same-key', codes[0], 700, 1]],
+  });
+  const dupReport = await inspectMentiWorkbook(singleDup);
+  assert.equal(dupReport.verdict, 'NO_GO');
+  await assert.rejects(extractQuizRows(singleDup, { mapping: dupReport.mappingTemplate }), { code: 'DUPLICATE_KEY' });
+  // Auto-detected questionColumns length is validated when questionCount is supplied.
+  const splitBytes = await fixture(split);
+  await assert.rejects(extractQuizRows(splitBytes, { answerKey, questionCount: 6 }), { code: 'QUESTION_COUNT_MISMATCH' });
 });
 
 test('duplicate headers block either mapped sheet, even outside scored columns', async () => {

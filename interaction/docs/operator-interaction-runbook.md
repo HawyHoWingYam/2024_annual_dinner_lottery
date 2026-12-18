@@ -4,14 +4,15 @@
 
 ## 付印前放行
 
-由節目負責人記錄日期、版本、證據、Go／No-Go 及後備玩法。以下指令在專案根目錄用 PowerShell 執行，Node 24，測試資料及報告放在專案外的受限目錄。
+由節目負責人記錄日期、版本、證據、Go／No-Go 及後備玩法。以下指令在專案根目錄用 PowerShell 執行，測試資料及報告放在專案外的受限目錄。`interaction/package.json` 及 `interaction/cloud/package.json` 均列明 `engines.node` 為 `>=22.0.0`。兩組測試用內置 `node:sqlite`，建議用 **Node 24**，或用 **Node 22.13+**，毋須額外旗標。Node 22.5–22.12 須加 `--experimental-sqlite`。
 
 - [ ] **T−21 P0A**　用真實 Basic 試玩場次、已知答案及六位代號匯出 XLSX。按[核對表](p0a-test-checklist.md)核對場次、穩定參加者鍵、暱稱、答對數 C 及原始分 S。手算與重匯一致，試錯答、漏答、重連及重名。失敗即賽前改用原生 Time-based Top 10，私下核對有效代號，只作表揚，取消本機換算及入圍抽籤。
 - [ ] **T−21 P0B**　按[壓測手冊](p0b-runbook.md)用獨立測試帳戶、單一 SQLite RaceRoom。先載入測試密鑰及設定 $origin。700 條 WebSocket，三種模式各一局再重賽。核對六批尖峰、接管、撤銷、漏交重送、亂序衝突、截頂、重啟、零人隊、最低分母、33 秒封盤及中止不可發布。記錄延遲、CPU、錯誤及全日餘額。未通過便撤個人 Portal、競速 QR 及連點，保留共用 Menti QR 和代號，改玩 100 Points 打氣。
-- [ ] **雙閘通過才開完整方案**。T−14 凍結場次 ID、入口、PICS、負責人、查閱及改正聯絡地址、清理日。T−10 正背打稿，用 iPhone／Android 實掃，試無 Teams、手輸、鎖屏、重載及返回 Menti。T−7 簽批後按枱分包，備 20–30 張空白卡。
+- [ ] **雙閘通過才開完整方案**。T−14 凍結場次 ID、入口、PICS、負責人、查閱及改正聯絡地址、清理日。T−10 正背打稿，用 iPhone／Android 實掃，試無 Teams、手輸、鎖屏、重載及返回 Menti。微信內置瀏覽器（`MicroMessenger`／`WeChat`）應顯示提示並保留 `#t=...`，按右上角「⋯」→「在瀏覽器 / Safari 開啟」。轉到 Safari／Chrome 後，核對遊戲卡存入 `sessionStorage`、網址片段自動清除。T−7 簽批後按枱分包，備 20–30 張空白卡。
 
 ```powershell
 npm --prefix interaction test
+npm --prefix interaction/cloud test
 npm --prefix interaction run p0a -- "D:\Rehearsal\basic.xlsx" --questions 3 --out "D:\Rehearsal\report.json"
 foreach ($mode in 'race','charge','coop') {
   npm --prefix interaction run p0b:load -- --url $origin --players 700 --rounds 1 --mode $mode --zero-team
@@ -36,9 +37,20 @@ foreach ($mode in 'race','charge','coop') {
 
 3. 等 `ready`。A1 開 http://127.0.0.1:18888/admin.html ，B1 用「開啟獨立投影」，點空白角落解鎖，核對主投影、音訊、角色就緒。自動遮擋測試前先關 B1。A2 編輯及匯出，B2 播指定 Menti 場次，音樂預設關閉。
 4. 另開終端啟動 A3。**正式舞台的隔離選項不會隔離互動資料**。綵排用全新資料夾及試玩場次，正式場指定原有已製卡的資料夾。未指定時預設 `%LOCALAPPDATA%\HanaMusubiInteractionData`。
+   - 匯入名單或填密鑰前，先用 `icacls` 收緊資料夾權限。Windows NTFS 不能靠 POSIX `0o600` 隔離用戶。以下用綵排路徑，按實際場次修改首行。已有檔案時，在授權指令末加 `/T`，亦要逐層核對權限。
 
 ```powershell
 $env:INTERACTION_DATA_DIR = 'D:\Rehearsal\Interaction'
+$dataDir = $env:INTERACTION_DATA_DIR
+New-Item -ItemType Directory -Path $dataDir -Force -ErrorAction Stop | Out-Null
+icacls $dataDir /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+if ($LASTEXITCODE -ne 0) { throw '設定 NTFS ACL 失敗' }
+icacls $dataDir
+```
+
+只應見操作員、SYSTEM 及 Administrators。若仍有其他明確授權，先停機處理。核對後在同一視窗啟動。
+
+```powershell
 npm --prefix interaction start
 ```
 
@@ -48,8 +60,10 @@ npm --prefix interaction start
 ## B3 試聲及交接
 
 - 按[聲帶表](../audio/manifest.json)把 13 段粵語短句放在 `$env:INTERACTION_DATA_DIR\audio`。按 basename 找 WAV 再找 MP3，缺檔才查 `interaction/audio/`。A3「重新檢查」核對 13 / 13，逐段試播，數量只代表有檔。毋須啟動正式語音服務。
-- 開機先按「立即靜音」，設定會跨重啟保存。關 B1、B2 聲道，A3 調低音量，選 PA 輸出（可手輸裝置 ID），語音 On，在 B3 按「解鎖遊戲音訊」。影音員只開 B3 聲道，A3 按「PA 試聲」，即使零聲帶也應聽到短響。再播「獎品投票過場」，核對實際喇叭及音量，播完才交 B2 投票。
-- 播音中再發一段，按 Off／「立即靜音」，確認即停、再開不補播。重載 B3 要重新解鎖。拔插裝置後重選及試聲。未能確認、缺聲帶或連線中斷即關 B3 語音，由真人主持接手。
+- A3 看 `#sinkCapability`，不支援 `setSinkId` 時用系統預設輸出。支援但未見裝置名稱，按「授權掃描 PA 裝置」，允許一次咪高峰存取，讓 `enumerateDevices()` 顯示 `audiooutput` 名稱。掃描後即停咪高峰音軌，不錄音。未能掃描可手輸「裝置 ID」。
+- 開機先按「立即靜音」，設定會跨重啟保存。關 B1、B2 聲道，A3 調低音量，選 PA 輸出，語音 On，在 B3 按「解鎖遊戲音訊」。影音員只開 B3 聲道，A3 按「PA 試聲」，即使零聲帶也應聽到短響。再播「獎品投票過場」，核對實際喇叭及音量，播完才交 B2 投票。
+- 播音中再發一段，按 Off／「立即靜音」，確認即停、再開不補播。重載 B3 要重新解鎖。未能確認、缺聲帶或連線中斷即關 B3 語音，由真人主持接手。
+- 拔走已選的 USB／PA 介面，確認 B3 偵測輸出失效後即停播，顯示「PA 輸出未就緒」。插回同一 `deviceId` 時，`devicechange` 觸發 B3 重試 `setSinkId` 恢復輸出，A3 亦自動更新清單。若 Windows 派發新 `deviceId`，回 A3 重選。**每次插回都要按「PA 試聲」確認才開場。**
 
 ### 單機三道閘
 

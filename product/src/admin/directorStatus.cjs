@@ -1,3 +1,4 @@
+const { isEditableTarget } = require("../lottery/mcKeys.cjs");
 const body = { frame:"新畫面", face:"面部", pose:"身體", leftHand:"左手", rightHand:"右手", leftFoot:"左腳", rightFoot:"右腳" };
 const alerts = {
   "calibration-unavailable": "未能校正，請先企回取景範圍",
@@ -134,9 +135,9 @@ function showContext(director, disconnected) {
     : { kind:"event", label:"正式活動" };
 }
 
-// Keep this list in sync with the editable-target guard in mcKeys.cjs.
+// Shared with mcKeys.cjs so the dock notice matches shortcut suppression exactly.
 function editingField(el) {
-  return !!el && (!!el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+  return isEditableTarget(el);
 }
 
 // The server orders state snapshots. Hold only an outstanding local choice

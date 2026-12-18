@@ -13,7 +13,8 @@ import { TEAM_IDS, verifySeatToken } from '../cloud/src/hmac.js';
 import { isValidDammCode, formatGroupedCode } from '../src/scoring/codeCheck.js';
 import { createInteractionApp } from '../server/app.mjs';
 import { createStore, resolveDataDir, writeJsonAtomic, defaults } from '../server/store.mjs';
-import { createRosterService } from '../server/rosterService.mjs';
+import { createRosterService, hasCloudConfig } from '../server/rosterService.mjs';
+import { createRaceService } from '../server/raceService.mjs';
 import { assertSafeCardOutput, renderPortal, renderSingleCardHtml } from '../server/cardRenderer.mjs';
 import { createBackup, verifyBackup, purgeData } from '../scripts/interactionBackup.mjs';
 
@@ -194,9 +195,107 @@ test('HTTP console, config allowlist, local origins, lock, check-in, search and 
   assert.match(await api('cards/reissue/' + newcomer.gameCode), /Sam/);
 });
 
+async function bounded(promise) {
+  let timer;
+  try {
+    return await Promise.race([promise, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error('Timed out waiting for roster operation')), 2000);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pauseRevoke(t) {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const requests = [];
+  t.after(async () => {
+    release.resolve({ ok: false });
+    await bounded(Promise.allSettled(requests));
+  });
+  return {
+    revokeSeat() {
+      started.resolve();
+      return release.promise;
+    },
+    start(service, opId) {
+      const request = service.reissueCard({ participantId: 'FFT-0', opId });
+      request.catch(() => {});
+      requests.push(request);
+      return request;
+    },
+    revokeStarted: started.promise, releaseRevoke: release.resolve,
+  };
+}
+
+test('a stalled cloud revoke leaves the store available and duplicate reissues share one fetch', async t => {
+  const gate = pauseRevoke(t);
+  const { store, service } = await setup(t);
+  await service.importRoster(input);
+  const cloudBaseUrl = 'https://worker.example';
+  await store.write('secrets', { ...await store.read('secrets'), cloudBaseUrl, adminBearerSecret: 'test' });
+  const race = createRaceService({ store, onProjection: () => {} });
+  t.after(() => race.close());
+  await race.ready;
+  let fetchCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    fetchCalls++;
+    assert.equal(url, cloudBaseUrl + '/api/admin/revoke');
+    assert.equal(options.method, 'POST');
+    return Response.json(await gate.revokeSeat());
+  });
+
+  const first = gate.start(service, 'hang-op');
+  await bounded(gate.revokeStarted);
+  assert.equal((await store.read('roster')).participants[0].pendingReissue.opId, 'hang-op');
+  await bounded(race.setFallbackMode('menti-100-points', 'operator'));
+  const checked = await bounded(service.checkIn({ participantId: 'FFT-0' }));
+  assert.ok(checked.checkedInAt);
+  await assert.rejects(bounded(service.reissueCard({ participantId: 'FFT-0', opId: 'other-op' })),
+    { code: 'REISSUE_CONFLICT', status: 409 });
+  const duplicate = gate.start(service, 'hang-op');
+  // This queue barrier must pass even while the duplicate waits for the original ACK.
+  await bounded(store.withLock(() => {}));
+  assert.equal(fetchCalls, 1);
+  gate.releaseRevoke({ ok: true, opId: 'hang-op', minVer: 2 });
+  const [a, b] = await bounded(Promise.all([first, duplicate]));
+  assert.equal(fetchCalls, 1);
+  for (const result of [a, b]) {
+    assert.equal(result.status, 'ACKED');
+    assert.equal(result.tokenVersion, 2);
+  }
+  assert.notEqual(a, b);
+  assert.notEqual(a.participant, b.participant);
+  assert.equal(a.portalUrl, b.portalUrl);
+  assert.equal((await store.read('roster')).participants[0].checkedInAt, checked.checkedInAt);
+  assert.equal(race.getAdminState().fallbackMode, 'menti-100-points');
+});
+
+test('a late revoke ACK cannot overwrite a replacement pending reissue', async t => {
+  const gate = pauseRevoke(t);
+  const { store, service } = await setup(t, gate);
+  await service.importRoster(input);
+  const first = gate.start(service, 'op-a');
+  await bounded(gate.revokeStarted);
+  await bounded(store.withLock(async () => {
+    const roster = await store.read('roster');
+    roster.participants[0].pendingReissue.opId = 'op-b';
+    await store.write('roster', roster);
+  }));
+  gate.releaseRevoke({ ok: true, opId: 'op-a', minVer: 2 });
+  await assert.rejects(bounded(first), { code: 'REISSUE_CONFLICT', status: 409 });
+  const p = (await store.read('roster')).participants[0];
+  assert.equal(p.pendingReissue.opId, 'op-b');
+  assert.equal(p.tokenVersion, 1);
+});
+
 test('serialized simultaneous check-ins, identical ACK retries and repeat import retain credentials', async t => {
   let calls = 0;
-  const { store, service } = await setup(t, { async revokeSeat() { calls++; return { ok: true }; } });
+  const { store, service } = await setup(t, { async revokeSeat(body) {
+    calls++;
+    return { ok: true, opId: body.opId, minVer: body.minVer };
+  } });
   await service.importRoster(input);
   const before = (await store.read('roster')).participants;
   const issue = () => service.reissueCard({ participantId: 'FFT-0', opId: 'same' });
@@ -208,6 +307,86 @@ test('serialized simultaneous check-ins, identical ACK retries and repeat import
   assert.ok(after.every((p, i) => p.checkedInAt && p.gameCode === before[i].gameCode && p.seatNonce === before[i].seatNonce));
   assert.equal(after[0].department, 'New Dept');
   assert.equal(after[0].tokenVersion, 2);
+});
+
+test('only the latest completed reissue can be replayed, including after restart', async t => {
+  const calls = [];
+  const cloudAdminClient = { async revokeSeat({ opId, minVer }) {
+    calls.push(opId);
+    return { ok: true, opId, minVer };
+  } };
+  const { store, service } = await setup(t, cloudAdminClient);
+  await service.importRoster(input);
+  const a = { participantId: 'FFT-0', opId: 'A' };
+  const b = { ...a, opId: 'B' };
+  const conflict = { code: 'OP_ID_CONFLICT', status: 409 };
+  assert.equal((await service.reissueCard(a)).tokenVersion, 2);
+  assert.equal((await service.reissueCard(b)).tokenVersion, 3);
+  const latest = await service.reissueCard(b);
+  assert.equal(latest.status, 'ACKED');
+  assert.equal(latest.tokenVersion, 3);
+  await assert.rejects(service.reissueCard(a), conflict);
+  await assert.rejects(service.reissueCard({ ...a, participantId: 'FFT-1' }), conflict);
+  assert.deepEqual(calls, ['A', 'B']);
+  const [first, second] = (await store.read('roster')).participants;
+  assert.equal(first.pendingReissue, null);
+  assert.equal(first.tokenVersion, 3);
+  assert.deepEqual(first.reissueOpIds, ['A', 'B']);
+  assert.equal(second.pendingReissue, null);
+
+  const restarted = createRosterService({ store: createStore(store.dir), cloudAdminClient });
+  await assert.rejects(restarted.reissueCard(a), conflict);
+  const next = await restarted.reissueCard({ ...a, opId: 'C' });
+  assert.equal(next.status, 'ACKED');
+  assert.equal(next.tokenVersion, 4);
+  assert.deepEqual(calls, ['A', 'B', 'C']);
+});
+
+test('a new ACK carries the last legacy operation into completed history', async t => {
+  const { store, service } = await setup(t, { async revokeSeat({ opId, minVer }) {
+    return { ok: true, opId, minVer };
+  } });
+  await service.importRoster(input);
+  const roster = await store.read('roster');
+  const p = roster.participants[0];
+  p.tokenVersion = 2;
+  p.lastReissueOpId = 'legacy-a';
+  delete p.reissueOpIds;
+  await store.write('roster', roster);
+  const participantId = p.participantId;
+  assert.equal((await service.reissueCard({ participantId, opId: 'legacy-b' })).status, 'ACKED');
+  assert.deepEqual((await store.read('roster')).participants[0].reissueOpIds, ['legacy-a', 'legacy-b']);
+  await assert.rejects(service.reissueCard({ participantId, opId: 'legacy-a' }), { code: 'OP_ID_CONFLICT', status: 409 });
+});
+
+test('incomplete or invalid HTTP revoke ACKs leave the same intent pending until a valid ACK', async t => {
+  const { store, service } = await setup(t);
+  await service.importRoster(input);
+  await store.write('secrets', { ...await store.read('secrets'), cloudBaseUrl: 'https://cloud.test', adminBearerSecret: 'test' });
+  const opId = 'strict-ack';
+  const issue = () => service.reissueCard({ participantId: 'FFT-0', opId });
+  let reply;
+  t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
+  for (const invalid of [
+    { ok: true }, { ok: true, opId }, { ok: true, minVer: 2 },
+    { ok: true, opId, minVer: 1 }, { ok: true, opId, minVer: '2' },
+    { ok: true, opId: 'wrong', minVer: 2 },
+  ]) {
+    reply = invalid;
+    const result = await issue();
+    assert.equal(result.status, 'PENDING_CLOUD_REVOKE', JSON.stringify(invalid));
+    assert.equal(result.error, 'CLOUD_REVOKE_FAILED');
+    const p = (await store.read('roster')).participants[0];
+    assert.equal(p.tokenVersion, 1);
+    assert.equal(p.pendingReissue.opId, opId);
+    assert.equal(p.pendingReissue.targetVer, 2);
+    assert.deepEqual(p.reissueOpIds, []);
+  }
+  reply = { ok: true, opId, minVer: 2 };
+  const result = await issue();
+  assert.equal(result.status, 'ACKED');
+  assert.equal(result.tokenVersion, 2);
+  assert.equal((await store.read('roster')).participants[0].pendingReissue, null);
 });
 
 test('lost ACK persists intent, blocks QR handoff, replays on restart and validates the new signed token', async t => {
@@ -249,19 +428,25 @@ test('lost ACK persists intent, blocks QR handoff, replays on restart and valida
   assert.match(audit, /REISSUE_PENDING[\s\S]+REISSUE_ACK/);
 });
 
-test('default revoke requires configuration, HTTPS bearer auth and matching ACK', async t => {
+test('default revoke fails fast when unconfigured, allows loopback, checks bearer auth and accepts minVer >= targetVer', async t => {
   const { store, service } = await setup(t);
   await service.importRoster(input);
   const inputId = { participantId: 'FFT-1' };
-  const pending = await service.reissueCard(inputId);
-  assert.equal(pending.error, 'CLOUD_NOT_CONFIGURED');
+  await assert.rejects(service.reissueCard(inputId), { code: 'CLOUD_NOT_CONFIGURED', status: 409 });
+  assert.equal((await service.summary()).pendingCount, 0);
+  assert.equal(hasCloudConfig({ cloudBaseUrl: 'http://127.0.0.1:8787', adminBearerSecret: 'test' }), true);
+  assert.equal(hasCloudConfig({ cloudBaseUrl: 'http://localhost:8787', adminBearerSecret: 'test' }), true);
+  assert.equal(hasCloudConfig({ cloudBaseUrl: 'http://example.test', adminBearerSecret: 'test' }), false);
   await store.write('secrets', { ...await store.read('secrets'), cloudBaseUrl: 'https://cloud.test/', adminBearerSecret: 'test' });
   let request;
+  let reply = { ok: true, opId: 'wrong' };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     request = { url, ...options };
-    return Response.json({ ok: true, opId: 'wrong' });
+    return Response.json(typeof reply === 'function' ? reply(JSON.parse(options.body)) : reply);
   });
-  assert.equal((await service.reissueCard(inputId)).ok, false);
+  const pending = await service.reissueCard(inputId);
+  assert.equal(pending.ok, false);
+  assert.equal(pending.status, 'PENDING_CLOUD_REVOKE');
   assert.equal(request.url, 'https://cloud.test/api/admin/revoke');
   assert.equal(request.headers.Authorization, 'Bearer test');
   assert.equal(request.method, 'POST');
@@ -269,6 +454,30 @@ test('default revoke requires configuration, HTTPS bearer auth and matching ACK'
   const body = JSON.parse(request.body);
   assert.deepEqual(Object.keys(body).sort(), ['minVer', 'opId', 'seatNonce']);
   assert.equal(body.opId, pending.opId);
+  reply = reqBody => ({ ok: true, opId: reqBody.opId, minVer: reqBody.minVer + 3 });
+  const acked = await service.reissueCard(inputId);
+  assert.equal(acked.status, 'ACKED');
+  assert.equal(acked.tokenVersion, 5);
+  assert.equal((await service.summary()).pendingCount, 0);
+});
+
+test('pre-lock card safety blocks unsafe roster/walkin strings and allows numeric participantId rendering', async t => {
+  const { store, service } = await setup(t);
+  const unsafeCsv = fixture.participantsCsv.replace('Store 0', 'VIP Guest');
+  const imported = await service.importRoster({ ...input, participantsCsvText: unsafeCsv });
+  assert.equal(imported.validation.readyToLock, false);
+  assert.deepEqual(imported.validation.unsafeCardParticipants, [{ participantId: 'FFT-0', fields: ['department'] }]);
+  await assert.rejects(service.lockRoster({}), { code: 'ROSTER_NOT_READY', status: 409 });
+
+  await service.importRoster(input);
+  await assert.rejects(service.registerWalkIn({ name: 'Sam', department: 'PT', tableNo: '1', teamId: 'red' }),
+    { code: 'UNSAFE_CARD_OUTPUT', status: 422 });
+  assert.equal((await store.read('roster')).participants.length, 6);
+
+  const secret = (await store.read('secrets')).playerHmacSecret;
+  const p = (await store.read('roster')).participants[0];
+  const numericHtml = await renderSingleCardHtml({ ...p, participantId: '44', tableNo: '44' }, defaults, secret);
+  assert.match(numericHtml, /第 44 枱/);
 });
 
 test('accidental tier-like MAC text round trips without weakening card privacy checks', async () => {

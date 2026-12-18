@@ -1,18 +1,37 @@
 // The inference process listens on loopback, never on the LAN. A returned
 // conversion block carries its request number, so a stale stream cannot play.
-const deviceError = () => new Error("變聲器未連接，請先啟動本機 LLVC 同測試咪高峰");
+function normalizeEngineName(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (/^MeanVC2\b/i.test(text)) return "MeanVC2";
+  if (/^RVC\b/i.test(text)) return "RVC";
+  if (/^LLVC\b/i.test(text)) return "LLVC";
+  return "";
+}
+
+function deviceError(engineName) {
+  const name = normalizeEngineName(engineName);
+  return new Error(name
+    ? `變聲器未連接，請先啟動本機 ${name} 同測試咪高峰`
+    : "變聲器未連接，請先啟動本機變聲服務（MeanVC2/RVC/LLVC）同測試咪高峰");
+}
+
 let nextSession = 0;
 
 export async function openConvertedInput({
-  ctx, cue, input, port, signal, checkOnly, onError, onMetrics, voiceTrim, aecNs = true
+  ctx, cue, input, port, signal, checkOnly, onError, onMetrics, voiceTrim, aecNs = true, engine
 }) {
+  let activeEngine = normalizeEngineName(engine || cue?.engine);
   if (port === null) throw new Error("本場未啟用即時變聲");
-  if (![48000, 44100].includes(ctx.sampleRate) || !navigator.mediaDevices?.getUserMedia) {
+  if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error("需要本機瀏覽器同 48 kHz 或 44.1 kHz 音訊");
+  }
+  if (![48000, 44100].includes(ctx.sampleRate)) {
+    const detected = Number.isFinite(ctx.sampleRate) ? `（目前 ${ctx.sampleRate} Hz）` : "";
+    throw new Error(`需要 48 kHz 或 44.1 kHz 音訊${detected}，請在 Windows 聲音設定將咪高峰或 VB-Audio Virtual Cable 預設格式設為 48000 Hz`);
   }
   if (!input) throw new Error("請先喺後台選擇咪高峰");
   const number = Number(port || 19982);
-  if (!Number.isInteger(number) || number < 1024 || number > 65535) throw deviceError();
+  if (!Number.isInteger(number) || number < 1024 || number > 65535) throw deviceError(activeEngine);
   const worker = new Worker("/mc-voice-worker.js");
   const sessionId = ++nextSession;
   let track;
@@ -48,13 +67,13 @@ export async function openConvertedInput({
     setTimeout(() => worker.terminate(), 250);
     if (!settled && failOpen) failOpen(new DOMException("取消接手", "AbortError"));
   }
-  function fault(err = deviceError()) {
+  function fault(err = deviceError(activeEngine)) {
     if (done) return;
     if (!settled && failOpen) failOpen(err);
     else onError(err);
     close();
   }
-  if (signal.aborted) { close(); throw deviceError(); }
+  if (signal.aborted) { close(); throw deviceError(activeEngine); }
   signal.addEventListener("abort", close, { once: true });
   let meta;
   try {
@@ -73,9 +92,13 @@ export async function openConvertedInput({
         else if (data.type === "metrics" && data.sessionId === sessionId) onMetrics({ vcMs: data.vcMs, vcPeakMs: data.peakMs,
           glitches: data.glitches, maxGapMs: data.maxGapMs, queueDrops: data.queueDrops, reserveMs: data.reserveMs });
       };
-      worker.postMessage({ type: "open", voiceId: cue.voiceId, sessionId, port: number, checkOnly: !!checkOnly });
+      worker.postMessage({
+        type: "open", voiceId: cue.voiceId, sessionId, port: number, checkOnly: !!checkOnly,
+        ...(activeEngine ? { engine: activeEngine } : {})
+      });
     });
-    if (done) throw deviceError();
+    activeEngine = normalizeEngineName(meta.engine) || activeEngine;
+    if (done) throw deviceError(activeEngine);
     const enableAecNs = aecNs !== false;
     stream = await navigator.mediaDevices.getUserMedia({ video: false, audio: {
       ...(input === "default" ? {} : { deviceId: { exact: input } }),
@@ -86,7 +109,7 @@ export async function openConvertedInput({
       stream.getTracks().forEach(t => t.stop());
       throw new Error("咪高峰未就緒");
     }
-    const engineName = String(meta.engine || "LLVC").slice(0, 24);
+    const engineName = String(meta.engine || activeEngine || "LLVC").slice(0, 24);
     const engine = engineName + " · " + String(meta.profile || "CPU").slice(0, 48);
     const profileRevision = meta.profileRevision || "";
     if (checkOnly) {

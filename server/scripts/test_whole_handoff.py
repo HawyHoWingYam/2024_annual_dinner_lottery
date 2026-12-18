@@ -1,7 +1,16 @@
-"""Pure metadata/decision tests. No audio, model, user data, browser or subprocess."""
+"""Synthetic handoff tests. No model, user data, browser or subprocess."""
 import copy
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import numpy as np
 
 if __package__:
     from . import whole_handoff as h
@@ -164,6 +173,92 @@ class HandoffTests(unittest.TestCase):
                 h.destination(h.ART/name)
         with patch.object(h.Path, "exists", return_value=True), self.assertRaises(ValueError):
             h.destination(h.ART/"whole-handoff-existing")
+
+
+class ConversionTests(unittest.TestCase):
+    def test_infer_merged_graph(self):
+        def stream(session, pitch, role):
+            db = -12 * (1.4 if role == h.ROLES[0] else 1.05) + h.TRIMS[role]
+            return SimpleNamespace(n=h.BLOCK, timbre=SimpleNamespace(eq=[10**(db/20)]),
+                                   convert=lambda x: x * .5)
+
+        live = SimpleNamespace(REFERENCE_BLOCK=h.BLOCK, RATE=h.RATE, REFERENCE_MODEL=h.ROOT/"graph",
+                               REFERENCE_SHA="base", PITCH=dict.fromkeys(h.ROLES, 1),
+                               load_session=Mock(), Stream=stream, timings=lambda costs, n: len(costs))
+        state = SimpleNamespace(STATE_SHA="merged")
+        inputs, output = io.BytesIO(), io.BytesIO()
+        x = np.full(2*h.RATE, .1, np.float32)
+        np.savez(inputs, **dict.fromkeys(h.inputs_names(), x))
+        inputs.seek(0)
+        modules = dict(live_voice=live, llvc_state=state)
+        imports = (patch.multiple(sys.modules[h.__package__], create=True, **modules)
+                   if h.__package__ else patch.dict(sys.modules, modules))
+        with (imports, patch.object(sys, "stdin", SimpleNamespace(buffer=inputs)),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output))):
+            h.infer(False)
+        live.load_session.assert_called_once_with(live.REFERENCE_MODEL, live.REFERENCE_SHA, merge_state=True)
+        output.seek(0)
+        with np.load(output, allow_pickle=False) as result:
+            meta = json.loads(str(result["metadata"]))
+            self.assertEqual(meta["graphSha256"], live.REFERENCE_SHA)
+            self.assertEqual(meta["mergedGraphSha256"], state.STATE_SHA)
+            self.assertEqual(len(meta["timing"]), 12)
+
+    def test_convert_timeout(self):
+        for options, expected in (({}, 300), ({"timeout": 7}, 7)):
+            with (patch.object(h, "np", np, create=True),
+                  patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("python", expected)) as run,
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                h.convert({}, False, **options)
+            self.assertEqual(run.call_args.kwargs["timeout"], expected)
+
+    def build_fixture(self, out, replace):
+        rows = h.validate(fixture())
+        with (patch.object(h, "ART", out.parent), patch.object(h, "stage_settings", return_value={}),
+              patch.object(h, "sources", return_value=(rows, {}, "manifest")),
+              patch.object(h, "audio_tools"), patch.object(h, "prepare", return_value={}),
+              patch.object(h, "convert", return_value=({}, {})),
+              patch.object(h, "collect", return_value=({}, -23, {"a": b"stage"}, {"b": b"wet"})),
+              patch.object(h.os, "replace", side_effect=replace), patch("builtins.print")):
+            h.build(out, False)
+
+    def test_atomic_publication(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root).resolve() / "whole-handoff-test"
+            replace = h.os.replace
+            writes = []
+
+            def observe(src, dst):
+                self.assertFalse(out.exists())
+                self.assertEqual(src.parent, dst.parent)
+                if dst == out:
+                    self.assertTrue(src.name.startswith(f".{out.name}.tmp-"))
+                    self.assertEqual({p.relative_to(src).as_posix() for p in writes},
+                                     {"stage48/a.wav", "wet16/b.wav", "metrics.json", "review.html"})
+                else:
+                    writes.append(dst)
+                replace(src, dst)
+
+            self.build_fixture(out, observe)
+            self.assertEqual(list(out.parent.iterdir()), [out])
+            self.assertEqual((out/"stage48/a.wav").read_bytes(), b"stage")
+            self.assertEqual((out/"wet16/b.wav").read_bytes(), b"wet")
+            self.assertEqual(json.loads((out/"metrics.json").read_bytes())["manifestSha256"], "manifest")
+            self.assertTrue((out/"review.html").stat().st_size)
+
+    def test_rollback_on_write_or_publish_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root).resolve() / "whole-handoff-test"
+            replace = h.os.replace
+            for failure in ("review.html", out.name):
+                def fail(src, dst):
+                    if dst.name == failure:
+                        raise OSError("injected failure")
+                    replace(src, dst)
+
+                with self.assertRaisesRegex(OSError, "injected failure"):
+                    self.build_fixture(out, fail)
+                self.assertEqual(list(out.parent.iterdir()), [])
 
 
 if __name__ == "__main__":

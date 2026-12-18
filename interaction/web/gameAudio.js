@@ -3,13 +3,15 @@ export function createGameAudioController({
   documentObj = document, windowObj = window,
   audioEl = documentObj.getElementById('gameAudio'),
   AudioContextCtor = windowObj.AudioContext || windowObj.webkitAudioContext,
+  mediaDevices = windowObj.navigator?.mediaDevices ?? globalThis.navigator?.mediaDevices,
 } = {}) {
   const unlockBtn = documentObj.getElementById('audioUnlockBtn');
   const badge = documentObj.getElementById('audioStatus');
   let enabled = false, unlocked = false, busy = false, pending = null;
   let lastStopSeq = 0, lastManualCueSeq = 0, lastRaceCueSeq = 0;
   let context, destination, oscillator, gain, generation = 0;
-  let sinkId = '', routed = true, routing = Promise.resolve();
+  let recheckRouting = false;
+  let sinkId = '', routed = true, routingInFlight = false, routing = Promise.resolve();
 
   function status(message = '') {
     badge.textContent = enabled ? (routed ? message : 'PA 輸出未就緒') : '';
@@ -33,11 +35,14 @@ export function createGameAudioController({
     }
   }
 
-  function route(id) {
-    if (id === sinkId) return;
-    stopNow();
+  function route(id, force = false, { preservePending = false, verify = false } = {}) {
+    if (id === sinkId && (routed || routingInFlight) && !force) return;
+    // An active output stays live while we verify it after a device change.
+    if (!preservePending) stopNow();
     sinkId = id;
-    routed = false;
+    if (!verify) routed = false;
+    recheckRouting = false;
+    routingInFlight = true;
     status();
     // Serialize changes so a slow device switch cannot supersede a newer selection.
     routing = routing.then(async () => {
@@ -47,15 +52,38 @@ export function createGameAudioController({
         else if (id) throw new Error('No output selection');
         if (sinkId !== id) return;
         routed = true;
+        routingInFlight = false;
+        if (verify && recheckRouting) {
+          recheckRouting = false;
+          return route(id, true, { preservePending: true, verify: true });
+        }
+        recheckRouting = false;
         status();
         pump();
       } catch {
-        if (sinkId === id) {
+        if (sinkId !== id) return;
+        routingInFlight = false;
+        if (verify) {
+          stopNow();
+          routed = false;
+        }
+        if (recheckRouting) {
+          route(id, true, { preservePending: true });
+        } else {
           pending = null;
           status();
         }
       }
     });
+  }
+
+  function handleDeviceChange() {
+    if (!sinkId) return;
+    if (routingInFlight) {
+      recheckRouting = true;
+      return;
+    }
+    route(sinkId, true, { preservePending: true, verify: routed });
   }
 
   async function unlock() {
@@ -149,8 +177,17 @@ export function createGameAudioController({
     enqueue(cue.id === 'leader_change' ? 'leader_' + cue.teamId : cue.id);
   }
 
+  const validSeq = seq => Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
   function sync(audio, baseline = false, raceCueSeq = 0) {
-    if (baseline) lastRaceCueSeq = raceCueSeq;
+    const cue = audio?.manualCue;
+    if (baseline) {
+      const seq = validSeq(raceCueSeq);
+      lastRaceCueSeq = seq;
+      lastManualCueSeq = validSeq(cue?.seq);
+      if (typeof CustomEvent === 'function') {
+        windowObj.dispatchEvent?.(new CustomEvent('interaction:race-baseline', { detail: { seq } }));
+      }
+    }
     enabled = audio?.enabled === true;
     const stopped = !enabled || audio.stopSeq > lastStopSeq;
     if (stopped) stopNow();
@@ -160,15 +197,15 @@ export function createGameAudioController({
     route(audio.sinkId);
     unlockBtn.hidden = !enabled || unlocked;
     if (!enabled || !routed) status();
-    const cue = audio.manualCue;
-    if (cue?.seq > lastManualCueSeq) {
+    if (!baseline && cue?.seq > lastManualCueSeq) {
       lastManualCueSeq = cue.seq;
-      if (!baseline && !stopped) enqueue(cue.id);
+      if (!stopped) enqueue(cue.id);
     }
   }
 
   unlockBtn.onclick = unlock;
   windowObj.addEventListener('interaction:race-cue', raceCue);
+  mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
   status();
   return { sync, stopNow, unlock };
 }

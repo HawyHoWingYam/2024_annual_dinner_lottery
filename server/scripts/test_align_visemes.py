@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import wave
 
 import numpy as np
@@ -92,6 +93,63 @@ class AlignVisemesTest(unittest.TestCase):
 
         units = av.cantonese_to_visemes("恭喜晒！", jyutping_fn=fake_pycantonese)
         self.assertEqual([v for _, v in units], ["U", "E", "A"])
+
+    def align_letters(self, lang, text, letters):
+        aligner = av.CtcCantoneseAligner.__new__(av.CtcCantoneseAligner)
+        aligner.jyutping_fn = None
+        aligner.vocab = {ch: i for i, ch in enumerate(dict.fromkeys(letters))}
+        blank = aligner.blank_id = len(aligner.vocab)
+        frames = [token for ch in letters for token in (aligner.vocab[ch], blank)][:-1]
+        probs = np.full((len(frames), blank + 1), -20.)
+        probs[np.arange(len(frames)), frames] = 0.
+        return aligner.align_emissions(probs, len(frames) * 20, [{"lang": lang, "text": text}])
+
+    def test_english_consonants_keep_acoustic_tokens(self):
+        self.assertEqual(av.chunk_to_viseme_units("en", "Moon"),
+                         [("M", "REST"), ("o", "O"), ("o", "O"), ("n", "REST")])
+        self.assertEqual(av.chunk_to_viseme_units("en", "Demo"),
+                         [("D", "REST"), ("e", "E"), ("m", "REST"), ("o", "O")])
+        for text in ("M", "MC"):
+            self.assertEqual(av.english_to_visemes(text), ["REST"])
+        self.assertEqual(self.align_letters("en", "MC", "mc")["reason"], "no-vowel-marks")
+        with patch.object(av, "viterbi_ctc_align", wraps=av.viterbi_ctc_align) as align:
+            result = self.align_letters("en", "Moon", "moon")
+        self.assertEqual(align.call_args.args[1], [0, 1, 1, 2])
+        self.assertTrue(result["ok"], result)
+        marks = result["segments"][0]["visemes"]
+        self.assertEqual([(m["startMs"], m["viseme"]) for m in marks], [(40, "O"), (80, "O")])
+
+    def test_kana_alignment_preserves_moras(self):
+        for kana in ("ゎゐゔゑゕゖ", "ヮヰヴヱヵヶ"):
+            self.assertEqual(list(map(av.kana_to_viseme, kana)), list("AIUEAE"))
+        for text, codes in (("ありがとう！", "A I A O U"), ("こんばんは！", "O REST A REST A"),
+                            ("コーヒー！", "O O I I"), ("やった！", "A REST A")):
+            with self.subTest(text=text):
+                letters = text[:-1]
+                self.assertEqual(av.chunk_to_viseme_units("ja", text), list(zip(letters, codes.split())))
+                result = self.align_letters("ja", text, letters)
+                self.assertTrue(result["ok"], result)
+                marks = result["segments"][0]["visemes"]
+                self.assertEqual([(m["startMs"], m["viseme"]) for m in marks],
+                                 [(40 * i, v) for i, v in enumerate(codes.split()) if v != "REST"])
+
+    def test_unmapped_japanese_falls_back_for_entire_chunk(self):
+        for text in ("あB", "あ1", "あ々", "あ★", "ーあ", "あんー"):
+            self.assertEqual(av.chunk_to_viseme_units("ja", text), [])
+        for text in ("皆様、こんばんは！", "本日はありがとうございます！", "人々"):
+            with self.subTest(text=text):
+                self.assertEqual(av.chunk_to_viseme_units("ja", text), [])
+                result = self.align_letters("ja", text, text)
+                self.assertEqual(result["reason"], "no-phonetic-units:ja")
+                self.rows[0].update(text=text, chunks=[{"lang": "ja", "text": text}])
+                (self.work / "render.json").write_text(json.dumps(self.rows), encoding="utf-8")
+                aligner = av.CtcCantoneseAligner.__new__(av.CtcCantoneseAligner)
+                aligner.jyutping_fn = None
+                aligner.align_take = lambda samples, rate, ms, chunks: aligner.align_emissions(
+                    np.zeros((1, 1)), ms, chunks)
+                take = av.align_workspace(self.make_args(), aligner=aligner)["takes"][0]
+                self.assertEqual(take["status"], "fallback-envelope")
+                self.assertEqual(take["reason"], "no-phonetic-units:ja")
 
     def test_punctuated_countdown_only_marks_verified_blank_gaps(self):
         text = "好啦！跟住落嚟，三、二、一，開獎！"

@@ -55,6 +55,10 @@ function estimateAudioDurationMs(buffer, mime = "audio/mpeg") {
   return Math.max(450, Math.round((clean.length / 6000) * 1000));
 }
 
+function clipTimeout(ms) {
+  return Number.isFinite(ms) && ms > 0 ? Math.min(ms, 2147483647) : 8000;
+}
+
 async function defaultSynthesizeSegment({ text, voice, lang, rate = "default", pitch = "default", timeoutMs = 8000 }) {
   const client = new EdgeTTS({
     voice,
@@ -62,11 +66,14 @@ async function defaultSynthesizeSegment({ text, voice, lang, rate = "default", p
     outputFormat: "audio-24khz-48kbitrate-mono-mp3",
     rate,
     pitch,
-    timeout: timeoutMs
+    timeout: clipTimeout(timeoutMs)
   });
   const chunks = [];
+  let bytes = 0;
   for await (const chunk of client.streamAudio(text)) {
     if (Buffer.isBuffer(chunk)) {
+      bytes += chunk.length;
+      if (bytes > MAX_AUDIO_BYTES) throw new Error("TTS 音檔過大");
       chunks.push(chunk);
     }
   }
@@ -88,6 +95,7 @@ function createTtsService({
   const packs = createPackStore(resolvedCacheDir);
   const empty = Object.freeze([]);
   const watchers = new Map();
+  let closed = false;
   let lastDataset, refreshTimer;
   let canRefresh = () => true;
   let onPackChange;
@@ -99,6 +107,7 @@ function createTtsService({
   }
 
   function close() {
+    closed = true;
     for (const [file, listener] of watchers) fs.unwatchFile(file, listener);
     watchers.clear();
     clearTimeout(refreshTimer);
@@ -109,7 +118,7 @@ function createTtsService({
   // the cache after startup. Only two pointer files and fixed directory metadata
   // are polled in the background, independent of admin requests and clip count.
   function watchChanges() {
-    if (synthesizeSegment !== defaultSynthesizeSegment || watchers.size) return;
+    if (closed || synthesizeSegment !== defaultSynthesizeSegment || watchers.size) return;
     function watch(file, update) {
       const listener = (current, previous) => {
         if (current.mtimeMs !== previous.mtimeMs || current.ino !== previous.ino ||
@@ -125,9 +134,19 @@ function createTtsService({
     }
   }
 
+  function notifyChange() {
+    if (closed) return;
+    // Listener failures cannot undo a completed pack change.
+    try { Promise.resolve(onPackChange?.()).catch(() => {}); } catch {}
+  }
+
   function requestRefresh() {
+    if (closed) return;
     clearTimeout(refreshTimer);
-    if (canRefresh()) return refreshPacks();
+    try {
+      if (canRefresh()) return refreshPacks();
+    } catch { /* Retry when the guard or refresh recovers. */ }
+    if (closed) return;
     refreshTimer = setTimeout(requestRefresh, 750);
     refreshTimer.unref();
   }
@@ -138,7 +157,7 @@ function createTtsService({
     invalidateIndex();
     watchChanges();
     const result = packs.refreshPacks();
-    onPackChange?.();
+    notifyChange();
     return result;
   }
 
@@ -151,20 +170,27 @@ function createTtsService({
     return stat?.isFile() && stat.size > 0 && stat.size <= MAX_AUDIO_BYTES;
   }
 
-  function legacyPath(req) {
+  function* legacyCandidates(req) {
     const {voiceId, clipKey, text} = req;
-    if (!String(text || "").trim() || req.pronunciation || getPronunciation(req.winner)) return null;
+    if (!String(text || "").trim() || req.pronunciation || getPronunciation(req.winner)) return;
     // Clip-key overrides cannot identify a person or a changing prize.
     // Use validated packs for those and for any shared/global overrides.
     if (SOUNDBOARD_PRESETS.some(p => clipKey === "soundboard_" + p.id &&
       (p.text === text || synthesizeSegment !== defaultSynthesizeSegment))) {
       for (const ext of ["wav", "mp3"]) {
         const filePath = path.join(overridesDir, voiceId, clipKey + "." + ext);
-        if (regularFile(filePath)) return {filePath, ext, source: "override"};
+        yield {filePath, ext, source: "override"};
       }
     }
     const filePath = getCachedClipPath(voiceId, text);
-    return regularFile(filePath) ? {filePath, ext: "mp3", source: "cache"} : null;
+    yield {filePath, ext: "mp3", source: "cache"};
+  }
+
+  function legacyPath(req) {
+    for (const file of legacyCandidates(req)) {
+      if (regularFile(file.filePath)) return file;
+    }
+    return null;
   }
 
   function duration(buffer, ext) {
@@ -179,25 +205,27 @@ function createTtsService({
     const req = {...options, ...selectRole(options)};
     if (packs.handles(req)) {
       const clip = packs.lookup(req);
-      if (!clip && packs.getPackStatus().error) invalidateIndex();
+      if (!clip) invalidateIndex();
       return clip;
     }
-    try {
-      const file = legacyPath(req);
-      if (!file) return null;
-      const buffer = readBytes(file.filePath);
-      const durationMs = duration(buffer, file.ext);
-      const sha256 = digest(buffer);
-      const segments = timedSegments(req.text, durationMs);
-      return {
-        filePath: file.filePath, audioMime: file.ext === "wav" ? "audio/wav" : "audio/mpeg",
-        source: file.source, buffer, sha256, durationMs, verified: false, segments,
-        timingSource: "estimated", spokenText: speech.publicCaption(req.text)
-      };
-    } catch {
-      invalidateIndex();
-      return null;
+    for (const file of legacyCandidates(req)) {
+      try {
+        if (!regularFile(file.filePath)) continue;
+        const buffer = readBytes(file.filePath);
+        const durationMs = duration(buffer, file.ext);
+        const sha256 = digest(buffer);
+        const segments = timedSegments(req.text, durationMs);
+        return {
+          filePath: file.filePath, audioMime: file.ext === "wav" ? "audio/wav" : "audio/mpeg",
+          source: file.source, buffer, sha256, durationMs, verified: false, segments,
+          timingSource: "estimated", spokenText: speech.publicCaption(req.text)
+        };
+      } catch {
+        invalidateIndex();
+      }
     }
+    invalidateIndex();
+    return null;
   }
 
   async function synthesizeToCache(options = {}) {
@@ -224,10 +252,14 @@ function createTtsService({
     const profile = VOICE_PROFILES[voiceId];
     const parts = splitMultilingualSegments(text);
     if (!parts.length) throw new Error("無法解析有效的語音段落");
+    const deadline = Date.now() + clipTimeout(timeoutMs);
+    let bytes = 0;
     const buffers = [];
     let durationMs = 0;
     const segments = [];
     for (const part of parts) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("TTS 合成逾時");
       const ja = part.lang === "ja";
       const en = part.lang === "en";
       const english = profile.gender === "male" ? "en-HK-SamNeural" : "en-HK-YanNeural";
@@ -235,9 +267,11 @@ function createTtsService({
         text: part.text,
         voice: ja ? profile.japaneseVoice : en ? english : profile.cantoneseVoice,
         lang: ja ? profile.japaneseLang : en ? "en-HK" : profile.cantoneseLang,
-        rate: profile.rate, pitch: profile.pitch, timeoutMs
+        rate: profile.rate, pitch: profile.pitch, timeoutMs: Math.max(250, remaining)
       });
       const audio = stripId3v2Header(segBuf);
+      bytes += audio.length;
+      if (bytes > MAX_AUDIO_BYTES) throw new Error("TTS 音檔過大");
       buffers.push(audio);
       const length = duration(audio, "mp3");
       if (part.lang !== "yue") segments.push({...part, startMs: durationMs, endMs: durationMs + length});
@@ -250,9 +284,30 @@ function createTtsService({
     fs.mkdirSync(path.dirname(filePath), {recursive: true});
     fs.mkdirSync(overridesDir, {recursive: true});
     const temp = filePath + ".tmp-" + randomUUID();
-    fs.writeFileSync(temp, buffer, {flag: "wx"});
-    try { fs.renameSync(temp, filePath); }
-    finally { fs.rmSync(temp, {force: true}); }
+    let pending = false;
+    try {
+      pending = true; // A failed write may still leave a partial file.
+      try { fs.writeFileSync(temp, buffer, {flag: "wx"}); }
+      catch (err) {
+        if (err.code === "EEXIST") pending = false;
+        throw err;
+      }
+      for (let attempt = 1; ; attempt++) {
+        if (packs.handles(req)) throw new Error("音庫剛切換，請重新選擇對白。");
+        try {
+          fs.renameSync(temp, filePath);
+          pending = false;
+          break;
+        } catch (err) {
+          if (attempt >= 3 || !["EPERM", "EBUSY"].includes(err.code)) throw err;
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+    } finally {
+      if (pending) {
+        try { fs.rmSync(temp, {force: true}); } catch { /* Preserve the write error. */ }
+      }
+    }
     invalidateIndex();
     watchChanges();
     return {
@@ -263,7 +318,9 @@ function createTtsService({
   }
 
   function inspectCacheCoverage(options = {}) {
-    const {awardsSections = empty, prizes = empty, edgeOnly = false} = options;
+    const {awardsSections = empty, prizes = empty} = options;
+    const edgeOnly = Boolean(options.edgeOnly);
+    let ioError = false;
     const role = selectRole(options);
     // Dataset replacement and file changes invalidate this index. The common
     // admin polling path only looks up an already calculated role summary.
@@ -291,20 +348,23 @@ function createTtsService({
         continue;
       }
       const req = {...role, edgeOnly, clipKey: item.key, text: item.text, pronunciation: item.pronunciation};
-      const hit = checked ? packs.lookup(req, false) : legacyPath(req);
+      let hit;
+      try { hit = checked ? packs.lookup(req, false) : legacyPath(req); }
+      catch { ioError = true; }
       if (hit) {
         readyTotal++;
         if (item.category.startsWith("award-")) readyAwards++;
       } else missingKeys.push(item.key);
     }
     const summary = Object.freeze({
+      ...(ioError && {ioError}),
       ...role, edgeOnly, verified: checked && !missingKeys.length,
       totalExpected: plan.length, readyTotal, awardExpected, readyAwards,
       allAwardsReady: awardExpected === readyAwards,
       allReady: !missingKeys.length, missingCount: plan.length - readyTotal,
       missingKeys: Object.freeze(missingKeys.slice(0, 25))
     });
-    coverage.set(key, summary);
+    if (!ioError) coverage.set(key, summary);
     return summary;
   }
 
@@ -358,6 +418,7 @@ function createTtsService({
       }
     }
 
+    concurrency = Number.isFinite(concurrency) && concurrency > 0 ? Math.min(8, Math.floor(concurrency)) : 4;
     const workers = Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length || 1)) }, () => worker());
     await Promise.all(workers);
 
@@ -377,7 +438,7 @@ function createTtsService({
     const result = await operation(...args);
     invalidateIndex();
     watchChanges();
-    onPackChange?.();
+    notifyChange();
     return result;
   };
   return {

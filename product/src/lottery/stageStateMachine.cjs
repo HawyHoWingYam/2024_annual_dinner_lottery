@@ -230,10 +230,9 @@ function resolveKeyAction(phase, keyEvent = {}, context = {}) {
 }
 
 function shouldSwallowKey(phase, keyEvent = {}, context = {}) {
-  if (context?.drawKeyLocked) return Boolean(keyEvent && isControlledStageKey(keyEvent));
-  if (!keyEvent || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.isEditableTarget) {
-    return false;
-  }
+  if (!keyEvent || keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey) return false;
+  if (context?.drawKeyLocked) return isControlledStageKey(keyEvent);
+  if (keyEvent.isEditableTarget) return false;
   if (context?.videoFullscreen) {
     return isControlledStageKey(keyEvent);
   }
@@ -344,7 +343,7 @@ function resolveAvatarStageViewModel({
   const isOffline = av?.online === false || stageState?.director?.noRig === true;
   const shouldMountIframe = Boolean(av && av.enabled && !isOffline);
   const videoActive = Boolean(stageState?.video?.active || av?.suppressedByVideo);
-  const embedUrl = av?.embedUrl || "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1";
+  const embedUrl = av?.embedUrl || "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary";
   const highlightIdx = Number.isInteger(av?.activeAwardHighlightIndex)
     ? av.activeAwardHighlightIndex
     : -1;

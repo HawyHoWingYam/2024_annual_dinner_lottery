@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked } = {}) {
+function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked, initialState = "running", setSinkId = async () => {} } = {}) {
   const src = fs.readFileSync(path.join(__dirname, "mcAudio.js"), "utf8")
     .replace(/^import \{ openConvertedInput \} from "\.\/voiceInput";\r?\n/, "")
     .replace("export function createMcAudio", "function createMcAudio");
@@ -53,7 +53,8 @@ function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked } = {}) {
     constructor(opts = {}) {
       if (fail48k && opts.sampleRate === 48000) throw new Error("48k unsupported");
       this.sampleRate = opts.sampleRate || 48000;
-      this.state = "running";
+      this.state = initialState;
+      this.setSinkId = setSinkId;
       this.currentTime = 0;
       this.baseLatency = 0.005;
       this.outputLatency = 0.01;
@@ -71,7 +72,6 @@ function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked } = {}) {
     createBufferSource() { const n = new FakeBufferSource(); this.sources.push(n); return n; }
     async resume() { this.state = "running"; }
     async suspend() { this.suspended = true; this.state = "suspended"; }
-    async setSinkId() {}
     async decodeAudioData() {
       if (decodeQueue.length) return decodeQueue.shift()();
       return { length: 24000, duration: 0.5, sampleRate: this.sampleRate, numberOfChannels: 1, getChannelData: () => new Float32Array(24000) };
@@ -278,4 +278,230 @@ test("a running context cannot play after takeover until this owner unlocks", as
   h.mc.unlock();
   assert.equal((await h.mc.playSfx("winner_reveal")).ok, true);
   h.mc.hide();
+});
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+for (const initialState of ["running", "suspended"]) {
+  test("unlock routes preselected PA once before early SFX from " + initialState, async () => {
+    const calls = [];
+    const gate = Promise.withResolvers();
+    const h = loadMcAudio({ initialState, setSinkId(id) {
+      calls.push([this.state, id]);
+      return gate.promise;
+    } });
+    h.setSelected({ output: "PA" });
+    h.mc.unlock();
+    await nextTurn();
+    assert.deepEqual(calls, [["running", "PA"]]);
+    assert.equal(h.statuses.at(-1).audioReady, true);
+    const playing = h.mc.playSfx("winner_reveal");
+    await nextTurn();
+    assert.equal(h.contexts[0].sources.length, 0);
+    gate.resolve();
+    assert.equal((await playing).ok, true);
+    assert.equal(h.contexts[0].sources[0].started, true);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test("early SFX waits for a pending PA switch and the return to default", async () => {
+  const calls = [];
+  const pa = Promise.withResolvers();
+  const restored = Promise.withResolvers();
+  const h = loadMcAudio({ setSinkId(id) {
+    calls.push(id);
+    return id === "PA" ? pa.promise : restored.promise;
+  } });
+  h.setSelected({ output: "PA" });
+  h.mc.unlock();
+  await nextTurn();
+  assert.deepEqual(calls, ["PA"]);
+  h.setSelected({ output: "" });
+  const playing = h.mc.playSfx("roof_open");
+  await nextTurn();
+  assert.equal(h.contexts[0].sources.length, 0);
+  pa.resolve();
+  await nextTurn();
+  assert.deepEqual(calls, ["PA", ""]);
+  assert.equal(h.contexts[0].sources.length, 0);
+  restored.resolve();
+  assert.equal((await playing).ok, true);
+  assert.equal(h.contexts[0].sources[0].started, true);
+  assert.deepEqual(calls, ["PA", ""]);
+});
+
+test("late SFX routing serializes changes and skips superseded outputs", async () => {
+  const calls = [];
+  const first = Promise.withResolvers();
+  const last = Promise.withResolvers();
+  const h = loadMcAudio({ setSinkId(id) {
+    calls.push(id);
+    return id === "first" ? first.promise : last.promise;
+  } });
+  h.mc.unlock();
+  h.setSelected({ output: "first" });
+  const playing = h.mc.playSfx("roof_open");
+  await nextTurn();
+  h.setSelected({ output: "second" });
+  const routing = h.mc.route();
+  h.setSelected({ output: "latest" });
+  assert.deepEqual(calls, ["first"]);
+  first.resolve();
+  await nextTurn();
+  assert.deepEqual(calls, ["first", "latest"]);
+  assert.equal(h.contexts[0].sources.length, 0);
+  last.resolve();
+  await routing;
+  assert.equal((await playing).ok, true);
+  assert.equal(h.contexts[0].sources[0].started, true);
+});
+
+test("unsupported and rejected sinks preserve default SFX without a resume warning", async () => {
+  const fail = () => { throw new Error("unavailable"); };
+  for (const setSinkId of [null, fail, async () => fail()]) {
+    const h = loadMcAudio({ initialState: "suspended", setSinkId });
+    h.setSelected({ output: "PA" });
+    h.mc.unlock();
+    await nextTurn();
+    assert.equal((await h.mc.playSfx("roof_open")).ok, true);
+    await assert.rejects(h.mc.route(), /unavailable|只支援系統預設輸出/);
+    h.contexts[0].setSinkId = async () => {};
+    await h.mc.route();
+    assert.equal(h.statuses.some(s => s.warning === "未能啟動音效裝置"), false);
+  }
+});
+
+test("panicCut cancels SFX during a late sink change", async () => {
+  const gate = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const h = loadMcAudio({ setSinkId() { entered.resolve(); return gate.promise; } });
+  h.mc.unlock();
+  h.setSelected({ output: "PA" });
+  const playing = h.mc.playSfx("roof_open");
+  await entered.promise;
+  h.mc.panicCut();
+  gate.resolve();
+  const result = await playing;
+  assert.equal(result.ok, false);
+  assert.equal(result.skipped, true);
+  assert.equal(h.contexts[0].sources.length, 0);
+  assert.equal(h.mc.quiet(), true);
+});
+
+test("live forwards selected, cue or last confirmed engine without assuming LLVC", async () => {
+  const engines = [];
+  const h = loadMcAudio({ liveOpen: async opts => {
+    engines.push(opts.engine);
+    return { engine: "MeanVC2 · CUDA", close() {} };
+  } });
+  h.mc.unlock();
+  const cue = { voiceId: "female_lively" };
+  await h.mc.live(cue, true);
+  await h.mc.live(cue, true);
+  await h.mc.live({ ...cue, engine: "RVC" }, true);
+  h.setSelected({ engine: "llvc" });
+  await h.mc.live({ ...cue, engine: "RVC" }, true);
+  assert.deepEqual(engines, ["", "MeanVC2 · CUDA", "RVC", "llvc"]);
+});
+
+const engineCases = [
+  [" meanvc2 ", "MeanVC2"], [" RVC · CUDA ", "RVC"],
+  ["MeanVC2 · CUDA · 限後台無返聽 (~230 ms)", "MeanVC2"], ["meanvc2-cuda", "MeanVC2"],
+  ["RVC · CUDA", "RVC"], ["rvc-cuda", "RVC"], ["LLVC · CPU", "LLVC"], ["llvc", "LLVC"],
+  ["MeanVC20", ""], ["", ""]
+];
+
+function openWorker(engine) {
+  let socket, timeout;
+  const messages = [];
+  const context = {
+    WebSocket: class {
+      constructor(url, protocol) { this.protocol = protocol; socket = this; }
+      close() {}
+    },
+    setTimeout(fn) { timeout = fn; }, clearTimeout() {}, clearInterval() {},
+    postMessage(m) { messages.push(m); }, self: { close() {} }
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "voiceWorker.js"), "utf8"), context);
+  context.onmessage({ data: { type: "open", port: 19982, voiceId: "v", sessionId: 1, engine } });
+  return { socket, timeout, messages };
+}
+
+test("worker names the requested engine on disconnect and timeout, then trusts the handshake", () => {
+  for (const [raw, name] of engineCases) {
+    for (const event of ["timeout", "disconnect"]) {
+      const { socket, timeout, messages } = openWorker(raw);
+      if (event === "timeout") timeout();
+      else socket.onclose();
+      assert.equal(messages[0].detail, name
+        ? "變聲器未連接，請啟動本機 " + name + " 並測試咪高峰"
+        : "變聲器未連接，請啟動本機變聲服務（MeanVC2/RVC/LLVC）並測試咪高峰");
+    }
+  }
+  const { socket, messages } = openWorker("LLVC");
+  socket.onmessage({ data: JSON.stringify({
+    ready: true, voiceId: "v", engine: "MeanVC2", sampleRate: 16000, blockSize: 416
+  }) });
+  assert.equal(messages[0].type, "ready");
+  socket.onclose();
+  assert.match(messages[1].detail, /本機 MeanVC2 /);
+});
+
+function loadVoiceInput() {
+  let worker, timeout;
+  const context = {
+    DOMException,
+    navigator: { mediaDevices: { getUserMedia() { throw new Error("unexpected mic access"); } } },
+    Worker: class {
+      constructor() { worker = this; }
+      postMessage(m) { if (m.type === "open") this.request = m; }
+    },
+    setTimeout(fn) { timeout = fn; }, clearTimeout() {}
+  };
+  const src = fs.readFileSync(path.join(__dirname, "voiceInput.js"), "utf8").replace("export async", "async");
+  vm.runInNewContext(src, context);
+  return {
+    open: opts => context.openConvertedInput({
+      ctx: { sampleRate: 48000 }, input: "default", cue: { voiceId: "v" },
+      signal: new AbortController().signal, ...opts
+    }),
+    worker: () => worker, timeout: () => timeout()
+  };
+}
+
+test("voice input normalizes engine hints for invalid ports, disconnects, timeouts and aborts", async () => {
+  for (const [engine, name] of engineCases) {
+    const h = loadVoiceInput();
+    const message = name
+      ? "變聲器未連接，請先啟動本機 " + name + " 同測試咪高峰"
+      : "變聲器未連接，請先啟動本機變聲服務（MeanVC2/RVC/LLVC）同測試咪高峰";
+    await assert.rejects(h.open({ port: 42, engine }), { message });
+    const pending = h.open({ cue: { voiceId: "v", engine } });
+    assert.equal(h.worker().request.engine, name || undefined);
+    h.worker().onerror();
+    await assert.rejects(pending, { message });
+    const timed = h.open({ engine });
+    h.timeout();
+    await assert.rejects(timed, { message });
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(h.open({ engine, signal: preAborted.signal }), { message });
+    const controller = new AbortController();
+    const aborted = h.open({ engine, signal: controller.signal });
+    controller.abort();
+    await assert.rejects(aborted, { name: "AbortError", message: "取消接手" });
+  }
+});
+
+test("unsupported mic rates identify the Windows and VB-Audio format fix", async () => {
+  const h = loadVoiceInput();
+  for (const sampleRate of [32000, 16000, 96000]) {
+    await assert.rejects(h.open({ ctx: { sampleRate } }), error => {
+      assert.match(error.message, /48 kHz 或 44\.1 kHz/);
+      assert.ok(error.message.includes("目前 " + sampleRate + " Hz"));
+      assert.match(error.message, /Windows 聲音設定.*VB-Audio Virtual Cable.*48000 Hz/);
+      return true;
+    });
+  }
 });

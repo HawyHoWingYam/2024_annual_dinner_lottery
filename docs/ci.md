@@ -1,17 +1,18 @@
 # 抽獎自動檢查
 
-[Lottery checks 工作流程](../.github/workflows/lottery-ci.yml) 在推送到 `master` 或 `feat/issue-5-onigiri-mc-v2`，或開立、更新及重開拉取請求時執行。同一拉取請求或分支的新執行會取消正在跑的舊一輪。工作只要求 `contents: read`，取出程式碼後不保留 Git 登入資料，亦不發表留言或上傳截圖、報告和建置檔。
+[Lottery checks 工作流程](../.github/workflows/lottery-ci.yml) 在推送到 `master`，或開立、更新及重開拉取請求時執行。同一拉取請求或分支的新執行會取消正在跑的舊一輪。工作只要求 `contents: read`，取出程式碼後不保留 Git 登入資料，亦不發表留言或上傳截圖、報告和建置檔。
 
 ## 工作與資料範圍
 
-兩項工作均在 Ubuntu 24.04 上執行，每項時限 15 分鐘。工作流程指定了各自的稀疏取出清單，略過實際參加者、頒獎名單、錄音、影片及活動結果。
+三項工作均在 Ubuntu 24.04 上執行。Tests and build 和 Stage and Admin in Chromium 各限時 15 分鐘，Interaction tests 限時 10 分鐘。工作流程指定了各自的稀疏取出清單，略過實際參加者、頒獎名單、錄音、影片及活動結果。
 
 | 工作 | 環境 | 核對內容 |
 | --- | --- | --- |
 | Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
-| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)、[同稿語音比較](delivery-lab.md)、[試咪台、響度配平和私人盲聽](host-audition.md)、離線綵排包和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列八組 Chromium 綵排 |
+| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，核對啟動器及場次備份、GPU 即時變聲及修訂、GPU 語音渲染及嘴形對齊、飯糰主持骨架（rig）。另執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)、[同稿語音比較](delivery-lab.md)、[試咪台、響度配平和私人盲聽](host-audition.md)、離線綵排包和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列八組 Chromium 綵排 |
+| Interaction tests | Node.js 24 | 建立測試資料，依鎖檔安裝套件，核對參加者名冊、圖卡、問答、抽獎、競賽及計分 |
 
-單元測試只取出兩份非個人資料的獎項及配額樣本。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
+Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含個人資料的樣本，分別為獎項 `prizes.csv` 及配額 `pool_quotas.csv`。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
 
 瀏覽器工作使用 [show-server.cjs](../e2e/show-server.cjs) 在系統臨時目錄另建虛構場次及測試音庫。八組測試均不啟動 Studio 或變聲服務，沒有實體相機、咪高峰或私人錄音需求。
 
@@ -39,7 +40,7 @@
   set -euo pipefail
   work="$(mktemp -d)"
   echo "$work"
-  git archive --format=tar HEAD product ':(glob)server/*.js' \
+  git archive --format=tar HEAD product ':(glob)server/*.js' server/assets/sfx \
     ':(glob)server/package*.json' ':(glob)server/scripts/*.js' \
     ':(glob)server/scripts/*.cjs' server/testing \
     server/data/prizes.csv server/data/pool_quotas.csv | tar -x -C "$work"
@@ -55,46 +56,62 @@
 
 ### Chromium 工作
 
-切換至 Node.js 24，準備 Python 3.12、venv 及 Chromium 系統相依套件。以下步驟把瀏覽器下載到該次臨時目錄。GitHub 執行器會用 `python -m playwright install --with-deps chromium` 同時安裝系統套件。如需完全照做，請使用可安裝系統套件的隔離 Ubuntu 環境。
+切換至 Node.js 24，準備 Python 3.12、venv、`ffmpeg` 及 Chromium 系統相依套件。以下步驟把瀏覽器下載到該次臨時目錄。GitHub 執行器會用 `python -m playwright install --with-deps chromium` 同時安裝系統套件。如需完全照做，請使用可安裝系統套件的隔離 Ubuntu 環境。
 
 ```bash
 (
   set -euo pipefail
   work="$(mktemp -d)"
   echo "$work"
-  git archive --format=tar HEAD product ':(glob)server/*.js' \
-    ':(glob)server/package*.json' server/testing \
-    ':(glob)server/scripts/listening*.cjs' ':(glob)server/scripts/expressive*.py' server/scripts/voice_pack.js \
-    ':(glob)server/scripts/meanvc*.py' ':(glob)server/scripts/test_meanvc*.py' \
-    server/scripts/meanvc_compare.html server/scripts/whole_handoff.py server/scripts/whole_handoff.html \
-    server/scripts/test_whole_handoff.py server/scripts/llvc_state.py server/scripts/llvc_blocks.py \
+  git archive --format=tar HEAD product ':(glob)server/*.js' server/assets/sfx \
+    ':(glob)server/package*.json' server/testing server/scripts/eventPaths.cjs \
+    server/scripts/eventBackup.cjs server/scripts/recover-lottery.js server/scripts/startShow.cjs \
+    server/scripts/requirements-voice.txt server/scripts/requirements-voice-gpu.txt start-show.ps1 \
+    start-with-aimc.ps1 ':(glob)server/scripts/listening*.cjs' scripts/build_onigiri_mc_rig.py \
+    scripts/test_onigiri_mc_rig.py scripts/onigiri_mc_manifest.json \
+    scripts/onigiri_mc_v21_manifest.json scripts/requirements-rig.txt scripts/pa_latency.py \
+    scripts/test_pa_latency.py scripts/pose_panel.py scripts/pose_panel.html \
+    scripts/rehearsal_films.py scripts/rehearsal_preview.py scripts/rehearsal_room.py \
+    scripts/rehearsal_room.html scripts/test_pose_panel.py ':(glob)server/scripts/host_*.py' \
+    ':(glob)server/scripts/host_*.js' ':(glob)server/scripts/host_*.cjs' \
+    ':(glob)server/scripts/host_*.html' ':(glob)e2e/host_*.test.cjs' server/scripts/cosy_pilot.py \
+    server/scripts/delivery_lab.py server/scripts/delivery_lab.html \
+    server/scripts/opening_readings.py server/scripts/opening_compare.py \
+    server/scripts/opening_listen.html server/scripts/expressive_challenge.py \
+    server/scripts/expressive_pilot.py server/scripts/expressive_compare.py \
+    server/scripts/demo_listening.py server/scripts/timbre_probe.py \
+    server/scripts/test_timbre_probe.py server/scripts/llvc_blocks.py server/scripts/llvc_state.py \
+    server/scripts/test_llvc_state.py server/scripts/live_voice.py server/scripts/rvc_engine.py \
+    server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py \
+    server/scripts/whole_handoff.py server/scripts/whole_handoff.html \
+    server/scripts/test_whole_handoff.py ':(glob)server/scripts/meanvc*.py' \
+    server/scripts/meanvc_compare.html ':(glob)server/scripts/test_meanvc*.py' \
+    server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
     server/scripts/render_voice.py server/scripts/test_render_voice.py \
-    server/scripts/timbre_probe.py server/scripts/test_timbre_probe.py \
-    server/scripts/test_llvc_state.py e2e/machine_report.html \
-    server/scripts/demo_listening.py server/scripts/pilot_mix.py server/scripts/requirements-audition.txt \
-    scripts/pa_latency.py scripts/test_pa_latency.py scripts/pose_panel.py scripts/pose_panel.html scripts/test_pose_panel.py \
-    scripts/rehearsal_room.py scripts/rehearsal_room.html scripts/rehearsal_preview.py scripts/rehearsal_films.py \
-    server/scripts/cosy_pilot.py server/scripts/delivery_lab.py server/scripts/delivery_lab.html \
-    ':(glob)server/scripts/host_*.py' ':(glob)server/scripts/host_*.js' \
-    ':(glob)server/scripts/host_*.cjs' ':(glob)server/scripts/host_*.html' ':(glob)e2e/host_*.test.cjs' \
-    ':(glob)e2e/*.py' \
-    ':(glob)e2e/*.js' e2e/show-server.cjs e2e/console_load_server.cjs | tar -x -C "$work"
+    server/scripts/render_voice_gpu.py server/scripts/test_render_voice_gpu.py \
+    server/scripts/align_visemes.py server/scripts/test_align_visemes.py \
+    server/scripts/voice_pack.js ':(glob)e2e/*.py' e2e/machine_report.html ':(glob)e2e/*.js' \
+    e2e/show-server.cjs e2e/console_load_server.cjs e2e/launcher.test.cjs | tar -x -C "$work"
   cd "$work"
   npm --prefix server ci --ignore-scripts --no-audit --no-fund
   npm --prefix product ci --ignore-scripts --no-audit --no-fund
   python3.12 -m venv .venv
   source .venv/bin/activate
   export PLAYWRIGHT_BROWSERS_PATH="$PWD/.browsers"
-  python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt
+  python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt Pillow==12.2.0 websockets==15.0.1 onnxruntime==1.23.2
   python -m playwright install chromium
   npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
   node --test e2e/host_*.test.cjs
+  node --test e2e/launcher.test.cjs
   ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
   python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
+  python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
   python -B server/scripts/test_timbre_probe.py
   python -B server/scripts/test_llvc_state.py
   python -B server/scripts/test_whole_handoff.py
   ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
+  ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 -m unittest server/scripts/test_render_voice_gpu.py server/scripts/test_align_visemes.py
+  python -B scripts/test_onigiri_mc_rig.py
   python -B scripts/test_pa_latency.py
   python -B scripts/test_pose_panel.py
   python -B e2e/listening_test.py
@@ -109,6 +126,25 @@
   python -B -X utf8 e2e/meter_continuity.py --out artifacts/ci-meter
   python -B -X utf8 e2e/control_focus.py --out artifacts/ci-control-focus
   python -B -X utf8 e2e/console_load.py --stage-only --out artifacts/ci-console
+)
+```
+
+### 互動測試
+
+切換至 Node.js 24。
+
+```bash
+(
+  set -euo pipefail
+  work="$(mktemp -d)"
+  echo "$work"
+  git archive --format=tar HEAD interaction \
+    server/testing/prepareCiData.cjs \
+    server/data/prizes.csv server/data/pool_quotas.csv | tar -x -C "$work"
+  cd "$work"
+  node server/testing/prepareCiData.cjs
+  npm --prefix interaction ci --ignore-scripts --no-audit --no-fund
+  npm --prefix interaction test
 )
 ```
 

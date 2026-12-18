@@ -11,6 +11,72 @@ const backup = require("./scripts/eventBackup.cjs");
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
+test("Windows mixed-case event files round-trip under canonical sorted names", { skip: process.platform !== "win32" }, t => {
+  const f = sample(t);
+  for (const name of ["Awards.csv", "Prizes.csv", "Audio_Cache"]) {
+    fs.renameSync(path.join(f.data, name.toLowerCase()), path.join(f.data, name));
+  }
+  const bytes = fs.readFileSync(path.join(f.data, "Awards.csv"));
+  const status = backup.status(f);
+  assert.equal(status.awardsPresent, true);
+  assert.equal(status.awardsCount, 1);
+  const saved = backup.create({ ...f.options, audio: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(f.out, "manifest.json")));
+  const names = manifest.files.map(file => file.path);
+  assert.ok(names.includes("data/awards.csv"));
+  assert.ok(names.includes("data/audio_cache"));
+  assert.ok(names.includes("data/prizes.csv"));
+  assert.deepEqual(fs.readFileSync(path.join(f.out, "data/awards.csv")), bytes);
+  const trusted = { from: f.out, sha256: saved.sha256 };
+  assert.deepEqual(backup.verify(trusted), saved);
+  assert.deepEqual(backup.restore({ ...trusted, out: f.target }), saved);
+  assert.deepEqual(fs.readFileSync(path.join(f.restored.data, "awards.csv")), bytes);
+  assert.deepEqual(backup.status(f.restored), status);
+});
+
+test("initial event without awards is recovery ready", t => {
+  const f = sample(t);
+  fs.unlinkSync(path.join(f.data, "awards.csv"));
+  const status = backup.status(f);
+  assert.equal(status.awardsPresent, false);
+  assert.equal(status.awardsCount, 0);
+  assert.equal(status.recoveryReady, true);
+  const saved = backup.create(f.options);
+  assert.equal(saved.recoveryReady, true);
+  assert.deepEqual(saved.event, status);
+});
+
+test("archive integrity and recovery readiness are independent for active events", t => {
+  const f = sample(t);
+  const data = require("./csvData").loadDataFiles(f.data);
+  const { drawForPrize } = require("../product/src/lottery/lotteryEngine.cjs");
+  const { records } = drawForPrize({ ...data, prizeId: "P2", random: () => 0 });
+  assert.equal(records.length, 1);
+  help.saveStateAtomic(f.cache, { ...help.createDefaultState(), version: 2, records, legacyRecords: 1 }, null);
+  help.writeAuditCsv(f.cache, records);
+  const mirror = path.join(f.cache, help.BACKUP_FILENAME);
+  const matched = fs.readFileSync(mirror);
+  function check(mirrorStatus, audit, ready) {
+    const status = backup.status(f);
+    assert.equal(status.mirror, mirrorStatus);
+    assert.equal(status.audit, audit);
+    assert.equal(status.recoveryReady, ready);
+    const out = path.join(f.root, mirrorStatus + "-" + audit);
+    const saved = backup.create({ ...f.options, initial: false, out });
+    assert.deepEqual(saved.event, status);
+    assert.equal(saved.ok, true);
+    assert.equal(saved.recoveryReady, ready);
+    assert.equal(backup.verify({ from: out, sha256: saved.sha256 }).recoveryReady, ready);
+  }
+  check("matched", "matched", true);
+  fs.writeFileSync(mirror, require("./lotteryState").encode(help.createDefaultState()));
+  check("stale", "matched", false);
+  fs.writeFileSync(mirror, matched);
+  fs.writeFileSync(path.join(f.cache, help.AUDIT_CSV_FILENAME), "wrong");
+  check("matched", "mismatch", false);
+});
+
+
 function sample(t) {
   const temp = fs.realpathSync.native(os.tmpdir());
   const root = fs.mkdtempSync(path.join(temp, "event-backup-test-"));

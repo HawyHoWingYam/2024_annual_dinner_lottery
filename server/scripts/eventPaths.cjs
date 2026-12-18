@@ -100,7 +100,9 @@ function checkMirrorPath({ data, cache, mirror }) {
 }
 
 // Keep USB I/O off the synchronous lottery commit path. A missing destination
-// is allowed, but its parent must resolve to the directory approved at startup.
+// or remounted spare USB stick at the same approved canonical path is allowed
+// between writes once ancestor, symlink/junction, marker and protected-root
+// checks pass. When `identity` is supplied (mid-write), dev/ino must not move.
 async function assertSafeMirrorDestination(mirrorDir, protectedRoots, expectedCanonicalDir, identity) {
   let real;
   try {
@@ -110,8 +112,8 @@ async function assertSafeMirrorDestination(mirrorDir, protectedRoots, expectedCa
     let parent = mirrorDir;
     while (true) {
       try {
-        const stat = await fs.promises.lstat(parent);
-        if (!stat.isDirectory()) reject("INVALID_MIRROR_PATH", "Unsafe mirror ancestor");
+        const entry = await fs.promises.lstat(parent);
+        if (entry.isSymbolicLink() || !entry.isDirectory()) reject("INVALID_MIRROR_PATH", "Unsafe mirror ancestor");
         break;
       } catch (error) {
         if (error.code !== "ENOENT" || parent === path.dirname(parent)) throw error;
@@ -121,18 +123,20 @@ async function assertSafeMirrorDestination(mirrorDir, protectedRoots, expectedCa
     const candidate = path.join(await fs.promises.realpath(parent), path.relative(parent, mirrorDir));
     checkProtectedRoots(candidate, protectedRoots);
     if (!same(candidate, expectedCanonicalDir)) reject("INVALID_MIRROR_PATH", "USB mirror ancestor changed");
+    checkMirrorAncestors(mirrorDir);
     return null;
   }
   checkProtectedRoots(real, protectedRoots);
   const dir = await fs.promises.lstat(mirrorDir, { bigint: true });
-  if (!same(real, expectedCanonicalDir) || !dir.isDirectory() ||
+  if (!same(real, expectedCanonicalDir) || dir.isSymbolicLink() || !dir.isDirectory() ||
       (identity && (dir.dev !== identity.dev || dir.ino !== identity.ino))) {
     reject("INVALID_MIRROR_PATH", "USB mirror directory identity changed");
   }
+  checkMirrorAncestors(mirrorDir);
   const target = await fs.promises.lstat(path.join(mirrorDir, "state.json")).catch(err => {
     if (err.code !== "ENOENT") throw err;
   });
-  if (target && !target.isFile()) {
+  if (target && (target.isSymbolicLink() || !target.isFile())) {
     reject("INVALID_MIRROR_PATH", "USB mirror state.json must be a regular file, not a link");
   }
   return { dev: dir.dev, ino: dir.ino };

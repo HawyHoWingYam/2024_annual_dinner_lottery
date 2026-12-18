@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { contains, outsideRepo, problem } from './store.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
+export const MAX_WATCH_FILE_BYTES = 15 * 1024 * 1024;
 
 export function safeWatchDir(input) {
   if (typeof input !== 'string' || !input.trim()) throw problem('WATCH_DIR_INVALID');
@@ -14,7 +15,9 @@ export function safeWatchDir(input) {
   return dir;
 }
 
-export function createDownloadsWatcher({ onFileReady, hasImported = () => false, pollIntervalMs = 250, settleMs = 300 }) {
+export function createDownloadsWatcher({
+  onFileReady, hasImported = () => false, pollIntervalMs = 250, settleMs = 300, maxFileBytes = MAX_WATCH_FILE_BYTES,
+}) {
   let active, pending = Promise.resolve();
   const processed = new Set();
   const status = () => ({
@@ -22,9 +25,7 @@ export function createDownloadsWatcher({ onFileReady, hasImported = () => false,
     lastScanAt: active?.lastScanAt ?? null,
   });
 
-  async function inspect(session, fileName) {
-    const filePath = outsideRepo(path.join(session.dir, fileName));
-    const info = await lstat(filePath);
+  async function inspect(session, fileName, filePath, info) {
     if (!info.isFile() || !info.size) {
       session.files.delete(fileName);
       return;
@@ -35,7 +36,12 @@ export function createDownloadsWatcher({ onFileReady, hasImported = () => false,
       record = { size, mtimeMs, firstStableAt: performance.now() };
       session.files.set(fileName, record);
     }
-    if (record.done || performance.now() - record.firstStableAt < settleMs) return;
+    if (record.done) return;
+    if (size > maxFileBytes) {
+      record.failed = record.done = true;
+      throw problem('BODY_TOO_LARGE', 413);
+    }
+    if (performance.now() - record.firstStableAt < settleMs) return;
     const buffer = await readFile(filePath);
     const after = await lstat(filePath);
     if (session !== active || !after.isFile() || after.size !== size ||
@@ -66,9 +72,21 @@ export function createDownloadsWatcher({ onFileReady, hasImported = () => false,
     const names = new Set(files.filter(f => f.isFile() && !/^(?:\.|~\$)/.test(f.name) &&
       /\.xlsx$/i.test(f.name)).map(f => f.name));
     for (const key of session.files.keys()) if (!names.has(key)) session.files.delete(key);
+    const entries = [];
     for (const name of names) {
       if (session !== active) return;
-      try { await inspect(session, name); }
+      try {
+        const filePath = outsideRepo(path.join(session.dir, name));
+        const info = await lstat(filePath);
+        entries.push({ name, filePath, info });
+      } catch (err) {
+        if (err.code !== 'ENOENT') session.error = err.code || 'WATCH_READ_FAILED';
+      }
+    }
+    entries.sort((a, b) => (a.info.mtimeMs - b.info.mtimeMs) || a.name.localeCompare(b.name));
+    for (const { name, filePath, info } of entries) {
+      if (session !== active) return;
+      try { await inspect(session, name, filePath, info); }
       catch (err) {
         if (err.code !== 'ENOENT') session.error = err.code || 'WATCH_READ_FAILED';
       }

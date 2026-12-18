@@ -6,7 +6,10 @@ https://github.com/ASLP-lab/MeanVC2
 """
 import argparse
 import hashlib
+import inspect
 import json
+import math
+from numbers import Real
 import os
 from pathlib import Path
 import re
@@ -31,6 +34,11 @@ PINS = {
 }
 RATE = 16000
 BLOCK = 640
+GATE_OPEN_RMS = 0.004
+GATE_CLOSE_RMS = 0.002
+GATE_HOLD_MS = 320.0
+GATE_ATTACK_MS = 10.0
+GATE_RELEASE_MS = 80.0
 FLOW = "dit_40ms.onnx"
 ENCODER = "content_80ms.onnx"
 SYNTH = "vocoder.onnx"
@@ -101,8 +109,12 @@ def verify_runtime_models(folder):
 def check_file(path):
     path = Path(path)
     size, sha = PINS[path.name]
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != size or digest(path) != sha:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
         raise ValueError(f"Missing or incorrect MeanVC2 model: {path.name}")
+    raw = path.read_bytes()
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError(f"Missing or incorrect MeanVC2 model: {path.name}")
+    return raw
 
 
 _DLL_DIR_HANDLES = []
@@ -123,11 +135,21 @@ def _ensure_cuda_dlls(ort):
                 for folder in bin_dirs:
                     _DLL_DIR_HANDLES.append(os.add_dll_directory(folder))
             existing = os.environ.get("PATH", "")
-            prefix = os.pathsep.join(d for d in bin_dirs if d not in existing)
+            entries = {os.path.normcase(os.path.normpath(entry.strip().strip('"')))
+                       for entry in existing.split(os.pathsep) if entry.strip().strip('"')}
+            prefix = os.pathsep.join(d for d in bin_dirs
+                                     if os.path.normcase(os.path.normpath(d)) not in entries)
             if prefix:
                 os.environ["PATH"] = prefix + (os.pathsep + existing if existing else "")
     if hasattr(ort, "preload_dlls"):
-        ort.preload_dlls(cuda=True, cudnn=True)
+        try:
+            params = inspect.signature(ort.preload_dlls).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "directory" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            ort.preload_dlls(cuda=True, cudnn=True, directory="")
+        else:
+            ort.preload_dlls(cuda=True, cudnn=True)
     _PRELOADED = True
 
 
@@ -143,7 +165,7 @@ def query_gpu_used_mb():
                 val = line.strip()
                 if val:
                     return round(float(val), 2)
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     return None
 
@@ -169,7 +191,7 @@ def query_vram_mb(pid=None, baseline_used_mb=None):
                         pass
             if found:
                 return round(total, 2)
-    except OSError:
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     if baseline_used_mb is not None:
         after = query_gpu_used_mb()
@@ -178,14 +200,18 @@ def query_vram_mb(pid=None, baseline_used_mb=None):
     return None
 
 
+def _validate_threads(threads):
+    if isinstance(threads, bool) or not isinstance(threads, int) or not 1 <= threads <= 8:
+        raise ValueError("Choose 1 to 8 CPU threads")
+
+
 def session(root, name, threads, provider="cpu"):
-    import onnxruntime as ort
     if provider not in PROVIDERS:
         raise ValueError("Choose cpu or cuda provider")
+    _validate_threads(threads)
+    import onnxruntime as ort
     path = local_file(Path(root) / name)
-    check_file(path)
-    if not 1 <= threads <= 8:
-        raise ValueError("Choose 1 to 8 CPU threads")
+    raw = check_file(path)
     expected = PROVIDERS[provider]
     if provider == "cuda":
         _ensure_cuda_dlls(ort)
@@ -202,7 +228,7 @@ def session(root, name, threads, provider="cpu"):
     if name == SPEAKER:
         opts.enable_cpu_mem_arena = False
         opts.enable_mem_pattern = False
-    sess = ort.InferenceSession(os.fspath(path), sess_options=opts, providers=[expected])
+    sess = ort.InferenceSession(raw, sess_options=opts, providers=[expected])
     active = list(sess.get_providers())
     if not active or active[0] != expected:
         raise RuntimeError(f"Requested {expected}, got active providers {active}")
@@ -214,7 +240,10 @@ def session(root, name, threads, provider="cpu"):
 
 def timbre(value):
     value = np.asarray(value, dtype=np.float32)
-    if value.shape != (1, 256) or not np.isfinite(value).all() or np.linalg.norm(value) < 1e-6:
+    if value.shape != (1, 256) or not np.isfinite(value).all():
+        raise ValueError("Unusable reference embedding")
+    norm = float(np.linalg.norm(value.astype(np.float64)))
+    if not math.isfinite(norm) or not 1e-6 <= norm <= 1e4:
         raise ValueError("Unusable reference embedding")
     return value.copy()
 
@@ -254,10 +283,30 @@ def encode_reference(encoder, audio):
     return timbre(encoder.run(None, {"wave": x[None] * np.float32(32768/32767)})[0])
 
 
+def _default_encoder_threads():
+    return min(4, max(1, os.cpu_count() or 4))
+
+
 class Models:
-    def __init__(self, folder=DEFAULT, threads=1, provider="cpu"):
+    def __init__(self, folder=DEFAULT, threads=1, provider="cpu",
+                 encoder_provider=None, encoder_threads=None):
+        if provider not in PROVIDERS:
+            raise ValueError("Choose cpu or cuda provider")
+        if encoder_provider is None:
+            # Keep the int8 content encoder on CPU even when flow and synth use CUDA.
+            encoder_provider = "cpu"
+        elif encoder_provider not in PROVIDERS:
+            raise ValueError("Choose cpu or cuda encoder provider")
+        _validate_threads(threads)
+        if encoder_threads is None:
+            hybrid = provider == "cuda" and encoder_provider == "cpu"
+            encoder_threads = _default_encoder_threads() if hybrid else threads
+        _validate_threads(encoder_threads)
+
         self.provider = provider
-        self.encoder = session(folder, ENCODER, threads, provider=provider)
+        self.encoder_provider = encoder_provider
+        self.encoder_threads = encoder_threads
+        self.encoder = session(folder, ENCODER, encoder_threads, provider=encoder_provider)
         self.flow = session(folder, FLOW, threads, provider=provider)
         self.synth = session(folder, SYNTH, threads, provider=provider)
         self.active_providers = {
@@ -330,9 +379,22 @@ class Voice:
     """
     n = BLOCK
 
-    def __init__(self, models, speaker, steps=2, seed=77, dual=True, history=128):
+    def __init__(self, models, speaker, steps=2, seed=77, dual=True, history=128, *,
+                 gate_open_rms=GATE_OPEN_RMS, gate_close_rms=GATE_CLOSE_RMS,
+                 gate_hold_ms=GATE_HOLD_MS, gate_attack_ms=GATE_ATTACK_MS,
+                 gate_release_ms=GATE_RELEASE_MS):
         if steps not in (1, 2, 3) or history not in (32, 64, 128, 256, 512):
             raise ValueError("Unsupported flow or cache settings")
+        settings = (gate_open_rms, gate_close_rms, gate_hold_ms, gate_attack_ms, gate_release_ms)
+        if (any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v < 0
+                for v in settings) or gate_close_rms > gate_open_rms):
+            raise ValueError("Invalid silence gate settings")
+        self._open_rms, self._close_rms = gate_open_rms, gate_close_rms
+        self._hold_samples, self._attack_samples, self._release_samples = (
+            int(round(float(ms) * RATE / 1000.0)) for ms in settings[2:])
+        self._gate_open = gate_open_rms == 0
+        self._hold_remaining = 0
+        self._gate_gain = float(self._gate_open)
         self.models = models
         self.speaker = timbre(speaker)
         self.rng = np.random.default_rng(seed)
@@ -400,11 +462,41 @@ class Voice:
         self.tail[:] = y[-160:]
         return y[:self.n]
 
+    def _gate(self, audio, rms):
+        if self._gate_open:
+            if rms >= self._close_rms:
+                self._hold_remaining = self._hold_samples
+            elif self._hold_remaining:
+                self._hold_remaining = max(0, self._hold_remaining - self.n)
+            else:
+                self._gate_open = False
+        elif rms >= self._open_rms:
+            self._gate_open = True
+            self._hold_remaining = self._hold_samples
+
+        start, target = self._gate_gain, float(self._gate_open)
+        if start == target == 0:
+            return np.zeros(self.n, dtype="<f4")
+        if start != target:
+            samples = self._attack_samples if self._gate_open else self._release_samples
+            if samples:
+                step = (1 if self._gate_open else -1) / samples
+                env = np.clip(start + step * np.arange(1, self.n + 1), 0, 1)
+                env[np.abs(env - target) <= 1e-6] = target
+                self._gate_gain = float(env[-1])
+                audio = audio * env
+            else:
+                self._gate_gain = target
+                if not self._gate_open:
+                    return np.zeros(self.n, dtype="<f4")
+        return np.clip(audio, -.97, .97).astype("<f4", copy=False)
+
     def convert(self, pcm):
         if pcm.shape != (self.n,) or not np.isfinite(pcm).all():
             raise ValueError("Invalid microphone frame")
         self.window[:-self.n] = self.window[self.n:]
-        self.window[-self.n:] = np.clip(pcm, -1, 1)
+        clipped = np.clip(pcm, -1, 1)
+        self.window[-self.n:] = clipped
         try:
             audio = self._wave(self._mel(self._features()))
         except Exception as exc:
@@ -413,7 +505,9 @@ class Voice:
                 or (np.any(pcm) and np.allclose(audio, pcm, rtol=1e-5, atol=1e-9))
                 or matches_dry_window(audio, self.window)):
             raise RuntimeError("Invalid converted samples")
-        return np.clip(audio, -.97, .97).astype("<f4", copy=False)
+        # Even muted blocks advance all neural state and undergo dry-bypass checks.
+        rms = math.sqrt(np.mean(np.square(clipped, dtype=np.float64)))
+        return self._gate(audio, rms)
 
 
 def _main():
@@ -421,13 +515,17 @@ def _main():
     parser.add_argument("--models", type=Path, default=DEFAULT)
     parser.add_argument("--provider", choices=tuple(PROVIDERS), default="cpu")
     parser.add_argument("--threads", type=int, choices=range(1, 9), default=1)
+    parser.add_argument("--encoder-provider", choices=tuple(PROVIDERS), default=None)
+    parser.add_argument("--encoder-threads", type=int, choices=range(1, 9), default=None)
     parser.add_argument("--steps", type=int, choices=(1, 2, 3), default=2)
     parser.add_argument("--single-lane", action="store_true")
     parser.add_argument("--warmup", type=int, default=6)
     parser.add_argument("--blocks", type=int, default=80)
     args = parser.parse_args()
-    vram_baseline = query_gpu_used_mb() if args.provider == "cuda" else None
-    models = Models(args.models, threads=args.threads, provider=args.provider)
+    uses_cuda = args.provider == "cuda" or args.encoder_provider == "cuda"
+    vram_baseline = query_gpu_used_mb() if uses_cuda else None
+    models = Models(args.models, threads=args.threads, provider=args.provider,
+                    encoder_provider=args.encoder_provider, encoder_threads=args.encoder_threads)
     speaker = np.ones((1, 256), dtype=np.float32) / 16.0
     warmup(models, speaker, steps=args.steps, dual=not args.single_lane, blocks=args.warmup)
     stream = Voice(models, speaker, steps=args.steps, dual=not args.single_lane)
@@ -444,9 +542,11 @@ def _main():
     for ms in times:
         lag = max(0.0, lag + ms - hw)
         max_lag = max(max_lag, lag)
-    vram_after = query_gpu_used_mb() if args.provider == "cuda" else None
+    vram_after = query_gpu_used_mb() if uses_cuda else None
     report = {
         "provider": args.provider,
+        "encoderProvider": models.encoder_provider,
+        "encoderThreads": models.encoder_threads,
         "expectedEp": PROVIDERS[args.provider],
         "activeProviders": models.active_providers,
         "threads": args.threads,
@@ -463,7 +563,7 @@ def _main():
         "rtf": round(float(cost.mean() / hw), 5),
         "maxLagMs": round(max_lag, 3),
         "finalLagMs": round(lag, 3),
-        "vramMb": query_vram_mb(baseline_used_mb=vram_baseline) if args.provider == "cuda" else None,
+        "vramMb": query_vram_mb(baseline_used_mb=vram_baseline) if uses_cuda else None,
         "gpuUsedBeforeMb": vram_baseline,
         "gpuUsedAfterMb": vram_after,
     }

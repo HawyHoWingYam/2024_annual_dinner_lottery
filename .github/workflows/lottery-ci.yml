@@ -2,7 +2,7 @@ name: Lottery checks
 
 on:
   push:
-    branches: [master, feat/issue-5-onigiri-mc-v2]
+    branches: [master]
   pull_request:
 
 permissions:
@@ -66,7 +66,19 @@ jobs:
             /server/package*.json
             /server/testing/
             /server/scripts/eventPaths.cjs
+            /server/scripts/eventBackup.cjs
+            /server/scripts/recover-lottery.js
+            /server/scripts/startShow.cjs
+            /server/scripts/requirements-voice.txt
+            /server/scripts/requirements-voice-gpu.txt
+            /start-show.ps1
+            /start-with-aimc.ps1
             /server/scripts/listening*.cjs
+            /scripts/build_onigiri_mc_rig.py
+            /scripts/test_onigiri_mc_rig.py
+            /scripts/onigiri_mc_manifest.json
+            /scripts/onigiri_mc_v21_manifest.json
+            /scripts/requirements-rig.txt
             /scripts/pa_latency.py
             /scripts/test_pa_latency.py
             /scripts/pose_panel.py
@@ -96,6 +108,10 @@ jobs:
             /server/scripts/llvc_blocks.py
             /server/scripts/llvc_state.py
             /server/scripts/test_llvc_state.py
+            /server/scripts/live_voice.py
+            /server/scripts/rvc_engine.py
+            /server/scripts/test_gpu_live_voice.py
+            /server/scripts/test_live_voice_revision.py
             /server/scripts/whole_handoff.py
             /server/scripts/whole_handoff.html
             /server/scripts/test_whole_handoff.py
@@ -116,6 +132,7 @@ jobs:
             /e2e/*.js
             /e2e/show-server.cjs
             /e2e/console_load_server.cjs
+            /e2e/launcher.test.cjs
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -125,21 +142,25 @@ jobs:
           python-version: "3.12"
       - name: Install locked dependencies and Chromium
         run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
           npm --prefix server ci --ignore-scripts --no-audit --no-fund
           npm --prefix product ci --ignore-scripts --no-audit --no-fund
-          python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt
+          python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt Pillow==12.2.0 websockets==15.0.1 onnxruntime==1.23.2
           python -m playwright install --with-deps chromium
       - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
       - name: Launch isolated synthetic show without Studio or voice models
         run: |
           node --test e2e/host_*.test.cjs
+          node --test e2e/launcher.test.cjs
           ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
           python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
+          python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
           python -B server/scripts/test_timbre_probe.py
           python -B server/scripts/test_llvc_state.py
           python -B server/scripts/test_whole_handoff.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 -m unittest server/scripts/test_render_voice_gpu.py server/scripts/test_align_visemes.py
+          python -B scripts/test_onigiri_mc_rig.py
           python -B scripts/test_pa_latency.py
           python -B scripts/test_pose_panel.py
           python -B e2e/listening_test.py
@@ -157,3 +178,27 @@ jobs:
         run: python -B -X utf8 e2e/control_focus.py --out artifacts/ci-control-focus
       - name: Verify the projection popup and isolated single and dual operator actions
         run: python -B -X utf8 e2e/console_load.py --stage-only --out artifacts/ci-console
+
+  interaction:
+    name: Interaction tests on Node 24
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /interaction/
+            /server/testing/prepareCiData.cjs
+            /server/data/prizes.csv
+            /server/data/pool_quotas.csv
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Prepare synthetic participants and awards
+        run: node server/testing/prepareCiData.cjs
+      - name: Install locked dependencies
+        run: npm --prefix interaction ci --ignore-scripts --no-audit --no-fund
+      - run: npm --prefix interaction test

@@ -11,11 +11,12 @@ const { parseArgs } = require("node:util");
 const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const { createInterface } = require("node:readline");
-const { SYNTHETIC, checkEventPaths, checkMirrorPath } = require("./eventPaths.cjs");
+const { SYNTHETIC, checkEventPaths, checkMirrorPath, canonicalPath, isSameOrNested } = require("./eventPaths.cjs");
 
 const ROOT = path.resolve(__dirname, "../..");
 const PRODUCT = path.join(ROOT, "product");
 const BUILDS = path.join(ROOT, "artifacts", "show-dist");
+const BUILD_OWNER_MARKER = ".onigiri-build-owner.json";
 const HOST = "127.0.0.1";
 const VOICE = path.join(__dirname, "live_voice.py");
 const RIG = "characters/onigiri_mc/rig.json";
@@ -32,6 +33,15 @@ const regular = file => fs.lstatSync(file, { throwIfNoEntry: false })?.isFile();
 
 function check(condition, reason) {
   if (!condition) throw Object.assign(new Error(reason), { reason });
+}
+
+function checkNotOverlappingBuilds({ dataDir, cacheDir, mirrorDir }) {
+  const builds = canonicalPath(BUILDS);
+  for (const dir of [dataDir, cacheDir, mirrorDir]) {
+    if (dir == null) continue;
+    check(!isSameOrNested(path.resolve(dir), BUILDS) && !isSameOrNested(canonicalPath(dir), builds),
+      "Event data, cache and mirror directories must be disjoint from the managed build directory (artifacts/show-dist)");
+  }
 }
 
 function config(argv) {
@@ -97,7 +107,7 @@ function config(argv) {
   if (rawMirror) {
     check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(rawMirror), "Use local paths only");
   }
-  return {
+  const configValues = {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
     demoVoices: !!opts["demo-voices"], demoWhole: !!opts["demo-whole"], demoExtra: !!opts["demo-extra"],
     demoAuto: !!opts["demo-auto"],
@@ -118,6 +128,8 @@ function config(argv) {
     cacheDir: opts.rehearsal ? null : path.resolve(opts["cache-dir"] || path.join(ROOT, "server", "cache")),
     mirrorDir: opts.rehearsal || !rawMirror ? null : path.resolve(rawMirror)
   };
+  if (!opts.rehearsal) checkNotOverlappingBuilds(configValues);
+  return configValues;
 }
 
 async function portAvailable(port) {
@@ -216,6 +228,8 @@ function frontend(c) {
   if (c.checkOnly) return { mode: "needed", key };
   fs.mkdirSync(BUILDS, { recursive: true });
   const folder = fs.mkdtempSync(path.join(BUILDS, key.slice(0, 16) + "-"));
+  fs.writeFileSync(path.join(folder, BUILD_OWNER_MARKER), JSON.stringify({ managedBy: "startShow", kind: "build", key }),
+    { flag: "wx", flush: true });
   const dir = path.join(folder, "dist");
   log("building");
   const result = spawnSync(process.execPath, ["-e", BUILD, dir], {
@@ -277,7 +291,14 @@ async function leaseBuild(root, selectBuild, viteCacheName) {
   }
 }
 
+function buildMetadata(folder, name) {
+  const file = path.join(folder, name);
+  try { return regular(file) ? json(file) : null; }
+  catch { return null; }
+}
+
 function pruneShowDist(root, leases, keepNames) {
+  const deadLeasedNames = new Set();
   for (const name of fs.readdirSync(leases)) {
     if (!name.endsWith(".json")) continue;
     const file = path.join(leases, name);
@@ -293,6 +314,9 @@ function pruneShowDist(root, leases, keepNames) {
       process.kill(lease.pid, 0);
     } catch (err) {
       if (err.code === "ESRCH") {
+        for (const leased of [lease.distName, lease.viteCacheName]) {
+          if (typeof leased === "string" && leased) deadLeasedNames.add(leased);
+        }
         fs.rmSync(file, { force: true });
         continue;
       }
@@ -312,7 +336,15 @@ function pruneShowDist(root, leases, keepNames) {
     const full = path.join(root, entry.name);
     try {
       const stat = fs.lstatSync(full);
-      if (now - stat.mtimeMs < recentMs) continue;
+      if (!stat.isDirectory() || now - stat.mtimeMs <= recentMs) continue;
+      if (fs.existsSync(path.join(full, "state.json")) || fs.existsSync(path.join(full, "participants.csv"))) continue;
+      if (!deadLeasedNames.has(entry.name)) {
+        const ready = managedBuild && buildMetadata(full, "ready.json");
+        const marker = buildMetadata(full, BUILD_OWNER_MARKER);
+        const completed = typeof ready?.key === "string" && typeof ready?.output === "string";
+        const owned = marker?.managedBy === "startShow" && marker.kind === (managedBuild ? "build" : "vite-cache");
+        if (!completed && !owned) continue;
+      }
       fs.rmSync(full, { recursive: true, force: true });
       removed.push(entry.name);
     } catch { /* Skip active or locked directories. */ }
@@ -428,10 +460,15 @@ const INFERENCE_PROBE = [
   "print(json.dumps({'ok': ok, 'providers': active}))"
 ].join("\n");
 
-function probeInference(python, provider) {
-  const res = spawnSync(python, ["-B", "-X", "utf8", "-c", INFERENCE_PROBE, provider], {
-    windowsHide: true, encoding: "utf8", timeout: 15000,
-    env: { ...process.env, CUDA_CACHE_DISABLE: "1" }
+function probeInference(python, provider, runProbe = spawnSync) {
+  const isCuda = provider === "CUDAExecutionProvider";
+  // Keep NVIDIA PTX ComputeCache enabled and allow cold Blackwell (sm_120)
+  // PTX JIT (~30s first run, <1s warm) to complete cleanly.
+  const res = runProbe(python, ["-B", "-X", "utf8", "-c", INFERENCE_PROBE, provider], {
+    windowsHide: true,
+    encoding: "utf8",
+    timeout: isCuda ? 90000 : 15000,
+    env: { ...process.env }
   });
   if (res.status === 0) {
     try {
@@ -488,8 +525,12 @@ function gpuProfiles(c, runProbe = spawnSync) {
   const formats = profiles.map(id => data.tuning[id].format);
   if (formats.includes("rvc-pth-v2")) {
     const torch = runProbe(c.python, ["-B", "-X", "utf8", "-c",
-      "import numpy, soundfile, websockets, torch, sys; sys.exit(0 if torch.cuda.is_available() is True and torch.backends.cudnn.is_available() else 1)"], opts);
-    check(torch.status === 0, "RVC PyTorch requires numpy, soundfile, websockets and torch CUDA with cuDNN");
+      "import numpy, soundfile, websockets, torch, sys; from rvc import load_cuda_synthesizer; " +
+      "ok = callable(load_cuda_synthesizer) and torch.cuda.is_available() is True and torch.backends.cudnn.is_available() " +
+      'and abs((torch.ones((2, 2), device="cuda") @ torch.ones((2, 2), device="cuda")).sum().item() - 8.0) < 1e-4; ' +
+      "sys.exit(0 if ok else 1)"],
+    { cwd: __dirname, windowsHide: true, encoding: "utf8", timeout: 90000, env: { ...process.env } });
+    check(torch.status === 0, "RVC PyTorch requires numpy, soundfile, websockets, rvc.load_cuda_synthesizer and torch CUDA with cuDNN (CUDA kernel probe failed)");
     if (!formats.includes("rvc-onnx-v1")) {
       return { ...info, runtime: "torch", cudaAvailable: true, cudnnAvailable: true, inferenceProbeOk: true };
     }
@@ -497,7 +538,7 @@ function gpuProfiles(c, runProbe = spawnSync) {
   return info;
 }
 
-function voiceInfo(c) {
+function voiceInfo(c, runProbe = spawnSync) {
   let files;
   if (c.profiles) {
     check(regular(c.profiles), "Missing -Profiles JSON. No default model was substituted");
@@ -506,14 +547,14 @@ function voiceInfo(c) {
     check(files && typeof files === "object" && !Array.isArray(files), "Invalid -Profiles JSON");
   }
   check(regular(c.python) && regular(VOICE), "Voice interpreter missing. Verify -VoicePython or choose -NoVoice");
-  const gpu = c.voiceEngine === "llvc" ? null : gpuProfiles(c);
+  const gpu = c.voiceEngine === "llvc" ? null : gpuProfiles(c, runProbe);
   if (gpu?.runtime === "torch") return gpu;
   const cpuReqPath = path.join(__dirname, "requirements-voice.txt");
   const gpuReqPath = path.join(__dirname, "requirements-voice-gpu.txt");
   const cpuVersions = parseRequirements(cpuReqPath);
   const gpuVersions = regular(gpuReqPath) ? parseRequirements(gpuReqPath) : null;
   const allNames = [...new Set([...cpuVersions.map(([n]) => n), ...(gpuVersions ? gpuVersions.map(([n]) => n) : [])])];
-  const result = spawnSync(c.python, ["-B", "-X", "utf8", "-c", VOICE_PROBE, ...allNames], {
+  const result = runProbe(c.python, ["-B", "-X", "utf8", "-c", VOICE_PROBE, ...allNames], {
     windowsHide: true, encoding: "utf8", timeout: 15000
   });
   check(result.status === 0, "Verify Python and local voice dependencies");
@@ -534,7 +575,7 @@ function voiceInfo(c) {
   if (gpu) {
     check(matchesGpu, "GPU voice requires requirements-voice-gpu.txt");
     check(cudaAvailable && cudnnAvailable, "GPU voice requires CUDAExecutionProvider and cuDNN");
-    const gpuProbe = probeInference(c.python, "CUDAExecutionProvider");
+    const gpuProbe = probeInference(c.python, "CUDAExecutionProvider", runProbe);
     check(gpuProbe.ok === true, "GPU voice CUDA inference probe failed");
     return { ...gpu, python, runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
       inferenceProbeOk: true, inferenceProbe: gpuProbe, gpuProbe };
@@ -573,11 +614,13 @@ function voiceInfo(c) {
     if (!hashes.has(file)) hashes.set(file, sha(fs.readFileSync(file)));
     check(spec.sha256 === hashes.get(file), "LLVC model checksum mismatch");
   }
-  const useCuda = c.inference === "auto" && cudaAvailable;
-  const probeResult = probeInference(c.python, useCuda ? "CUDAExecutionProvider" : "CPUExecutionProvider");
+  const probeResult = probeInference(c.python, "CPUExecutionProvider", runProbe);
+  check(probeResult.ok === true, "LLVC CPU inference probe failed");
+  const gpuProbe = c.inference === "auto" && cudaAvailable
+    ? probeInference(c.python, "CUDAExecutionProvider", runProbe) : null;
   return {
     inferenceProbeOk: probeResult.ok, inferenceProbe: probeResult,
-    ...(useCuda ? { gpuProbe: probeResult } : {}),
+    ...(gpuProbe ? { gpuProbe, cudaProbeOk: gpuProbe.ok } : {}),
     python, engine: c.voiceEngine, provider: "CPUExecutionProvider", runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
     profiles: names, reference: !c.profiles, buildReference, referenceGraphSha256, protocol: "onigiri.llvc.1"
   };
@@ -672,6 +715,7 @@ function inspectPacksReadOnly(dataDir, awards, data) {
 }
 
 function verifyData({ dataDir, cacheDir, mirrorDir = null }, isolated = false) {
+  if (!isolated) checkNotOverlappingBuilds({ dataDir, cacheDir, mirrorDir });
   check(directory(dataDir), "Missing event data directory");
   check(!fs.existsSync(cacheDir) || directory(cacheDir), "Invalid event cache directory");
   const dataPath = fs.realpathSync.native(dataDir);
@@ -692,44 +736,57 @@ function verifyData({ dataDir, cacheDir, mirrorDir = null }, isolated = false) {
   const awards = csv.loadAwardsFile(dataDir);
   check(data.ok && !awards.errors.length &&
     require("../../product/src/lottery/lotteryEngine.cjs").validateDataset(data).ok, "Invalid event CSVs");
+  const help = require("../help");
+  const lotteryState = require("../lotteryState");
+  let state, rawSchema = null, backupPresent, backupMatches, auditPresent, auditMatches = null;
   try {
-    const help = require("../help");
     const rawPath = path.join(cacheDir, help.STATE_FILENAME);
     const bakPath = path.join(cacheDir, help.BACKUP_FILENAME);
     const auditPath = path.join(cacheDir, help.AUDIT_CSV_FILENAME);
     const rawBytes = help.readOptional(rawPath);
-    let rawSchema = null;
     if (rawBytes !== null) {
       const parsedRaw = JSON.parse(rawBytes.toString("utf8").replace(/^\uFEFF/, ""));
       rawSchema = parsedRaw.schemaVersion === undefined ? 1 : parsedRaw.schemaVersion;
     }
-    const state = help.loadState(cacheDir);
-    require("../lotteryState").assertMatchesDataset(state, data);
-    const backupPresent = Boolean(regular(bakPath));
-    const backupMatches = rawBytes !== null && backupPresent ? sha(rawBytes) === sha(fs.readFileSync(bakPath)) : null;
-    const auditPresent = Boolean(regular(auditPath));
-    const availableVideos = new Set(require("../mediaStore").scanVideoFiles(path.join(dataDir, "videos")).map(v => v.filename));
-    const missingAwardVideos = awards.sections
-      .filter(sec => sec.videoFile && !availableVideos.has(sec.videoFile))
-      .map(sec => ({ sectionId: sec.sectionId, videoFile: sec.videoFile }));
-    const packs = inspectPacksReadOnly(dataDir, awards, data);
-    return {
-      participants: data.participants.length,
-      records: state.records.length,
-      version: state.version,
-      rawSchema,
-      decodedSchema: state.schemaVersion,
-      migrationNeeded: rawSchema === 1,
-      backupPresent,
-      backupMatches,
-      auditPresent,
-      packs,
-      missingAwardVideos,
-      missingAwardVideoCount: missingAwardVideos.length
-    };
+    state = help.loadState(cacheDir);
+    lotteryState.assertMatchesDataset(state, data);
+    backupPresent = Boolean(regular(bakPath));
+    backupMatches = rawBytes !== null && backupPresent ? sha(rawBytes) === sha(fs.readFileSync(bakPath)) : null;
+    auditPresent = Boolean(regular(auditPath));
+    if (auditPresent) {
+      try { auditMatches = fs.readFileSync(auditPath).equals(Buffer.from(help.buildAuditCsv(state.records), "utf8")); }
+      catch { auditMatches = false; }
+    }
   } catch {
     check(false, "Event results do not match the dataset. Stop and verify the lottery backup");
   }
+  let availableVideos, missingAwardVideos, packs;
+  try {
+    availableVideos = new Set(require("../mediaStore").scanVideoFiles(path.join(dataDir, "videos")).map(v => v.filename));
+    missingAwardVideos = awards.sections
+      .filter(sec => sec.videoFile && !availableVideos.has(sec.videoFile))
+      .map(sec => ({ sectionId: sec.sectionId, videoFile: sec.videoFile }));
+    packs = inspectPacksReadOnly(dataDir, awards, data);
+  } catch (err) {
+    if (err?.reason || err?.code === "MODULE_NOT_FOUND") throw err;
+    check(false, "Cannot inspect event audio packs or videos: " + (err?.code || err?.message || "I/O error"));
+  }
+  return {
+    participants: data.participants.length,
+    records: state.records.length,
+    version: state.version,
+    rawSchema,
+    decodedSchema: state.schemaVersion,
+    migrationNeeded: rawSchema === 1,
+    backupPresent,
+    backupMatches,
+    auditPresent,
+    auditMatches,
+    auditPending: auditPresent ? auditMatches !== true : state.records.length > 0,
+    packs,
+    missingAwardVideos,
+    missingAwardVideoCount: missingAwardVideos.length
+  };
 }
 
 function cacheLocation(dir) {
@@ -868,7 +925,35 @@ const PYTHON = [
   "launch()"
 ].join("\n");
 
-function service(label, executable, args, cwd, children) {
+const SERVICE_STARTUP_TIMEOUT_MS = 45000;
+const GPU_VOICE_STARTUP_TIMEOUT_MS = 120000;
+const voiceStartupTimeoutMs = engine => engine === "llvc" ? SERVICE_STARTUP_TIMEOUT_MS : GPU_VOICE_STARTUP_TIMEOUT_MS;
+
+function killServiceTree(child) {
+  const killChild = () => {
+    try {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill(process.platform === "win32" ? undefined : "SIGKILL");
+      }
+    } catch { /* Already gone. */ }
+  };
+  // Let taskkill enumerate descendants before terminating their parent.
+  if (process.platform === "win32" && Number.isInteger(child.pid)) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"],
+        { windowsHide: true, stdio: "ignore", timeout: 2000 });
+      killer.once("error", killChild);
+      killer.once("close", killChild);
+      killer.unref();
+      return;
+    } catch { /* Fall through to direct termination. */ }
+  }
+  killChild();
+}
+
+function service(label, executable, args, cwd, children, options = {}) {
+  const { startupTimeoutMs = SERVICE_STARTUP_TIMEOUT_MS, closeGraceMs = 4000,
+    closeForceMs = 3000, killTree = killServiceTree } = options;
   const child = spawn(executable, args, {
     cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, AGENT_DRIVER_ALLOW_LAN: "0" }
   });
@@ -877,10 +962,42 @@ function service(label, executable, args, cwd, children) {
   let stopping = false;
   let accepted = false;
   const lines = createInterface({ input: child.stdout });
-  const exited = new Promise(resolve => child.once("close", resolve));
+  let closed = false, closing, timeout;
+  const exited = new Promise(resolve => {
+    const finish = () => { closed = true; resolve(); };
+    child.once("close", finish);
+    child.once("error", finish);
+  });
+  async function waitForClose(ms) {
+    if (closed) return;
+    let timer;
+    try {
+      await Promise.race([exited, new Promise(resolve => { timer = setTimeout(resolve, ms); })]);
+    } finally { clearTimeout(timer); }
+  }
+  async function shutdown() {
+    stopping = true;
+    try {
+      child.stdin.end();
+      await waitForClose(closeGraceMs);
+      if (!closed) {
+        try { killTree(child); } catch { /* Still bound the wait for inherited pipes. */ }
+        await waitForClose(closeForceMs);
+      }
+      if (!closed) {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref?.();
+      }
+    } finally {
+      clearTimeout(timeout);
+      lines.close();
+    }
+  }
   const ready = new Promise((resolve, reject) => {
     const fail = reason => reject(Object.assign(new Error(reason), { reason }));
-    const timeout = setTimeout(() => fail(label + " startup timed out"), 45000);
+    timeout = setTimeout(() => fail(label + " startup timed out"), startupTimeoutMs);
     child.once("error", () => { clearTimeout(timeout); fail(label + " could not start"); });
     child.once("exit", () => {
       clearTimeout(timeout);
@@ -899,15 +1016,7 @@ function service(label, executable, args, cwd, children) {
   children.push({
     name: label,
     running: () => child.exitCode === null && child.signalCode === null && accepted,
-    async close() {
-      stopping = true;
-      child.stdin.end();
-      const watchdog = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) child.kill();
-      }, 4000);
-      try { await exited; }
-      finally { clearTimeout(watchdog); lines.close(); }
-    }
+    close() { return closing ??= shutdown(); }
   });
   return ready;
 }
@@ -927,6 +1036,13 @@ async function startDependencies(c, details, children, signal) {
     fs.mkdirSync(BUILDS, { recursive: true });
     const cache = path.join(BUILDS, details.studio.viteCacheName);
     fs.mkdirSync(cache, { recursive: true });
+    try {
+      fs.writeFileSync(path.join(cache, BUILD_OWNER_MARKER),
+        JSON.stringify({ managedBy: "startShow", kind: "vite-cache", name: details.studio.viteCacheName }),
+        { flag: "wx", flush: true });
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
     const ready = await service("Studio", process.execPath, ["--input-type=module", "-e", VITE,
       String(c.studioPort), c.rehearsal && !c.enableDevices ? POLICY : "microphone=()", cache], c.studioDir, children);
     check(ready.port === c.studioPort && ready.engine === "Vite" && ready.version === details.studio.vite,
@@ -946,7 +1062,8 @@ async function startDependencies(c, details, children, signal) {
       if (!c.profiles) args.push("--meanvc-anchors", c.meanvcAnchors);
     }
     if (c.profiles) args.push("--profiles", c.profiles);
-    const ready = await service(label, c.python, args, ROOT, children);
+    const ready = await service(label, c.python, args, ROOT, children,
+      { startupTimeoutMs: voiceStartupTimeoutMs(c.voiceEngine) });
     check(ready.port === c.voicePort && ready.engine === label && ready.provider === voice.provider, "Incorrect voice service");
     const health = await get(c.voicePort, "/health");
     check(health.id === "onigiri-" + label.toLowerCase() && health.ready === true && health.engine === label &&
@@ -1139,6 +1256,7 @@ async function main(argv) {
     await stopped;
   } finally {
     process.stdin.pause();
+    const hadServer = Boolean(server?.address());
     if (server?.listening) {
       const closed = new Promise(resolve => server.close(resolve));
       server.closeAllConnections();
@@ -1149,16 +1267,28 @@ async function main(argv) {
       await Promise.allSettled(children.map(child => child.close()));
       if (lock?.listening) await new Promise(resolve => lock.close(resolve));
       lease?.release();
-      if (server?.address || children.length) log("stopped");
+      if (hadServer || children.length) log("stopped");
     }
   }
 }
 
-module.exports = { leaseBuild, gpuProfiles };
+function formatErrorReason(err) {
+  if (err?.reason) return err.reason;
+  if (err?.code === "MODULE_NOT_FOUND") {
+    const firstLine = typeof err.message === "string" ? err.message.split(/\r?\n/)[0].trim() : "";
+    const detail = firstLine ? `${err.code}: ${firstLine}` : err.code;
+    return `${detail} (run npm ci in server/ or product/)`;
+  }
+  return err?.code || "Invalid local configuration or missing dependency";
+}
+
+module.exports = { leaseBuild, pruneShowDist, BUILD_OWNER_MARKER, BUILDS, gpuProfiles, voiceInfo,
+  probeInference, verifyData, service, voiceStartupTimeoutMs, SERVICE_STARTUP_TIMEOUT_MS,
+  GPU_VOICE_STARTUP_TIMEOUT_MS, formatErrorReason };
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch(err => {
-    log("error", { reason: err.reason || err.code || "Invalid local configuration or missing dependency" });
+    log("error", { reason: formatErrorReason(err) });
     process.exitCode = 1;
   });
 }

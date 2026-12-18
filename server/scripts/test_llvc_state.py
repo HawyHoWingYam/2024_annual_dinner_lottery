@@ -1,7 +1,9 @@
 """Pure LLVC state-rewrite tests. Real graphs are only run by llvc_state.py --check."""
 import struct
+import sys
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -90,6 +92,106 @@ class StateRewriteTest(unittest.TestCase):
                 list(state._fields(invalid))
         result = state._summary([1.,26.,27.])
         self.assertEqual((result["p50"],result["p95"],result["overBudget"]), (26.,26.9,1))
+
+    def test_compare_reads_ort_version_without_live_voice_ort(self):
+        class _FakeArray:
+            def __init__(self, shape, data=None, dtype="float32"):
+                self.shape = tuple(shape)
+                self.dtype = dtype
+                self._data = data if data is not None else b"\x00\x00\x80\x3f" * 4
+
+            def __setitem__(self, key, value):
+                return None
+
+            def __getitem__(self, key):
+                return self
+
+            def __add__(self, other):
+                return self
+
+            def __radd__(self, other):
+                return self
+
+            def __mul__(self, other):
+                return self
+
+            def __rmul__(self, other):
+                return self
+
+            def __truediv__(self, other):
+                return self
+
+            def fill(self, value):
+                return None
+
+            def astype(self, dtype):
+                return _FakeArray(self.shape, self._data, dtype)
+
+            def view(self, dtype):
+                return self._data
+
+            def tobytes(self):
+                return self._data
+
+            def all(self):
+                return True
+
+        class _FakeRng:
+            def uniform(self, low, high, shape):
+                return _FakeArray(shape)
+
+            def standard_normal(self, n):
+                return _FakeArray((n,))
+
+        fake_np = SimpleNamespace(
+            __version__="0.0-fake",
+            float32="float32",
+            uint32="uint32",
+            pi=3.141592653589793,
+            random=SimpleNamespace(default_rng=lambda seed: _FakeRng()),
+            zeros=lambda shape, dtype="float32": _FakeArray(shape if isinstance(shape, tuple) else (shape,), dtype=dtype),
+            zeros_like=lambda arr: _FakeArray(arr.shape, dtype=arr.dtype),
+            arange=lambda n: _FakeArray((n,)),
+            sin=lambda x: x,
+            cos=lambda x: x,
+            concatenate=lambda seq: _FakeArray((state.BLOCK + 32,)),
+            isfinite=lambda arr: arr,
+            array_equal=lambda a, b: a == b,
+            max=lambda x: 0.5,
+            abs=lambda x: 0.5,
+        )
+
+        class _FakeSession:
+            def get_inputs(self):
+                return [
+                    SimpleNamespace(name="pcm", shape=[1, 1, state.BLOCK + 32]),
+                    SimpleNamespace(name="encoder", shape=[1, 1, 2]),
+                    SimpleNamespace(name="decoder", shape=[1, 1, 2]),
+                    SimpleNamespace(name="synthesis", shape=[1, 1, 2]),
+                    SimpleNamespace(name="prenet", shape=[1, 1, 2]),
+                ]
+
+            def get_outputs(self):
+                return [SimpleNamespace(name="audio", shape=[1, 1, state.BLOCK])]
+
+            def run(self, _, inputs):
+                return [
+                    _FakeArray((1, 1, state.BLOCK), b"\x00\x00\x80\x3f" * state.BLOCK),
+                    _FakeArray((1, 1, 2), b"\x00\x00\x00\x3f" * 2),
+                    _FakeArray((1, 1, 2), b"\x00\x00\x00\x3f" * 2),
+                    _FakeArray((1, 1, 2), b"\x00\x00\x00\x3f" * 2),
+                    _FakeArray((1, 1, 2), b"\x00\x00\x00\x3f" * 2),
+                ]
+
+        fake_live_voice = SimpleNamespace(load_session=lambda path, sha: _FakeSession())
+        fake_ort = SimpleNamespace(__version__="1.23.2-test")
+        live_key = f"{state.__package__}.live_voice" if state.__package__ else "live_voice"
+        modules = {"numpy": fake_np, "onnxruntime": fake_ort, live_key: fake_live_voice}
+        with patch.object(state, "_verified", return_value=b""), patch.dict(sys.modules, modules):
+            report = state.compare(Path("candidate.onnx"), 2, False)
+        self.assertEqual(report["runtime"], "1.23.2-test")
+        self.assertEqual(report["numpy"], "0.0-fake")
+        self.assertTrue(report["bitwiseEqual"])
 
 
 if __name__ == "__main__":

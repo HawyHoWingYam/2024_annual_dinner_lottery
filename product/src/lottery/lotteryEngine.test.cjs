@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 
 const {
   TIERS,
@@ -96,6 +97,119 @@ function buildStandard700Dataset() {
 
   return { participants, prizes, poolQuotas };
 }
+
+test("standard CSV quotas preserve the complete seeded 32-round draw and void output", () => {
+  const data = buildStandard700Dataset();
+  const random = createSeededRandom(42);
+  const nowIso = () => "2026-01-01T00:00:00.000Z";
+  const digest = createHash("sha256");
+  let records = [];
+  for (const { prizeId } of data.prizes.slice().reverse()) {
+    const validation = validateDataset({ ...data, existingRecords: records });
+    const stats = computeQuotaStats({ ...data, records });
+    const ftPools = stats.pools.filter(p => p.isFt);
+    assert.equal(ftPools.length, 3);
+    assert.equal(stats.ft.effectiveRemainingTotal, ftPools.reduce((sum, p) => sum + p.effectiveRemainingQuota, 0));
+    assert.equal(stats.ft.smallMediumCap, 148);
+    const result = drawForPrize({ ...data, records, prizeId, random, nowIso });
+    assert.ok(result.ok, result.error);
+    digest.update(JSON.stringify([validation, stats, result]));
+    records = result.records;
+  }
+  assert.equal(data.prizes.length, 32);
+  assert.equal(records.length, 250);
+  digest.update(JSON.stringify(voidWinnerRecord({ records, recordId: records[0].recordId, nowIso })));
+  // SHA-256 of the original engine's full JSON outputs, including every winner in order.
+  assert.equal(digest.digest("hex"), "0d2f11d025c9970e8d43fbad5a3e89a0ed4b53178d468279184aec90c96e6322");
+});
+
+function mixedFtDataset(officeQuota = 3, officeCount = 4) {
+  const poolQuotas = [
+    { pool: "Office FT", group: "OFFICE", role: "FT", winnerQuota: officeQuota, allowedTiers: [...TIERS] },
+    { pool: "Trainee FT", group: "TRAINEE", role: "FT", winnerQuota: 2, allowedTiers: ["Small", "Medium"] },
+    { pool: "Office PT", group: "OFFICE", role: "PT", winnerQuota: 4 - officeQuota, allowedTiers: ["Small", "Medium"] }
+  ];
+  const participants = poolQuotas.flatMap(({ group, role }, index) =>
+    Array.from({ length: index === 0 ? officeCount : 3 }, (_, i) => ({
+      group, role, eligible: true, participantId: `P${index}${i}`, ticketNo: `T${index}${i}`, name: `Person ${index}${i}`, department: group
+    }))
+  );
+  const prizes = ["Small", "Medium", "Small", "Medium", "Large", "Grand"].map((tier, i) => ({
+    tier, prizeId: String(i), label: `Round ${i}`, itemName: "Gift", count: 1, drawCount: 1
+  }));
+  return { poolQuotas, participants, prizes };
+}
+
+test("mixed FT draws reserve Office quota across orders and voids while Trainees stay eligible", () => {
+  const data = mixedFtDataset();
+  assert.equal(validateDataset(data).summary.ftSmallMediumCap, 3);
+  for (const order of ["012345", "543210", "240513"]) {
+    let records = [];
+    function checkStats() {
+      const { pools, ft } = computeQuotaStats({ ...data, records });
+      assert.equal(ft.totalQuota, 5);
+      assert.equal(ft.effectiveRemainingTotal, pools[0].effectiveRemainingQuota);
+      assert.equal(ft.smallMediumRemaining, 1 - pools[0].validWinners + ft.validLargeGrand);
+      assert.equal(ft.safeguardActive, ft.smallMediumRemaining === 0 && ft.remainingLargeGrandSlots > 0);
+      assert.equal(ft.smallMediumCap, 3);
+      assert.ok(ft.validSmallMedium <= ft.smallMediumCap);
+      return ft;
+    }
+    function draw(prizeId) {
+      const result = drawForPrize({ ...data, records, prizeId, random: () => 0 });
+      assert.ok(result.ok, result.error);
+      records = result.records;
+      checkStats();
+      return result.drawnRecords[0];
+    }
+    checkStats();
+    const winners = [...order].map(draw);
+    if (order === "012345") {
+      assert.deepEqual(winners.map(r => r.pool), ["Office FT", "Trainee FT", "Trainee FT", "Office PT", "Office FT", "Office FT"]);
+    }
+    for (const pool of ["Trainee FT", "Office FT"]) {
+      const winner = winners.find(r => r.pool === pool);
+      records = voidWinnerRecord({ records, recordId: winner.recordId }).records;
+      checkStats();
+      const replacement = draw(winner.prizeId);
+      assert.equal(replacement.pool, pool);
+      assert.notEqual(replacement.ticketNo, winner.ticketNo);
+    }
+    assert.equal(checkStats().validLargeGrand, 2);
+    assert.ok(computeQuotaStats({ ...data, records }).pools.every(p => p.validWinners === p.winnerQuota));
+  }
+});
+
+test("mixed FT validation detects combined reserved shortfall and includes Large/Grand-only pools", () => {
+  for (const quota of [1, 2]) {
+    const data = mixedFtDataset(quota);
+    data.poolQuotas[0].allowedTiers = ["Large", "Grand"];
+    const validation = validateDataset(data);
+    const check = validation.checks.find(c => c.key === "ft_quota_vs_large_grand");
+    assert.equal(check.actual, quota);
+    assert.equal(check.status, quota === 1 ? "ERROR" : "OK");
+    assert.equal(validation.ok, quota === 2);
+    assert.equal(validation.summary.ftSmallMediumCap, 2);
+    const { ft } = computeQuotaStats(data);
+    assert.equal(ft.smallMediumCap, 2);
+    assert.equal(ft.effectiveRemainingTotal, quota);
+    assert.equal(ft.safeguardActive, true);
+  }
+});
+
+test("mixed FT void with no spare Office ticket keeps the reserve active on redraw", () => {
+  const data = mixedFtDataset(3, 3);
+  const first = drawForPrize({ ...data, prizeId: "0", random: () => 0 });
+  assert.ok(first.ok, first.error);
+  const { records } = voidWinnerRecord({ records: first.records, recordId: first.records[0].recordId });
+  const { pools, ft } = computeQuotaStats({ ...data, records });
+  assert.equal(pools[0].remainingQuota, 3);
+  assert.equal(ft.effectiveRemainingTotal, 2);
+  assert.equal(ft.safeguardActive, true);
+  const redraw = drawForPrize({ ...data, records, prizeId: "0", random: () => 0 });
+  assert.ok(redraw.ok, redraw.error);
+  assert.equal(redraw.drawnRecords[0].pool, "Trainee FT");
+});
 
 test("engine rejects duplicate people/tickets and non-FT reserved tiers before sampling", () => {
   for (const key of ["participantId", "ticketNo", "Grand", "Large"]) {

@@ -264,8 +264,8 @@ function createApp({
     ? { studioUrl: null, getCachedStatus: disabledHealth, checkStatus: disabledHealth }
     : avatarBridge || avatarBridgeModule.createAvatarBridge({ studioUrl: live2dStudioUrl, autoSelect: false });
   const hasExplicitStaticDir = Boolean(staticDir);
-  const resolvedStaticDir = hasExplicitStaticDir ? path.resolve(staticDir) : process.cwd();
   const fallbackDistDir = path.resolve(__dirname, "..", "product", "dist");
+  const resolvedStaticDir = hasExplicitStaticDir ? path.resolve(staticDir) : fallbackDistDir;
 
   const app = express();
 
@@ -274,6 +274,7 @@ function createApp({
   let mediaConfig = mediaStore.loadMediaConfig(resolvedCacheDir);
   let notifyMirrorChange = null;
   const lotteryStore = new LotteryStore(resolvedCacheDir, dataset, {
+    dataDir: resolvedDataDir,
     mirrorDir: resolvedMirrorDir,
     mirrorRetryMs,
     mirrorFs,

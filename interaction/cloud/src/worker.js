@@ -2,7 +2,7 @@ import { timingSafeEqualStr, verifySeatToken } from './hmac.js';
 export { RaceRoom } from './raceRoom.js';
 
 const error = (code, status) => Response.json({ ok: false, code }, {
-  status, headers: { 'Cache-Control': 'no-store' },
+  status, headers: { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
 });
 
 function forward(env, path, init) {
@@ -32,7 +32,7 @@ export default {
     if (pathname === '/api/public/state' && request.method === 'GET') {
       const response = await forward(env, '/public/state');
       return new Response(response.body, { status: response.status, headers: {
-        'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+        'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
       } });
     }
     if (pathname.startsWith('/api/') || pathname.startsWith('/ws/')) return error('NOT_FOUND', 404);

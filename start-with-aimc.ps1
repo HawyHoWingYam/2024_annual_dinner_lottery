@@ -8,6 +8,7 @@ param(
     [switch]$CheckOnly,
     [switch]$NoVoice,
     [ValidateSet('auto', 'cpu')][string]$Inference,
+    [string]$VoicePython,
     [string]$VoiceEngine,
     [string]$Profiles,
     [string]$MeanvcModels,
@@ -17,7 +18,11 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {
+    # Ignore when invoked without an attached console handle.
+}
 
 $LotteryRoot = $PSScriptRoot
 $Launcher = Join-Path $LotteryRoot "start-show.ps1"
@@ -86,7 +91,7 @@ function Test-VoiceRuntime([string]$Python) {
         if (-not $probe.Start()) { return $false }
         $probe.BeginOutputReadLine()
         $probe.BeginErrorReadLine()
-        if (-not $probe.WaitForExit(7000)) {
+        if (-not $probe.WaitForExit(15000)) {
             # Windows PowerShell 5.1 lacks Process.Kill(entireProcessTree).
             $treeStopped = $false
             try {
@@ -101,9 +106,16 @@ function Test-VoiceRuntime([string]$Python) {
                     $category = New-Object System.Diagnostics.PerformanceCounterCategory 'Process'
                     $snapshot = $category.ReadCategory()
                     $children = @{}
-                    foreach ($name in $snapshot['ID Process'].Keys) {
-                        $parentId = [int]$snapshot['Creating Process ID'][$name].RawValue
-                        $children[$parentId] += @([int]$snapshot['ID Process'][$name].RawValue)
+                    $idCounter = $snapshot['ID Process']
+                    $parentCounter = $snapshot['Creating Process ID']
+                    if ($null -ne $idCounter -and $null -ne $parentCounter) {
+                        foreach ($name in $idCounter.Keys) {
+                            $parentSample = $parentCounter[$name]
+                            $idSample = $idCounter[$name]
+                            if ($null -eq $parentSample -or $null -eq $idSample) { continue }
+                            $parentId = [int]$parentSample.RawValue
+                            $children[$parentId] += @([int]$idSample.RawValue)
+                        }
                     }
                     Stop-ProbeDescendants $probe $children $snapshotTime
                 } finally {
@@ -120,13 +132,21 @@ function Test-VoiceRuntime([string]$Python) {
     }
 }
 
-$voicePython = Join-Path $LotteryRoot "artifacts\mc-onnx\Scripts\python.exe"
-if ($NoVoice -or -not (Test-VoiceRuntime $voicePython)) {
+if ($PSBoundParameters.ContainsKey('VoicePython')) {
+    if ([string]::IsNullOrWhiteSpace($VoicePython)) { throw "Empty path: VoicePython" }
+    $resolvedVoicePython = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($VoicePython)
+} else {
+    $resolvedVoicePython = Join-Path $LotteryRoot "artifacts\mc-onnx\Scripts\python.exe"
+}
+if ($NoVoice -or -not (Test-VoiceRuntime $resolvedVoicePython)) {
     if (-not $NoVoice) {
-        Write-Host "[start-with-aimc] 本機變聲環境不存在、套件載入失敗或逾時 ($voicePython)，將以 -NoVoice 模式委派啟動。" -ForegroundColor Yellow
+        Write-Host "[start-with-aimc] 本機變聲環境不存在、套件載入失敗或逾時 ($resolvedVoicePython)，將以 -NoVoice 模式委派啟動。" -ForegroundColor Yellow
     }
     $forward['NoVoice'] = $true
 } else {
+    if ($PSBoundParameters.ContainsKey('VoicePython')) {
+        $forward['VoicePython'] = $resolvedVoicePython
+    }
     foreach ($key in @('VoiceEngine', 'Profiles', 'MeanvcModels', 'MeanvcAnchors', 'MeanvcSteps')) {
         if ($PSBoundParameters.ContainsKey($key)) { $forward[$key] = $PSBoundParameters[$key] }
     }

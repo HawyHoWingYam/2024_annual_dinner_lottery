@@ -220,7 +220,7 @@ test('HTTP clip bytes, CSP, invalid commands, sanitized initial and live SSE for
   await reader.cancel();
 });
 
-function player() {
+function player(mediaDevices) {
   const windowObj = new EventTarget();
   const plays = [], sinks = [], tones = [];
   const audioEl = {
@@ -249,13 +249,80 @@ function player() {
     }
   }
   const nodes = { audioStatus: {}, audioUnlockBtn: {} };
-  const controller = createGameAudioController({ audioEl, AudioContextCtor, windowObj,
+  const controller = createGameAudioController({ audioEl, AudioContextCtor, windowObj, mediaDevices,
     documentObj: { getElementById: id => nodes[id] } });
   const race = (seq, id, teamId) => windowObj.dispatchEvent(
     new CustomEvent('interaction:race-cue', { detail: { seq, id, teamId } }));
   const sync = (patch, ...args) => controller.sync({ ...defaults, enabled: true, ...patch }, ...args);
-  return { ...nodes, sync, race, audioEl, tones, sinks, plays, stream };
+  return { ...nodes, sync, race, audioEl, tones, sinks, plays, stream, windowObj };
 }
+
+for (const fails of [false, true]) {
+  test('devicechange preserves queued audio during routing ' + (fails ? 'failure and retry' : 'success'), async () => {
+    const devices = new EventTarget();
+    const { sync, audioUnlockBtn, audioEl, plays, sinks } = player(devices);
+    sync({});
+    await audioUnlockBtn.onclick();
+    plays.length = 0;
+    const first = Promise.withResolvers();
+    audioEl.setSinkId = async id => {
+      sinks.push(id);
+      if (sinks.length === 1) await first.promise;
+    };
+    sync({ sinkId: 'usb-pa', manualCue: { seq: 1, id: 'prize_poll_intro' } });
+    await tick();
+    assert.deepEqual(sinks, ['usb-pa']);
+    devices.dispatchEvent(new Event('devicechange'));
+    assert.equal(plays.length, 0);
+    if (fails) first.reject(new Error('USB disconnected'));
+    else first.resolve();
+    await tick();
+    assert.deepEqual(sinks, fails ? ['usb-pa', 'usb-pa'] : ['usb-pa']);
+    assert.deepEqual(plays, ['/api/interaction/audio/clip/prize_poll_intro']);
+  });
+}
+
+test('a device change during active sink verification rechecks the output before trusting it', async () => {
+  const devices = new EventTarget();
+  const { sync, audioEl, audioStatus, sinks } = player(devices);
+  sync({ sinkId: 'usb-pa' });
+  await tick();
+  assert.deepEqual(sinks, ['usb-pa']);
+  const verifying = Promise.withResolvers();
+  audioEl.setSinkId = async id => {
+    sinks.push(id);
+    if (sinks.length === 2) return verifying.promise;
+    throw new Error('USB disconnected');
+  };
+  devices.dispatchEvent(new Event('devicechange'));
+  await tick();
+  assert.equal(sinks.length, 2);
+  devices.dispatchEvent(new Event('devicechange'));
+  verifying.resolve();
+  await tick();
+  assert.deepEqual(sinks, ['usb-pa', 'usb-pa', 'usb-pa']);
+  assert.equal(audioStatus.textContent, 'PA 輸出未就緒');
+});
+
+test('reconnect quietly lowers both cue sequences and announces the race baseline', async () => {
+  const { windowObj, sync, race, audioUnlockBtn, audioEl, plays } = player();
+  const baselines = [];
+  windowObj.addEventListener('interaction:race-baseline', e => baselines.push(e.detail.seq));
+  const manual = seq => ({ manualCue: { id: 'prize_poll_intro', seq } });
+  sync(manual(100), true, 200);
+  await audioUnlockBtn.onclick();
+  plays.length = 0;
+  sync(manual(3), true, 5);
+  sync(manual(3));
+  race(5, 'countdown');
+  assert.deepEqual(plays, []);
+  race(6, 'start');
+  audioEl.onended();
+  sync(manual(4));
+  assert.deepEqual(plays, ['/api/interaction/audio/clip/start', '/api/interaction/audio/clip/prize_poll_intro']);
+  sync({}, true, -1);
+  assert.deepEqual(baselines, [200, 5, 0]);
+});
 
 test('B3 drops locked, replayed and displaced cues, routes once per sink and clears synchronously', async () => {
   const { audioUnlockBtn, race, sync, audioEl, plays, sinks } = player();
@@ -387,7 +454,13 @@ test('A3 safely lists outputs, saves manual ID and level, sends both cues and pa
   };
   const source = await readFile(new URL('../web/console.js', import.meta.url), 'utf8');
   assert.doesNotMatch(source, /innerHTML/);
-  runInNewContext(source, context);
+  context.HTMLMediaElement = class {};
+  const messages = runInNewContext(source + '\nmessages', context);
+  const capability = node('sinkCapability').textContent;
+  assert.match(capability, /setSinkId.*僅可使用「系統預設」.*PA 輸出未就緒.*暫停播放/);
+  assert.doesNotMatch(capability, /將使用系統預設/);
+  assert.match(messages.ROSTER_NOT_LOCKED, /請先鎖定參加者名單/);
+  assert.match(messages.QUIZ_ROSTER_CHANGED, /參加者名單資格已變更/);
   await node('audioRefresh').onclick();
   assert.equal(node('audioSink').length, 3);
   assert.equal(node('audioSink').children[1].text, '<PA>');

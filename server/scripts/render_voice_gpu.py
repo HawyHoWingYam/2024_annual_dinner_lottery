@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
+import warnings
 import wave
 
 import numpy as np
@@ -66,22 +67,30 @@ def chunk_cantonese_text(text: str, max_chars: int = HK_CHUNK_CHARS) -> list[str
     """Pack whole clauses, retaining their punctuation and internal spaces."""
     checked(max_chars > 0, "max_chars must be positive")
     text = text.strip()
-    if len(text) <= max_chars:
-        return [text]
+    if not any(ch.isalnum() for ch in text):
+        return []
+
+    def ascii_token(ch):
+        return ch.isascii() and not ch.isspace()
+
     chunks = []
-    current = ""
     for clause in re.split(r"(?<=[。！？!?；;，,、])", text):
-        if current and len(current) + len(clause) > max_chars:
-            chunks.append(current)
-            current = ""
-        for start in range(0, len(clause), max_chars):
-            part = clause[start:start + max_chars]
-            if len(part) == max_chars:
+        if chunks and len(chunks[-1]) + len(clause) <= max_chars:
+            chunks[-1] += clause
+            continue
+        remaining = clause.strip()
+        while remaining:
+            cut = min(max_chars, len(remaining))
+            if cut < len(remaining) and ascii_token(remaining[cut]):
+                while cut and ascii_token(remaining[cut - 1]):
+                    cut -= 1
+                cut = cut or max_chars
+            part = remaining[:cut].rstrip()
+            remaining = remaining[cut:].lstrip()
+            if any(ch.isalnum() for ch in part):
                 chunks.append(part)
-            else:
-                current += part
-    if current:
-        chunks.append(current)
+            elif chunks and len(chunks[-1]) + len(part) <= max_chars:
+                chunks[-1] += part
     return chunks
 
 
@@ -207,7 +216,7 @@ def resample_to_24k(signal: np.ndarray, src_rate: int) -> np.ndarray:
         positions = np.arange(n_out, dtype=np.float64) * (src_rate / TARGET_RATE)
         cutoff = min(1.0, TARGET_RATE / src_rate) * 0.92
         half = 12
-        offsets = np.arange(-half, half + 1, dtype=np.float64)
+        offsets = np.arange(-half, half + 1, dtype=np.int64)
         base = np.floor(positions).astype(np.int64)
         frac = positions - base
         idx = base[:, None] + offsets[None, :]
@@ -592,6 +601,27 @@ def _resolve_rvc_checkpoint(model_dir: Path, explicit_checkpoint: Path | None = 
     return path.resolve()
 
 
+def _resolve_hk_speakers(args, rows) -> dict[str, str]:
+    voices = {row["voiceId"] for row in rows}
+    speaker = str(getattr(args, "hk_speaker", HK_SPEAKER) or "").strip()
+    overrides = {}
+    for entry in getattr(args, "hk_voice_speaker", None) or []:
+        voice, sep, value = entry.partition("=")
+        voice, value = voice.strip(), value.strip()
+        checked(sep and voice and value, "Expected --hk-voice-speaker VOICE=SPEAKER")
+        checked(voice in voices, f"Unknown HK voice: {voice}")
+        checked(voice not in overrides, f"Duplicate HK voice: {voice}")
+        overrides[voice] = value
+    resolved = {voice: overrides.get(voice, speaker) for voice in sorted(voices)}
+    checked(all(resolved.values()), "Supply a non-empty --hk-speaker")
+    if len(set(resolved.values())) < len(resolved):
+        checked(getattr(args, "allow_shared_hk_speaker", False),
+                f"Distinct voices share the same HK speaker: {resolved}. Supply distinct "
+                "--hk-voice-speaker VOICE=SPEAKER mappings or pass --allow-shared-hk-speaker")
+        warnings.warn(f"Multiple voices intentionally share one HK speaker: {resolved}", UserWarning, stacklevel=2)
+    return resolved
+
+
 def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
     """Compute deterministic provenance configSha256 for the selected backend and parameters."""
     payload: dict = {
@@ -615,7 +645,10 @@ def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
             payload["instruct"] = COSY3_INSTRUCT
         elif args.backend == "hk-qwen3-tts":
             candidates = ("config.json",)
-            payload["hkSpeaker"] = getattr(args, "hk_speaker", HK_SPEAKER)
+            payload["hkSpeaker"] = str(getattr(args, "hk_speaker", HK_SPEAKER) or "").strip()
+            payload["hkSpeakers"] = _resolve_hk_speakers(args, load_plan(args.work))
+            if getattr(args, "allow_shared_hk_speaker", False):
+                payload["allowSharedHkSpeaker"] = True
             payload["maxChunkChars"] = HK_CHUNK_CHARS
             adapter = model_dir / "adapter_config.json"
             if adapter.is_file():
@@ -646,6 +679,7 @@ def compute_config_sha(args: argparse.Namespace, text_hashes=None) -> str:
             payload["rvcConfigSha256"] = sha256_bytes(read_bounded(rvc_cfg.resolve(), 4 * 1024 * 1024))
         payload["rvcPitch"] = float(args.rvc_pitch)
         payload["rvcFormant"] = float(args.rvc_formant)
+        payload["rvcFormantEngine"] = _dsp_engine_provenance() if float(args.rvc_formant) != 0.0 else "none"
         payload["rvcF0Method"] = args.rvc_f0_method
         payload["rvcIndexRate"] = float(args.rvc_index_rate)
     elif args.backend == "mascot-dsp":
@@ -761,8 +795,10 @@ def _load_hk_qwen3_tts_backend(args: argparse.Namespace) -> SimpleNamespace:
     import torch
     from qwen_tts import Qwen3TTSModel
 
-    speaker = getattr(args, "hk_speaker", HK_SPEAKER)
-    checked(speaker.strip(), "Supply a non-empty --hk-speaker")
+    speaker = str(getattr(args, "hk_speaker", HK_SPEAKER) or "").strip()
+    work = getattr(args, "work", None)
+    speakers = _resolve_hk_speakers(args, load_plan(work)) if work and (work / "render.json").is_file() else {}
+    checked(speakers or speaker, "Supply a non-empty --hk-speaker")
     model = Qwen3TTSModel.from_pretrained(
         str(_local_model_dir(args.model_dir)), dtype=torch.bfloat16 if args.device == "cuda" else torch.float32,
         device_map=args.device, attn_implementation="sdpa", local_files_only=True,
@@ -772,8 +808,13 @@ def _load_hk_qwen3_tts_backend(args: argparse.Namespace) -> SimpleNamespace:
         torch.manual_seed(int(hashlib.sha256(key.encode()).hexdigest()[:7], 16))
         parts = []
         rate = None
-        for chunk in chunk_cantonese_text(text):
-            wavs, sr = model.generate_custom_voice(text=[chunk], speaker=[speaker], language=["chinese"])
+        chunks = chunk_cantonese_text(text)
+        checked(bool(chunks), "No speakable text chunks for HK Qwen")
+        voice = row["voiceId"] if isinstance(row, dict) else key.split(":", 1)[0]
+        active = speakers.get(voice, speaker)
+        checked(active, "Supply a non-empty --hk-speaker")
+        for chunk in chunks:
+            wavs, sr = model.generate_custom_voice(text=[chunk], speaker=[active], language=["chinese"])
             checked(sr > 0 and rate in (None, sr), "Inconsistent HK Qwen sample rate")
             rate = int(sr)
             audio = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
@@ -926,13 +967,32 @@ def _ffmpeg_path():
     return str(binary)
 
 
+def _has_scipy_envelope() -> bool:
+    try:
+        from scipy.ndimage import gaussian_filter1d
+        from scipy.signal import istft, stft
+    except ImportError:
+        return False
+    return True
+
+
 def _dsp_engine():
     try:
         from parselmouth import Sound, praat
     except ImportError:
-        _ffmpeg_path()
+        binary = _ffmpeg_path()
+        if not _has_rubberband(binary):
+            checked(_has_scipy_envelope(),
+                    "FFmpeg build lacks rubberband filter; formant DSP requires scipy or praat-parselmouth")
         return "ffmpeg"
     return "parselmouth"
+
+
+def _dsp_engine_provenance() -> str:
+    engine = _dsp_engine()
+    if engine == "parselmouth":
+        return engine
+    return "ffmpeg+rubberband" if _has_rubberband(_ffmpeg_path()) else "ffmpeg+scipy"
 
 
 def _shift_envelope(x, rate, ratio):
@@ -991,14 +1051,16 @@ def _shift_voice(signal, rate, pitch_semitones, formant_shift):
     if _dsp_engine() == "parselmouth":
         from parselmouth import Sound, praat
         sound = Sound(x, sampling_frequency=rate)
-        shifted = praat.call(sound, "Change gender", 75, 600, formant, 0, pitch, 1.0)
+        new_median = 0
         if pitch != 1.0:
-            # Praat's range multiplier alone leaves the median unchanged.
-            # Set the requested semitone offset even for a flat delivery.
+            # Praat's Change gender multiplicatively scales all F0 when given a
+            # non-zero new pitch median, so a single pass shifts median and
+            # preserves relative Cantonese tone contour without pitch^2 scaling.
             track = sound.to_pitch(pitch_floor=75, pitch_ceiling=600)
             median = praat.call(track, "Get quantile", 0, 0, 0.5, "Hertz")
             checked(math.isfinite(median) and median > 0, "Cannot determine voice pitch")
-            shifted = praat.call(shifted, "Change gender", 75, 600, 1.0, median * pitch, 1.0, 1.0)
+            new_median = median * pitch
+        shifted = praat.call(sound, "Change gender", 75, 600, formant, new_median, 1.0, 1.0)
         y = shifted.values[0]
     else:
         y = _ffmpeg_shift(x, rate, pitch, formant)
@@ -1206,7 +1268,10 @@ def run(args: argparse.Namespace) -> dict:
 
     rows = load_plan(work)
     voices = sorted({row["voiceId"] for row in rows})
-    if not (work / "render-origin.json").is_file():
+    legacy = not (work / "render-origin.json").is_file()
+    if args.backend == "hk-qwen3-tts" and args.dry_run and (legacy or not args.model_dir):
+        _resolve_hk_speakers(args, rows)
+    if legacy:
         checked(not receipts.exists(), "Rendering batch is missing its origin record")
         checked(args.dry_run, "Legacy workspace. Keep it for review and prepare a new version before rendering.")
         print(f"{len(rows)} legacy takes, no rendering receipts.")
@@ -1349,6 +1414,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--split-languages", action="store_true")
     parser.add_argument("--max-duration-sec", type=float, help="TTS duration ceiling (default auto, 0 disables)")
     parser.add_argument("--hk-speaker", default=HK_SPEAKER)
+    parser.add_argument("--hk-voice-speaker", action="append", metavar="VOICE=SPEAKER",
+                        help="Per-voice HK Qwen3-TTS built-in speaker mapping")
+    parser.add_argument("--allow-shared-hk-speaker", action="store_true",
+                        help="Explicitly allow distinct voices to share one HK Qwen speaker (emits warning)")
     parser.add_argument("--cosy-no-frontend", action="store_true")
     parser.add_argument("--mascot-pitch", type=float, default=6.5, help="Mascot pitch in semitones")
     parser.add_argument("--mascot-formant", type=float, default=0.35, help="Mascot formant shift [-2, 2]")

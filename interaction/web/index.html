@@ -154,6 +154,7 @@
           <input type="range" id="audioVolume" min="0" max="100" value="90" disabled>
         </label>
         <label>PA 輸出<select id="audioSink" disabled></select></label>
+        <button id="audioAuthorize" class="light">授權掃描 PA 裝置</button>
         <button id="soundcheck" class="light" disabled>PA 試聲</button>
         <button id="pollIntro" class="light" disabled>播獎品投票過場</button>
       </div>
@@ -161,6 +162,7 @@
         <label>手動輸入裝置 ID<input id="sinkId" maxlength="200" autocomplete="off" required></label>
         <button>套用</button>
       </form>
+      <small id="sinkCapability" role="status"></small>
       <small>開啟後請在 B3 解鎖音訊，再試聲。未能確認 PA 輸出請立即靜音。</small>
     </article>
     <article>

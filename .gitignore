@@ -44,3 +44,9 @@ interaction-data/
 *.xlsx
 *.pdf
 interaction/audio/*.wav
+interaction/audio/*.mp3
+
+# local migration packs & agent scratch (never commit to public repo)
+shenzhen-migration-assets-*/
+.codex-tasks/
+SHENZHEN_SETUP.md

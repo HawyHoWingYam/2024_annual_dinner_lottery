@@ -26,12 +26,16 @@ function mentiLink(value) {
   return 'https://www.menti.com/';
 }
 
+const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+const inAppBrowser = /MicroMessenger|WeChat/i.test(ua);
+
 function readCard() {
   const key = 'onigiri.card.v1';
   let data;
   if (location.hash) {
     const params = new URLSearchParams(location.hash.slice(1));
-    history.replaceState(null, '', location.pathname);
+    // Keep the hash intact in WeChat/in-app webviews so "Open in Safari / Browser" hands off the card.
+    if (!inAppBrowser) history.replaceState(null, '', location.pathname);
     data = { token: params.get('t'), code: params.get('c'), menti: params.get('m') };
     try { sessionStorage.removeItem(key); } catch { /* Private browsing. */ }
   } else {
@@ -79,11 +83,24 @@ if (!card) {
     $('toast').textContent = await copyCode(card.code) ? '已複製六位數代號。' : '請照卡輸入六位數代號。';
   });
   $('join').disabled = false;
+  if (inAppBrowser && $('browserHint')) $('browserHint').hidden = false;
 }
 
 const finished = new Set(['SEALED', 'PUBLISHED', 'ABORTED']);
+const ackErrors = {
+  LATE_JOIN_SPECTATE: '本回合已鎖定席位，請看大屏幕。',
+  TOKEN_REVOKED: '此卡已失效，請到接待處補發。',
+  STALE_CONN: '此卡已在另一個瀏覽器入隊。',
+  CUTOFF_PASSED: '已截數，最後批次未能計入。',
+  CONFLICT_BATCH: '批次同步衝突，保留已確認次數。',
+  RATE_LIMITED: '傳送過密，請稍候再試。',
+  ROUND_MISMATCH: '回合已更新，請重新連線。',
+  NOT_RUNNING: '現非作答時段。',
+};
 let socket, ticker, reconnect, round;
 let resumeOnShow = false;
+let blocked = false;
+let lastAckNotice = null;
 let offset = 0;
 let retries = 0;
 let nextHeartbeat = 0;
@@ -94,6 +111,10 @@ const frozen = new Map();
 const now = () => Date.now() + offset;
 const connected = () => socket?.readyState === WebSocket.OPEN;
 const send = frame => socket.send(JSON.stringify(frame));
+const inActiveRound = () => Boolean(
+  round && !finished.has(round.state) && round.state !== 'LOBBY' &&
+  round.sealAt !== null && now() < round.sealAt
+);
 
 function syncReceipt(msg) {
   acked = new Set(msg.ackedSeqs);
@@ -108,6 +129,7 @@ function syncRound(msg) {
     frozen.clear();
     deltas.clear();
     acked.clear();
+    lastAckNotice = null;
     local = 0;
     $('local').textContent = $('confirmed').textContent = '0';
   }
@@ -125,17 +147,23 @@ function syncRound(msg) {
   $('mode').textContent = title;
   $('goal').textContent = goal;
   tick();
-  if (finished.has(msg.state)) clearInterval(ticker);
+  if (finished.has(msg.state)) {
+    clearInterval(ticker);
+    ticker = null;
+  }
 }
 
 function flushBatches(t) {
-  const { startAt, sealAt, batchIntervalMs, batchCount, roundId } = round;
+  const { startAt, endAt, sealAt, batchIntervalMs, batchCount, roundId } = round;
   const complete = Math.min(batchCount, Math.floor((t - startAt) / batchIntervalMs));
   for (let seq = 1; seq <= complete; seq++) {
     if (acked.has(seq)) continue;
     const last = seq === batchCount;
     if (!frozen.has(seq)) {
-      const jitter = Math.random() * Math.min(last ? 2000 : 2500, batchIntervalMs / 2);
+      const maxJitter = last
+        ? Math.min(2000, Math.max(0, (sealAt - endAt) * 0.5))
+        : Math.min(2500, batchIntervalMs / 2);
+      const jitter = Math.random() * maxJitter;
       frozen.set(seq, { delta: deltas.get(seq) ?? 0, due: startAt + seq * batchIntervalMs + jitter });
     }
     const batch = frozen.get(seq);
@@ -161,6 +189,7 @@ function tick() {
   if (!round) return;
   const t = now();
   const { state, startAt, endAt, sealAt } = round;
+  const notice = lastAckNotice && t < lastAckNotice.until ? lastAckNotice.text : null;
   if (finished.has(state)) {
     const status = state === 'ABORTED' ? '回合已中止，請留意主持人指示。'
       : state === 'PUBLISHED' ? '成績已公布，請看大屏幕！' : '已封盤，請留意大屏幕。';
@@ -170,16 +199,16 @@ function tick() {
       send({ type: 'heartbeat' });
       nextHeartbeat = t + 8000;
     }
-    renderTap('等候倒數', '就緒', connected() ? '已入隊，請保持畫面開啟。' : '正在重新連線…');
+    renderTap('等候倒數', '就緒', notice ?? (connected() ? '已入隊，請保持畫面開啟。' : '正在重新連線…'));
   } else if (t < startAt) {
-    renderTap('準備好！', Math.ceil((startAt - t) / 1000), '倒數後，盡快連按大按鈕。');
+    renderTap('準備好！', Math.ceil((startAt - t) / 1000), notice ?? '倒數後，盡快連按大按鈕。');
   } else {
     flushBatches(t);
     if (t < endAt) {
-      const status = connected() ? '不停連按，為隊伍打氣！' : '正在重新連線，可繼續點擊。';
+      const status = notice ?? (connected() ? '不停連按，為隊伍打氣！' : '正在重新連線，可繼續點擊。');
       renderTap('按我！', Math.ceil((endAt - t) / 1000) + ' 秒', status, true);
     } else {
-      renderTap('停止點擊', '完場', t < sealAt ? '同步最後一批點擊中…' : '結算中，請稍候。');
+      renderTap('停止點擊', '完場', notice ?? (t < sealAt ? '同步最後一批點擊中…' : '結算中，請稍候。'));
     }
   }
 }
@@ -194,18 +223,31 @@ $('tap').addEventListener('click', ev => {
   $('local').textContent = ++local;
 });
 
-function stop() {
+function closeSocket() {
   clearTimeout(reconnect);
-  clearInterval(ticker);
+  reconnect = null;
   const previous = socket;
   socket = null;
   previous?.close(1000);
 }
 
-function connect() {
-  stop();
+function stop() {
+  closeSocket();
+  clearInterval(ticker);
+  ticker = null;
+}
+
+function connect(preserveActive = false) {
+  closeSocket();
   $('retry').hidden = true;
-  renderTap('等候入隊', '準備', '正在連線…');
+  if (preserveActive && inActiveRound()) {
+    if (!ticker) ticker = setInterval(tick, 80);
+    tick();
+  } else {
+    clearInterval(ticker);
+    ticker = null;
+    renderTap('等候入隊', '準備', '正在連線…');
+  }
   const url = new URL('/ws/player', location.origin);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('token', card.token);
@@ -217,12 +259,26 @@ function connect() {
     if (msg.type === 'hello' || msg.type === 'state') {
       if (msg.type === 'hello') {
         joined = true;
-        ticker = setInterval(tick, 80);
+        if (!ticker) ticker = setInterval(tick, 80);
       }
       syncRound(msg);
-    } else if (msg.type === 'ack' && msg.roundId === round?.roundId) {
-      if (msg.ackedSeqs) syncReceipt(msg);
-      if (msg.code === 'EARLY_BATCH' && frozen.has(msg.seq)) frozen.get(msg.seq).due = now() + 550;
+    } else if (msg.type === 'ack' && (msg.roundId === round?.roundId || msg.ok === false)) {
+      if (msg.ackedSeqs && msg.roundId === round?.roundId) syncReceipt(msg);
+      if (msg.ok === false) {
+        if (msg.code === 'EARLY_BATCH') {
+          if (frozen.has(msg.seq)) frozen.get(msg.seq).due = now() + 550;
+        } else if (msg.code === 'TOKEN_REVOKED' || msg.code === 'STALE_CONN' || msg.code === 'LATE_JOIN_SPECTATE') {
+          blocked = msg.code === 'TOKEN_REVOKED' || msg.code === 'STALE_CONN';
+          if (msg.code === 'TOKEN_REVOKED') $('join').disabled = true;
+          stop();
+          renderTap('暫停', '—', ackErrors[msg.code]);
+          $('retry').hidden = blocked || msg.code === 'LATE_JOIN_SPECTATE';
+        } else {
+          const text = ackErrors[msg.code] || ('同步失敗（' + (msg.code || 'ERROR') + '）');
+          lastAckNotice = { text, until: now() + 4000 };
+          if ($('status')) $('status').textContent = text;
+        }
+      }
     }
   };
   live.onclose = event => {
@@ -233,14 +289,25 @@ function connect() {
       4009: '此卡已在另一個瀏覽器入隊。',
       4003: '此卡已失效，請到接待處補發。',
       4004: event.reason === 'LATE_JOIN_SPECTATE' ? '本回合已鎖定席位，請看大屏幕。' : '未開放入隊，請等候主持人指示。',
+      1008: '連線已被系統中斷，請稍候重試。',
     }[event.code];
-    if (!reason && retries++ < 3) {
-      reconnect = setTimeout(connect, 600 * retries + Math.random() * 600);
-      return;
+    if (!reason) {
+      if (inActiveRound()) {
+        retries++;
+        const delay = Math.min(2500, 500 * Math.pow(1.5, Math.min(retries - 1, 4))) + Math.random() * 400;
+        reconnect = setTimeout(() => connect(true), delay);
+        tick();
+        return;
+      }
+      if (retries++ < 3) {
+        reconnect = setTimeout(() => connect(false), Math.min(2500, 600 * retries) + Math.random() * 600);
+        return;
+      }
     }
+    blocked = event.code === 4003 || event.code === 4009;
     stop();
     renderTap('暫停', '—', reason ?? '未能連線，請檢查網絡或重新掃卡。');
-    $('retry').hidden = event.code === 4003 || event.code === 4009;
+    $('retry').hidden = blocked;
     if (event.code === 4003) $('join').disabled = true;
   };
 }
@@ -250,16 +317,39 @@ function showRace(play) {
   $('menti').hidden = play;
   document.body.classList.toggle('playing', play);
   retries = 0;
-  if (play) connect();
-  else stop();
+  if (play) {
+    if (!$('join').disabled) {
+      blocked = false;
+      connect(false);
+    }
+  } else {
+    stop();
+  }
+}
+function maybeReconnect() {
+  if (blocked || $('race').hidden || connected() || socket?.readyState === 0) return;
+  if (finished.has(round?.state)) return;
+  if (resumeOnShow || inActiveRound() || !$('retry').hidden || reconnect) {
+    resumeOnShow = false;
+    connect(inActiveRound());
+  }
 }
 $('join').addEventListener('click', () => showRace(true));
 $('retry').addEventListener('click', () => showRace(true));
 $('back').addEventListener('click', () => showRace(false));
 window.addEventListener('pagehide', () => {
-  resumeOnShow = !!socket && !finished.has(round?.state);
+  resumeOnShow = !blocked && (!!socket || inActiveRound()) && !finished.has(round?.state);
   stop();
 });
 window.addEventListener('pageshow', event => {
-  if (event.persisted && resumeOnShow && !$('race').hidden) connect();
+  if (event.persisted && resumeOnShow && !$('race').hidden && !blocked) {
+    resumeOnShow = false;
+    connect(inActiveRound());
+  }
+});
+document.addEventListener?.('visibilitychange', () => {
+  if (document.visibilityState === 'visible') maybeReconnect();
+});
+window.addEventListener('online', () => {
+  maybeReconnect();
 });
