@@ -7,41 +7,56 @@ class HostTake extends AudioWorkletProcessor {
     this.samples = new Int16Array(16000 * 20);
     this.ended = false;
     this.captured = this.phase = this.level = 0;
-    this.port.onmessage = ({ data }) => {
+    this.port.onmessage = event => {
+      const data = event?.data;
       if (data === "finish") this.finish();
-      if (data === "abort") {
-        this.ended = true;
-        this.samples = null;
-      }
+      else if (data === "abort") this.abort();
     };
+  }
+
+  abort() {
+    if (this.ended) return;
+    this.ended = true;
+    this.samples = null;
+    this.level = 0;
   }
 
   finish() {
     if (this.ended) return;
     this.ended = true;
-    const pcm = this.samples.slice(0, this.captured);
+    const pcm = this.samples ? this.samples.slice(0, this.captured) : new Int16Array(0);
     this.samples = null;
+    this.level = 0;
     this.port.postMessage({ type:"take", pcm }, [pcm.buffer]);
   }
 
   invalid() {
-    this.ended = true;
-    this.samples = null;
+    if (this.ended) return false;
+    this.abort();
     this.port.postMessage({ type:"invalid" });
     return false;
   }
 
   process(inputs, outputs) {
-    outputs[0]?.[0]?.fill(0);
+    if (outputs) {
+      for (let b=0; b<outputs.length; b++) {
+        const bus = outputs[b];
+        if (!bus) continue;
+        for (let c=0; c<bus.length; c++) bus[c]?.fill(0);
+      }
+    }
     if (this.ended) return false;
     if (sampleRate !== 48000) return this.invalid();
-    const source = inputs[0]?.[0];
+    const source = inputs?.[0]?.[0];
     if (!source) return true;
-    for (let i=0; i<source.length; i++) {
+    const length = source.length;
+    if (typeof length !== "number" || !Number.isInteger(length) || length < 0 || !this.samples)
+      return this.invalid();
+    for (let i=0; i<length; i++) {
       // The stage interpolator completes one converted sample every three
       // output frames. Decimate only this stream, never the mic node.
       const v = source[i];
-      if (!Number.isFinite(v)) return this.invalid();
+      if (typeof v !== "number" || !Number.isFinite(v)) return this.invalid();
       if (++this.phase < 3) continue;
       this.phase = 0;
       this.level = Math.max(this.level, Math.abs(v));

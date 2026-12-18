@@ -29,29 +29,52 @@ function json(file,limit=64*1024*1024) {
   return JSON.parse(readBytes(file,limit).toString("utf8").replace(/^\uFEFF/,""));
 }
 function write(folder,file,content) {
-  fs.writeFileSync(path.join(folder,file),content,{flag:"wx"});
+  const target=path.resolve(folder,file);
+  check(inside(path.resolve(folder),target),"輸出路徑無效。");
+  const bytes=Buffer.isBuffer(content) ? content : Buffer.from(String(content),"utf8");
+  const fd=fs.openSync(target,"wx");
+  try {
+    for (let offset=0;offset<bytes.length;) {
+      const written=fs.writeSync(fd,bytes,offset,bytes.length-offset);
+      check(written>0,"寫入失敗。");
+      offset+=written;
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 function inside(root, file) {
   const relative=path.relative(root,file);
   return relative && !relative.startsWith(".."+path.sep) && relative!==".." && !path.isAbsolute(relative);
 }
+function localName(name) {
+  return typeof name==="string" && name.trim().length>0 && !/[\x00-\x1f]/.test(name) &&
+    !/^[\\/]{2}/.test(name.trim()) && !/^(?![a-zA-Z]:[\\/])[a-zA-Z][a-zA-Z0-9+.-]*:/.test(name.trim());
+}
+function assertLocalPython(python) {
+  check(localName(python) && !python.trim().startsWith("-"),"請選用本機 Python。");
+}
 function local(root,name,output=false) {
-  check(typeof name==="string" && name && !/^(\\\\|\/\/)/.test(name),"請使用本機路徑。");
-  const target=path.resolve(name), existing=output ? path.dirname(target) : target;
-  check(inside(root,target),"請在本機 artifacts 內使用獨立的工作目錄或清單。");
-  check(!path.relative(existing,fs.realpathSync(existing)) && !fs.lstatSync(existing).isSymbolicLink(),
+  check(localName(name),"請使用本機路徑。");
+  const base=path.resolve(root), target=path.resolve(name);
+  const existing=output ? path.dirname(target) : target;
+  check(inside(base,target),"請在本機 artifacts 內使用獨立的工作目錄或清單。");
+  const stat=fs.lstatSync(existing,{throwIfNoEntry:false});
+  check(stat,"工作目錄或清單不存在。");
+  check(!stat.isSymbolicLink() && !path.relative(existing,fs.realpathSync(existing)),
     "工作目錄不可包含連結。");
-  if (output) check(!fs.existsSync(target),"輸出已存在，請另選新目錄。");
+  if (output) check(!fs.lstatSync(target,{throwIfNoEntry:false}),"輸出已存在，請另選新目錄。");
   return target;
 }
 
 // Verify the original snapshot without consulting an event or regenerating
 // names. The existing build step still checks the actual data when authorised.
 function validateWork(jobs) {
-  check(jobs.schema===1 && jobs.channel==="roles" && jobs.style==="edge-beats" &&
+  check(jobs && typeof jobs==="object" && !Array.isArray(jobs) && jobs.schema===1 && jobs.channel==="roles" && jobs.style==="edge-beats" &&
     jobs.model==="edge-beats-1" && !jobs.pilot && !jobs.publicOnly && !jobs.synthetic && !jobs.candidate &&
     typeof jobs.version==="string" && VERSION.test(jobs.version) && HEX(jobs.planHash) &&
-    !["approved","flags","history","review","reviewScopes","scopes"].some(key=>Object.hasOwn(jobs,key)) &&
+    !["approved","flags","history","review","reviewScopes","scopes","renderProvenance","renderId"].some(key=>Object.hasOwn(jobs,key)) &&
     Array.isArray(jobs.roles) && jobs.roles.length &&
     Array.isArray(jobs.entries), "只接受完整的原始節奏版角色工作，不能以試音、備援或候選工作為底稿。");
   const roles=new Set(jobs.roles.map(r=>roleKey(selectRole(r))));
@@ -108,7 +131,7 @@ function target(jobs,pick,automatic=false,opening=false) {
 }
 
 function loadVerified(comparison,request,python="python") {
-  check(python && !/^(\\\\|\/\/)/.test(python),"請選用本機 Python。");
+  assertLocalPython(python);
   try {
     const data=execFileSync(python,["-B","-X","utf8",path.join(__dirname,"scripts/expressive_compare.py"),
       "--verify",comparison,"--candidate-audio"],{
@@ -125,20 +148,28 @@ function loadVerified(comparison,request,python="python") {
 // Python rechecks all sources against this fixed public page. It receives
 // neither the selected schedule nor any private path.
 function loadAutomatic(python="python") {
-  check(python && !/^(\\\\|\/\/)/.test(python),"請選用本機 Python。");
-  const data=execFileSync(python,["-B","-X","utf8",path.join(__dirname,"scripts/delivery_lab.py"),
-    "--export-automatic"],{encoding:"utf8",windowsHide:true,timeout:120000,maxBuffer:20*1024*1024,
-                           stdio:["ignore","pipe","pipe"]});
-  return JSON.parse(data);
+  assertLocalPython(python);
+  try {
+    const data=execFileSync(python,["-B","-X","utf8",path.join(__dirname,"scripts/delivery_lab.py"),
+      "--export-automatic"],{encoding:"utf8",windowsHide:true,timeout:120000,maxBuffer:20*1024*1024,
+                             stdio:["ignore","pipe","pipe"]});
+    return JSON.parse(data);
+  } catch (error) {
+    throw new Error("未能核對自動主持試音。" + (error.stderr ? String(error.stderr).trim().slice(-400) : ""));
+  }
 }
 
 function loadOpening(folder,python="python") {
-  check(python && !/^(\\\\|\/\/)/.test(python),"請選用本機 Python。");
-  // Only the selected public comparison directory leaves this process.
-  const raw=execFileSync(python,["-B","-X","utf8",path.join(__dirname,"scripts/opening_compare.py"),
-    "--export",folder],{encoding:"utf8",windowsHide:true,timeout:120000,maxBuffer:48*1024*1024,
-                         stdio:["ignore","pipe","pipe"]});
-  return JSON.parse(raw);
+  assertLocalPython(python);
+  try {
+    // Only the selected public comparison directory leaves this process.
+    const raw=execFileSync(python,["-B","-X","utf8",path.join(__dirname,"scripts/opening_compare.py"),
+      "--export",folder],{encoding:"utf8",windowsHide:true,timeout:120000,maxBuffer:48*1024*1024,
+                           stdio:["ignore","pipe","pipe"]});
+    return JSON.parse(raw);
+  } catch (error) {
+    throw new Error("未能核對開獎試音。" + (error.stderr ? String(error.stderr).trim().slice(-400) : ""));
+  }
 }
 
 // Recheck the source split when opening a previously created workspace too.
@@ -175,14 +206,24 @@ function validateClip(clip) {
 // both old and new digests, so swapping complete files is still detectable.
 function register(jobs,byTake,byHash,remember) {
   const record=jobs.candidate;
+  check(record && typeof record==="object" && !Array.isArray(record),"全句候選來源紀錄不完整。");
   const {checksum,...body}=record;
-  check([1,2,3].includes(record.schema) && record.version===jobs.version && record.planHash===jobs.planHash &&
+  check(!Object.hasOwn(jobs,"renderProvenance") && !Object.hasOwn(jobs,"renderId") &&
+    typeof record.version==="string" && VERSION.test(record.version) && record.version===jobs.version &&
+    typeof record.baseVersion==="string" && VERSION.test(record.baseVersion) &&
+    record.baseVersion.toLowerCase()!==jobs.version.toLowerCase(),"全句候選來源紀錄不完整。");
+  check([1,2,3].includes(record.schema) && record.planHash===jobs.planHash &&
     checksum===digest(JSON.stringify(body)) &&
     Array.isArray(record.replacements) && record.replacements.length>0,"全句候選來源紀錄不完整。");
   sourceGroups(record,record.replacements);
   check(new Set(record.replacements.map(r=>r.sourceSha256)).size===record.replacements.length,
     "全句候選來源紀錄不完整。");
+  const seenTakes=new Set(), seenSha=new Set();
   for (const item of record.replacements) {
+    check(!seenTakes.has(item.takeId) && !seenSha.has(item.sha256) && item.previousSha256!==item.sha256,
+      "全句候選錄音重複或未變更。");
+    seenTakes.add(item.takeId);
+    seenSha.add(item.sha256);
     validateClip(item);
     const row=target(jobs,item,AUTO.has(item.scene),item.from==="opening");
     const old=byTake.get(item.takeId);
@@ -210,7 +251,9 @@ function selectedClips(jobs,choices,comparison,python,load=loadVerified,automati
   rows.forEach((row,i)=>{
     const clip=verified.clips[i], pick=picks[i];
     validateClip(clip);
+    check(typeof clip.audio==="string" && clip.audio.length>0,"錄音編碼無效。");
     const bytes=Buffer.from(clip.audio,"base64");
+    check(bytes.toString("base64")===clip.audio,"錄音編碼無效。");
     const info=audioInfo(bytes,"wav");
     check((!opening || sameRole(clip,row)) && clip.voiceId===row.voiceId && clip.scene===pick.scene &&
       clip.text===row.spokenText &&
@@ -274,8 +317,9 @@ function selectSources(jobs,choices,comparison,automatic,opening,python,load,rea
   return chosen;
 }
 
-async function candidate(options, {root=ROOT, load=loadVerified, readAuto=loadAutomatic, readOpening=loadOpening}={}) {
+async function candidate(options, {root=ROOT, load=loadVerified, readAuto=loadAutomatic, readOpening=loadOpening, stage=stageFolder}={}) {
   const production=require("./voiceProduction");
+  root=path.resolve(root);
   const work=local(root,options.work);
   const comparison=options.comparison===undefined ? null : local(root,options.comparison);
   const autoDir=options["automatic-comparison"];
@@ -288,19 +332,22 @@ async function candidate(options, {root=ROOT, load=loadVerified, readAuto=loadAu
   const selection=local(root,options.selection), out=local(root,options.out,true);
   check((path.dirname(out)===root || path.dirname(out)===path.dirname(work)) &&
         ![work,comparison,automatic,opening].some(src=>src && inside(src,out)) && path.extname(selection)===".json" &&
-        !fs.existsSync(path.join(work,"manifest.json")),"請另開獨立候選目錄，並指定原始工作及 JSON 選擇清單。");
+        !fs.lstatSync(path.join(work,"manifest.json"),{throwIfNoEntry:false}),"請另開獨立候選目錄，並指定原始工作及 JSON 選擇清單。");
   const choices=json(selection,32768), jobs=json(path.join(work,"jobs.json"));
   validateWork(jobs);
   check(typeof options.version==="string" && VERSION.test(options.version) &&
     options.version.toLowerCase()!==jobs.version.toLowerCase(),
     "請指定不同的新版本。");
-  check(choices.baseVersion===jobs.version && choices.planHash===jobs.planHash &&
+  check(choices && typeof choices==="object" && !Array.isArray(choices) &&
+    choices.baseVersion===jobs.version && choices.planHash===jobs.planHash &&
     Array.isArray(choices.picks) && choices.picks.length>0 &&
     choices.picks.length<=94,"底稿版本、排程摘要、試音批次或數量不符。");
   const selected=selectSources(jobs,choices,comparison,automatic,opening,options.python,load,readAuto,readOpening);
 
   const reader=production.takeReader(work,jobs);
-  return stageFolder(out,async folder=>{
+  let stagingDir=null;
+  async function writeCandidate(folder) {
+    stagingDir=folder;
     const takes=path.join(folder,"takes");
     fs.mkdirSync(takes);
     const replacements=[];
@@ -330,18 +377,34 @@ async function candidate(options, {root=ROOT, load=loadVerified, readAuto=loadAu
     const ledger={schema:choices.schema,baseVersion:jobs.version,version:options.version,planHash:jobs.planHash,
       ...source,replacements};
     const next={...jobs,version:options.version,candidate:{...ledger,checksum:digest(JSON.stringify(ledger))}};
+    delete next.renderProvenance;
+    delete next.renderId;
     write(folder,"jobs.json",JSON.stringify(next));
     write(folder,"metrics.json",JSON.stringify(reader.metrics));
     const report=production.coverage({work:folder});
     check(report.totals.unavailable===0 && report.totals.approved===0 &&
           report.roles.every(role=>role.readyForReview),"候選覆蓋不完整。");
-    write(folder,"coverage.json",JSON.stringify(report,null,2));
+    const sourceWarning=Object.hasOwn(report,"sourceWarning") ? report.sourceWarning :
+      (report.sourceChecked ? null : "live-data-not-supplied");
+    const coverageReport=Object.hasOwn(report,"sourceWarning") ? report : {...report,sourceWarning};
+    write(folder,"coverage.json",JSON.stringify(coverageReport,null,2));
     production.review({work:folder,out:path.join(folder,"review-scoped.html")});
     return {version:next.version,baseVersion:jobs.version,planHash:next.planHash,...source,
+      sourceChecked:Boolean(coverageReport.sourceChecked),sourceWarning,
       pending:report.totals.pending,changed:replacements.length,review:"review-scoped.html",
       selected:replacements.map(({takeId,voiceId,personality,emotion,scene,lufs,previousLufs,useCount})=>
         ({takeId,voiceId,personality,emotion,scene,lufs,previousLufs,...(useCount ? {useCount} : {})}))};
-  });
+  }
+  try {
+    return await stage(out,writeCandidate);
+  } catch (error) {
+    if (stagingDir && path.dirname(stagingDir)===path.dirname(out) && stagingDir!==out &&
+        /^\.audio-staging-.+/.test(path.basename(stagingDir)) &&
+        fs.lstatSync(stagingDir,{throwIfNoEntry:false})) {
+      fs.rmSync(stagingDir,{recursive:true,force:true,maxRetries:5,retryDelay:50});
+    }
+    throw error;
+  }
 }
 
 module.exports = {candidate,register,selectedClips,loadAutomatic,loadOpening};

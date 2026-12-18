@@ -1,18 +1,57 @@
 // Served only by motion_path.py inside its temporary Playwright context.
 // The real stage worker owns the VideoFrame and calls the unmodified step().
 // Only the three model objects installed by prepareModels are synthetic.
+const point = (x, y) => ({x, y, z: 0, visibility: 1});
+
+function frameDims(input) {
+  return [input?.displayWidth || input?.videoWidth || input?.width || 1280,
+          input?.displayHeight || input?.videoHeight || input?.height || 720];
+}
+
+export function buildPoseLandmarks(pulseName, frameW = 1280, frameH = 720) {
+  const is = (...names) => names.includes(pulseName);
+  // Studio normalizes vertical motion by the shoulder span in pixels.
+  const spanPx = .20 * Math.min(frameW, frameH);
+  const ux = spanPx / frameW, uy = spanPx / frameH;
+  const baseShY = .56, baseAnkleY = .94;
+  const shY = baseShY - (is('rise') ? .40 * uy : 0);
+  const noseY = shY - .72 * uy;
+  const liftL = is('armL', 'maskedL', 'limbs', 'return');
+  const liftR = is('armR', 'limbs');
+  const armLift = 1.30 * uy, ankleLift = .40 * uy;
+  const pts = Array.from({length: 33}, () => point(.5, noseY));
+  pts[2] = point(.5 + .10 * ux, noseY - .10 * uy);
+  pts[5] = point(.5 - .10 * ux, noseY - .10 * uy);
+  pts[7] = point(.5 + .20 * ux, noseY);
+  pts[8] = point(.5 - .20 * ux, noseY);
+  pts[11] = point(.5 + .50 * ux, shY);
+  pts[12] = point(.5 - .50 * ux, shY);
+  pts[15] = point(.5 + .90 * ux, shY - (liftR ? armLift : 0));
+  pts[16] = point(.5 - .90 * ux, shY - (liftL ? armLift : 0));
+  pts[23] = point(.5 + .25 * ux, shY + 1.30 * uy);
+  pts[24] = point(.5 - .25 * ux, shY + 1.30 * uy);
+  pts[27] = point(.5 + .25 * ux, baseAnkleY - (is('stepR', 'feet', 'limbs') ? ankleLift : 0));
+  pts[28] = point(.5 - .25 * ux, baseAnkleY - (is('stepL', 'feet', 'limbs', 'return') ? ankleLift : 0));
+  return pts;
+}
+
+export function buildHandLandmarks(pulseName, frameW = 1280, frameH = 720) {
+  const pose = buildPoseLandmarks(pulseName, frameW, frameH);
+  const sides = pulseName === 'blank' ? [] : ['noL', 'maskedL', 'armR'].includes(pulseName)
+    ? ['Right'] : pulseName === 'armL' ? ['Left'] : ['Left', 'Right'];
+  return {
+    handedness: sides.map(categoryName => [{categoryName, score: 1}]),
+    landmarks: sides.map(side => Array.from({length: 21}, () => ({...pose[side === 'Left' ? 16 : 15]}))),
+  };
+}
+
 export function installModels(Tracker) {
   let pulse = {id: 0, name: 'rest'}, reported = -1;
   self.addEventListener('message', e => {
     if (e.data?.type === 'test-motion-input') pulse = e.data.pulse;
   }, true);
-  const point = (x, y) => ({x, y, z: 0, visibility: 1});
   const blank = () => pulse.name === 'blank';
   const is = (...names) => names.includes(pulse.name);
-  const height = () => is('rise') ? .48 : .56;
-  const liftL = () => is('armL', 'maskedL', 'limbs', 'return');
-  const liftR = () => is('armR', 'limbs');
-
   // Labels denote the character's anatomical side. In the mirrored view
   // L is screen-right: raw right blendshapes, wrist 16 and ankle 28.
   function face() {
@@ -29,27 +68,11 @@ export function installModels(Tracker) {
       faceBlendshapes: [{categories: Object.entries(blend).map(([categoryName, score]) => ({categoryName, score}))}],
     };
   }
-  function pose() {
-    if (blank()) return {landmarks: []};
-    const h = height(), nose = h - .144;
-    const pts = Array.from({length: 33}, () => point(.5, nose));
-    pts[2] = point(.52, nose-.02); pts[5] = point(.48, nose-.02);
-    pts[7] = point(.54, nose); pts[8] = point(.46, nose);
-    pts[11] = point(.60, h); pts[12] = point(.40, h);
-    pts[15] = point(.68, h - (liftR() ? .25 : 0));
-    pts[16] = point(.32, h - (liftL() ? .25 : 0));
-    pts[23] = point(.55, h+.26); pts[24] = point(.45, h+.26);
-    pts[27] = point(.55, is('stepR', 'feet', 'limbs') ? .86 : .94);
-    pts[28] = point(.45, is('stepL', 'feet', 'limbs', 'return') ? .86 : .94);
-    return {landmarks: [pts]};
+  function pose(input) {
+    return {landmarks: blank() ? [] : [buildPoseLandmarks(pulse.name, ...frameDims(input))]};
   }
-  function hands() {
-    const sides = blank() ? [] : is('noL','maskedL','armR') ? ['Right'] : is('armL') ? ['Left'] : ['Left','Right'];
-    return {
-      handedness: sides.map(categoryName => [{categoryName, score: 1}]),
-      landmarks: sides.map(side => Array.from({length: 21}, () => point(
-        side === 'Left' ? .32 : .68, height() - ((side === 'Left' ? liftL() : liftR()) ? .25 : 0)))),
-    };
+  function hands(input) {
+    return buildHandLandmarks(pulse.name, ...frameDims(input));
   }
   Tracker.prototype.prepareModels = async function(_session, options = {}) {
     const detector = this.detector;
@@ -57,8 +80,8 @@ export function installModels(Tracker) {
     const delegate = 'synthetic';
     const model = (which, method, produce) => ({
       close() {},
-      [method]() {
-        const result = produce();
+      [method](input) {
+        const result = produce(input);
         if (reportedBy[which] !== pulse.id) {
           reportedBy[which] = pulse.id;
           // Separate clocks share an epoch. No synthetic tracking result is

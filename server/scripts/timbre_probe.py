@@ -12,10 +12,12 @@ import argparse
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 if __package__:
     from . import whole_handoff as h
@@ -37,15 +39,50 @@ EXTRA = {
 }
 
 
+WORKER_TIMEOUT = 180
+DRIVE_REMOTE = 4
+
+
+def _drive_type(root):
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    get_drive_type = ctypes.WinDLL("kernel32", winmode=0x800).GetDriveTypeW
+    get_drive_type.argtypes = [wintypes.LPCWSTR]
+    get_drive_type.restype = wintypes.UINT
+    return int(get_drive_type(root))
+
+
+def local_physical(path):
+    path = Path(path)
+    h.check(not path.drive.startswith("\\\\") and not str(path).startswith(("//", "\\\\")),
+            "UNC paths are not allowed")
+    if path.drive:
+        root = path.drive if path.drive.endswith(("\\", "/")) else path.drive + "\\"
+        h.check(_drive_type(root) != DRIVE_REMOTE, "Network drive (DRIVE_REMOTE) is not allowed")
+    for part in (*reversed(path.parents), path):
+        h.check(not part.is_symlink() and not getattr(part, "is_junction", lambda: False)(),
+                "Symlinks and junctions are not allowed")
+    return h.physical(path)
+
+
+def _validate_timeout(timeout):
+    h.check(isinstance(timeout, int) and not isinstance(timeout, bool) and 1 <= timeout <= 86400,
+            "Timeout must be an integer from 1 to 86400 seconds")
+
+
 def inputs(holdout):
     return [*h.PINS, *(EXTRA if holdout else ())]
 
 
 def sources(holdout):
+    local_physical(h.SOURCE)
+    local_physical(h.SOURCE / "audio")
     rows, raw, manifest = h.sources()
     if holdout:
         for key, (sha, ms) in EXTRA.items():
-            body = h.bounded(h.ART/"demo-whole-v2/audio"/(sha+".wav"), 1024*1024)
+            body = h.bounded(local_physical(h.ART/"demo-whole-v2/audio"/(sha+".wav")), 1024*1024)
             h.check(h.digest(body) == sha, "保留組合成 WAV 內容不符。")
             rows[key] = dict(sha256=sha, durationMs=ms)
             raw[key] = body
@@ -56,7 +93,7 @@ def output_path(path):
     path = path.absolute()
     h.check(path.parent == h.ART and re.fullmatch(r"timbre-probe-[A-Za-z0-9_-]{1,64}\.json", path.name),
             "請用 artifacts/timbre-probe-新編號.json。")
-    h.physical(path)
+    local_physical(path)
     h.check(not path.exists(), "報告已存在，請改用新編號。")
     return path
 
@@ -216,6 +253,7 @@ def measures(np, fraction, weight, rms, neural, actual, control):
 
 
 def join(np, records):
+    h.check(bool(records), "No records to join")
     return tuple({k: np.concatenate([r[index][k] for r in records]) for k in records[0][index]}
                  for index in (0, 1))
 
@@ -237,11 +275,14 @@ def analyse(np, stream, signal):
 def worker(holdout):
     """Private pipe with only the resampled, pinned inputs, no file arguments."""
     import numpy as np
-    import live_voice as live
-    import llvc_state
+    if __package__:
+        from . import live_voice as live, llvc_state
+    else:
+        import live_voice as live
+        import llvc_state
 
     h.check(live.RATE == h.RATE and live.REFERENCE_BLOCK == h.BLOCK, "LLVC 設定已改動。")
-    session = live.load_session(h.physical(live.REFERENCE_MODEL), live.REFERENCE_SHA, merge_state=True)
+    session = live.load_session(local_physical(live.REFERENCE_MODEL), live.REFERENCE_SHA, merge_state=True)
     reports, groups = [], {}
     with np.load(io.BytesIO(sys.stdin.buffer.read()), allow_pickle=False) as signals:
         h.check(set(signals.files) == {h.key_for(*key) for key in inputs(holdout)}, "指定試音未齊。")
@@ -267,18 +308,44 @@ def worker(holdout):
     print(json.dumps(result, allow_nan=False))
 
 
-def build(out, holdout=False):
+def _atomic_write_new(path, data):
+    h.check(path.parent.is_dir(), "Missing output directory")
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.tmp-", delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise
+        except OSError:
+            if path.exists():
+                raise FileExistsError(path)
+            os.replace(tmp, path)
+            tmp = None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def build(out, holdout=False, *, timeout=WORKER_TIMEOUT):
+    _validate_timeout(timeout)
     path = output_path(out)
+    for script in ("mcAudio.js", "voiceWorklet.js"):
+        local_physical(h.ROOT / "product/src/lottery" / script)
     settings = h.stage_settings()
     rows, raw, manifest = sources(holdout)
     h.audio_tools()
     dry = h.prepare(raw, rows)
     packet = io.BytesIO()
     h.np.savez(packet, **{name:h.worklet_input(audio) for name,audio in dry.items()})
-    process = subprocess.run([str(h.physical(h.PYTHON)), "-B", "-X", "utf8", "-c",
+    process = subprocess.run([str(local_physical(h.PYTHON)), "-B", "-X", "utf8", "-c",
                               f"import timbre_probe as p; p.worker({bool(holdout)})"],
                              cwd=Path(__file__).parent, input=packet.getvalue(), stdout=subprocess.PIPE,
-                             timeout=180, check=True)
+                             timeout=timeout, check=True)
     report = json.loads(process.stdout)
     h.check(len(report["clips"]) == 2*len(rows) and len(report["groups"]) == (8 if holdout else 4), "配對不完整。")
     report.update(format="onigiri-timbre-probe-1", synthetic=True, source=h.VERSION,
@@ -298,8 +365,7 @@ def build(out, holdout=False):
                       "An F0 estimator can change harmonics. Neither a pitch flag nor an overlap proves an audible glitch.",
                   ])
     text = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
-    with path.open("x", encoding="utf-8") as dest:
-        dest.write(text + "\n")
+    _atomic_write_new(path, (text + "\n").encode("utf-8"))
     print(json.dumps(dict(synthetic=True, file=path.name, clips=len(report["clips"]), groups=len(report["groups"]))))
 
 
@@ -307,5 +373,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--holdout", action="store_true", help="Also run the pinned photo and redraw set")
+    parser.add_argument("--timeout", type=int, default=WORKER_TIMEOUT)
     args = parser.parse_args()
-    build(args.out, args.holdout)
+    try:
+        build(**vars(args))
+    except (ValueError, TypeError, OSError, KeyError, ImportError, RuntimeError,
+            subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")

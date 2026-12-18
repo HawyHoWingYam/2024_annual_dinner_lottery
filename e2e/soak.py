@@ -129,9 +129,9 @@ def run_mode(show, mode, seconds, load):
     rows, actions = [], []
     result = {"mode":mode, "seconds":seconds, "raw":"soak-"+mode+".jsonl"}
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="soak-counters") as pool, \
-            (show.out / result["raw"]).open("w", encoding="utf-8") as out:
+            (show.out / result["raw"]).open("w", encoding="utf-8", newline="\n") as out:
         def save(data):
-            out.write(json.dumps(data, ensure_ascii=False, separators=(",",":"))+"\n")
+            out.write(json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
             out.flush()
 
         save(dict(run=mode, seconds=seconds, browser=show.browser.version, cpuCount=os.cpu_count(),
@@ -264,7 +264,8 @@ def run_soak(self):
             result = results[mode] = run_mode(self, mode, self.args.seconds, load)
         finally:
             load.gpu.close()
-        (self.out / "soak.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        (self.out / "soak.json").write_text(
+            json.dumps(results, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
         self.note("soak measured", mode=mode, status=result["status"], stage=result.get("stage"),
                   rig=result.get("rig"), glitches=result.get("glitches"),
                   review=result["review"], errors=result["errors"])

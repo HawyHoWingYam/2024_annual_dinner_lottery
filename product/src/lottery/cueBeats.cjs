@@ -31,12 +31,20 @@ function levels20ms(buffer, short = false) {
       buffer.length > buffer.sampleRate * 10 || buffer.numberOfChannels !== 1 ||
       typeof buffer.getChannelData !== "function") return;
   const samples = buffer.getChannelData(0);
+  const length = samples?.length;
+  if (!Number.isSafeInteger(length) || length < buffer.sampleRate * (short ? 1.4 : 2) ||
+      length > buffer.sampleRate * 10) return;
   const levels = [];
-  for (let i = 0; i < samples.length;) {
-    const end = Math.min(samples.length, Math.round((levels.length + 1) * buffer.sampleRate / 50));
+  for (let i = 0; i < length;) {
+    const end = Math.min(length, Math.round((levels.length + 1) * buffer.sampleRate / 50));
     const count = end - i;
+    if (count <= 0) return;
     let sum = 0;
-    for (; i < end; i++) sum += samples[i] * samples[i];
+    for (; i < end; i++) {
+      const s = samples[i];
+      if (!Number.isFinite(s)) return;
+      sum += s * s;
+    }
     levels.push(Math.round(100 * Math.min(1, 5.2 * Math.sqrt(sum / count))));
   }
   return levels;
@@ -64,9 +72,13 @@ function openingPause(gaps, runs) {
 }
 
 function phrasing(scene, levels) {
-  if (!Array.isArray(levels) || levels.length < (isCall(scene) ? 70 : 100) || levels.length > 500 ||
-      !levels.every(x => Number.isFinite(x) && x >= 0 && x <= 100) ||
-      Math.max(...levels) < 18) return;
+  if (!Array.isArray(levels) || levels.length < (isCall(scene) ? 70 : 100) || levels.length > 500) return;
+  let peak = 0;
+  for (const level of levels) {
+    if (!Number.isFinite(level) || level < 0 || level > 100) return;
+    if (level > peak) peak = level;
+  }
+  if (peak < 18) return;
   const beats = [];
   for (let i = 0; i < levels.length; i++) {
     if (levels[i] < 8) continue;
@@ -239,7 +251,8 @@ function phraseMotion(scene, preset, levels) {
 
 function drawnVowels(cue, marks, levels) {
   const span = cue.segments?.[0];
-  if (!span || cue.segments.length !== 1 || span.lang !== "yue" || span.text !== cue.text ||
+  if (!span || cue.segments.length !== 1 || span.lang !== "yue" ||
+      typeof span.text !== "string" || span.text !== cue.text ||
       span.jyutping || span.visemes || !Number.isFinite(span.startMs) || !Number.isFinite(span.endMs)) return;
   const words = span.text.split("！");
   if (words.at(-1) === "") words.pop();

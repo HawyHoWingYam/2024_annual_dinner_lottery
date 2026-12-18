@@ -3,6 +3,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ if __package__:
 else:
     import expressive_compare as comparison
 
+_write_atomic_exclusive = comparison._write_atomic_exclusive
 require = comparison.require
 sha = comparison.sha
 SPEECH = "demo-speech-v1"
@@ -114,23 +116,35 @@ def match(groups):
         os.environ[key] = "1"
     comparison.audio_tools()
     mix = comparison.mix
+    np_mod = getattr(comparison, "np", None)
     waves = []
     for group in groups:
         for clip in group["clips"]:
             signal, info = comparison.decode(clip)
+            require(len(signal) > 0, "示範音檔為空")
+            if np_mod is not None and isinstance(signal, np_mod.ndarray):
+                require(bool(np_mod.isfinite(signal).all()), "示範音檔含無效取樣")
             require((info["sourceRate"], info["sourceChannels"]) == (24000, 1)
                     and abs(len(signal) / 24 - clip["sourceDurationMs"]) <= 80,
                     "示範音檔時長或聲道不符")
             waves.append((clip, signal))
-    peak = max(mix.true_peak(y) for _, y in waves)
+    peaks = [float(mix.true_peak(y)) for _, y in waves]
+    require(bool(peaks) and all(math.isfinite(p) for p in peaks), "示範音檔峰值無效")
+    peak = max(peaks)
     attenuation = min(0., mix.CEILING - .02 - peak)
     target = mix.TARGET + attenuation
+    require(math.isfinite(attenuation) and math.isfinite(target), "示範配平目標音量無效")
     media = {}
     for clip, signal in waves:
         buf = io.BytesIO()
-        comparison.sf.write(buf, signal * 10 ** (attenuation / 20), mix.SR, format="WAV", subtype="PCM_16")
+        scaled = signal * 10 ** (attenuation / 20)
+        if np_mod is not None and isinstance(scaled, np_mod.ndarray):
+            require(bool(np_mod.isfinite(scaled).all()), "示範縮放音檔含無效取樣")
+        comparison.sf.write(buf, scaled, mix.SR, format="WAV", subtype="PCM_16")
         raw = buf.getvalue()
         metrics = comparison.measure(raw, target)
+        require(math.isfinite(float(metrics["lufs"])) and math.isfinite(float(metrics["estimatedTruePeakDb"])),
+                "示範量度數值無效")
         digest = metrics["sha256"]
         require(digest not in media, "發現相同配平音檔，請先核對版本")
         media[digest] = base64.b64encode(raw).decode("ascii")
@@ -148,7 +162,18 @@ def destination(name):
     return path
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("check", "build"))
     parser.add_argument("--name", default="demo-listening")
@@ -161,8 +186,8 @@ def main(argv=None):
         if path:
             data = match(groups)
             payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
-            with path.open("x", encoding="utf-8") as file:
-                file.write(PAGE.replace("__DATA__", payload))
+            _write_atomic_exclusive(path, PAGE.replace("__DATA__", payload).encode("utf-8"),
+                                    "試聽頁已存在，請另選 --name demo-listening-02")
             result.update(id=data["id"], targetLufs=data["targetLufs"], page="artifacts/" + SPEECH + "/" + path.name)
         print(json.dumps(result, ensure_ascii=False))
         return 0
@@ -366,4 +391,5 @@ show(0);
 
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     raise SystemExit(main())

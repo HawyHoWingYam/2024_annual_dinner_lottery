@@ -1,8 +1,9 @@
 import "./director.css";
 import { classifyTrackingRegions, createCameraPreviewController } from "./cameraPreview";
 const {
+  guideActionGuard, effectiveRole, formatPackInfo,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, editingField, roleChoices
+  liveVoiceGuide, voiceLatencyNotice, cameraNotice, stageWarningNotice, roleNotice, roundNotice, editingField, roleChoices
 } = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
@@ -271,15 +272,12 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   root.addEventListener("focusout", event => keyboardNotice(event.relatedTarget));
   const choices = roleChoices();
   function syncChoice(id, rows, value) {
-    setOptions(id, rows, choices.value(id, value), undefined, true);
+    setOptions(id, rows, value, undefined, true);
     const el = $(id), busy = String(choices.waiting(id));
     if (el.getAttribute("aria-busy") !== busy) el.setAttribute("aria-busy", busy);
   }
-  function selectedRole(d, a) {
-    return { voiceId: a.voiceId, personality: d.personality, emotion: d.emotion, ...d.pendingRole };
-  }
   function syncRoles({director: d, avatar: a}) {
-    const { voiceId, personality, emotion } = selectedRole(d, a);
+    const { voiceId, personality, emotion } = effectiveRole(d, a, choices);
     const roles = installedRoles(d);
     const byVoice = roles?.filter(r => r.voiceId === voiceId);
     syncChoice("aimc-voice-select", a.voices
@@ -292,25 +290,39 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       .filter(v => !byVoice || byVoice.some(r => r.personality === personality && r.emotion === v.id))
       .map(v => [v.id, v.label]), emotion);
   }
-  async function choose(id, value, cmd) {
+  function choose(id, value, cmd) {
     const { director, avatar } = state();
     const roles = installedRoles(director);
+    let finish;
     if (roles) {
-      const field = { "aimc-voice-select": "voiceId", "mc-personality": "personality", "mc-emotion": "emotion" }[id];
-      const role = selectInstalledRole(roles, selectedRole(director, avatar), field, value);
+      const fields = { "aimc-voice-select": "voiceId", "mc-personality": "personality", "mc-emotion": "emotion" };
+      const field = fields[id];
+      // Build the preset from the server-accepted role so an unconfirmed choice in
+      // another selector is never sent and keeps its own pending token.
+      const base = {
+        voiceId: avatar.voiceId, personality: director.personality, emotion: director.emotion, ...director.pendingRole
+      };
+      const role = selectInstalledRole(roles, base, field, value);
       if (!role) return syncRoles(state());
       cmd = { action: "set-preset", ...role };
+      finish = choices.beginAll(Object.entries(fields)
+        .filter(([depId, depField]) => depId !== id && !choices.waiting(depId) && role[depField] !== base[depField])
+        .map(([depId, depField]) => [depId, role[depField]])
+        .concat([[id, value]]));
+      syncRoles(state());
+    } else {
+      finish = choices.begin(id, value);
+      $(id).setAttribute("aria-busy", "true");
     }
-    const finish = choices.begin(id, value);
-    $(id).setAttribute("aria-busy", "true");
-    try {
-      await apply(cmd);
-    } finally {
+    // Dispatch immediately: per-edit tokens from begin()/beginAll() already keep
+    // a slow or held request from overwriting a newer selection, so one hung
+    // role POST must never block the other role dropdowns.
+    return apply(cmd).finally(() => {
       // Also roll back a rejected selection to the latest accepted snapshot,
       // which may already include a change from the other console.
       finish();
       if (state()?.director) syncRoles(state());
-    }
+    });
   }
   let previewStatus = { enabled: false };
   const previewToggle = $("mc-camera-preview-toggle");
@@ -377,6 +389,20 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     return index < p.total && index < p.titles.length ? index : null;
   }
   let guideBusy = false;
+  const guideGuard = guideActionGuard();
+  const guideBtn = $("mc-live-guide-btn");
+  guideBtn.addEventListener("pointerdown", event => {
+    if (event.isPrimary === false || (event.button && event.button !== 0)) return;
+    guideGuard.arm(guideBtn.dataset.guideAction, guideBtn.disabled);
+  });
+  guideBtn.addEventListener("keydown", event => {
+    if (event.repeat) return;
+    if (event.key === "Enter" || event.key === " " || event.code === "Space") {
+      guideGuard.arm(guideBtn.dataset.guideAction, guideBtn.disabled);
+    }
+  });
+  guideBtn.addEventListener("pointercancel", guideGuard.cancel);
+  guideBtn.addEventListener("blur", guideGuard.cancel);
   let deviceEdit = 0;
   const deviceDraft = () => ({
     input: $("mc-input").value, output: $("mc-output").value, camera: $("mc-camera").value
@@ -483,7 +509,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const warn = [
       d.message, d.settingsWarning, s.awards?.errors?.length && "頒獎名單待核對，請先修正或匯入", !st.connected && "請先開啟正式主投影",
       st.connected && !st.audioReady && !noSound && "請在主投影空白位置按一下啟用聲音",
-      st.warning, camera && (cameraNotice(st.cameraWarning) || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
+      stageWarningNotice(st.warning), camera && (cameraNotice(st.cameraWarning) || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
       d.pendingMode && "當句結束後切到" + modeName(d.pendingMode),
       st.rigReady && !st.cameraActive && d.mode === "live" && d.live === "off" && "請設定變聲後按接手",
       pack.error, pack.pendingRefresh && "待環節完成後核對新音庫",
@@ -630,10 +656,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     text("mc-guide-mic", "咪高峰 · " + mic);
     renderGuide(s);
     text("mc-device-report", `輸入　${mic}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
-    text("mc-pack-info", "角色音庫　" + (pack.activeVersion || "原有快取") +
-      (d.rehearsal ? "　·　合成示範組合 " : "　·　已核音組合 ") +
-      (pack.roles?.length || 0) + "　·　Edge 備援 " + (pack.edgeVersion || "未匯入") +
-      "　·　上一版 " + (pack.previousVersion || "—"));
+    text("mc-pack-info", formatPackInfo(d));
     const cov = a.cacheCoverage || {};
     text("mc-missing", cov.invalidAwards ? "頒獎名單待修正，未能核對本機音檔" :
       `本機音檔 ${cov.readyTotal || 0} / ${cov.totalExpected || 0}　${d.rehearsal ? "只供綵排" : cov.verified ? "版本已核對" : "未有完整核音標記"}` +
@@ -707,13 +730,26 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const { input, output, camera } = draft;
     guideBusy = true;
     renderGuide(s);
-    let timer;
+    let timer, sleepTimer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("主投影未確認裝置，請核對後再試")), 3500);
     });
+    timeout.catch(() => {});
+    const race = promise => {
+      const pending = Promise.resolve(promise);
+      pending.catch(() => {});
+      return Promise.race([pending, timeout]);
+    };
+    const sleep = ms => new Promise(resolve => {
+      clearTimeout(sleepTimer);
+      sleepTimer = setTimeout(() => {
+        sleepTimer = undefined;
+        resolve();
+      }, ms);
+    });
     try {
       // The control response alone cannot confirm that Stage applied the route.
-      const result = await Promise.race([control({ action: "set-devices", input, output, camera }), timeout]);
+      const result = await race(control({ action: "set-devices", input, output, camera }));
       if (result === false || result?.ok === false) return error("未能套用裝置，請核對後再試");
       for (let tick = 1; ; tick++) {
         const latest = state();
@@ -735,13 +771,14 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         if ((selected.input || "") !== (previous.input || "") || (selected.output || "") !== (previous.output || "")) {
           return error("主投影裝置已變更，已取消自檢");
         }
-        await Promise.race([new Promise(resolve => setTimeout(resolve, 100)), timeout]);
-        if (tick % 5 === 0) await Promise.race([refresh(), timeout]);
+        await race(sleep(100));
+        if (tick % 5 === 0) await race(refresh());
       }
     } catch (err) {
       error(err.message || "未能套用裝置或執行自檢");
     } finally {
       clearTimeout(timer);
+      clearTimeout(sleepTimer);
       guideBusy = false;
       renderGuide(state());
     }
@@ -752,9 +789,10 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const draft = deviceDraft();
     const guide = liveVoiceGuide(s, draft);
     // Never reinterpret a setup click as a takeover after a state update.
-    if (guideBusy || guide.disabled || guide.action !== btn.dataset.guideAction) return renderGuide(s);
-    if (guide.action === "apply-and-check") return applyAndCheck(s, draft);
-    if (guide.action === "refresh-devices") {
+    const action = guideGuard.consume(guide.action, btn.dataset.guideAction, guideBusy || guide.disabled);
+    if (!action) return renderGuide(s);
+    if (action === "apply-and-check") return applyAndCheck(s, draft);
+    if (action === "refresh-devices") {
       const setup = $("mc-setup");
       if (setup.open) setup.scrollIntoView({ block: "nearest", behavior: "smooth" });
       else {
@@ -762,7 +800,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         setup.open = true;
       }
     }
-    return apply({ action: guide.action });
+    return apply({ action });
   }
 
   async function apply(cmd) {
@@ -772,7 +810,11 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const p = s.director.progress;
     const { action } = cmd;
     if (!cueAllowed(s, cmd)) return;
-    if (action === "panic-hide") preview.stop("stopped");
+    if (action === "panic-hide") {
+      const result = control(cmd);
+      try { preview.stop("stopped"); } catch {}
+      return result;
+    }
     if (action === "speak-preset") return speak({ presetId: cmd.presetId });
     if (action === "set-draw-key-lock") return control({ action, locked: !s.drawKeyLocked });
     if (action === "draw") {
@@ -834,7 +876,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     if (action === "set-preset") {
       return control({
         action: "set-preset",
-        voiceId: cmd.voiceId ?? s.director.pendingRole?.voiceId ?? s.avatar.voiceId,
+        voiceId: cmd.voiceId ?? effectiveRole(s.director, s.avatar, choices).voiceId,
         personality: cmd.personality,
         emotion: cmd.emotion
       });

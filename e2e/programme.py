@@ -851,17 +851,32 @@ def assess_measurements(case, folder, standing_sha):
     elif case == "lipsync":
         groups = {case: metrics[case]}
     elif case == "dress":
-        dress = metrics[case]
-        if dress["status"] not in ("passed", "review") or dress["full30Minutes"] is not True or dress.get("errors"):
+        dress = metrics.get(case) if isinstance(metrics, dict) else None
+        if not isinstance(dress, dict):
+            dress = {}
+        elapsed = dress.get("elapsedSeconds")
+        milestones = dress.get("milestones")
+        rounds = dress.get("rounds")
+        loops = dress.get("loops")
+        has_rounds = isinstance(rounds, list) and bool(rounds)
+        legacy_loops = ("rounds" not in dress and isinstance(loops, int)
+                        and not isinstance(loops, bool) and loops > 0)
+        if (dress.get("status") not in ("passed", "review") or dress.get("full30Minutes") is not True
+                or dress.get("errors") or type(elapsed) not in (int, float) or not 0 < elapsed < float("inf")
+                or not (has_rounds or legacy_loops)
+                or not isinstance(milestones, list) or not milestones
+                or not all(isinstance(entry, dict) and isinstance(entry.get("scene"), str)
+                           and entry["scene"].strip() and isinstance(entry.get("graph"), dict)
+                           and isinstance(entry.get("output"), list) for entry in milestones)):
             return "failed", ["未完成 30 分鐘綵排"]
         notes = list(dress.get("review", []))
         if not notes:
-            for entry in dress.get("milestones", []):
+            for entry in milestones:
                 graph = entry["graph"]
                 if graph.get("review") or ("live" in entry["output"] and (
                         graph.get("maxReportedGlitches") != 0 or graph.get("queueDrops") != 0 or
                         graph.get("maxGapMs") != 0 or graph.get("startupLateMs") or graph.get("totalGapMs"))):
-                    notes.append(f"{entry['scene']} ({entry['elapsed']}s) · 變聲緩衝回報需覆核")
+                    notes.append(f"{entry['scene']} ({entry.get('elapsed', '?')}s) · 變聲緩衝回報需覆核")
         if dress["status"] == "review" or notes:
             return "review", notes or ["綵排需覆核"]
         return "passed", []

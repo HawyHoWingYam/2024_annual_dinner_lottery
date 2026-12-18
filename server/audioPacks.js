@@ -2,6 +2,7 @@
 
 const fs = require("node:fs");
 const fsp = fs.promises;
+const {setTimeout: wait} = require("node:timers/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const os = require("node:os");
@@ -173,10 +174,14 @@ function validateManifest(manifest, data) {
   if (Object.hasOwn(manifest,"reviewScopes")) {
     const scopes = manifest.reviewScopes;
     requireThat(scopes && Object.keys(scopes).length===unique.size, "核音用途紀錄不完整。");
-    const voices = new Map();
     for (const [takeId,scope] of reviewScopes(expected.entries)) {
-      const row = unique.get(takeId);
       requireThat(scopes[takeId]===scope, "錄音用途或原稿已變動，請重新核音。");
+    }
+  }
+  // Only synthetic packs without use receipts may share a test tone across voices.
+  if (manifest.synthetic !== true || Object.hasOwn(manifest, "reviewScopes")) {
+    const voices = new Map();
+    for (const row of unique.values()) {
       requireThat(!voices.has(row.sha256) || voices.get(row.sha256)===row.voiceId,
         "同一錄音不可跨聲線使用。");
       voices.set(row.sha256,row.voiceId);
@@ -185,14 +190,46 @@ function validateManifest(manifest, data) {
   return unique;
 }
 
-function requireFolder(dir) {
+const TRANSIENT_FS_CODES = new Set(["EBUSY", "EPERM", "EACCES", "EMFILE"]);
+const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+function isTransientFsError(err) {
+  return Boolean(err && typeof err.code === "string" && TRANSIENT_FS_CODES.has(err.code));
+}
+function withTransientFsRetry(fn, delays = [10, 25]) {
+  let first;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!isTransientFsError(err)) throw err;
+      first ??= err;
+      if (attempt >= delays.length) throw first;
+      Atomics.wait(SLEEP_BUFFER, 0, 0, delays[attempt]);
+    }
+  }
+}
+function pathExistsSync(target) {
+  try {
+    withTransientFsRetry(() => fs.lstatSync(target));
+    return true;
+  } catch (err) {
+    if (err && err.code === "ENOENT") return false;
+    throw err;
+  }
+}
+function checkFolder(dir) {
   const stat = fs.lstatSync(dir);
   requireThat(stat.isDirectory() && !stat.isSymbolicLink(), "音庫只接受本機實體資料夾。");
 }
+function requireFolder(dir) {
+  withTransientFsRetry(() => checkFolder(dir));
+}
 function readBytes(filename, maxBytes = MAX_AUDIO_BYTES) {
-  const stat = fs.lstatSync(filename);
-  requireThat(stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= maxBytes, "音庫檔案不完整或路徑無效。");
-  return fs.readFileSync(filename);
+  return withTransientFsRetry(() => {
+    const stat = fs.lstatSync(filename);
+    requireThat(stat.isFile() && !stat.isSymbolicLink() && stat.size > 0 && stat.size <= maxBytes, "音庫檔案不完整或路徑無效。");
+    return fs.readFileSync(filename);
+  });
 }
 function readManifest(folder, expectedDigest) {
   requireFolder(folder);
@@ -224,22 +261,34 @@ async function verifyAudio(folder, entries, copyTo = null) {
   return checked.size;
 }
 
+const RENAME_RETRY_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+async function renameWithRetry(src, dest, delays = [15, 30, 45]) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fsp.rename(src, dest);
+    } catch (err) {
+      if (!err || !RENAME_RETRY_CODES.has(err.code) || attempt >= delays.length) throw err;
+      await wait(delays[attempt]);
+    }
+  }
+}
+
 // Never merge into a live directory. All ownership is limited to a fresh sibling
 // staging directory, so interrupted imports preserve the previous active release.
 async function stageFolder(target, write) {
   const destination = path.resolve(target);
-  requireThat(!fs.existsSync(destination), "目標版本已存在，請選用新版本。");
+  requireThat(!pathExistsSync(destination), "目標版本已存在，請選用新版本。");
   const parent = path.dirname(destination);
   await fsp.mkdir(parent, {recursive: true});
   requireFolder(parent);
   const staging = await fsp.mkdtemp(path.join(parent, ".audio-staging-"));
   try {
     const result = await write(staging);
-    await fsp.rename(staging, destination);
+    await renameWithRetry(staging, destination);
     return result;
   } catch (err) {
     if (path.dirname(staging) === parent && path.basename(staging).startsWith(".audio-staging-")) {
-      await fsp.rm(staging, {recursive: true, force: true});
+      await fsp.rm(staging, {recursive: true, force: true, maxRetries: 3, retryDelay: 20});
     }
     throw err;
   }
@@ -305,7 +354,7 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
   const root = path.join(cacheDir, "packs");
   const pointer = channel => path.join(root, channel + ".json");
   const directory = (channel, version) => path.join(root, channel + "-" + versionId(version));
-  const state = {};
+  const state = { roles: {}, edge: {} };
 
   function readPointer(channel) {
     requireFolder(root);
@@ -324,17 +373,20 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
     return manifest;
   }
 
-  function reload(channel) {
+  function reload(channel, { rethrowTransient = false } = {}) {
     const file = pointer(channel);
+    let pointerRead = false;
     let prior;
     try {
-      if (!fs.existsSync(file)) {
-        const orphaned = fs.existsSync(root) && fs.readdirSync(root).some(name => name.startsWith(channel + "-"));
+      if (!pathExistsSync(file)) {
+        const orphaned = pathExistsSync(root) &&
+          withTransientFsRetry(() => fs.readdirSync(root)).some(name => name.startsWith(channel + "-"));
         requireThat(!state[channel]?.active && !orphaned);
         state[channel] = {};
         return;
       }
       const {active, previous} = readPointer(channel);
+      pointerRead = true;
       prior = previous;
       const folder = directory(channel, active.version);
       const manifest = installedManifest(channel, active);
@@ -351,14 +403,32 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
       // A copied name can have identical bytes in the two independent packs.
       // Quarantine only the copy in this specific channel and revision.
       state[channel] = {active, previous, manifest, entries, folder, unavailable:new Set()};
-    } catch {
+    } catch (err) {
+      if (isTransientFsError(err)) {
+        if (!state[channel].active) {
+          state[channel] = {
+            previous: pointerRead ? prior : state[channel].previous,
+            pointerError: !pointerRead, transientError: true, error: "音庫暫時被系統鎖定，請稍後重試。"
+          };
+        }
+        if (rethrowTransient) throw err;
+        return;
+      }
       // A corrupt active pack must not silently start using other voices.
-      state[channel] = {previous:prior, error: "音庫索引無效。請核對版本後恢復。"};
+      state[channel] = {previous:prior, pointerError: !pointerRead, error: "音庫索引無效。請核對版本後恢復。"};
     }
   }
 
   function refreshPacks() {
-    CHANNELS.forEach(reload);
+    let firstError;
+    for (const channel of CHANNELS) {
+      try {
+        reload(channel, {rethrowTransient:true});
+      } catch (err) {
+        firstError ??= err;
+      }
+    }
+    if (firstError) throw firstError;
     return getPackStatus();
   }
 
@@ -392,13 +462,16 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
       const name = audioFileName(row);
       if (!files.has(name)) {
         try {
-          requireFolder(audio);
-          const file = path.join(audio, name);
-          const stat = fs.lstatSync(file);
-          requireThat(stat.isFile() && stat.size > 0 && stat.size <= MAX_AUDIO_BYTES);
-          const bytes = fs.readFileSync(file);
-          requireThat(bytes.length === stat.size && digest(bytes) === row.sha256);
-          files.set(name, stat.size);
+          const size = withTransientFsRetry(() => {
+            checkFolder(audio);
+            const file = path.join(audio, name);
+            const stat = fs.lstatSync(file);
+            requireThat(stat.isFile() && stat.size > 0 && stat.size <= MAX_AUDIO_BYTES);
+            const bytes = fs.readFileSync(file);
+            requireThat(bytes.length === stat.size && digest(bytes) === row.sha256);
+            return stat.size;
+          });
+          files.set(name, size);
         } catch (err) {
           files.set(name, err.code === "ENOENT" ? "missing" : "corrupt");
         }
@@ -441,8 +514,8 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
         // The public caption always keeps the original name, never its reading.
         spokenText: isName(item.key) ? item.text : publicCaption(item.spokenText)
       };
-    } catch {
-      unavailable.add(item.sha256);
+    } catch (err) {
+      if (!isTransientFsError(err)) unavailable.add(item.sha256);
       return null;
     }
   }
@@ -451,13 +524,22 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
     await fsp.mkdir(root, {recursive: true});
     requireFolder(root);
     const {temp, release} = await acquireChange(root, channel);
+    const rollbacks = [];
+    const onRollback = cleanup => rollbacks.push(cleanup);
+    let committed = false;
     try {
-      reload(channel);
-      const next = await work(state[channel]);
+      reload(channel, {rethrowTransient:true});
+      const next = await work(state[channel], onRollback);
       await fsp.writeFile(temp, JSON.stringify(next), {flag: "wx"});
-      await fsp.rename(temp, pointer(channel));
+      await renameWithRetry(temp, pointer(channel));
+      committed = true;
       return refreshPacks();
     } finally {
+      if (!committed) {
+        for (const cleanup of rollbacks.reverse()) {
+          try { await cleanup(); } catch { /* Preserve the original failure. */ }
+        }
+      }
       await fsp.unlink(temp).catch(() => {});
       await release();
     }
@@ -480,12 +562,20 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
     requireThat(manifest.channel === channel, "音庫類型不符。");
     const unique = validateManifest(manifest, data);
     const bytes = JSON.stringify(manifest);
-    return change(channel, async current => {
+    return change(channel, async (current, onRollback) => {
       checkFixtureWrite(data, channel, current);
+      requireThat(!(current.error && current.pointerError) || data.recoverPointer === true,
+        "音庫指標無法讀取，為免覆寫回退版本已拒絕匯入。請先核對備份或依 docs/audio-recovery.md 明確指定復原。");
       const target = directory(channel, manifest.version);
       await stageFolder(target, async folder => {
         await verifyAudio(source, unique.values(), folder);
         await fsp.writeFile(path.join(folder, "manifest.json"), bytes, {flag: "wx"});
+      });
+      onRollback(async () => {
+        const resolvedTarget = path.resolve(target);
+        requireThat(path.dirname(resolvedTarget) === path.resolve(root) &&
+          path.basename(resolvedTarget).startsWith(channel + "-"));
+        await fsp.rm(resolvedTarget, {recursive: true, force: true, maxRetries: 3, retryDelay: 20});
       });
       return { active: {version: manifest.version, hash: digest(bytes)}, previous: current.active || current.previous || null };
     });
@@ -519,7 +609,7 @@ function createPackStore(cacheDir, { preflight = false } = {}) {
     });
   }
 
-  refreshPacks();
+  CHANNELS.forEach(channel => reload(channel, {rethrowTransient:false}));
   return {root, handles, lookup, inspectAudio, refreshPacks, getPackStatus, importPack, rollbackPack, verifyPack,
     exportPack: (destination, data) => verifyPack(data, destination)};
 }

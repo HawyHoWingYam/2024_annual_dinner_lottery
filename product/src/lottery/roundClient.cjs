@@ -1,7 +1,11 @@
 const { cancelStageReveal, isOlderStageState, isVideoFullscreenActive } = require("./stageStateMachine.cjs");
 
+let fallbackKeySeq = 0;
 function requestKey() {
-  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+  if (typeof globalThis.crypto?.getRandomValues !== "function") {
+    return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2) + "-" + (++fallbackKeySeq);
+  }
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
@@ -54,18 +58,24 @@ function createRoundClient({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const headers = {
+        Accept: "application/json",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(stageId ? { "X-Stage-Id": stageId } : {})
+      };
       const response = await fetchImpl(url, {
         method: body === undefined ? "GET" : "POST",
-        headers: body === undefined ? { Accept: "application/json" } :
-          { "Content-Type": "application/json", Accept: "application/json" },
+        headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
         signal: controller.signal
       });
-      const data = await response.json();
+      let data;
+      try { data = await response.json(); } catch { data = null; }
       if (response.ok && data?.ok) return data;
       return {
-        ok: false, code: data?.code, state: data?.state, uncertain: response.status >= 500 || !data,
+        ok: false, code: data?.code, state: data?.state,
+        uncertain: response.status >= 500 || (response.ok && !data),
         error: data?.error || "未能核對輪次，請聯絡控制台。"
       };
     } catch {
@@ -77,12 +87,16 @@ function createRoundClient({
 
   function observe(view) {
     if (!view || isOlderStageState(latest, view)) return;
+    const rollback = latest?.serverEpoch && view.serverEpoch && view.serverEpoch > latest.serverEpoch &&
+      pendingRequest && Number.isSafeInteger(view.version) && view.version < pendingRequest.expectedVersion;
+    if (rollback) remember(null);
     if (latest && view.serverEpoch !== latest.serverEpoch) cancel();
     latest = view;
     if (pendingRequest && (view.version > pendingRequest.expectedVersion ||
         view.round?.roundId === pendingRequest.roundId)) remember(null);
     if (active && (!isPrimary() || !sameAttempt(active.round, view.round) ||
         ["completed", "interrupted"].includes(view.round?.status))) cancel();
+    return rollback;
   }
 
   function applyServerState(view) {
@@ -105,11 +119,15 @@ function createRoundClient({
     if (!primary(job) || !job.opened) return Promise.resolve(false);
     if (job.sending) return job.sending;
     if (!job.visible || (job.confirmed && !job.finished)) return Promise.resolve(true);
-    job.sending = (async () => {
-      for (const status of ["revealed", "completed"]) {
+    job.sending = sendPending(job);
+    return job.sending;
+  }
+
+  async function sendPending(job) {
+    try {
+      while (job.visible && (!job.confirmed || job.finished)) {
         if (!primary(job)) return false;
-        if (!job.visible || (status === "revealed" && job.confirmed)) continue;
-        if (status === "completed" && !job.finished) continue;
+        const status = job.confirmed ? "completed" : "revealed";
         const result = await ack(job, status);
         if (!primary(job)) return false;
         if (!result.ok) {
@@ -122,10 +140,13 @@ function createRoundClient({
         if (status === "completed") active = null;
         applyServerState(result.state);
         job.warned = false;
+        if (status === "completed") return true;
       }
       return true;
-    })().finally(() => { job.sending = null; });
-    return job.sending;
+    } finally {
+      // Release in the same turn as the last check, before queued callbacks run.
+      job.sending = null;
+    }
   }
 
   function makeTicket(job) {
@@ -217,12 +238,13 @@ function createRoundClient({
   }
 
   function draw(view, prizeId) {
+    if (stageId && view?.drawKeyLocked) return reject("舞台抽獎鍵已鎖定。");
     if (mutation) return mutation;
     if (stageId && !isPrimary()) return reject("只可由主投影或控制台開抽。");
     // The incoming snapshot can itself clear the uncertain intent. A click
     // made as a retry must still target the original request, never the next prize.
     const retry = pendingRequest;
-    observe(view);
+    if (observe(view)) return reject("請先核對重啟後的輪次。");
     if (retry) return submit("/api/draw", retry, true);
     const selected = prizeId || view?.selectedPrizeId || view?.nextPrize?.prizeId;
     if (!view || !selected || !view.nextRoundId || !Number.isSafeInteger(view.version) ||

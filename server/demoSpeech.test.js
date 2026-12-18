@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const {installDemo,demoJobs,exampleShow,VERSION} = require("./testing/demoSpeech");
+const {installDemo,demoJobs,exampleShow,VERSION,checkCache,assertNonTieredEntries} = require("./testing/demoSpeech");
 const fixture = require("./testing/buildFixturePack");
 const {createPackStore} = require("./audioPacks");
 const {timedSegments} = require("./audioFormat");
@@ -13,13 +13,21 @@ const {digest} = require("./speechPlan");
 const {uniqueTakes} = require("./voiceProduction");
 const {main,recordNames,namePath,build} = require("./scripts/demo_speech.cjs");
 
+function removeTempRoot(root,expectedPrefix) {
+  if (path.dirname(root)===path.resolve(os.tmpdir()) && path.basename(root).startsWith(expectedPrefix) &&
+      fs.lstatSync(root,{throwIfNoEntry:false})?.isDirectory()) {
+    fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:25});
+  }
+}
+
+function driveCase(file,upper) {
+  return process.platform==="win32" ? file.replace(/^[a-z](?=:)/i,c=>upper ? c.toUpperCase() : c.toLowerCase()) : file;
+}
+
 function temp(t) {
   const tmp = path.resolve(os.tmpdir());
   const root = fs.mkdtempSync(path.join(tmp,"mc-e2e-demo-unit-"));
-  t.after(()=>{
-    if (path.dirname(root)===tmp && path.basename(root).startsWith("mc-e2e-demo-unit-")
-        && fs.lstatSync(root).isDirectory()) fs.rmSync(root,{recursive:true,force:true});
-  });
+  t.after(()=>removeTempRoot(root,"mc-e2e-demo-unit-"));
   return {root,cache:path.join(root,"data","audio_cache"),source:path.join(root,VERSION)};
 }
 
@@ -117,7 +125,12 @@ test("offline demo covers all roles and fixture slots without changing the Edge 
   assert.deepEqual(result,{version:VERSION,roles:70,entries:1580,publicTakes:770,nameTakes:32,synthetic:true});
   const production = createPackStore(path.join(root,"unmarked"));
   await assert.rejects(production.importPack(source,data),/不可用作正式/);
-  const status = await installDemo(cache,data,source);
+  const empty=isolated(t);
+  fs.mkdirSync(path.join(empty.source,"audio"));
+  fs.copyFileSync(path.join(source,"manifest.json"),path.join(empty.source,"manifest.json"));
+  await assert.rejects(installDemo(driveCase(empty.cache,true),data,driveCase(empty.source,false)),{code:"ENOENT"});
+  assert.deepEqual(fs.readdirSync(empty.cache),[".synthetic-testing"]);
+  const status = await installDemo(driveCase(cache,false),data,driveCase(fs.realpathSync.native(source),true));
   assert.equal(status.activeVersion,VERSION);
   assert.equal(status.edgeVersion,"synthetic-1");
   const store = createPackStore(cache);
@@ -136,4 +149,122 @@ test("offline demo covers all roles and fixture slots without changing the Edge 
   assert.equal(store.lookup({...alias,clipKey:alias.key,pronunciation:""}),null);
   fs.unlinkSync(path.join(cache,".synthetic-testing"));
   assert(createPackStore(cache).getPackStatus().error);
+});
+
+function isolated(t) {
+  const dirs=temp(t);
+  fs.mkdirSync(dirs.cache,{recursive:true});
+  fs.mkdirSync(dirs.source);
+  fs.writeFileSync(path.join(dirs.root,"synthetic.only"),"isolated");
+  fs.writeFileSync(path.join(dirs.cache,".synthetic-testing"),"synthetic");
+  return dirs;
+}
+
+test("rejects invalid paths before resolving and tolerates repeated cleanup",async t=>{
+  const {root,cache,source}=isolated(t);
+  const data=exampleShow();
+  for (const bad of [null,42,"","  ","bad\0path"]) {
+    assert.throws(()=>checkCache(bad),{name:"Error",message:/路徑/});
+    await assert.rejects(installDemo(bad,data,source),{name:"Error",message:/路徑/});
+    await assert.rejects(installDemo(cache,data,bad),{name:"Error",message:/路徑/});
+  }
+  assert.throws(()=>checkCache(path.resolve("mc-e2e-outside/data/audio_cache")),/隔離/);
+  for (const upper of [false,true]) assert.equal(checkCache(driveCase(cache,upper)),driveCase(root,upper));
+  assert.deepEqual(fs.readdirSync(cache),[".synthetic-testing"]);
+  removeTempRoot(root,"mc-e2e-demo-unit-");
+  removeTempRoot(root,"mc-e2e-demo-unit-");
+});
+
+test("only the trusted temp prefix may expand between cache and source",async t=>{
+  const {root}=temp(t);
+  const alias=path.join(root,"TEMP~1"), expanded=path.join(root,"expanded temp");
+  fs.mkdirSync(expanded);
+  fs.symlinkSync(expanded,alias,"junction");
+  const stub=t.mock.method(os,"tmpdir",()=>alias);
+  try {
+    const cache=path.join(alias,"mc-e2e-alias","data","audio_cache");
+    const source=path.join(alias,"mc-e2e-alias",VERSION);
+    fs.mkdirSync(cache,{recursive:true});
+    fs.mkdirSync(source);
+    fs.writeFileSync(path.join(alias,"mc-e2e-alias","synthetic.only"),"isolated");
+    fs.writeFileSync(path.join(cache,".synthetic-testing"),"synthetic");
+    fs.writeFileSync(path.join(source,"manifest.json"),"{}");
+    const real=fs.realpathSync.native || fs.realpathSync;
+    await assert.rejects(installDemo(real(cache),exampleShow(),source),/示範音庫標記/);
+    await assert.rejects(installDemo(cache,exampleShow(),real(source)),/示範音庫標記/);
+  } finally {
+    stub.mock.restore();
+  }
+});
+
+test("rejects redirected cache and dangling or non-directory packs without mutation",async t=>{
+  const {root,cache,source}=isolated(t);
+  const target=path.join(root,"target");
+  fs.renameSync(cache,target);
+  fs.symlinkSync(target,cache,"junction");
+  const reject=()=>assert.rejects(installDemo(cache,exampleShow(),source),/實體/);
+  await reject();
+  assert.deepEqual(fs.readdirSync(target),[".synthetic-testing"]);
+  fs.unlinkSync(cache);
+  fs.renameSync(target,cache);
+  const packs=path.join(cache,"packs");
+  fs.symlinkSync(target,packs,"junction");
+  await reject();
+  assert(fs.lstatSync(packs).isSymbolicLink());
+  assert(!fs.existsSync(target));
+  fs.unlinkSync(packs);
+  fs.writeFileSync(packs,"keep");
+  await reject();
+  assert.equal(fs.readFileSync(packs,"utf8"),"keep");
+  assert.deepEqual(fs.readdirSync(cache).sort(),[".synthetic-testing","packs"]);
+});
+
+test("isolation markers and JSON require exact BOM-free UTF-8",async t=>{
+  const {root,cache,source}=isolated(t);
+  for (const [file,value] of [[path.join(root,"synthetic.only"),"isolated"],[path.join(cache,".synthetic-testing"),"synthetic"]]) {
+    for (const bad of [Buffer.from([255]),"\uFEFF"+value,value+"\r\n"]) {
+      fs.writeFileSync(file,bad);
+      assert.throws(()=>checkCache(cache),/隔離示範標記不符/);
+    }
+    fs.unlinkSync(file);
+    fs.symlinkSync(source,file,"junction");
+    assert.throws(()=>checkCache(cache),/隔離示範標記不符/);
+    fs.unlinkSync(file);
+    fs.writeFileSync(file,value);
+  }
+  for (const bad of ["{","\uFEFF{}",Buffer.from([34,255,34])]) {
+    fs.writeFileSync(path.join(source,"manifest.json"),bad);
+    await assert.rejects(installDemo(cache,exampleShow(),source),{name:"Error",message:/示範音庫標記/});
+  }
+  assert.deepEqual(fs.readdirSync(cache),[".synthetic-testing"]);
+});
+
+test("ADR-0001 preserves proper names across all public fields and jobs",()=>{
+  const {awardsSections,prizes}=exampleShow();
+  const fields=awardsSections.flatMap(s=>[s.title,s.subtitle,...s.winners.flatMap(w=>[w.name,w.department,w.pronunciation])])
+    .concat(prizes.map(p=>p.itemName)).filter(Boolean);
+  assertNonTieredEntries(fields.map(text=>({text,spokenText:text})));
+  const {entries}=demoJobs();
+  assert.equal(entries.length,1580);
+  assertNonTieredEntries(entries);
+  for (const name of ["Grand Hyatt","Small World"]) {
+    assert(fields.some(text=>text.includes(name)));
+    assert(entries.some(row=>row.text.includes(name)));
+  }
+});
+
+test("ADR-0001 rejects caption, speech and segment leaks before import",async t=>{
+  const {cache,source}=isolated(t);
+  const manifest=demoJobs();
+  for (const row of manifest.entries) Object.assign(row,{ext:"wav",sha256:digest(row.takeId),
+    timingSource:row.category==="award-winner"?"estimated":"measured"});
+  const first=manifest.entries[0];
+  for (const change of [{text:"頭獎"},{spokenText:"特等獎"},{text:"[en]FT[/en]"},{spokenText:"PRIVATE-0"},
+    {segments:[{text:"，大獎、"}]},{segments:[{text:"name-1-0"}]}]) {
+    manifest.entries[0]={...first,...change};
+    assert.throws(()=>assertNonTieredEntries(manifest.entries),/分級/);
+    fs.writeFileSync(path.join(source,"manifest.json"),JSON.stringify(manifest));
+    await assert.rejects(installDemo(cache,exampleShow(),source),/分級/);
+    assert.deepEqual(fs.readdirSync(cache),[".synthetic-testing"]);
+  }
 });

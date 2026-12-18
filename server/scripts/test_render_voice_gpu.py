@@ -7,6 +7,9 @@ import contextlib
 import io
 import json
 import math
+import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -26,16 +29,38 @@ def _has_ffmpeg() -> bool:
     try:
         rgpu._ffmpeg_path()
         return True
-    except ValueError:
-        return False
+    except ValueError as exc:
+        if "requires praat-parselmouth or local ffmpeg" in str(exc):
+            return False
+        raise
 
 
 def _has_dsp_backend() -> bool:
     try:
         rgpu._dsp_engine()
         return True
-    except ValueError:
-        return False
+    except ValueError as exc:
+        if ("requires praat-parselmouth or local ffmpeg" in str(exc)
+                or "requires scipy or praat-parselmouth" in str(exc)):
+            return False
+        raise
+
+
+def _has_scipy_resample() -> bool:
+    try:
+        from scipy.signal import resample_poly
+        return True
+    except ModuleNotFoundError as exc:
+        if exc.name in ("scipy", "scipy.signal"):
+            return False
+        raise
+
+
+def _make_high_crest_signal() -> np.ndarray:
+    t = np.arange(48000) / 24000
+    x = (0.05 + 0.035 * np.sin(2 * np.pi * 4 * t)) * np.sin(2 * np.pi * 205 * t)
+    x[1200::3500] = 0.99
+    return x
 
 
 def make_sine_wav(path: Path, rate: int, channels: int, freq: float, dur_s: float = 0.6, amp: float = 0.08) -> None:
@@ -55,6 +80,7 @@ def make_sine_wav(path: Path, rate: int, channels: int, freq: float, dur_s: floa
 
 class RenderVoiceGpuTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {}, clear=False))
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="TEST-render-gpu-"))
         self.root = Path(tmp).resolve()
         self.work = self.root / "work"
@@ -119,6 +145,160 @@ class RenderVoiceGpuTest(unittest.TestCase):
         )
         return argparse.Namespace(**{**defaults, **overrides})
 
+    def test_invalid_wav_rejected_before_hashing(self):
+        path = self.root / "invalid.wav"
+        make_sine_wav(path, 24000, 1, 440, dur_s=0.1)
+        raw = path.read_bytes()
+        self.assertEqual(len(raw), 44 + 2400 * 2)
+        for data, message in ((raw[:-2], "Truncated WAV"), (b"not wave data", "Invalid or truncated WAV"),
+                              (b"RIFF", "Invalid or truncated WAV")):
+            path.write_bytes(data)
+            with self.subTest(message=message), patch.object(rgpu, "sha256_bytes") as digest:
+                with self.assertRaisesRegex(ValueError, message):
+                    rgpu.verify_wav_mono_24k_pcm16(path)
+                digest.assert_not_called()
+
+    def test_exclusive_writers_clean_up_partial_writes(self):
+        create = tempfile.NamedTemporaryFile
+
+        def interrupted_file(**kwargs):
+            tmp = create(**kwargs)
+            write = tmp.write
+
+            def partial(raw):
+                write(raw[:3])
+                raise KeyboardInterrupt
+
+            tmp.write = partial
+            return tmp
+
+        for name, writer, data in (
+            ("anchor.wav", rgpu.write_wav_mono_24k_pcm16, np.ones(10) * 0.1),
+            ("proof.json", rgpu.write_json_exclusive, {"valid": True}),
+        ):
+            path = self.work / name
+            with self.subTest(name=name):
+                with patch.object(tempfile, "NamedTemporaryFile", interrupted_file), self.assertRaises(KeyboardInterrupt):
+                    writer(path, data)
+                self.assertFalse(path.exists())
+                self.assertEqual(list(self.work.rglob("*.tmp")), [])
+
+    def test_exclusive_fallback_rechecks_destination(self):
+        path = self.work / "proof.json"
+
+        def competing_writer(src, dst):
+            dst.write_bytes(b"other")
+            raise OSError("links unsupported")
+
+        with patch.object(os, "link", competing_writer), self.assertRaises(FileExistsError):
+            rgpu.write_json_exclusive(path, {})
+        self.assertEqual(path.read_bytes(), b"other")
+        with patch.object(os, "link", side_effect=OSError):
+            rgpu.write_json_exclusive(self.work / "new.json", {})
+        self.assertEqual((self.work / "new.json").read_bytes(), b"{}")
+        self.assertEqual(list(self.work.rglob("*.tmp")), [])
+
+    def _render_fixture(self):
+        signal = 0.1 * np.sin(2 * np.pi * 440 * np.arange(14400) / 24000)
+        backend = SimpleNamespace(synthesize=Mock(return_value=(signal, 24000)), needs_anchor_synth=False)
+        self.enterContext(patch.object(rgpu, "load_backend", return_value=backend))
+        return backend
+
+    def test_failed_origin_replace_is_retryable(self):
+        self._render_fixture()
+        original = self.marker.read_bytes()
+        replace = Path.replace
+
+        def fail_origin(tmp, dst):
+            if dst == self.marker:
+                raise OSError("origin replace failed")
+            return replace(tmp, dst)
+
+        with patch.object(Path, "replace", fail_origin), self.assertRaisesRegex(OSError, "origin replace failed"):
+            rgpu.run(self.make_args())
+        self.assertEqual(self.marker.read_bytes(), original)
+        self.assertIsNone(rgpu.load_origin(self.work)["batch"])
+        self.assertFalse((self.work / "render-receipts").exists())
+        self.assertEqual(list(self.work.rglob("*.tmp")), [])
+        self.assertEqual(rgpu.run(self.make_args())["pending"], 0)
+
+    def test_committed_origin_recovers_missing_receipts_only_for_empty_takes(self):
+        self._render_fixture()
+        receipts = self.work / "render-receipts"
+        mkdir = Path.mkdir
+
+        def interrupt(path, *args, **kwargs):
+            if path == receipts:
+                raise KeyboardInterrupt
+            return mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", interrupt), self.assertRaises(KeyboardInterrupt):
+            rgpu.run(self.make_args())
+        batch = rgpu.load_origin(self.work)["batch"]
+        self.assertIsNotNone(batch)
+        self.assertFalse(receipts.exists())
+        for suffix in (".wav", ".segments.json"):
+            stray = self.work / "takes" / (self.rows[0]["takeId"] + suffix)
+            stray.write_bytes(b"unverified")
+            with self.assertRaisesRegex(ValueError, "Unverified or changed WAV"):
+                rgpu.pending_rows(self.work, self.rows, batch)
+            stray.unlink()
+        self.assertEqual(rgpu.run(self.make_args())["pending"], 0)
+        self.assertTrue(receipts.is_dir())
+
+    def test_receipt_interrupt_rolls_back_measured_take_and_retries(self):
+        self._render_fixture()
+        plan = self.work / "render.json"
+        rows = rgpu.load_plan(self.work)
+        doc = rgpu.load_origin(self.work)
+        rows[0]["chunks"].append({"lang": "en", "text": "Hello"})
+        rows[0]["text"] += "Hello"
+        plan.write_bytes(json.dumps(rows).encode())
+        doc["renderSha256"] = rgpu.sha256_bytes(plan.read_bytes())
+        self.marker.write_bytes(json.dumps(doc).encode())
+        args = self.make_args(split_languages=True)
+        takes = self.work / "takes"
+        receipts = self.work / "render-receipts"
+        link = os.link
+
+        def interrupt(tmp, dst):
+            if dst.parent == receipts:
+                self.assertEqual(len(list(takes.glob("*.wav"))), 1)
+                self.assertEqual(len(list(takes.glob("*.segments.json"))), 1)
+                raise KeyboardInterrupt
+            link(tmp, dst)
+
+        with patch.object(os, "link", interrupt), self.assertRaises(KeyboardInterrupt):
+            rgpu.run(args)
+        self.assertEqual(list(takes.iterdir()), [])
+        self.assertEqual(list(receipts.iterdir()), [])
+        self.assertEqual(list(self.work.rglob("*.tmp")), [])
+        self.assertEqual(rgpu.run(args)["pending"], 0)
+        self.assertEqual(len(list(takes.glob("*.segments.json"))), 1)
+
+    def test_changed_anchor_prevents_any_take_publication(self):
+        backend = self._render_fixture()
+        rgpu.run(self.make_args(anchors_only=True))
+        ref = self.work / "anchors" / rgpu.anchor_name(self.rows[0]["voiceId"])
+        original = ref.read_bytes()
+
+        def change_reference(*args):
+            ref.write_bytes(b"changed")
+            return backend.synthesize.return_value
+
+        backend.synthesize.side_effect = change_reference
+        with patch.object(os, "link") as publish:
+            with self.assertRaisesRegex(ValueError, "Voice reference changed during rendering"):
+                rgpu.run(self.make_args())
+            publish.assert_not_called()
+        self.assertEqual(list((self.work / "takes").iterdir()), [])
+        self.assertEqual(list((self.work / "render-receipts").iterdir()), [])
+        self.assertEqual(list(self.work.rglob("*.tmp")), [])
+        ref.write_bytes(original)
+        backend.synthesize.side_effect = None
+        self.assertEqual(rgpu.run(self.make_args())["pending"], 0)
+
+
     def test_gpu_backend_enforces_24k_mono_lufs_before_hashing_and_provenance(self):
         def fake_synth(text, instruction, key, ref=None, row=None):
             # Return stereo-like / quiet 48 kHz audio to verify 24 kHz mono resampling + -16 LUFS normalization
@@ -180,7 +360,7 @@ class RenderVoiceGpuTest(unittest.TestCase):
         for backend in ("qwen3-tts", "cosyvoice2-yue"):
             with self.assertRaisesRegex(ValueError, "anchor-text"):
                 rgpu.run(self.make_args(backend=backend))
-        path.write_text("   ")
+        path.write_text("   ", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "anchor-text"):
             rgpu.run(self.make_args(backend="qwen3-tts"))
         mood = "female_lively:neutral"
@@ -235,6 +415,53 @@ class RenderVoiceGpuTest(unittest.TestCase):
                 return text, ref_audio, ref_text
 
         self.assertEqual(rgpu.qwen_clone(Direct())("三", ref, "大家好"), ("三", str(ref), "大家好"))
+
+    def test_cosyvoice_unavailable_devices_fail_before_construction(self):
+        factory = Mock()
+        torch = Mock(backends=None)
+        torch.cuda.is_available.return_value = False
+        modules = {"torch": torch, "cosyvoice.cli.cosyvoice": SimpleNamespace(CosyVoice2=factory, CosyVoice3=factory)}
+        with patch.dict(sys.modules, modules):
+            for backend in ("cosyvoice2-yue", "cosyvoice3-yue"):
+                for device in ("cuda", "mps"):
+                    with self.subTest(backend=backend, device=device):
+                        with self.assertRaisesRegex(ValueError, f"--device {device} but .* is unavailable"):
+                            rgpu.load_backend(self.make_args(backend=backend, device=device))
+        factory.assert_not_called()
+
+    def test_cosyvoice_rejects_silent_device_changes(self):
+        torch = Mock()
+        torch.cuda.is_available.return_value = True
+        factory = Mock()
+        modules = {"torch": torch, "cosyvoice.cli.cosyvoice": SimpleNamespace(CosyVoice2=factory, CosyVoice3=factory)}
+        with patch.dict(sys.modules, modules):
+            for backend in ("cosyvoice2-yue", "cosyvoice3-yue"):
+                for requested, actual in (("cuda", "cpu"), ("cpu", "cuda:0")):
+                    param = SimpleNamespace(device=actual)
+                    for model in (SimpleNamespace(model=param), SimpleNamespace(device=actual),
+                                  SimpleNamespace(parameters=lambda: iter([param]))):
+                        with self.subTest(backend=backend, requested=requested, model=model):
+                            factory.return_value = model
+                            with self.assertRaisesRegex(RuntimeError, f"instead of requested --device '{requested}'"):
+                                rgpu.load_backend(self.make_args(backend=backend, device=requested))
+
+    def test_cosyvoice_passes_explicit_device_and_accepts_matching_placement(self):
+        torch = Mock()
+        torch.cuda.is_available.return_value = True
+        devices = []
+
+        def factory(model_dir, *, device, **kwargs):
+            devices.append(device)
+            return SimpleNamespace(model=SimpleNamespace(device=actual))
+
+        modules = {"torch": torch, "cosyvoice.cli.cosyvoice": SimpleNamespace(CosyVoice2=factory, CosyVoice3=factory)}
+        with patch.dict(sys.modules, modules):
+            for backend in ("cosyvoice2-yue", "cosyvoice3-yue"):
+                for requested, actual in (("cpu", "cpu"), ("cuda", "cuda:0"), ("cuda", SimpleNamespace(type="cuda"))):
+                    with self.subTest(backend=backend, requested=requested, actual=actual):
+                        rgpu.load_backend(self.make_args(backend=backend, device=requested))
+                        self.assertEqual(devices.pop(), requested)
+
 
     def test_cosyvoice_zero_shot_uses_exact_reference_text(self):
         model = Mock(sample_rate=24000)
@@ -292,6 +519,8 @@ class RenderVoiceGpuTest(unittest.TestCase):
                 backend = rgpu.load_backend(args)
                 factory.assert_called_with(model_dir=str(self.model_dir))
                 backend.synthesize("你好", "instruction", "key", ref)
+                torch = modules["torch"]
+                torch.cuda.manual_seed_all.assert_called_with(torch.manual_seed.call_args.args[0])
                 model.inference_instruct2.assert_called_with(
                     "你好", "You are a helpful assistant. 请用广东话表达。<|endofprompt|>", str(ref),
                     stream=False, text_frontend=not disabled,
@@ -477,10 +706,22 @@ class RenderVoiceGpuTest(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("-ngl") + 1], "0")
             self.assertNotIn("--tts-speaker-file", cmd)
 
+    def test_enforce_offline_env_restored_after_teardown(self):
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ.pop("MODELSCOPE_CACHE", None)
+        case = RenderVoiceGpuTest()
+        try:
+            case.setUp()
+            rgpu._enforce_offline_env()
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+            self.assertEqual(os.environ["MODELSCOPE_CACHE"], "")
+        finally:
+            case.doCleanups()
+        self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
+        self.assertNotIn("MODELSCOPE_CACHE", os.environ)
+
     def test_high_crest_pcm16_loudness_and_true_peak(self):
-        t = np.arange(48000) / 24000
-        x = (0.05 + 0.035 * np.sin(2 * np.pi * 4 * t)) * np.sin(2 * np.pi * 205 * t)
-        x[1200::3500] = 0.99
+        x = _make_high_crest_signal()
         self.assertGreater(20 * np.log10(np.max(abs(x)) / np.sqrt(np.mean(x*x))), 18)
         limited, stats = rgpu.normalize_lufs(x)
         path = self.root / "limited.wav"
@@ -489,26 +730,102 @@ class RenderVoiceGpuTest(unittest.TestCase):
         self.assertEqual(stats["lufsAfter"], rgpu.measure_lufs(pcm, rate))
         self.assertAlmostEqual(stats["lufsAfter"], -16, delta=1)
         self.assertLessEqual(stats["truePeakDbtp"], -1)
-        try:
-            from scipy.signal import resample_poly
-        except ImportError:
-            return
+
+    @unittest.skipUnless(_has_scipy_resample(), "scipy required")
+    def test_high_crest_true_peak_matches_scipy_resample_poly(self):
+        from scipy.signal import resample_poly
+
+        limited, stats = rgpu.normalize_lufs(_make_high_crest_signal())
+        path = self.root / "limited.wav"
+        rgpu.write_wav_mono_24k_pcm16(path, limited)
+        pcm, _ = rgpu.read_wav_float32(path)
         peak = 20 * math.log10(np.max(np.abs(resample_poly(pcm, 4, 1))))
         self.assertAlmostEqual(stats["truePeakDbtp"], peak, places=5)
+
+    def test_audit_rejects_pending_takes(self):
+        def synth(text, instruction, key, ref, row):
+            return rgpu.read_wav_float32(ref)
+
+        with patch.object(rgpu, "load_backend", return_value=SimpleNamespace(synthesize=synth)):
+            rgpu.run(self.make_args(limit=1))
+        with self.assertRaisesRegex(ValueError, "1 of 2 takes pending"):
+            rgpu.run(self.make_args(audit=True))
+        result = subprocess.run([sys.executable, "-B", "-X", "utf8", rgpu.__file__,
+                                 "--work", str(self.work), "--audit"], capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"pending", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["pending"], 1)
+        self.assertEqual(summary["outOfTolerance"], [])
+
+    def test_ffmpeg_subprocess_timeouts(self):
+        rgpu._has_rubberband.cache_clear()
+        self.addCleanup(rgpu._has_rubberband.cache_clear)
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 15)) as run:
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg filter probe timed out after 15s"):
+                rgpu._has_rubberband("ffmpeg")
+            self.assertEqual(run.call_args.kwargs["timeout"], 15)
+        with (patch.object(rgpu, "_ffmpeg_path", return_value="ffmpeg"),
+              patch.object(rgpu, "_has_rubberband", return_value=True),
+              patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 120)) as run):
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg DSP shift timed out after 120s"):
+                rgpu._ffmpeg_shift(np.zeros(2400), 24000, 1.1, 1.0)
+            self.assertEqual(run.call_args.kwargs["timeout"], 120)
+
+    def test_hk_qwen_model_safetensors_provenance(self):
+        args = self.make_args(backend="hk-qwen3-tts", anchor_dir=None, hk_voice_speaker=["male_host=x"])
+        weights = self.model_dir / "model.safetensors"
+        previous = rgpu.compute_config_sha(args)
+        for content in (b"one", b"two", b"two!", (2).to_bytes(8, "little") + b"{}" + bytes(9 << 20)):
+            weights.write_bytes(content)
+            current = rgpu.compute_config_sha(args)
+            self.assertNotEqual(current, previous)
+            os.utime(weights, (1000000000, 1000000000))
+            self.assertEqual(rgpu.compute_config_sha(args), current)
+            previous = current
+        self.assertEqual(rgpu._safetensors_fingerprint(weights)["mode"], "header+sample")
+        for offset in (8, 100, weights.stat().st_size // 2, -1):
+            with weights.open("r+b") as stream:
+                stream.seek(offset, os.SEEK_END if offset < 0 else os.SEEK_SET)
+                stream.write(b"x")
+            current = rgpu.compute_config_sha(args)
+            self.assertNotEqual(current, previous)
+            previous = current
+        with weights.open("r+b") as stream:
+            stream.write(bytes(8))  # Invalid header length uses the first two MiB.
+        previous = rgpu.compute_config_sha(args)
+        with weights.open("r+b") as stream:
+            stream.seek(1500000)
+            stream.write(b"x")
+        self.assertNotEqual(rgpu.compute_config_sha(args), previous)
+        weights.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "Empty weights"):
+            rgpu.compute_config_sha(args)
+
+    def test_hk_qwen_sharded_and_adapter_provenance(self):
+        args = self.make_args(backend="hk-qwen3-tts", anchor_dir=None, hk_voice_speaker=["male_host=x"])
+        previous = rgpu.compute_config_sha(args)
+        for name in ("model.safetensors.index.json", "model-02.safetensors", "model-01.safetensors",
+                     "adapter_model.safetensors"):
+            for content in (b"{}", b"{ }"):
+                (self.model_dir / name).write_bytes(content)
+                current = rgpu.compute_config_sha(args)
+                self.assertNotEqual(current, previous)
+                previous = current
 
     def test_audit_rejects_quiet_take_with_valid_sha(self):
         def synth(text, instruction, key, ref, row):
             return rgpu.read_wav_float32(ref)
 
         with patch.object(rgpu, "load_backend", return_value=SimpleNamespace(synthesize=synth)):
-            rgpu.run(self.make_args(limit=1))
+            rgpu.run(self.make_args())
         take = self.rows[0]["takeId"]
         wav = self.work / "takes" / f"{take}.wav"
         make_sine_wav(wav, 24000, 1, 220, amp=0.12)
         proof = self.work / "render-receipts" / f"{take}.json"
         data = json.loads(proof.read_bytes())
         data["sha256"] = rgpu.audio_sha(wav)
-        proof.write_text(json.dumps(data))
+        proof.write_text(json.dumps(data), encoding="utf-8")
         args = rgpu.build_parser().parse_args(["--work", str(self.work), "--audit"])
         self.assertEqual(args.lufs_tolerance, 1.5)
         self.assertEqual(rgpu.audit_workspace(self.work)["outOfTolerance"], [take])
@@ -676,9 +993,15 @@ class RenderVoiceGpuTest(unittest.TestCase):
         frequencies = np.arange(1, 41) * 100
         envelope = 0.08 * np.exp(-((frequencies - 1100) / 210) ** 2)
         tone = np.sin(2 * np.pi * np.arange(rate)[:, None] / rate * frequencies) @ envelope
+        modes = []
         if _has_ffmpeg():
+            if rgpu._has_scipy_envelope():
+                modes.append(False)
+            if rgpu._has_rubberband(rgpu._ffmpeg_path()):
+                modes.append(True)
+        if modes:
             with patch.object(rgpu, "_dsp_engine", return_value="ffmpeg"):
-                for rubberband in {False, rgpu._has_rubberband(rgpu._ffmpeg_path())}:
+                for rubberband in modes:
                     with self.subTest(rubberband=rubberband), patch.object(rgpu, "_has_rubberband", return_value=rubberband):
                         shifted = rgpu._apply_formant_shift(tone, rate, -1.0)
                         peak = np.argmax(np.abs(np.fft.rfft(shifted))) * rate / len(shifted)

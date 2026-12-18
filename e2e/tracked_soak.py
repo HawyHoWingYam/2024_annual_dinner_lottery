@@ -2,18 +2,86 @@
 import argparse
 from contextlib import contextmanager
 import json
+import math
+import os
 from pathlib import Path
+import sys
 import tempfile
 import traceback
 from types import SimpleNamespace
 
-from playwright.sync_api import sync_playwright
-
 from landmarks import CASES, probe, verify_asset
 from landmarks import CHANNELS, STANDING_HASH, STANDING_TARGETS, prepare_camera, standing_picture
 from programme import backend_gpu_issues, detector_history, inspect_backend, mic_sample
-from rehearsal import ROOT, Show
 from soak import Load, run_mode, run_soak
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RECALIBRATE_WARNINGS = {"recalibrate-required", "recalibraterequired"}
+
+
+def configure_utf8_streams(streams=None):
+    if streams is None:
+        streams = (sys.stdout, sys.stderr)
+    for stream in streams:
+        try:
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def write_json_atomic(target, payload, *, exclusive=False, indent=2):
+    target = Path(target)
+    data = json.dumps(payload, indent=indent, ensure_ascii=False, allow_nan=False) + "\n"
+    if exclusive and (target.exists() or target.is_symlink()):
+        raise FileExistsError(str(target))
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=target.parent,
+            prefix=f".{target.name}.", suffix=".tmp", delete=False,
+        ) as draft:
+            tmp_path = Path(draft.name)
+            draft.write(data)
+            draft.flush()
+            os.fsync(draft.fileno())
+        if exclusive:
+            try:
+                os.link(tmp_path, target)
+                return
+            except FileExistsError:
+                raise
+            except OSError:
+                # Filesystems without hard links only allow a best-effort existence check.
+                if target.exists() or target.is_symlink():
+                    raise FileExistsError(str(target))
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _warning_tokens(warning):
+    return [token.strip().lower() for token in (warning or "").split(",") if token.strip()]
+
+
+def _row_recalibrate_required(row):
+    return bool(row.get("recalibrateRequired") or row.get("recalibrate-required")) or any(
+        token in RECALIBRATE_WARNINGS for token in _warning_tokens(row.get("warning"))
+    )
+
+
+def _finite_nonneg_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if math.isfinite(value):
+        return int(value) if value.is_integer() else value
+    return None
 
 
 def visibility(rows, mode):
@@ -26,10 +94,13 @@ def visibility(rows, mode):
     timestamps = [s["ms"] for s in rows]
     assert timestamps == sorted(timestamps), "Non-monotonic tracking clock"
     times = [timestamps[0], *(t for t,valid in zip(timestamps,ok) if valid), timestamps[-1]]
+    dropped_vals = (_finite_nonneg_number(s.get("dropped")) for s in rows)
     return dict(ticks=len(rows),together=sum(ok),regions=seen,required=keys,
                 togetherPct=round(100*sum(ok)/len(rows),2),
                 maxSpacingMs=max(b-a for a,b in zip(times,times[1:])),
-                rearm=sum(bool(s.get("rearm")) for s in rows))
+                rearm=sum(bool(s.get("rearm")) for s in rows),
+                recalibrateRequired=sum(_row_recalibrate_required(s) for s in rows),
+                droppedFrames=max((v for v in dropped_vals if v is not None), default=0))
 
 
 def soak_tracking(path):
@@ -42,6 +113,9 @@ def soak_tracking(path):
 
 @contextmanager
 def reporting_show(args, voice):
+    from playwright.sync_api import sync_playwright
+    from rehearsal import Show
+
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         ok = False
@@ -91,7 +165,7 @@ def run_with_telemetry(args):
                             rows = []
                             show.measurements["channelsError"] = str(error)
                         capture_backend(show, args.suite, rows)
-                        (show.out / "channels.json").write_text(json.dumps(rows), encoding="utf-8")
+                        write_json_atomic(show.out / "channels.json", rows, exclusive=False, indent=None)
         return
     args.default_camera = False
     with reporting_show(args, voice=True) as show:
@@ -150,10 +224,25 @@ def measure(show, mode):
     show.measurements["backend"] = backend
     result["errors"].extend(backend_gpu_issues(backend, show.args.inference, show.args.gpu, "tracked_soak", mode))
     assert not result["errors"] or len(rows) >= 8, result["errors"]
-    stats = result["visibility"] = visibility(rows,mode)
+    stats = result["visibility"] = visibility(rows, mode)
+    camera = result.get("camera") or {}
+    dropped = _finite_nonneg_number(camera.get("dropped"))
+    if dropped is not None and dropped > stats["droppedFrames"]:
+        stats["droppedFrames"] = dropped
+    camera_recalibrate_warning = any(
+        token in RECALIBRATE_WARNINGS
+        for warning in camera.get("warnings") or ()
+        for token in _warning_tokens(warning)
+    )
     assert not result["errors"], result["errors"]
     if stats["rearm"] or stats["maxSpacingMs"] > 1000 or stats["togetherPct"] < 95:
         result["review"].append("review missing or interrupted tracked regions")
+        result["status"] = "review"
+    if stats["recalibrateRequired"] or camera_recalibrate_warning:
+        result["review"].append("review camera recalibration required")
+        result["status"] = "review"
+    if stats["droppedFrames"] > 0:
+        result["review"].append(f"review dropped camera frames ({stats['droppedFrames']})")
         result["status"] = "review"
     assert not show.errors, show.errors[:4]
     assert not show.api()["records"]
@@ -164,6 +253,7 @@ def measure(show, mode):
 
 
 def main():
+    configure_utf8_streams()
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--dist",type=Path,default=ROOT/"artifacts/e2e-static")
@@ -194,6 +284,9 @@ def main():
     args.out.mkdir(exist_ok=False)
     results={}
     failures={}
+    from playwright.sync_api import sync_playwright
+    from rehearsal import Show
+
     with sync_playwright() as pw:
         for mode in [args.mode] if args.mode else STANDING_TARGETS:
             with tempfile.TemporaryDirectory(prefix="mc-fixture-") as camera, tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp:
@@ -221,9 +314,12 @@ def main():
                             show.browser.close()
                     finally:
                         show.close()
-    with (args.out/"tracked.json").open("x",encoding="utf-8") as f:
-        json.dump(dict(role=args.role,fixture=args.standing_sha,synthetic=True,
-                       gpu=args.gpu,inference=args.inference,runs=results,failures=failures),f,indent=2)
+    write_json_atomic(
+        args.out / "tracked.json",
+        dict(role=args.role, fixture=args.standing_sha, synthetic=True, gpu=args.gpu,
+             inference=args.inference, runs=results, failures=failures),
+        exclusive=True,
+    )
     if failures:
         return 1
     return 3 if any(r["review"] for r in results.values()) else 0

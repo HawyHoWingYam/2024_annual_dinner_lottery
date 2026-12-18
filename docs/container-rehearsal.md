@@ -6,11 +6,14 @@
 
 ## 結構
 
-- 前端建置與後端均需 Node.js 22 或以上。Dockerfile 使用 Node 22。映像只收錄抽獎服務的執行程式、共用抽獎引擎與依賴。建置環境按 `.dockerignore` 清單送入必要程式，無需憑證、錄音或名單。
+- 前端建置與後端均需 Node.js 22 或以上。`.dockerignore` 預設排除所有檔案，只放行 `Dockerfile`、必要的後端模組及腳本、共用的 `lotteryEngine.cjs`、`package.json`、`package-lock.json` 和 `SFX_CATALOG` 指定的四個音效檔（`roof_open.wav`、`rain_swoosh.wav`、`winner_reveal.wav`、`award_chime.wav`）。測試、`server/data/`、`server/cache/` 及其他錄音均不送入建置環境。
+- `Dockerfile` 使用 Node 22，建置時先以 `USER node` 切換至非 root 使用者，再載入 `server.js` 和 `scripts/container-health.js`，逐一驗證四個音效檔並檢查讀取權限。
+- `docker-compose.yml` 設定 `init: true`、`read_only: true` 及 `security_opt: [no-new-privileges:true]`。容器根檔案系統唯讀，三個主機目錄掛載均設定 `create_host_path: false`，須事先備妥目錄。
 - 主機生成的 `dist` 唯讀掛載至 `/app/product/dist`。這個目錄包含舞台、控制台、JS、圖片和店員動畫。請使用同一次檢出的程式和前端，避免跨版本混用。
 - 測試名單在獨立的 `data`，抽獎主檔、備份及稽核在獨立的 `cache`。兩者從主機讀寫掛載，需容器內的 `node` 使用者有權存取。重建容器時必須使用同一個測試資料夾才能復原同一場綵排。
-- 服務使用容器埠 18888，預設只發布到主機 127.0.0.1 的 18888。以下改用 19888，避開正式服務。健康檢查驗證兩頁 HTML、JS、資料目錄及 `/api/state?view=stage`。健康狀態不代表音響、投影或 Studio 已通過驗收。
-- 此容器不包含相鄰 Studio 或 Agent 外掛。容器內的 127.0.0.1 與瀏覽器所在主機的 127.0.0.1 不同。單獨掛載 Studio 靜態檔無法提供開發伺服器的 Agent 服務。綵排時以無角色的純舞台開始。
+- 服務只發布至主機的回環位址（`127.0.0.1:${LOTTERY_REHEARSAL_PORT:-18888}:18888`）。以下改用主機埠 19888，避開正式服務。
+- `server/scripts/container-health.js` 先確認 `data` 和 `cache` 均為可讀寫目錄。所有 HTTP 請求只限回環位址，不接受重新導向，共用預設 4000 毫秒、上限 4500 毫秒的時限，低於 `HEALTHCHECK` 的 5 秒。舞台和控制台的 HTML 須引用對應的 JS，兩頁及兩個 JS 的 HEAD 檢查均須回傳 HTTP 200 和正確的內容類型。`/api/state?view=stage` 須回傳 HTTP 200、`application/json` 及符合 `healthOk === true` 的 JSON 物件。健康狀態不代表音響、投影或 Studio 已通過驗收。
+- Compose 預設設定 `MC_NO_STUDIO=1` 和 `MC_NO_VOICE=1`，以無角色、無即時語音的純舞台開始綵排。容器不包含相鄰 Studio 或 Agent 外掛。容器內的 127.0.0.1 與瀏覽器所在主機的 127.0.0.1 不同。單獨掛載 Studio 靜態檔無法提供開發伺服器的 Agent 服務。
 
 ## 在 PowerShell 準備
 
@@ -40,5 +43,5 @@ docker compose -p onigiri-rehearsal up -d --no-build --pull never --wait
 ```
 
 4. 確認十名結果及原輪次仍在，沒有重抽或自動補播。再測揭曉途中中斷，確認操作員可手動重顯。需要核對資料時，依[抽獎資料復原說明](lottery-recovery.md)理解條件。復原命令預設對應本機專案的正式目錄，**切勿用它處理這個臨時目錄**。
-5. 額外測試需獨立啟動 Studio 並驗證容器服務及主機瀏覽器各自可達的實際端點，完成主投影、首幀、讀名、急停、斷線和手動復原。未通過前不使用容器作演出備援。
+5. 如需測試外部 Studio，請獨立啟動 Studio，在 Compose 覆寫檔將 `lottery` 服務的環境變數改為 `MC_NO_STUDIO=0`，設定容器可連線的 Studio 端點並重建容器。另行確認主機瀏覽器可達的端點，再測試主投影、首幀、讀名、急停、斷線和手動復原。未通過前不使用容器作演出備援。
 6. 完成後執行 `docker compose -p onigiri-rehearsal down`。核對並保存綵排證據，原機的活動資料和已確認抽獎結果應保持不變。

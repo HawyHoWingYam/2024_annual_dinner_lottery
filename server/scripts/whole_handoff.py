@@ -1,6 +1,8 @@
 """Offline handovers using ONLY the six pinned demo-whole-v1 synthetic sound cards."""
 import argparse
+from contextlib import suppress
 import base64
+import errno
 import hashlib
 import io
 import json
@@ -55,8 +57,30 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            with suppress(OSError, ValueError):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _drive_type(root):
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def _is_remote_or_unc(path: Path) -> bool:
+    drive = path.drive
+    letter = drive.removeprefix("\\\\?\\")
+    if (os.name == "nt" and len(letter) == 2 and letter.endswith(":")
+            and _drive_type(f"{letter}\\") == 4):
+        return True
+    return str(path).startswith(("\\\\", "//")) or drive.startswith("\\\\")
+
+
 def physical(path):
-    check(not path.drive.startswith("\\\\") and not path.is_symlink() and path.resolve() == path,
+    check(not _is_remote_or_unc(path) and
+          not any(p.is_symlink() for p in (*reversed(path.parents), path)) and path.resolve() == path,
           "只接受本機原始目錄及檔案，請移除連結。")
     return path
 
@@ -72,7 +96,7 @@ def destination(path):
     check(path.parent == ART and re.fullmatch("whole-handoff-[a-zA-Z0-9_-]+", path.name),
           "輸出須為 artifacts/whole-handoff-新編號。")
     physical(path)
-    check(not path.exists(), "輸出已存在，請改用另一編號。")
+    check(not path.exists() and not path.is_symlink(), "輸出已存在，請改用另一編號。")
     return path
 
 
@@ -210,6 +234,8 @@ def inputs_names():
 
 
 def convert(signals, similarity, timeout=CONVERT_TIMEOUT):
+    check(not isinstance(timeout, bool) and isinstance(timeout, (int, float)) and
+          0 < timeout <= 3600 and math.isfinite(timeout), "Invalid conversion timeout")
     buf = io.BytesIO()
     np.savez(buf, **signals)
     command = [str(physical(PYTHON)), "-B", "-X", "utf8", "-c",
@@ -402,11 +428,35 @@ def page(report, audio):
     return template.replace("__WHOLE_DATA__", encoded)
 
 
+def _replace_with_retry(src, dst, retries=8, delay=0.02):
+    publishing = src.is_dir()
+    for attempt in range(retries + 1):
+        if publishing and (dst.exists() or dst.is_symlink()):
+            raise FileExistsError(dst)
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as error:
+            transient = (isinstance(error, PermissionError) or
+                         getattr(error, "winerror", None) in (5, 32) or
+                         error.errno in (errno.EACCES, errno.EPERM, errno.EBUSY))
+            if not transient or attempt == retries:
+                raise
+            time.sleep(delay)
+
+
 def _atomic_write(path, data):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temp = Path(stream.name)
-        stream.write(data)
-    os.replace(temp, path)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace_with_retry(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def build(out, similarity):
@@ -422,8 +472,9 @@ def build(out, similarity):
                   compensation=dict(targetsDb=FIXED_DB, comparisonOnly=True, forcedCompressor=True),
                   lines=LINES, matchedLufs=target, stage=stage, llvc=model, clips=clips)
     html = page(report, audio)
-    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp-", dir=out.parent))
+    staging = None
     try:
+        staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp-", dir=out.parent))
         for folder, files in (("stage48", audio), ("wet16", originals)):
             (staging / folder).mkdir()
             for name, content in files.items():
@@ -431,11 +482,12 @@ def build(out, similarity):
         metrics = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
         _atomic_write(staging / "metrics.json", metrics.encode("utf-8"))
         _atomic_write(staging / "review.html", html.encode("utf-8"))
-        if out.exists():
+        if out.exists() or out.is_symlink():
             raise FileExistsError(out)
-        os.replace(staging, out)
+        _replace_with_retry(staging, out)
     except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
         raise
     for role in ROLES:
         ref = report["references"]["roles"][role]
@@ -445,6 +497,7 @@ def build(out, similarity):
 
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     for env in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[env] = "1"
     parser = argparse.ArgumentParser(description=__doc__)

@@ -14,7 +14,13 @@ param(
     [string]$MeanvcModels,
     [string]$MeanvcAnchors,
     [string]$MeanvcSteps,
-    [string]$MirrorDir
+    [string]$MirrorDir,
+    [switch]$Rehearsal,
+    [switch]$NoStudio,
+    [switch]$NoBuild,
+    [string]$DistDir,
+    [string]$DataDir,
+    [string]$CacheDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,32 +45,66 @@ if ($RebuildFrontend) { $forward['Rebuild'] = $true }
 if ($Offline) { $forward['Offline'] = $true }
 if ($CheckOnly) { $forward['CheckOnly'] = $true }
 if ($PSBoundParameters.ContainsKey('Inference')) { $forward['Inference'] = $Inference }
-if ($PSBoundParameters.ContainsKey('MirrorDir')) { $forward['MirrorDir'] = $MirrorDir }
-
-$studioReady = (Test-Path -LiteralPath $Live2dRoot -PathType Container) -and
-    (Test-Path -LiteralPath (Join-Path $Live2dRoot "package.json") -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $Live2dRoot "config\vite.config.ts") -PathType Leaf) -and
-    (Test-Path -LiteralPath (Join-Path $Live2dRoot "node_modules\vite\package.json") -PathType Leaf)
-
-if ($studioReady) {
-    $forward['StudioPort'] = $Live2dPort
-    $forward['StudioDir'] = $Live2dRoot
-} else {
-    Write-Host "[start-with-aimc] 未找到可用相鄰 langcore-live2d-studio 目錄 ($Live2dRoot)，將以 -NoStudio 備援模式委派啟動。" -ForegroundColor DarkYellow
-    $forward['NoStudio'] = $true
+if ($Rehearsal) { $forward['Rehearsal'] = $true }
+if ($NoBuild) { $forward['NoBuild'] = $true }
+foreach ($key in @('MirrorDir', 'DistDir', 'DataDir', 'CacheDir')) {
+    if ($PSBoundParameters.ContainsKey($key)) { $forward[$key] = $PSBoundParameters[$key] }
 }
 
-# taskkill needs WMI access on some Windows hosts. If that is denied, use
-# one read-only process snapshot and stop only children of this live probe.
-function Stop-ProbeDescendants([System.Diagnostics.Process]$Parent, $Children, [datetime]$SnapshotTime) {
+if ($NoStudio) {
+    $forward['NoStudio'] = $true
+} else {
+    $studioReady = (Test-Path -LiteralPath $Live2dRoot -PathType Container) -and
+        (Test-Path -LiteralPath (Join-Path $Live2dRoot "package.json") -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Live2dRoot "config\vite.config.ts") -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Live2dRoot "node_modules\vite\package.json") -PathType Leaf)
+
+    if ($studioReady) {
+        $forward['StudioPort'] = $Live2dPort
+        $forward['StudioDir'] = $Live2dRoot
+    } else {
+        Write-Host "[start-with-aimc] 未找到可用相鄰 langcore-live2d-studio 目錄 ($Live2dRoot)，將以 -NoStudio 備援模式委派啟動。" -ForegroundColor DarkYellow
+        $forward['NoStudio'] = $true
+    }
+}
+
+# CIM property names are independent of the Windows display language.
+function Get-ProbeProcessChildren {
+    $children = @{}
+    $processes = Get-CimInstance -ClassName Win32_Process -Property ProcessId, ParentProcessId -ErrorAction Stop
+    foreach ($process in $processes) {
+        if ($null -eq $process.ProcessId -or $null -eq $process.ParentProcessId) { continue }
+        $childId = [int]$process.ProcessId
+        $parentId = [int]$process.ParentProcessId
+        if ($childId -eq $parentId) { continue }
+        if (-not $children.ContainsKey($parentId)) {
+            $children[$parentId] = [System.Collections.Generic.List[int]]::new()
+        }
+        $children[$parentId].Add($childId)
+    }
+    return $children
+}
+
+function Stop-ProbeDescendants(
+    [System.Diagnostics.Process]$Parent,
+    [hashtable]$Children,
+    [datetime]$SnapshotTime,
+    [System.Collections.Generic.HashSet[int]]$Visited = $null
+) {
+    if ($null -eq $Visited) {
+        $Visited = [System.Collections.Generic.HashSet[int]]::new()
+        [void]$Visited.Add($Parent.Id)
+    }
+    if (-not $Children.ContainsKey($Parent.Id)) { return }
     foreach ($childId in $Children[$Parent.Id]) {
+        if (-not $Visited.Add($childId)) { continue }
         if ($Parent.HasExited) { return }
         try {
             $child = [System.Diagnostics.Process]::GetProcessById($childId)
             try {
                 # Exclude reused IDs and processes created after the snapshot.
                 if ($child.StartTime -lt $Parent.StartTime -or $child.StartTime -gt $SnapshotTime) { continue }
-                Stop-ProbeDescendants $child $Children $SnapshotTime
+                Stop-ProbeDescendants $child $Children $SnapshotTime $Visited
                 if (-not $child.HasExited) { $child.Kill() }
             } finally {
                 $child.Dispose()
@@ -103,23 +143,10 @@ function Test-VoiceRuntime([string]$Python) {
             if (-not $treeStopped -and -not $probe.HasExited) {
                 try {
                     $snapshotTime = [datetime]::Now
-                    $category = New-Object System.Diagnostics.PerformanceCounterCategory 'Process'
-                    $snapshot = $category.ReadCategory()
-                    $children = @{}
-                    $idCounter = $snapshot['ID Process']
-                    $parentCounter = $snapshot['Creating Process ID']
-                    if ($null -ne $idCounter -and $null -ne $parentCounter) {
-                        foreach ($name in $idCounter.Keys) {
-                            $parentSample = $parentCounter[$name]
-                            $idSample = $idCounter[$name]
-                            if ($null -eq $parentSample -or $null -eq $idSample) { continue }
-                            $parentId = [int]$parentSample.RawValue
-                            $children[$parentId] += @([int]$idSample.RawValue)
-                        }
-                    }
+                    $children = Get-ProbeProcessChildren
                     Stop-ProbeDescendants $probe $children $snapshotTime
                 } finally {
-                    if (-not $probe.HasExited) { $probe.Kill() }
+                    if (-not $probe.HasExited) { try { $probe.Kill() } catch {} }
                 }
             }
             return $false

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import wave
@@ -16,6 +17,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/"server/scripts"))
 try:
+    import delivery_lab as delivery
     import opening_compare as lab
 finally:
     sys.path.pop(0)
@@ -28,9 +30,222 @@ class Readings(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mc-open-"))).resolve()
         self.enterContext(patch.object(base, "ARTIFACTS", self.root))
+        self.enterContext(patch.object(pilot, "ARTIFACTS", self.root))
         self.folder = self.root/"opening-readings-03"
         self.out = self.root/"opening-lab-01"
         self.role = "male_host/lively/tense"
+
+    def check_recovery(self, out, build, filename, *, resume=False):
+        replace = os.replace
+        before = set(self.root.iterdir())
+
+        def fail_replace(src, dest):
+            self.assertEqual(Path(src).parent, dest.parent)
+            stage = Path(src) if dest == out else dest.parent
+            self.assertEqual(stage.parent, out.parent)
+            self.assertTrue(stage.name.startswith(f".{out.name}.stage-"))
+            if dest.name == target:
+                raise error
+            replace(src, dest)
+
+        for target, error in [(filename, OSError("write failed")), (out.name, KeyboardInterrupt())]:
+            with self.subTest(target=target), patch.object(os, "replace", fail_replace):
+                with self.assertRaises(type(error)):
+                    build()
+                self.assertFalse(out.exists())
+                self.assertEqual(set(self.root.iterdir()), before)
+        build()
+        if resume:
+            sentinel = out/"takes"/"existing"
+            sentinel.write_bytes(b"take")
+            build()
+            self.assertEqual(sentinel.read_bytes(), b"take")
+        else:
+            snapshot = {p.name:p.read_bytes() for p in out.iterdir()}
+            with self.assertRaises(ValueError):
+                build()
+            self.assertEqual(snapshot, {p.name:p.read_bytes() for p in out.iterdir()})
+        self.assertEqual(set(self.root.iterdir()), before | {out})
+
+    def test_resume_after_second_take_failure(self):
+        roles = [self.role, "male_host/lively/happy"]
+        anchor = self.root/"anchor.wav"
+        replace = os.replace
+        second = pilot.prefix(r.job_for(roles[1]))
+
+        def synthesize(command, *, cwd, stdout, **kwargs):
+            self.assertEqual(cwd.parent.parent, folder)
+            self.assertTrue(cwd.parent.name.startswith(".takes-stage-"))
+            if failure == "cli" and cwd.name.startswith(second):
+                stdout.write(b"failed synthesis")
+                return SimpleNamespace(returncode=1)
+            with wave.open(str(cwd/"raw.wav"), "wb") as wav:
+                wav.setparams((1, 2, 48000, 0, "NONE", ""))
+                wav.writeframes(b"\0\0"*96000)
+            return SimpleNamespace(returncode=0)
+
+        def promote(src, dest):
+            if dest.parent == work and dest.name.startswith(second):
+                raise failure
+            replace(src, dest)
+
+        self.enterContext(patch.object(voices, "verified_anchor", return_value=anchor))
+        self.enterContext(patch.object(pilot, "verify_assets", return_value=voices.CLI_SHA))
+        self.enterContext(patch.object(r, "_drive_type", return_value=3))
+        emit = self.enterContext(patch.object(pilot, "emit"))
+        render = self.enterContext(patch.object(pilot, "render", wraps=pilot.render))
+        self.enterContext(patch.object(subprocess, "run", synthesize))
+        for index, failure in enumerate(("cli", OSError("promotion"), KeyboardInterrupt())):
+            with self.subTest(failure=failure):
+                folder = self.root/f"opening-readings-{index:02d}"
+                work = folder/"takes"
+                expected = ValueError if failure == "cli" else type(failure)
+                with patch.object(os, "replace", promote), self.assertRaises(expected):
+                    r.render(folder, roles, r.SEED)
+                first, run = r.read_take(folder, roles[0])
+                self.assertEqual(list(work.iterdir()), [first])
+                self.assertFalse(list(folder.glob(".takes-stage-*")))
+                if failure == "cli":
+                    logs = list((folder/"failed-takes").glob("*/cli.log"))
+                    self.assertEqual([log.read_bytes() for log in logs], [b"failed synthesis"])
+
+                failure = None
+                render.reset_mock()
+                emit.reset_mock()
+                r.render(folder, roles, r.SEED)
+                render.assert_called_once()
+                self.assertEqual(render.call_args.args[2], r.job_for(roles[1]))
+                emit.assert_any_call(dict(status="reused", take=first.name, sha256=run["sha256"]))
+                self.assertEqual(r.read_take(folder, roles[0]), (first, run))
+                path, new = r.read_take(folder, roles[1])
+                self.assertEqual(new["flags"], pilot.command(r.job_for(roles[1]), path, anchor))
+                self.assertEqual(set(work.iterdir()), {first, path})
+                self.assertFalse(list(folder.glob(".takes-stage-*")))
+
+    def test_mapped_drive_rejected_before_artifact_access(self):
+        root = Path("Z:/artifacts")
+        folder = root/self.folder.name
+        out = root/"delivery-lab-02"
+        with (patch.object(r, "_drive_type", return_value=4) as opening_drive,
+              patch.object(delivery, "_drive_type", return_value=4) as delivery_drive):
+            for check in (lambda: r.destination(folder), lambda: r.read_take(folder, self.role),
+                          lambda: lab.path_for(root/self.out.name, "opening-lab"),
+                          lambda: delivery.build(out, [], []), lambda: delivery.verified_automatic(out)):
+                with self.assertRaisesRegex(ValueError, "網路磁碟機"):
+                    check()
+            for drive in (opening_drive, delivery_drive):
+                drive.assert_called_with("Z:\\")
+        for module in (r, delivery):
+            with patch.object(module, "_drive_type", return_value=3):
+                module._reject_remote_drive(root)
+                with self.assertRaisesRegex(ValueError, "網路磁碟機"):
+                    module._reject_remote_drive(r"\\server\share\artifacts")
+        with patch.object(r, "_drive_type", return_value=3):
+            self.assertEqual(r.destination(self.folder), self.folder)
+            self.assertEqual(lab.path_for(self.out, "opening-lab"), self.out)
+
+    def test_atomic_readings_initialization_and_resume(self):
+        take = (Path("take"), dict(sha256="a"*64, durationSec=2, elapsedSec=3))
+        with (patch.object(voices, "verified_anchor"), patch.object(pilot, "emit"),
+              patch.object(pilot, "verify_assets", return_value=voices.CLI_SHA),
+              patch.object(r, "read_take", return_value=take)):
+            self.check_recovery(self.folder, lambda: r.render(self.folder, [self.role], r.SEED),
+                                "synthetic.only", resume=True)
+        self.assertEqual((self.folder/"synthetic.only").read_bytes(), r.MARKER)
+
+    def test_atomic_comparison_and_study(self):
+        with patch.object(lab, "create"):
+            data, media = self.fake_comparison()
+        seeds = lab.settings({})
+        self.check_recovery(self.out, lambda: lab.create(self.folder, self.out, seeds), "metrics.json")
+        self.assertEqual(lab.verified(self.out)["count"], len(r.ROLES))
+        study = self.root/"opening-study-01"
+        roles = r.SAMPLES["first"]
+        rows = [data["rows"][list(r.ROLES).index(role)] for role in roles]
+        with patch.object(lab, "data_for", return_value=(dict(data, rows=rows), media)):
+            self.check_recovery(study, lambda: lab.create(self.folder, study, seeds, "first"), "metrics.json")
+        self.assertEqual(json.loads((study/"metrics.json").read_bytes())["data"]["rows"], rows)
+        for role, row in zip(roles, rows, strict=True):
+            wav = study/(role.replace("/", "-")+".wav")
+            self.assertEqual(wav.read_bytes(), base64.b64decode(media[row["whole"]["sha256"]]))
+        with self.assertRaises(ValueError):
+            lab.verified(study)
+
+    def test_atomic_delivery_automatic(self):
+        out = self.root/"delivery-lab-02"
+        source = self.root/"expressive-challenge-01"
+        scene = next(iter(voices.AUTOMATIC))
+        key = ("male_host", scene)
+        clip = dict(kind="whole", sha256="a"*64, durationMs=2000, sourceSha256="b"*64,
+                    jobSha256="c"*64, seed=76, anchorSha256="d"*64, lufs=-23, estimatedTruePeakDb=-6)
+
+        def match(pair, text, clips, media):
+            media[clip["sha256"]] = "YQ=="
+            return dict(scene=scene, text=text, versions=[{}, clip])
+
+        def collect(folders, pairs, scenes):
+            return {key:(r.LINE, [], "e"*64)} if folders else {}
+
+        with (patch.object(delivery.base, "ART", self.root), patch.object(base, "audio_tools"),
+              patch.object(delivery, "_drive_type", return_value=3),
+              patch.object(base, "mix", SimpleNamespace(CEILING=-1, SR=48000), create=True),
+              patch.object(base, "match_audio", match), patch.object(delivery, "collect", collect),
+              patch.object(sys, "stdout", io.StringIO())):
+            self.check_recovery(out, lambda: delivery.build(out, [], [], [source]), "metrics.json")
+            self.assertEqual(delivery.verified_automatic(out)["clips"][0]["text"], r.LINE)
+        self.assertEqual(json.loads((out/"automatic-sources.json").read_text("utf-8")), [source.name])
+        for name in ("index.html", "metrics.json"):
+            self.assertIn(r.LINE, (out/name).read_text("utf-8"))
+
+    def test_atomic_file_sync_failure_and_retry_limits(self):
+        dest = self.root/"test"
+        for module in (r, delivery):
+            with patch.object(os, "fsync", side_effect=ValueError), self.assertRaises(ValueError):
+                module._write_bytes_atomic(dest, b"x")
+            self.assertEqual(list(self.root.iterdir()), [])
+            with patch.object(module.time, "sleep"), patch.object(os, "replace") as replace:
+                replace.side_effect = [PermissionError(), None]
+                module._replace_with_retry(dest, dest)
+                self.assertEqual(replace.call_count, 2)
+                replace.reset_mock()
+                replace.side_effect = PermissionError()
+                with self.assertRaises(PermissionError):
+                    module._replace_with_retry(dest, dest)
+                self.assertEqual(replace.call_count, 4)
+
+    def test_concurrent_publication_preserves_winner(self):
+        def populate(stage):
+            (stage/"file").write_bytes(b"new")
+            self.out.mkdir()
+            (self.out/"file").write_bytes(b"old")
+
+        self.assertFalse(r._publish_staged_dir(self.out, populate, allow_existing=True))
+        for module in (r, delivery):
+            with self.assertRaisesRegex(ValueError, "exists"):
+                module._publish_staged_dir(self.out, lambda stage: None, exists_message="exists")
+        self.assertEqual((self.out/"file").read_bytes(), b"old")
+        self.assertEqual(list(self.root.iterdir()), [self.out])
+
+    @unittest.skipUnless(os.name == "nt", "Windows drives")
+    def test_cross_drive_outputs_rejected(self):
+        other = Path("D:/" if self.root.drive.upper() == "C:" else "C:/")
+        with self.assertRaises(ValueError):
+            r.destination(other/self.folder.name)
+        with self.assertRaises(ValueError):
+            lab.create(self.folder, other/self.out.name, {})
+        with patch.object(delivery.base, "ART", self.root), self.assertRaises(ValueError):
+            delivery.build(other/"delivery-lab-02", [], [], [self.folder])
+
+    def test_utf8_stdio_with_redirection(self):
+        for module in (r, delivery):
+            for streams in ([io.StringIO(), io.StringIO()],
+                            [io.TextIOWrapper(io.BytesIO(), encoding="ascii") for _ in range(2)]):
+                with patch.object(sys, "stdout", streams[0]), patch.object(sys, "stderr", streams[1]):
+                    module._configure_utf8_stdio()
+                    for stream in streams:
+                        print(r.LINE, file=stream, end="", flush=True)
+                        value = stream.getvalue() if isinstance(stream, io.StringIO) else stream.buffer.getvalue().decode()
+                        self.assertEqual(value, r.LINE)
 
     def test_full_product_of_show_controls_with_identical_words(self):
         code = """

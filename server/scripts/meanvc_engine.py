@@ -5,6 +5,7 @@ https://huggingface.co/moonbox-dev/MeanVC2-ONNX
 https://github.com/ASLP-lab/MeanVC2
 """
 import argparse
+from contextlib import suppress
 import hashlib
 import inspect
 import json
@@ -33,6 +34,9 @@ PINS = {
     "vocoder.onnx": (8498430, "8f1153cee321abc3e684744390f0f1c41848c9fa0038af34fc9be2ef0f4fc0f2"),
 }
 RATE = 16000
+DC_BLOCK_HZ = 25.0
+SOFT_LIMIT_KNEE = 0.80
+OUTPUT_CEILING = 0.97
 BLOCK = 640
 GATE_OPEN_RMS = 0.004
 GATE_CLOSE_RMS = 0.002
@@ -158,10 +162,12 @@ def query_gpu_used_mb():
     try:
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5, check=False
+            capture_output=True, timeout=5, check=False
         )
         if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
+            stdout = (proc.stdout.decode("ascii", errors="replace")
+                      if isinstance(proc.stdout, (bytes, bytearray)) else str(proc.stdout or ""))
+            for line in stdout.splitlines():
                 val = line.strip()
                 if val:
                     return round(float(val), 2)
@@ -176,12 +182,14 @@ def query_vram_mb(pid=None, baseline_used_mb=None):
     try:
         proc = subprocess.run(
             ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5, check=False
+            capture_output=True, timeout=5, check=False
         )
         if proc.returncode == 0:
             total = 0.0
             found = False
-            for line in proc.stdout.splitlines():
+            stdout = (proc.stdout.decode("ascii", errors="replace")
+                      if isinstance(proc.stdout, (bytes, bytearray)) else str(proc.stdout or ""))
+            for line in stdout.splitlines():
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 2 and parts[0].isdigit() and int(parts[0]) == pid:
                     try:
@@ -205,7 +213,7 @@ def _validate_threads(threads):
         raise ValueError("Choose 1 to 8 CPU threads")
 
 
-def session(root, name, threads, provider="cpu"):
+def session(root, name, threads, provider="cpu", *, strict_ep=False):
     if provider not in PROVIDERS:
         raise ValueError("Choose cpu or cuda provider")
     _validate_threads(threads)
@@ -222,6 +230,9 @@ def session(root, name, threads, provider="cpu"):
     opts.inter_op_num_threads = 1
     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    # MeanVC2 normally needs CPU shape operators even with CUDA inference.
+    if provider == "cuda" and strict_ep:
+        opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     opts.log_severity_level = 3
     # Retain only the lightweight graphs at the event. The speaker encoder
     # runs once during offline preparation and can have a much higher peak.
@@ -287,6 +298,25 @@ def _default_encoder_threads():
     return min(4, max(1, os.cpu_count() or 4))
 
 
+def _finite_frame(audio, expected_size):
+    try:
+        arr = np.asarray(audio)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("Invalid or non-finite audio frame") from exc
+    if arr.dtype.kind not in "iuf" or arr.shape != (expected_size,) or not np.isfinite(arr).all():
+        raise RuntimeError("Invalid or non-finite audio frame")
+    return arr
+
+
+def clamp_finite_frame(audio, expected_size, limit=0.97):
+    """Validate mono samples and clip before narrowing to little-endian float32."""
+    arr = _finite_frame(audio, expected_size)
+    clamped = np.ascontiguousarray(np.clip(arr, -limit, limit), dtype="<f4")
+    if not np.isfinite(clamped).all():
+        raise RuntimeError("Invalid or non-finite audio frame")
+    return clamped
+
+
 class Models:
     def __init__(self, folder=DEFAULT, threads=1, provider="cpu",
                  encoder_provider=None, encoder_threads=None):
@@ -306,27 +336,59 @@ class Models:
         self.provider = provider
         self.encoder_provider = encoder_provider
         self.encoder_threads = encoder_threads
-        self.encoder = session(folder, ENCODER, encoder_threads, provider=encoder_provider)
-        self.flow = session(folder, FLOW, threads, provider=provider)
-        self.synth = session(folder, SYNTH, threads, provider=provider)
-        self.active_providers = {
-            "encoder": list(self.encoder.get_providers()),
-            "flow": list(self.flow.get_providers()),
-            "synth": list(self.synth.get_providers()),
-        }
+        self.encoder = self.flow = self.synth = None
+        try:
+            self.encoder = session(folder, ENCODER, encoder_threads, provider=encoder_provider)
+            self.flow = session(folder, FLOW, threads, provider=provider)
+            self.synth = session(folder, SYNTH, threads, provider=provider)
+            self.active_providers = {
+                "encoder": list(self.encoder.get_providers()),
+                "flow": list(self.flow.get_providers()),
+                "synth": list(self.synth.get_providers()),
+            }
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        for name in ("encoder", "flow", "synth"):
+            session = getattr(self, name)
+            setattr(self, name, None)
+            close = getattr(session, "close", None)
+            if callable(close):
+                with suppress(Exception):
+                    close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 def warmup(models, speaker=None, *, steps=2, dual=True, blocks=4, history=128):
     """Run throwaway blocks so ORT/CUDA kernels and arenas settle before timing."""
     if blocks <= 0:
         return
+    active = getattr(models, "active_providers", None)
+    if getattr(models, "provider", None) == "cuda" and isinstance(active, dict):
+        if any(active.get(key, [])[:1] != [PROVIDERS["cuda"]] for key in ("flow", "synth")):
+            raise RuntimeError("MeanVC2 CUDA sessions are not active on CUDAExecutionProvider")
     if speaker is None:
         speaker = np.ones((1, 256), dtype=np.float32) / 16.0
-    stream = Voice(models, speaker, steps=steps, seed=0, dual=dual, history=history)
     t = np.arange(BLOCK, dtype=np.float32) / RATE
     tone = (0.05 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
-    for _ in range(blocks):
-        stream.convert(tone)
+    costs = []
+    stream = Voice(models, speaker, steps=steps, seed=0, dual=dual, history=history)
+    try:
+        for _ in range(blocks):
+            start = time.perf_counter()
+            stream.convert(tone)
+            costs.append((time.perf_counter() - start) * 1000)
+        return dict(blocks=blocks, frameMs=1000 * BLOCK / RATE, meanMs=float(np.mean(costs)),
+                    p95Ms=float(np.percentile(costs, 95)), maxMs=max(costs))
+    finally:
+        stream.close()
 
 
 class _Content:
@@ -338,12 +400,13 @@ class _Content:
 
     def encode(self, model, window):
         features = fbank(window)
-        pair, self.att, self.conv = model.run(None, {
+        pair, att, conv = model.run(None, {
             "fbank": features[None], "offset": np.array(self.pos, dtype=np.int64),
             "att_cache": self.att, "cnn_cache": self.conv})
-        self.pos = (self.pos + 2 if self.pos < 3998 else 4)
-        if pair.shape != (1, 2, 256):
+        if pair.shape != (1, 2, 256) or not all(np.isfinite(x).all() for x in (pair, att, conv)):
             raise ValueError("Incorrect content features")
+        self.att, self.conv = att, conv
+        self.pos = (self.pos + 2 if self.pos < 3998 else 4)
         return pair
 
 
@@ -369,6 +432,35 @@ def matches_dry_window(block, window):
     return False
 
 
+def matches_scaled_dry_window(block, window, threshold=0.995):
+    """Check positive, uncentered cosine similarity at every possible delay."""
+    b = np.asarray(block, dtype=np.float64)
+    w = np.asarray(window, dtype=np.float64)
+    n = len(b)
+    if not n or len(w) < n:
+        return False
+    norm = np.linalg.norm(b)
+    if norm <= 1e-7:
+        return False
+    dots = np.correlate(w, b, mode="valid")
+    cs = np.concatenate(([0.0], np.cumsum(w * w)))
+    energies = cs[n:] - cs[:-n]
+    valid = energies > 1e-14
+    cos = dots[valid] / (norm * np.sqrt(energies[valid]))
+    return bool(np.any(cos >= threshold))
+
+
+def soft_limit(audio, knee=SOFT_LIMIT_KNEE, ceiling=OUTPUT_CEILING):
+    out = np.array(audio, dtype=np.float64, copy=True)
+    mask = np.abs(out) > knee
+    x = out[mask]
+    width = ceiling - knee
+    # tanh rounds to unity by 20. Bound the numerator before division.
+    excess = np.minimum(np.abs(x) - knee, 20 * width)
+    out[mask] = np.sign(x) * (knee + width * np.tanh(excess / width))
+    return out
+
+
 class Voice:
     """Exactly 40 ms of converted output for 40 ms in. No dry bypass.
 
@@ -387,8 +479,14 @@ class Voice:
             raise ValueError("Unsupported flow or cache settings")
         settings = (gate_open_rms, gate_close_rms, gate_hold_ms, gate_attack_ms, gate_release_ms)
         if (any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v < 0
-                for v in settings) or gate_close_rms > gate_open_rms):
+                for v in settings) or gate_close_rms > gate_open_rms
+                or gate_open_rms > 0 and gate_close_rms == 0):
             raise ValueError("Invalid silence gate settings")
+        r = math.exp(-2.0 * math.pi * DC_BLOCK_HZ / RATE)
+        self._dc_alpha = 0.5 * (1.0 + r)
+        self._dc_pow = r ** np.arange(1, self.n + 1, dtype=np.float64)
+        self._dc_inv = 1.0 / self._dc_pow
+        self._dc_x1 = self._dc_y1 = 0.0
         self._open_rms, self._close_rms = gate_open_rms, gate_close_rms
         self._hold_samples, self._attack_samples, self._release_samples = (
             int(round(float(ms) * RATE / 1000.0)) for ms in settings[2:])
@@ -412,6 +510,14 @@ class Voice:
         self.history = history
         self.offset = 0
 
+    def close(self):
+        self.models = self.speaker = self.window = self.noise = None
+        self.lanes.clear()
+        self.prior = self.tail_features = self.previous_mel = self.tail = None
+        self.keys = self.values = self.kv = None
+        self.offset = self.index = 0
+        self._dc_x1 = self._dc_y1 = 0.0
+
     def _features(self):
         half = self.index % 2
         self.index += 1
@@ -434,33 +540,51 @@ class Voice:
     def _mel(self, conditioning):
         # A frame reused as future context gets the same noise on the next
         # call. Only the final solver step may advance the history.
-        if self.offset >= 4000:
-            self.keys = self.values = self.kv
-            self.offset = 0
+        offset = self.offset if self.offset < 4000 else 0
+        k, v = (self.keys, self.values) if offset else (self.kv, self.kv)
         fresh = self.rng.standard_normal(self.noise.shape, dtype=np.float32)
         x = np.concatenate((self.noise, fresh), axis=1)
-        self.noise = fresh
-        args = dict(cond=conditioning, spk=self.speaker, offset=np.array(self.offset, np.int64),
-                    k_cache=self.keys, v_cache=self.values)
+        args = dict(cond=conditioning, spk=self.speaker, offset=np.array(offset, np.int64),
+                    k_cache=k, v_cache=v)
         for i in range(len(self.times)-1):
             t, r = self.times[i:i+1], self.times[i+1:i+2]
             velocity, keys, values = self.models.flow.run(None, dict(x=x, t=t, r=r, **args))
             x -= (t-r) * velocity
-        self.offset += 4
+            if not all(np.isfinite(z).all() for z in (x, keys, values)):
+                raise RuntimeError("Non-finite flow output")
+        self.noise = fresh
+        self.offset = offset + 4
         self.keys, self.values = (np.ascontiguousarray(z[:, :, :, -self.history:]) for z in (keys, values))
         return np.ascontiguousarray(((x[:, :4] + 1) * .5).transpose(0, 2, 1))
 
     def _wave(self, mel):
-        if self.previous_mel is None:
-            self.previous_mel = np.repeat(mel[:, :, :1], 2, axis=2)
-        context = np.concatenate((self.previous_mel, mel), axis=2)
-        self.previous_mel = mel[:, :, -2:].copy()
+        previous = self.previous_mel
+        if previous is None:
+            previous = np.repeat(mel[:, :, :1], 2, axis=2)
+        context = np.concatenate((previous, mel), axis=2)
         y = istft(*self.models.synth.run(None, {"mel": context}))
-        if y.size != self.n + self.tail.size:
+        if y.ndim != 1 or y.size != self.n + self.tail.size:
             raise RuntimeError("Wrong vocoder window length")
+        if not np.isfinite(y).all():
+            raise RuntimeError("Non-finite vocoder output")
         y[:160] = self.tail * (1-self.fade) + y[:160] * self.fade
-        self.tail[:] = y[-160:]
+        if not np.isfinite(y).all():
+            raise RuntimeError("Non-finite vocoder output")
+        self.previous_mel = mel[:, :, -2:].copy()
+        self.tail = y[-160:].copy()
         return y[:self.n]
+
+    def _dc_block(self, audio):
+        x = np.asarray(audio, dtype=np.float64)
+        diff = np.empty(self.n, dtype=np.float64)
+        diff[0] = x[0] - self._dc_x1
+        diff[1:] = np.diff(x)
+        y = self._dc_pow * (self._dc_y1 + np.cumsum((self._dc_alpha * diff) * self._dc_inv))
+        if not np.isfinite(y).all():
+            raise RuntimeError("Non-finite DC blocker output")
+        self._dc_x1 = float(x[-1])
+        self._dc_y1 = float(y[-1])
+        return y
 
     def _gate(self, audio, rms):
         if self._gate_open:
@@ -475,7 +599,9 @@ class Voice:
             self._hold_remaining = self._hold_samples
 
         start, target = self._gate_gain, float(self._gate_open)
-        if start == target == 0:
+        if start == target == 0 or (not target and not self._release_samples):
+            _finite_frame(audio, self.n)
+            self._gate_gain = 0.0
             return np.zeros(self.n, dtype="<f4")
         if start != target:
             samples = self._attack_samples if self._gate_open else self._release_samples
@@ -487,9 +613,8 @@ class Voice:
                 audio = audio * env
             else:
                 self._gate_gain = target
-                if not self._gate_open:
-                    return np.zeros(self.n, dtype="<f4")
-        return np.clip(audio, -.97, .97).astype("<f4", copy=False)
+        audio = soft_limit(audio, knee=SOFT_LIMIT_KNEE, ceiling=OUTPUT_CEILING)
+        return clamp_finite_frame(audio, self.n, limit=OUTPUT_CEILING)
 
     def convert(self, pcm):
         if pcm.shape != (self.n,) or not np.isfinite(pcm).all():
@@ -503,11 +628,12 @@ class Voice:
             raise RuntimeError("MeanVC2 conversion unavailable") from exc
         if (audio.shape != pcm.shape or not np.isfinite(audio).all()
                 or (np.any(pcm) and np.allclose(audio, pcm, rtol=1e-5, atol=1e-9))
-                or matches_dry_window(audio, self.window)):
+                or matches_dry_window(audio, self.window)
+                or matches_scaled_dry_window(audio, self.window)):
             raise RuntimeError("Invalid converted samples")
         # Even muted blocks advance all neural state and undergo dry-bypass checks.
         rms = math.sqrt(np.mean(np.square(clipped, dtype=np.float64)))
-        return self._gate(audio, rms)
+        return self._gate(self._dc_block(audio), rms)
 
 
 def _main():
@@ -524,50 +650,50 @@ def _main():
     args = parser.parse_args()
     uses_cuda = args.provider == "cuda" or args.encoder_provider == "cuda"
     vram_baseline = query_gpu_used_mb() if uses_cuda else None
-    models = Models(args.models, threads=args.threads, provider=args.provider,
-                    encoder_provider=args.encoder_provider, encoder_threads=args.encoder_threads)
-    speaker = np.ones((1, 256), dtype=np.float32) / 16.0
-    warmup(models, speaker, steps=args.steps, dual=not args.single_lane, blocks=args.warmup)
-    stream = Voice(models, speaker, steps=args.steps, dual=not args.single_lane)
-    t = np.arange(BLOCK, dtype=np.float32) / RATE
-    tone = (0.1 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
-    times = []
-    for _ in range(args.blocks):
-        start = time.perf_counter()
-        stream.convert(tone)
-        times.append((time.perf_counter() - start) * 1000.0)
-    cost = np.asarray(times, dtype=np.float64)
-    hw = BLOCK * 1000.0 / RATE
-    lag = max_lag = 0.0
-    for ms in times:
-        lag = max(0.0, lag + ms - hw)
-        max_lag = max(max_lag, lag)
-    vram_after = query_gpu_used_mb() if uses_cuda else None
-    report = {
-        "provider": args.provider,
-        "encoderProvider": models.encoder_provider,
-        "encoderThreads": models.encoder_threads,
-        "expectedEp": PROVIDERS[args.provider],
-        "activeProviders": models.active_providers,
-        "threads": args.threads,
-        "steps": args.steps,
-        "dual": not args.single_lane,
-        "warmupBlocks": args.warmup,
-        "blocks": args.blocks,
-        "frameMs": hw,
-        "meanMs": round(float(cost.mean()), 3),
-        "p50Ms": round(float(np.percentile(cost, 50)), 3),
-        "p95Ms": round(float(np.percentile(cost, 95)), 3),
-        "maxMs": round(float(cost.max()), 3),
-        "slowerThanFrame": int((cost > hw).sum()),
-        "rtf": round(float(cost.mean() / hw), 5),
-        "maxLagMs": round(max_lag, 3),
-        "finalLagMs": round(lag, 3),
-        "vramMb": query_vram_mb(baseline_used_mb=vram_baseline) if uses_cuda else None,
-        "gpuUsedBeforeMb": vram_baseline,
-        "gpuUsedAfterMb": vram_after,
-    }
-    print(json.dumps(report, indent=2))
+    with Models(args.models, threads=args.threads, provider=args.provider,
+                    encoder_provider=args.encoder_provider, encoder_threads=args.encoder_threads) as models:
+        speaker = np.ones((1, 256), dtype=np.float32) / 16.0
+        warmup(models, speaker, steps=args.steps, dual=not args.single_lane, blocks=args.warmup)
+        stream = Voice(models, speaker, steps=args.steps, dual=not args.single_lane)
+        t = np.arange(BLOCK, dtype=np.float32) / RATE
+        tone = (0.1 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+        times = []
+        for _ in range(args.blocks):
+            start = time.perf_counter()
+            stream.convert(tone)
+            times.append((time.perf_counter() - start) * 1000.0)
+        cost = np.asarray(times, dtype=np.float64)
+        hw = BLOCK * 1000.0 / RATE
+        lag = max_lag = 0.0
+        for ms in times:
+            lag = max(0.0, lag + ms - hw)
+            max_lag = max(max_lag, lag)
+        vram_after = query_gpu_used_mb() if uses_cuda else None
+        report = {
+            "provider": args.provider,
+            "encoderProvider": models.encoder_provider,
+            "encoderThreads": models.encoder_threads,
+            "expectedEp": PROVIDERS[args.provider],
+            "activeProviders": models.active_providers,
+            "threads": args.threads,
+            "steps": args.steps,
+            "dual": not args.single_lane,
+            "warmupBlocks": args.warmup,
+            "blocks": args.blocks,
+            "frameMs": hw,
+            "meanMs": round(float(cost.mean()), 3),
+            "p50Ms": round(float(np.percentile(cost, 50)), 3),
+            "p95Ms": round(float(np.percentile(cost, 95)), 3),
+            "maxMs": round(float(cost.max()), 3),
+            "slowerThanFrame": int((cost > hw).sum()),
+            "rtf": round(float(cost.mean() / hw), 5),
+            "maxLagMs": round(max_lag, 3),
+            "finalLagMs": round(lag, 3),
+            "vramMb": query_vram_mb(baseline_used_mb=vram_baseline) if uses_cuda else None,
+            "gpuUsedBeforeMb": vram_baseline,
+            "gpuUsedAfterMb": vram_after,
+        }
+        print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ def profile_revision(spec):
     params = ["RVC", "onigiri.llvc.1", RATE, CUDA, spec["format"], spec["sha256"],
               *(spec.get(key, {}).get("sha256") for key in COMPANIONS),
               *(spec[key] for key in TUNING)]
-    return hashlib.sha256(json.dumps(params, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(params, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def _validate_onnx_topology(spec):
@@ -124,7 +124,7 @@ def _verified_bytes(spec):
     return data
 
 
-def cuda_session(spec):
+def cuda_session(spec, *, disable_cpu_ep_fallback=True):
     import onnxruntime as ort
     meanvc._ensure_cuda_dlls(ort)
     if CUDA not in ort.get_available_providers():
@@ -132,23 +132,42 @@ def cuda_session(spec):
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = opts.inter_op_num_threads = 1
     opts.log_severity_level = 3
-    session = ort.InferenceSession(_verified_bytes(spec), sess_options=opts, providers=[CUDA])
-    if session.get_providers()[:1] != [CUDA]:
+    if disable_cpu_ep_fallback:
+        opts.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    try:
+        session = ort.InferenceSession(_verified_bytes(spec), sess_options=opts, providers=[CUDA])
+    except Exception as exc:
+        if "assigned to the default CPU EP" in str(exc) or "fallback to CPU EP" in str(exc):
+            raise RuntimeError("RVC ONNX graph assigned nodes to CPUExecutionProvider while "
+                               "CUDA-only execution is enforced (session.disable_cpu_ep_fallback=1)") from exc
+        raise
+    providers = list(session.get_providers())
+    if providers[:1] != [CUDA]:
         raise RuntimeError("RVC CUDAExecutionProvider initialization failed")
     session.disable_fallback()
     return session
 
 
+def session_provider_info(session, *, cpu_ep_fallback_disabled=True):
+    get_providers = getattr(session, "get_providers", None)
+    providers = list(get_providers()) if callable(get_providers) else []
+    return {"providers": providers, "primaryProvider": providers[0] if providers else None,
+            "cpuEpListed": "CPUExecutionProvider" in providers,
+            "cpuEpFallbackDisabled": bool(cpu_ep_fallback_disabled)}
+
+
 class RvcOnnxModel:
-    def __init__(self, spec, sessions=None):
+    def __init__(self, spec, sessions=None, *, disable_cpu_ep_fallback=True):
         _validate_onnx_topology(spec)
+        self.cpu_ep_fallback_disabled = bool(disable_cpu_ep_fallback)
         if sessions is None:
             sessions = {}
 
         def get_session(artifact):
-            key = (artifact["file"].resolve(), artifact["sha256"])
+            key = (artifact["file"].resolve(), artifact["sha256"], self.cpu_ep_fallback_disabled)
             if key not in sessions:
-                sessions[key] = cuda_session(artifact)
+                sessions[key] = (cuda_session(artifact) if self.cpu_ep_fallback_disabled else
+                                 cuda_session(artifact, disable_cpu_ep_fallback=False))
             return sessions[key]
 
         self.spec = spec
@@ -157,11 +176,19 @@ class RvcOnnxModel:
             self.hubert = get_session(spec["hubert"])
             self.rmvpe = get_session(spec["rmvpe"])
         self.synth = get_session(spec)
+        self.session_providers = {
+            role: session_provider_info(session, cpu_ep_fallback_disabled=self.cpu_ep_fallback_disabled)
+            for role, session in (("synth", self.synth), ("hubert", self.hubert), ("rmvpe", self.rmvpe))
+            if session is not None
+        }
         input_names = {node.name for node in self.synth.get_inputs()}
         if self.hubert is not None:
             self.formant_applied = bool({"formant_shift", "formant_scale"} & input_names)
         else:
             self.formant_applied = "formant_shift" in input_names
+
+    def provider_diagnostics(self):
+        return {"cpuEpFallbackDisabled": self.cpu_ep_fallback_disabled, "sessions": self.session_providers}
 
     def open_stream(self):
         return RvcOnnxStream(self)
@@ -194,8 +221,39 @@ def _resample(audio, rate):
     return np.einsum("ij,ij->i", audio[indices], kernel)
 
 
+def matches_scaled_dry_window(block, window, *, min_corr=0.999, min_ac_rms=1e-4):
+    blk = np.asarray(block, np.float64).reshape(-1)
+    win = np.asarray(window, np.float64).reshape(-1)
+    n = len(blk)
+    if not n or len(win) < n or not np.isfinite(blk).all() or not np.isfinite(win).all():
+        return False
+    blk_energy = float(np.dot(blk, blk))
+    if blk_energy <= 1e-12 or np.sqrt(np.mean((blk - blk.mean()) ** 2)) <= min_ac_rms:
+        return False
+
+    # Only full overlaps are needed, so circular correlation never wraps at these lags.
+    size = 1 << (max(len(win), 2) - 1).bit_length()
+    spectrum = np.fft.rfft(win, size) * np.fft.rfft(blk, size).conj()
+    dots = np.fft.irfft(spectrum, size)[:len(win) - n + 1]
+    cum_sum = np.concatenate(([0.], np.cumsum(win)))
+    cum_sq = np.concatenate(([0.], np.cumsum(win * win)))
+    energy = cum_sq[n:] - cum_sq[:-n]
+    variance = energy / n - ((cum_sum[n:] - cum_sum[:-n]) / n) ** 2
+    valid = (variance > min_ac_rms ** 2) & (energy > 1e-12)
+    candidates = valid & (dots >= (min_corr - 1e-4) * np.sqrt(energy * blk_energy))
+    for i in np.flatnonzero(candidates):
+        seg = win[i:i+n]
+        if np.sqrt(np.mean((seg - seg.mean()) ** 2)) <= min_ac_rms:
+            continue
+        # Keep DC in the cosine so offset nonlinear outputs aren't treated as gain.
+        dot = float(np.dot(seg, blk))
+        if dot > 0 and dot / np.sqrt(float(np.dot(seg, seg)) * blk_energy) >= min_corr:
+            return True
+    return False
+
+
 def _reject_match(block, window):
-    if meanvc.matches_dry_window(block, window):
+    if meanvc.matches_dry_window(block, window) or matches_scaled_dry_window(block, window):
         raise ValueError("RVC microphone bypass detected")
 
 
@@ -389,5 +447,7 @@ def load_pth_profile(spec, runner_factory=None):
 def warmup(open_stream, blocks=6):
     stream = open_stream()
     tone = (.05 * np.sin(2 * np.pi * np.arange(stream.n) * 220 / RATE)).astype(np.float32)
+    # Distinguish an inverted tone from a positive copy delayed by half a cycle.
+    tone += np.random.default_rng(77).normal(0, .004, stream.n).astype(np.float32)
     for _ in range(blocks):
         stream.convert(tone)

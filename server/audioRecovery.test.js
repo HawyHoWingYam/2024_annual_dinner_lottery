@@ -13,7 +13,10 @@ const {createPackStore, prepareJobs, audioFileName, reviewToken, reviewScopes} =
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "synthetic-audio-recovery-"));
-  t.after(() => fs.rmSync(root, {recursive:true, force:true}));
+  t.after(() => {
+    t.mock.reset();
+    fs.rmSync(root, {recursive:true, force:true});
+  });
   const cache = path.join(root, "cache");
   fs.mkdirSync(cache);
   fs.writeFileSync(path.join(cache, ".synthetic-testing"), "synthetic");
@@ -144,7 +147,7 @@ test("a delayed contender cannot remove a new lock after both saw the same dead 
   const newer=old.replace(/-\d+-[a-f0-9]{24}$/, "-"+process.pid+"-"+"a".repeat(24));
   const rmdir=fs.promises.rmdir;
   // Schedule a winner immediately before the delayed contender's first rmdir.
-  t.mock.method(fs.promises,"rmdir",async dir=>{
+  const rmdirMock = t.mock.method(fs.promises,"rmdir",async dir=>{
     if (dir===path.join(env.lock,old)) {
       fs.rmdirSync(dir);
       fs.rmdirSync(env.lock);
@@ -153,11 +156,15 @@ test("a delayed contender cannot remove a new lock after both saw the same dead 
     }
     return rmdir(dir);
   });
-  await assert.rejects(job.install(),/audio-recovery/);
-  assert.deepEqual(fs.readdirSync(env.lock),[newer]);
-  await assert.rejects(job.install(),/仍在執行/);
-  assert.deepEqual(fs.readdirSync(env.lock),[newer]);
-  assert.ok(!fs.existsSync(job.folder));
+  try {
+    await assert.rejects(job.install(),/audio-recovery/);
+    assert.deepEqual(fs.readdirSync(env.lock),[newer]);
+    await assert.rejects(job.install(),/仍在執行/);
+    assert.deepEqual(fs.readdirSync(env.lock),[newer]);
+    assert.ok(!fs.existsSync(job.folder));
+  } finally {
+    rmdirMock.mock.restore();
+  }
 });
 
 test("unknown host, permission errors and legacy empty locks require manual recovery", async t=>{
@@ -167,14 +174,18 @@ test("unknown host, permission errors and legacy empty locks require manual reco
   const probe=t.mock.method(process,"kill",()=>{
     throw Object.assign(new Error("TEST ONLY"),{code:"EPERM"});
   });
-  await assert.rejects(job.install(),/audio-recovery/);
-  assert.deepEqual(fs.readdirSync(env.lock),[original]);
-  const foreign=original.replace(/^owner-v1-./, ch=>ch.endsWith("0") ? "owner-v1-1" : "owner-v1-0");
-  fs.renameSync(path.join(env.lock,original),path.join(env.lock,foreign));
-  await assert.rejects(job.install(),/audio-recovery/);
-  assert.deepEqual(fs.readdirSync(env.lock),[foreign]);
-  fs.rmdirSync(path.join(env.lock,foreign));
-  await assert.rejects(job.install(),/audio-recovery/);
-  assert.ok(fs.existsSync(env.lock));
-  assert.equal(probe.mock.callCount(),1);
+  try {
+    await assert.rejects(job.install(),/audio-recovery/);
+    assert.deepEqual(fs.readdirSync(env.lock),[original]);
+    const foreign=original.replace(/^owner-v1-./, ch=>ch.endsWith("0") ? "owner-v1-1" : "owner-v1-0");
+    fs.renameSync(path.join(env.lock,original),path.join(env.lock,foreign));
+    await assert.rejects(job.install(),/audio-recovery/);
+    assert.deepEqual(fs.readdirSync(env.lock),[foreign]);
+    fs.rmdirSync(path.join(env.lock,foreign));
+    await assert.rejects(job.install(),/audio-recovery/);
+    assert.ok(fs.existsSync(env.lock));
+    assert.equal(probe.mock.callCount(),1);
+  } finally {
+    probe.mock.restore();
+  }
 });

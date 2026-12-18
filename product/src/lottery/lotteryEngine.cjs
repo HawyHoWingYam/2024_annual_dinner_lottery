@@ -1,4 +1,5 @@
 const TIERS = ["Small", "Medium", "Large", "Grand"];
+const MAX_PRIZE_COUNT = 10000;
 const TIER_SET = new Set(TIERS);
 const LARGE_GRAND_TIERS = new Set(["Large", "Grand"]);
 const SMALL_MEDIUM_TIERS = new Set(["Small", "Medium"]);
@@ -18,6 +19,79 @@ function isFtPool(poolConfig) {
 function isLargeGrandEligibleFtPool(poolConfig) {
   return isFtPool(poolConfig) && Array.isArray(poolConfig.allowedTiers) &&
     poolConfig.allowedTiers.some(tier => LARGE_GRAND_TIERS.has(tier));
+}
+
+const LARGE_BIT = 4;
+const GRAND_BIT = 8;
+const ALL_TIERS = (1 << TIERS.length) - 1;
+
+function getEffectivePoolTierMask(pool) {
+  if (!Array.isArray(pool.allowedTiers)) return 0;
+  const mask = TIERS.reduce((bits, tier, i) =>
+    pool.allowedTiers.includes(tier) ? bits | (1 << i) : bits, 0);
+  return isFtPool(pool) ? mask : mask & ~(LARGE_BIT | GRAND_BIT);
+}
+
+function tierDemand(prizes, field) {
+  const demand = TIERS.map(() => 0);
+  for (const prize of prizes) {
+    const i = TIERS.indexOf(prize.tier);
+    if (i >= 0 && Number.isInteger(prize[field])) demand[i] += prize[field];
+  }
+  return demand;
+}
+
+function hallCoverage(pools, demandByTier, getCapacity) {
+  const demand = Array(ALL_TIERS + 1).fill(0);
+  const supply = Array(ALL_TIERS + 1).fill(0);
+  for (let mask = 1; mask <= ALL_TIERS; mask++) {
+    for (let i = 0; i < TIERS.length; i++) {
+      if (mask & (1 << i)) demand[mask] += demandByTier[i];
+    }
+  }
+  // A pool contributes once even if it serves several tiers in the subset.
+  for (const pool of pools) {
+    const bits = getEffectivePoolTierMask(pool);
+    const capacity = getCapacity(pool);
+    for (let mask = 1; mask <= ALL_TIERS; mask++) {
+      if (mask & bits) supply[mask] += capacity;
+    }
+  }
+  return { demand, supply };
+}
+
+function computeLargeGrandFtSmallMediumBudget(ftLargeGrandPools, largeSlots, grandSlots, getCapacity) {
+  let L = 0, G = 0, B = 0;
+  let smCapL = 0, smCapG = 0, smCapB = 0;
+  for (const pool of ftLargeGrandPools) {
+    const bits = getEffectivePoolTierMask(pool);
+    const capacity = getCapacity(pool);
+    const flexible = pool.allowedTiers.some(t => SMALL_MEDIUM_TIERS.has(t)) ? capacity : 0;
+    if ((bits & LARGE_BIT) && (bits & GRAND_BIT)) {
+      B += capacity;
+      smCapB += flexible;
+    } else if (bits & LARGE_BIT) {
+      L += capacity;
+      smCapL += flexible;
+    } else {
+      G += capacity;
+      smCapG += flexible;
+    }
+  }
+  const slackL = L + B - largeSlots;
+  const slackG = G + B - grandSlots;
+  const slackLG = L + G + B - largeSlots - grandSlots;
+  if (slackLG <= 0) return 0;
+
+  // Spending shared capacity consumes both singleton slacks. The optimum
+  // lies between the two breakpoints, clipped to the feasible interval.
+  const maxB = Math.min(smCapB, Math.max(0, Math.min(slackL, slackG, slackLG)));
+  const mid = Math.floor((slackL + slackG - smCapL - smCapG) / 2);
+  const clamp = x => Math.max(0, Math.min(maxB, x));
+  const budget = x => Math.min(slackLG, x +
+    Math.min(smCapL, Math.max(0, slackL - x)) +
+    Math.min(smCapG, Math.max(0, slackG - x)));
+  return Math.max(budget(0), budget(maxB), budget(clamp(mid)), budget(clamp(mid + 1)));
 }
 
 function buildPoolLookup(poolQuotas = []) {
@@ -53,6 +127,7 @@ function resolvePool(participant, poolQuotas = []) {
 function expandPrizeSubItems(prize) {
   const count = Number.isInteger(prize?.count) && prize.count > 0 ? prize.count : 0;
   if (count === 0) return [];
+  if (count > MAX_PRIZE_COUNT) throw new RangeError(`count 不可超過 ${MAX_PRIZE_COUNT}`);
 
   const subItems = Array.isArray(prize?.subItems) ? prize.subItems : [];
   if (subItems.length === 0) {
@@ -63,16 +138,14 @@ function expandPrizeSubItems(prize) {
   for (const item of subItems) {
     const name = String(item?.name ?? "").trim();
     const qty = Number.isInteger(item?.quantity) && item.quantity > 0 ? item.quantity : 0;
-    for (let i = 0; i < qty; i += 1) {
+    const take = Math.min(qty, count - expanded.length);
+    for (let i = 0; i < take; i += 1) {
       expanded.push(name);
     }
+    if (expanded.length === count) break;
   }
 
-  if (expanded.length < count) {
-    while (expanded.length < count) expanded.push("");
-  } else if (expanded.length > count) {
-    return expanded.slice(0, count);
-  }
+  while (expanded.length < count) expanded.push("");
   return expanded;
 }
 
@@ -181,9 +254,13 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
     }
     if (!Number.isInteger(prize?.count) || prize.count <= 0) {
       invalidPrizeIssues.push(`獎項 ${prizeId || "(未命名)"} count 必須為正整數`);
+    } else if (prize.count > MAX_PRIZE_COUNT) {
+      invalidPrizeIssues.push(`獎項 ${prizeId} count 不可超過 ${MAX_PRIZE_COUNT}`);
     }
     if (!Number.isInteger(prize?.drawCount) || prize.drawCount <= 0) {
       invalidPrizeIssues.push(`獎項 ${prizeId || "(未命名)"} draw_count 必須為正整數`);
+    } else if (prize.drawCount > MAX_PRIZE_COUNT) {
+      invalidPrizeIssues.push(`獎項 ${prizeId} draw_count 不可超過 ${MAX_PRIZE_COUNT}`);
     }
   }
 
@@ -222,6 +299,11 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
       if (!name || !Number.isInteger(qty) || qty <= 0) {
         hasInvalidEntry = true;
         subItemIssues.push(`獎項 ${prizeId} 包含無效的 sub_items 項目`);
+        break;
+      }
+      if (qty > MAX_PRIZE_COUNT - qtySum) {
+        hasInvalidEntry = true;
+        subItemIssues.push(`獎項 ${prizeId} sub_items 總數量不可超過 ${MAX_PRIZE_COUNT}`);
         break;
       }
       qtySum += qty;
@@ -373,16 +455,16 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
   const totalFtQuota = poolQuotas
     .filter(p => isFtPool(p))
     .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
-  const totalLargeGrandEligibleFtQuota = poolQuotas
-    .filter(isLargeGrandEligibleFtPool)
+  const ftLargeGrandPools = poolQuotas.filter(isLargeGrandEligibleFtPool);
+  const totalLargeGrandEligibleFtQuota = ftLargeGrandPools
     .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
   const totalSmallMediumOnlyFtQuota = totalFtQuota - totalLargeGrandEligibleFtQuota;
   const totalNonFtQuota = totalWinnerQuota - totalFtQuota;
 
   const totalPrizeSlots = prizes.reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
-  const totalLargeGrandSlots = prizes
-    .filter(p => LARGE_GRAND_TIERS.has(p.tier))
-    .reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
+  const demandByTier = tierDemand(prizes, "count");
+  const [, , totalLargeSlots, totalGrandSlots] = demandByTier;
+  const totalLargeGrandSlots = totalLargeSlots + totalGrandSlots;
   const totalSmallMediumSlots = prizes
     .filter(p => SMALL_MEDIUM_TIERS.has(p.tier))
     .reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
@@ -399,7 +481,10 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
         : `全體組別總配額（${totalWinnerQuota}）少於總獎項名額（${totalPrizeSlots}），缺少 ${totalPrizeSlots - totalWinnerQuota} 個名額`
   });
 
-  const ftSmallMediumCap = Math.max(0, totalLargeGrandEligibleFtQuota - totalLargeGrandSlots) + totalSmallMediumOnlyFtQuota;
+  const quota = p => Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0;
+  const ftSmallMediumCap = computeLargeGrandFtSmallMediumBudget(
+    ftLargeGrandPools, totalLargeSlots, totalGrandSlots, quota
+  ) + totalSmallMediumOnlyFtQuota;
   const quotaLabel = totalSmallMediumOnlyFtQuota > 0 ? "可抽 Large 或 Grand 的正職總配額" : "正職總配額";
   pushCheck({
     key: "ft_quota_vs_large_grand",
@@ -429,16 +514,21 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
 
   // 7. Per-tier allowed pool coverage
   const tierShortages = [];
-  for (const tier of TIERS) {
-    const tierSlots = prizes
-      .filter(p => p.tier === tier)
-      .reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
+  const { demand, supply } = hallCoverage(poolQuotas, demandByTier, quota);
+  for (const [i, tier] of TIERS.entries()) {
+    const tierSlots = demandByTier[i];
     if (tierSlots <= 0) continue;
-    const tierQuota = poolQuotas
-      .filter(p => Array.isArray(p.allowedTiers) && p.allowedTiers.includes(tier))
-      .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
+    const tierQuota = supply[1 << i];
     if (tierQuota < tierSlots) {
       tierShortages.push(`${tier} 可參與配額 (${tierQuota}) < 名額 (${tierSlots})`);
+    }
+  }
+
+  for (let mask = 1; mask < ALL_TIERS; mask++) {
+    if ((mask & (mask - 1)) === 0 || supply[mask] >= demand[mask]) continue;
+    const names = TIERS.filter((tier, i) => mask & (1 << i));
+    if (names.every(tier => demandByTier[TIERS.indexOf(tier)] > 0)) {
+      tierShortages.push(`${names.join(" + ")} 聯合可參與配額 (${supply[mask]}) < 總名額 (${demand[mask]})`);
     }
   }
 
@@ -495,6 +585,10 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
         );
       }
 
+      if (!Number.isInteger(targetPrize.count) || targetPrize.count <= 0 || targetPrize.count > MAX_PRIZE_COUNT) {
+        recordConflicts.push(`已開獎獎項 ${entry.prizeId} count 必須為 1 至 ${MAX_PRIZE_COUNT} 的整數`);
+        continue;
+      }
       const newSlots = expandPrizeSubItems(targetPrize);
       let subItemConflict = null;
       const legacyRecords = [];
@@ -572,6 +666,89 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
       poolBreakdown
     }
   };
+}
+
+function hasSlot(record, count) {
+  return Number.isInteger(record.slotIndex) && record.slotIndex >= 0 && record.slotIndex < count;
+}
+
+function getOccupiedSlots(prize, records) {
+  const occupiedSlots = new Set();
+  const legacy = [];
+  for (const rec of records) {
+    if (rec?.prizeId !== prize.prizeId || rec?.status !== "VALID") continue;
+    if (hasSlot(rec, prize.count)) occupiedSlots.add(rec.slotIndex);
+    else legacy.push(rec);
+  }
+
+  // Each index visited accounts for an explicit or inferred winner.
+  const inferred = new Map();
+  let index = 0;
+  for (const rec of legacy) {
+    while (occupiedSlots.has(index)) index++;
+    if (index >= prize.count) break;
+    inferred.set(rec, index);
+    occupiedSlots.add(index++);
+  }
+  return { occupiedSlots, inferred };
+}
+
+// Date.parse returns signed integer milliseconds. Seven stable byte passes
+// keep even unordered legacy imports linear. Flip the high byte's sign bit.
+function chronological(times) {
+  if (times.length < 2) return times;
+  let buffer = new Array(times.length);
+  const offsets = new Uint32Array(256);
+  for (let shift = 0; shift <= 48; shift += 8) {
+    const divisor = 2 ** shift;
+    const sign = shift === 48 ? 128 : 0;
+    const digit = time => (Math.floor(time / divisor) & 255) ^ sign;
+    offsets.fill(0);
+    for (const time of times) offsets[digit(time)]++;
+    let start = 0;
+    for (let i = 0; i < offsets.length; i++) {
+      const size = offsets[i];
+      offsets[i] = start;
+      start += size;
+    }
+    for (const time of times) buffer[offsets[digit(time)]++] = time;
+    [times, buffer] = [buffer, times];
+  }
+  return times;
+}
+
+function hasUnfilledVoid(prize, records) {
+  const voidedSlots = new Set();
+  const voidTimes = [];
+  for (const rec of records) {
+    if (rec?.status !== "VOIDED" || rec.prizeId !== prize.prizeId) continue;
+    if (hasSlot(rec, prize.count)) {
+      voidedSlots.add(rec.slotIndex);
+    } else {
+      const time = Date.parse(rec.voidedAt);
+      if (!Number.isFinite(time)) return true;
+      voidTimes.push(time);
+    }
+  }
+  const { occupiedSlots, inferred } = getOccupiedSlots(prize, records);
+  for (const slot of voidedSlots) {
+    if (!occupiedSlots.has(slot)) return true;
+  }
+  if (!voidTimes.length) return false;
+
+  const draws = [];
+  for (const rec of records) {
+    if (rec?.status !== "VALID" || rec.prizeId !== prize.prizeId) continue;
+    if (voidedSlots.has(inferred.get(rec) ?? rec.slotIndex)) continue;
+    const time = Date.parse(rec.drawnAt);
+    if (Number.isFinite(time)) draws.push(time);
+  }
+  const pending = chronological(voidTimes);
+  let matched = 0;
+  for (const time of chronological(draws)) {
+    if (time > pending[matched] && ++matched === pending.length) return false;
+  }
+  return true;
 }
 
 function computeQuotaStats({ participants = [], prizes = [], poolQuotas = [], records = [] } = {}) {
@@ -694,7 +871,7 @@ function computeQuotaStats({ participants = [], prizes = [], poolQuotas = [], re
     const voidedCount = voidedByPrize.get(prize.prizeId) || 0;
     const remaining = Math.max(0, prize.count - validWinners);
     const nextDrawCount = Math.min(prize.drawCount, remaining);
-    const isRedraw = voidedCount > 0 && remaining > 0;
+    const isRedraw = remaining > 0 && voidedCount > 0 && hasUnfilledVoid(prize, records);
     const orderNumber = prizes.length - idx;
     const subItems = Array.isArray(prize.subItems) ? prize.subItems : [];
     const subItemsRaw = typeof prize.subItemsRaw === "string" ? prize.subItemsRaw : "";
@@ -728,14 +905,16 @@ function computeQuotaStats({ participants = [], prizes = [], poolQuotas = [], re
   const ftTotalQuota = ftPools.reduce((sum, p) => sum + p.winnerQuota, 0);
   const ftLargeGrandTotalQuota = ftLargeGrandPools.reduce((sum, p) => sum + p.winnerQuota, 0);
   const ftEffectiveRemainingTotal = ftLargeGrandPools.reduce((sum, p) => sum + p.effectiveRemainingQuota, 0);
-  const totalLargeGrandSlots = prizeStats
-    .filter(p => LARGE_GRAND_TIERS.has(p.tier))
-    .reduce((sum, p) => sum + p.count, 0);
-  const remainingLargeGrandSlots = prizeStats
-    .filter(p => LARGE_GRAND_TIERS.has(p.tier))
-    .reduce((sum, p) => sum + p.remaining, 0);
-  const smallMediumCap = Math.max(0, ftLargeGrandTotalQuota - totalLargeGrandSlots) + (ftTotalQuota - ftLargeGrandTotalQuota);
-  const smallMediumRemaining = Math.max(0, ftEffectiveRemainingTotal - remainingLargeGrandSlots);
+  const [, , totalL, totalG] = tierDemand(prizeStats, "count");
+  const [, , remainingL, remainingG] = tierDemand(prizeStats, "remaining");
+  const totalLargeGrandSlots = totalL + totalG;
+  const remainingLargeGrandSlots = remainingL + remainingG;
+  const smallMediumCap = computeLargeGrandFtSmallMediumBudget(
+    ftLargeGrandPools, totalL, totalG, p => p.winnerQuota
+  ) + (ftTotalQuota - ftLargeGrandTotalQuota);
+  const smallMediumRemaining = computeLargeGrandFtSmallMediumBudget(
+    ftLargeGrandPools, remainingL, remainingG, p => p.effectiveRemainingQuota
+  );
 
   const ft = {
     totalQuota: ftTotalQuota,
@@ -868,24 +1047,7 @@ function drawForPrize({
   }
 
   const slots = expandPrizeSubItems(prize);
-  const occupiedSlots = new Set();
-  let legacyValidCount = 0;
-
-  for (const rec of records) {
-    if (!rec || rec.prizeId !== prize.prizeId || rec.status !== "VALID") continue;
-    if (Number.isInteger(rec.slotIndex) && rec.slotIndex >= 0 && rec.slotIndex < prize.count) {
-      occupiedSlots.add(rec.slotIndex);
-    } else {
-      legacyValidCount += 1;
-    }
-  }
-
-  for (let idx = 0; idx < prize.count && legacyValidCount > 0; idx += 1) {
-    if (!occupiedSlots.has(idx)) {
-      occupiedSlots.add(idx);
-      legacyValidCount -= 1;
-    }
-  }
+  const { occupiedSlots } = getOccupiedSlots(prize, records);
 
   const openSlotIndices = [];
   for (let idx = 0; idx < prize.count; idx += 1) {
@@ -910,6 +1072,7 @@ function drawForPrize({
   const updatedRecords = [...records];
   const drawnRecords = [];
   const isSmallOrMedium = SMALL_MEDIUM_TIERS.has(prize.tier);
+  const targetBit = 1 << TIERS.indexOf(prize.tier);
 
   for (let slot = 0; slot < target; slot += 1) {
     const slotStats = computeQuotaStats({
@@ -919,20 +1082,31 @@ function drawForPrize({
       records: updatedRecords
     });
 
-    const ftCanDrawSmallMedium =
-      slotStats.ft.effectiveRemainingTotal > slotStats.ft.remainingLargeGrandSlots;
-
-    const openPools = new Set(
-      slotStats.pools
-        .filter(poolStat => {
-          if (!poolStat.allowedTiers.includes(prize.tier)) return false;
-          if (LARGE_GRAND_TIERS.has(prize.tier) && !poolStat.isFt) return false;
-          if (poolStat.effectiveRemainingQuota <= 0) return false;
-          if (isSmallOrMedium && isLargeGrandEligibleFtPool(poolStat) && !ftCanDrawSmallMedium) return false;
-          return true;
-        })
-        .map(poolStat => poolStat.pool)
+    const basePools = slotStats.pools.filter(p =>
+      p.effectiveRemainingQuota > 0 && (getEffectivePoolTierMask(p) & targetBit));
+    const { demand, supply } = hallCoverage(
+      slotStats.pools, tierDemand(slotStats.prizes, "remaining"), p => p.effectiveRemainingQuota
     );
+
+    // Only subsets excluding the drawn tier can lose supply without losing demand.
+    const preserves = (bits, mask) =>
+      (mask & bits) === 0 || (mask & targetBit) !== 0 || supply[mask] > demand[mask];
+    const preferred = basePools.filter(pool => {
+      const bits = getEffectivePoolTierMask(pool);
+      return preserves(bits, LARGE_BIT) && preserves(bits, GRAND_BIT) &&
+        preserves(bits, LARGE_BIT | GRAND_BIT);
+    });
+    // Even after voids cause shortages, never release reserved FT tickets to Small/Medium.
+    const stage1Pools = isSmallOrMedium || preferred.length ? preferred : basePools;
+    const stage2 = stage1Pools.filter(pool => {
+      const bits = getEffectivePoolTierMask(pool);
+      for (let mask = 1; mask <= ALL_TIERS; mask++) {
+        if (!preserves(bits, mask)) return false;
+      }
+      return true;
+    });
+    const finalPools = stage2.length ? stage2 : stage1Pools;
+    const openPools = new Set(finalPools.map(p => p.pool));
 
     if (openPools.size === 0) {
       break;
@@ -1051,6 +1225,7 @@ function voidWinnerRecord({ records = [], recordId, nowIso = () => new Date().to
 }
 
 module.exports = {
+  MAX_PRIZE_COUNT,
   TIERS,
   LARGE_GRAND_TIERS,
   SMALL_MEDIUM_TIERS,

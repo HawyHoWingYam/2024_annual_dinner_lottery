@@ -4,6 +4,7 @@ import json
 import math
 import statistics
 import time
+from urllib.parse import urlsplit
 
 
 # Device-independent video with its own test tone. The tone routes only to
@@ -253,12 +254,27 @@ class StageCases:
         replies = []
         self.stage.evaluate("""() => {
           const fetch = window.fetch;
+          window.__awardNavSettled = window.__awardNavApplied = false;
           const gate = new Promise(resolve => {
             window.resumePolls = () => { window.fetch = fetch; resolve(); };
           });
           window.fetch = async (url, opts) => {
             if (url === '/api/state?view=stage') await gate;
-            return fetch(url, opts);
+            if (url !== '/api/stage/awards/navigate') return fetch(url, opts);
+            const settled = () => {
+              window.__awardNavSettled = true;
+              queueMicrotask(() => requestAnimationFrame(() => { window.__awardNavApplied = true; }));
+            };
+            const response = await fetch(url, opts).catch(error => {
+              settled();
+              throw error;
+            });
+            const json = response.json.bind(response);
+            response.json = async () => {
+              try { return await json(); }
+              finally { settled(); }
+            };
+            return response;
           };
         }""")
         self.stage.route("**/api/stage/awards/navigate",
@@ -271,9 +287,11 @@ class StageCases:
         self.spin("Shift+X", self.assistant)
         self.wait_mc(lambda d: d["mute"] == "confirmed")
         route.fulfill(response=response)
-        self.stage.wait_for_timeout(250)
-        assert self.stage.evaluate("stageVideo.paused && stageVideo.muted")
-        self.stage.evaluate("resumePolls()")
+        try:
+            self.stage.wait_for_function("window.__awardNavApplied === true")
+            assert self.stage.evaluate("stageVideo.paused && stageVideo.muted")
+        finally:
+            self.stage.evaluate("resumePolls()")
         self.control("restore")
         self.video("play")
         self.wait_video()
@@ -303,17 +321,88 @@ class StageCases:
         self.until(lambda _: held, what="local panic POST")
         self.wait_video(False)
         assert self.stage.evaluate(hidden)
-        for failed in (False, True):
-            if failed:
-                held[0].fulfill(status=503, json={"ok": False})
-            with self.stage.expect_response("**/api/state?view=stage") as poll:
-                self.video("config", volume=.19 if failed else .20)
-            stale = poll.value.json()
-            assert stale["avatar"]["enabled"] and stale["video"]["status"] == "playing"
-            self.stage.wait_for_timeout(200)
-            assert self.stage.locator("#stageVideo").evaluate("v => v.paused && v.muted")
-            assert self.stage.evaluate(hidden)
+        self.stage.evaluate("""() => {
+          const fetch = window.fetch;
+          window.__restoreStageFetch = () => { window.fetch = fetch; delete window.__restoreStageFetch; };
+          window.__stagePollAppliedSeq = 0;
+          window.fetch = async (url, opts) => {
+            const response = await fetch(url, opts);
+            const u = new URL(response.url);
+            if (u.pathname === '/api/state' && u.searchParams.get('view') === 'stage') {
+              const json = response.json.bind(response);
+              response.json = async () => {
+                const body = await json();
+                requestAnimationFrame(() => {
+                  if (body.showSeq >= window.__stagePollAppliedSeq) {
+                    window.__stagePollAppliedSeq = body.showSeq;
+                    window.__stagePollApplied = {showSeq:body.showSeq, volume:body.video?.volume};
+                  }
+                });
+                return body;
+              };
+            }
+            return response;
+          };
+        }""")
+        try:
+            for failed in (False, True):
+                if failed:
+                    held[0].fulfill(status=503, json={"ok": False})
+                target_volume = .19 if failed else .20
+                prev_seq = self.api()["showSeq"]
+
+                def matches(response):
+                    url = urlsplit(response.url)
+                    if url.path != "/api/state" or "view=stage" not in url.query.split("&") or not response.ok:
+                        return False
+                    try:
+                        body = response.json()
+                        return (body.get("showSeq", -1) > prev_seq and
+                                abs((body.get("video") or {}).get("volume", -1) - target_volume) < 1e-6)
+                    except Exception:
+                        return False
+
+                with self.stage.expect_response(matches) as poll:
+                    updated = self.video("config", volume=target_volume)
+                stale = poll.value.json()
+                assert stale["showSeq"] >= updated["showSeq"]
+                assert stale["avatar"]["enabled"] and stale["video"]["status"] == "playing"
+                self.stage.wait_for_function("seq => (window.__stagePollAppliedSeq || 0) >= seq",
+                                             arg=stale["showSeq"])
+                assert self.stage.locator("#stageVideo").evaluate("v => v.paused && v.muted")
+                assert self.stage.evaluate(hidden)
+        finally:
+            self.stage.evaluate("window.__restoreStageFetch()")
         self.note("Enabled polls during and after a failed local panic stayed silent")
+
+    def shift_panic_muted(self):
+        self.stage.locator("#stageUnlockBtn").wait_for(state="visible")
+        self.until(lambda s: s["videos"]["telemetry"]["status"] == "autoplay-muted", what="muted fallback")
+        self.stage.evaluate("""() => {
+          window.__unmutedDuringShiftPanic = !stageVideo.muted;
+          window.__watchMute = () => {
+            if (!stageVideo.muted) window.__unmutedDuringShiftPanic = true;
+          };
+          stageVideo.addEventListener("volumechange", window.__watchMute);
+        }""")
+        try:
+            self.stage.keyboard.down("Shift")
+            try:
+                self.stage.wait_for_timeout(120)
+                assert self.stage.evaluate("stageVideo.muted && !stageUnlockBtn.hidden && !window.__unmutedDuringShiftPanic")
+                assert self.api()["videos"]["telemetry"]["status"] == "autoplay-muted"
+                self.stage.keyboard.press("KeyX")
+            finally:
+                self.stage.keyboard.up("Shift")
+            self.until(lambda s: not s["avatar"]["enabled"] and s["director"]["mute"] == "confirmed",
+                       4, "Shift+X panic while autoplay-muted")
+            self.wait_video(False)
+            assert self.stage.evaluate("stageVideo.muted && !window.__unmutedDuringShiftPanic")
+        finally:
+            self.stage.evaluate("""() => {
+              stageVideo.removeEventListener("volumechange", window.__watchMute);
+              delete window.__watchMute;
+            }""")
 
     def video_unlock_case(self):
         self.stage.goto("about:blank")
@@ -332,6 +421,13 @@ class StageCases:
             return play();
           };
         }""")
+        self.video("load-play", filename="demo.webm", mode="fullscreen", muted=False, loop=True)
+        self.wait_video()
+        assert self.stage.evaluate("playAttempts[0] === false && playAttempts[1] === true")
+
+        self.shift_panic_muted()
+        self.control("restore")
+        self.stage.evaluate("window.playAttempts = []")
         self.video("load-play", filename="demo.webm", mode="fullscreen", muted=False, loop=True)
         self.wait_video()
         assert self.stage.evaluate("playAttempts[0] === false && playAttempts[1] === true")
@@ -396,8 +492,10 @@ class StageCases:
         self.wait_mc(lambda d: d["stage"]["liveReady"], 8, "mic and LLVC")
 
     def panic_case(self):
-        self.fake_mic()
         repeats = self.args.samples
+        if not isinstance(repeats, int) or repeats < 1:
+            raise ValueError("--samples must be >= 1")
+        self.fake_mic()
         times = self.measurements["panic"] = {}
         for path in ["audio", "auto", "converted"]:
             self.note("A05 measuring post-gain mute", path=path, n=repeats)
@@ -445,7 +543,8 @@ class StageCases:
                     self.control("panic-hide")
                     self.wait_mc(lambda d: d["mute"]=="confirmed")
                     stale = self.stage.evaluate("measurements.events.filter(e=>e.event==='muted').at(-2)")
-                    assert not self.api("/stage/mc", stale)["accepted"]
+                    stale_reply = self.api("/stage/mc", stale)
+                    assert not stale_reply["accepted"]
                     assert not self.api()["avatar"]["enabled"]
                     self.stage.wait_for_timeout(280)
                     self.shot("panic-"+path, admin)
@@ -457,6 +556,7 @@ class StageCases:
                 assert not self.get_log("levels")[-1]["audible"]
                 if (i+1)%5==0:
                     self.note("quiet", path=path, measured=i+1, gain=times[path]["gain"], seen=times[path]["observed"])
+            assert len(points) == repeats and len(points) > 0
         assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media", self.preview)
         self.note("A05 double panic and stale mute acknowledgments rejected")
 
@@ -511,10 +611,12 @@ class StageCases:
             assert self.api()["director"]["mode"] == "auto"
             self.control("pause")
         self.control("set-mode",mode="audio")
+        audio_mark = self.stage.evaluate("Date.now()")
         if cold:
             self.present("B1")
             self.wait_playing("name",next_index=0)
-            assert self.wait_idle()["progress"]["next"]==1
+            idle = self.wait_idle()
+            assert idle["progress"]["next"] == 1
             self.clean_exit()
             self.control("set-voice",voiceId="male_host")
             self.present()
@@ -528,6 +630,8 @@ class StageCases:
         self.stage.wait_for_function("document.querySelector('#avatarStageSlot').classList.contains('is-hidden')")
         self.stage.wait_for_function("document.querySelectorAll('#awardGrid .is-speaking-highlight').length===1")
         self.stage.wait_for_timeout(310)
+        self.stage.wait_for_function("since => measurements.levels.some(v => v.audible === true && v.ms >= since)",
+                                     arg=audio_mark, timeout=5000)
         self.shot("audio-only-"+origin)
         self.control("pause")
         self.control("set-mode",mode="video")
@@ -788,7 +892,8 @@ class StageCases:
         self.wait_idle()
         expected=self.api()["director"]["progress"]
         old = self.stage.evaluate("measurements.events.filter(v=>v.event==='started').at(-1)")
-        assert not self.api("/stage/mc",{**old,"event":"ended"})["accepted"]
+        ended_reply = self.api("/stage/mc", {**old, "event":"ended"})
+        assert not ended_reply["accepted"]
         assert self.api()["director"]["progress"]==expected
         self.clean_exit()
         assert not self.get_log("media")
@@ -950,7 +1055,8 @@ class StageCases:
             lost.append(event)
             if event == "live-started" and lost.count(event) == 1:
                 # The server saw the report. Only the acknowledgement is lost.
-                assert route.fetch().json()["accepted"]
+                reply = route.fetch().json()
+                assert reply["accepted"]
                 route.abort()
             elif event == "live-error":
                 route.abort()

@@ -1,6 +1,7 @@
 import "./index.css";
 import { createProjection } from "./projection";
 const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
+const { stageAvatarHeaders, fetchJson, postJson } = require("./stageClientSeams.cjs");
 const { mcShortcut, cueAllowed } = require("./mcKeys.cjs");
 import { gsap } from "gsap";
 const { revealLayoutForCount, awardLayoutForCount, projectionLayout } = require("./revealLayout.cjs");
@@ -45,6 +46,7 @@ const state = {
   pollTimer: null,
   telemetryTimer: null,
   eventSource: null,
+  tornDown: false,
   toastTimer: null,
   pollingInFlight: false,
   pollQueued: false,
@@ -205,32 +207,37 @@ const dom = {
   toast: document.querySelector("#toast")
 };
 
+function setButtonHidden(btn, hidden) {
+  btn.hidden = Boolean(hidden);
+  if (hidden && document.activeElement === btn) btn.blur();
+}
+
 function updateTakeoverButton(info) {
   const btn = dom.stageTakeoverBtn;
   if (!btn || !info) return;
   if (info.preview) {
-    btn.hidden = false;
+    setButtonHidden(btn, false);
     btn.disabled = true;
     btn.textContent = "點擊接管為主投影";
     btn.title = "預覽模式不可接管主投影";
     return;
   }
   if (info.primary) {
-    btn.hidden = true;
+    setButtonHidden(btn, true);
     btn.disabled = false;
     btn.textContent = "點擊接管為主投影";
     btn.removeAttribute("title");
     return;
   }
   if (info.claiming) {
-    btn.hidden = false;
+    setButtonHidden(btn, false);
     btn.disabled = true;
     btn.textContent = "等待原主投影釋放…";
     btn.title = "正在嘗試接管為主投影（最長等候 6 秒）";
     return;
   }
   if (!info.mayClaim) {
-    btn.hidden = false;
+    setButtonHidden(btn, false);
     btn.disabled = false;
     btn.textContent = "點擊接管為主投影";
     btn.title = "手動嘗試接管為主投影（需待原主投影已關閉或離線）";
@@ -239,7 +246,7 @@ function updateTakeoverButton(info) {
     }
     return;
   }
-  btn.hidden = true;
+  setButtonHidden(btn, true);
 }
 
 const projection = createProjection({
@@ -254,7 +261,7 @@ const projection = createProjection({
         // 1.8 s gesture memory; always require a separate post-takeover audio unlock gesture.
         pendingUnlockUntil = 0;
         lockStageAudio();
-        dom.stageUnlockBtn.hidden = false;
+        setButtonHidden(dom.stageUnlockBtn, false);
         dom.lineStatus.textContent = "已接管為主投影 · 請再點擊畫面解鎖音訊";
       } else if (performance.now() < pendingUnlockUntil) {
         unlockStageAudio();
@@ -275,7 +282,7 @@ const projection = createProjection({
       pendingUnlockUntil = 0;
       rounds.cancel();
       lockStageAudio();
-      dom.stageUnlockBtn.hidden = true;
+      setButtonHidden(dom.stageUnlockBtn, true);
     }
     syncAvatarLayer();
   },
@@ -417,33 +424,8 @@ function isReducedMotion() {
   return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
 }
 
-async function fetchJson(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
-    const payload = await response.json().catch(() => null);
-    controller.signal.throwIfAborted();
-    if (!response.ok) throw Object.assign(new Error(payload?.error || `Request failed: ${url}`), { code: payload?.code });
-    return payload;
-  } catch (err) {
-    if (controller.signal.aborted) throw Object.assign(new Error("伺服器回應逾時"), { code: "REQUEST_TIMEOUT" });
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function getJson(url, { timeoutMs = 8000 } = {}) {
-  return fetchJson(url, { headers: { Accept: "application/json" }, cache: "no-store" }, timeoutMs);
-}
-
-async function postJson(url, data = {}, { timeoutMs = 10000 } = {}) {
-  return fetchJson(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(data)
-  }, timeoutMs);
+function getJson(url, { timeoutMs = 8000, signal } = {}) {
+  return fetchJson(url, { headers: { Accept: "application/json" }, cache: "no-store", signal }, timeoutMs);
 }
 
 
@@ -637,7 +619,12 @@ function runRestockCycle() {
   if (isRestockPausedByOverlay() || !state.currentRack || state.workers.length < 2) return;
   const worker = state.workers[state.workers.length - 1];
   const waiting = state.workers.slice(0, -1);
-  const sceneWidth = dom.workerLine.closest(".shop-scene").clientWidth;
+  const sceneWidth = dom.workerLine.closest(".shop-scene")?.clientWidth || 0;
+  if (!(sceneWidth > 0)) {
+    state.workersNeedResize = true;
+    state.restockTimeline = gsap.delayedCall(0.5, runRestockCycle);
+    return;
+  }
   const workerWidth = worker.getBoundingClientRect().width || sceneWidth * .1;
   const shelfX = sceneWidth * .46;
   const exitX = sceneWidth + workerWidth;
@@ -650,7 +637,9 @@ function runRestockCycle() {
   const nextCycleDelay = .12;
   const cycleInterval = exitStartAt + nextCycleDelay;
   const queueSpacing = workerQueueX(1, sceneWidth) - workerQueueX(0, sceneWidth);
-  const exitDuration = (exitX - shelfX) / queueSpacing * cycleInterval;
+  const exitDuration = queueSpacing > 0 && Number.isFinite(exitX - shelfX)
+    ? Math.max(0.2, ((exitX - shelfX) / queueSpacing) * cycleInterval)
+    : cycleInterval * 8;
   worker.classList.remove("is-waiting"); worker.classList.add("is-serving");
   state.servingWorker = worker;
   setWorkerFrame(worker, getWorkerFrames(worker).holding[0]);
@@ -1244,7 +1233,7 @@ function videoAudioAllowed() {
 
 function setAutoplayMuted(muted) {
   state.autoplayMuted = muted;
-  dom.stageUnlockBtn.hidden = !projection.owns() || !(state.requiresFreshUnlock || muted);
+  setButtonHidden(dom.stageUnlockBtn, !projection.owns() || !(state.requiresFreshUnlock || muted));
 }
 
 function syncVideoMute(desiredMuted) {
@@ -1904,7 +1893,26 @@ async function pollStageState() {
   }
 }
 
+function teardownStageResources() {
+  state.tornDown = true;
+  state.eventSource?.close();
+  state.eventSource = null;
+  clearInterval(state.avatarGazeTimer);
+  state.avatarGazeTimer = null;
+  clearInterval(state.telemetryTimer);
+  state.telemetryTimer = null;
+  clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+  clearTimeout(state.endedRetryTimer);
+  state.endedRetryTimer = null;
+  clearTimeout(state.lockoutTimer);
+  state.lockoutTimer = null;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = null;
+}
+
 function scheduleStagePoll() {
+  if (state.tornDown) return;
   clearTimeout(state.pollTimer);
   const sseOpen =
     typeof EventSource !== "undefined" &&
@@ -1938,6 +1946,7 @@ function connectStageEvents() {
 }
 
 function bindEvents() {
+  window.addEventListener("pagehide", teardownStageResources);
   window.addEventListener("pointerdown", handleAudioUnlockGesture, { capture: true, passive: true });
   window.addEventListener("keydown", handleAudioUnlockGesture, { capture: true, passive: true });
 
@@ -1999,7 +2008,7 @@ function bindEvents() {
         void postJson("/api/admin/avatar/speak", {
           presetId: shortcut.presetId,
           expectedLiveRevision: state.machine.stageState?.director?.liveRevision ?? null
-        }).catch(() => {});
+        }, { headers: stageAvatarHeaders(projection.stageId) }).catch(() => {});
         return;
       }
       if (shortcut.action === "draw") {
@@ -2008,7 +2017,9 @@ function bindEvents() {
       }
       if (shortcut.action === "dismiss") return dismissReveal();
       if (shortcut.action === "panic-hide") {
-        void projection.panic(() => postJson("/api/admin/avatar/control", shortcut, { timeoutMs: 6000 }));
+        void projection.panic(signal => postJson("/api/admin/avatar/control", shortcut, {
+          timeoutMs: 6000, signal, headers: stageAvatarHeaders(projection.stageId)
+        }));
         return;
       }
       const view = state.machine.stageState;
@@ -2023,13 +2034,20 @@ function bindEvents() {
       if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
         shortcut.expectedLive = view?.director?.live;
       }
-      void postJson("/api/admin/avatar/control", shortcut).catch(() => {});
+      void postJson("/api/admin/avatar/control", shortcut, {
+        headers: stageAvatarHeaders(projection.stageId)
+      }).catch(() => {});
       return;
     }
     if (event.shiftKey) return;
     const activeElement = document.activeElement;
     const activeTag = activeElement?.tagName || "";
+    const isInteractiveTarget = Boolean(
+      activeElement && activeElement !== document.body && activeElement !== document.documentElement &&
+      (["BUTTON", "A", "SUMMARY"].includes(activeTag) || activeElement.getAttribute?.("role") === "button")
+    );
     const keyInfo = {
+      isInteractiveTarget,
       code: event.code,
       key: event.key,
       altKey: event.altKey,
@@ -2070,6 +2088,7 @@ async function initialize() {
       updateTakeoverButton({ preview: true, primary: false, mayClaim: false, claiming: false, state: "idle" });
     }
     const initialState = await getJson("/api/state?view=stage");
+    if (state.tornDown) return;
     createWorkerLine();
     state.currentRack = createRack();
     state.currentRack.classList.add("is-current-rack");
@@ -2087,10 +2106,12 @@ async function initialize() {
       }
     }, 1000);
   } catch (error) {
+    console.error("[stage] initialize failed:", error?.message || error);
     const shell = document.querySelector(".app-shell");
-    shell.innerHTML = `<main class="connection-error"><div class="panel-kicker">CONNECTION ERROR</div><h1 class="panel-title">無法載入抽獎資料</h1><p id="connectionErrorMessage"></p><button class="primary-button" type="button" onclick="location.reload()">重新載入</button></main>`;
+    shell.innerHTML = `<main class="connection-error"><div class="panel-kicker">連線異常</div><h1 class="panel-title">無法載入抽獎資料</h1><p id="connectionErrorMessage"></p><button class="primary-button" type="button" id="connectionReloadBtn">重新載入</button></main>`;
     const messageEl = shell.querySelector("#connectionErrorMessage");
-    if (messageEl) messageEl.textContent = error?.message || "請確認伺服器狀態後重試";
+    if (messageEl) messageEl.textContent = "未能連接抽獎系統，請稍候或通知工作人員";
+    shell.querySelector("#connectionReloadBtn")?.addEventListener("click", () => window.location.reload());
   }
 }
 

@@ -21,12 +21,34 @@ function fixture(t) {
   const parent = fs.realpathSync.native(os.tmpdir());
   const dir = fs.mkdtempSync(path.join(parent, "mc-e2e-"));
   t.after(() => {
+    t.mock.reset();
     assert.equal(fs.realpathSync.native(dir), dir);
     assert.equal(path.dirname(dir), parent);
     assert.match(path.basename(dir), /^mc-e2e-\w+$/);
     fs.rmSync(dir, { recursive: true, maxRetries: 3 });
   });
   return dir;
+}
+
+function distFixture(t) {
+  const dist = fixture(t);
+  fs.mkdirSync(path.join(dist, "img"));
+  fs.mkdirSync(path.join(dist, "worker"));
+  const files = {
+    "index.html": "<!doctype html><title>stage</title>\n",
+    "admin.html": "<!doctype html><title>admin</title>\n",
+    "lottery.js": "// vcPort noRig stage/presence\n",
+    "admin.js": "// voiceDisabled studioDisabled rehearsalNotice mc-offline panicRevision expectedFailure demoWhole demoExtra demoAuto\n",
+    "img/onigiri-winner.svg": "<svg></svg>\n",
+    "worker/female-walk-01.webp": "RIFF0000WEBPVP8 ",
+    "worker/male-walk-01.webp": "RIFF0000WEBPVP8 ",
+    "mc-voice-worker.js": "// onigiri.llvc.1\n",
+    "mc-voice-worklet.js": "// onigiri-converter\n"
+  };
+  for (const [name, content] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dist, name), content, { flag: "wx" });
+  }
+  return dist;
 }
 
 async function listen(port = 0) {
@@ -90,6 +112,7 @@ async function launch(ports, dir, args, action) {
         const policy = args.includes("--enable-devices") ? (args.includes("--no-voice") ? "microphone=()" : null) :
           "camera=(), microphone=()";
         assert.equal(res.headers.get("permissions-policy"), policy);
+        assert.equal(res.headers.get("x-content-type-options"), "nosniff");
         return res.json();
       };
       return await action(info, api);
@@ -107,20 +130,27 @@ async function launch(ports, dir, args, action) {
 
 test("CLI and PowerShell check-only use no runtime files and reject conflicting options", async t => {
   const dir = fixture(t);
+  const dist = distFixture(t);
   const p = await available();
   const base = options(p, dir, offline);
-  const builds = path.join(ROOT, "artifacts", "show-dist");
-  const snapshot = () => [builds, path.join(builds, ".leases")].map(dir =>
-    fs.existsSync(dir) ? [fs.statSync(dir).mtimeMs, fs.readdirSync(dir)] : null);
+  const snapshot = () => ["", ...fs.readdirSync(dist, { recursive: true }).sort()].map(name => {
+    const stat = fs.statSync(path.join(dist, name));
+    return [name, stat.isDirectory(), stat.size, stat.mtimeMs];
+  });
   const before = snapshot();
-  assert.equal(invoke([...base, "--check-only"], 0).event, "check");
+  const checked = invoke([...base, "--dist-dir", dist, "--check-only"], 0);
+  assert.equal(checked.event, "check");
+  assert.equal(checked.build.mode, "external");
+  assert.equal(checked.build.dir, dist);
   if (process.platform === "win32") {
     const event = invoke(["-Rehearsal", "-CheckOnly", "-NoVoice", "-NoStudio", "-RehearsalDir", dir,
-      "-LotteryPort", String(p[0])], 0, true);
+      "-LotteryPort", String(p[0]), "-DistDir", dist], 0, true);
     assert.equal(event.rehearsal, true);
     assert.deepEqual(event.ports, [p[0]]);
+    assert.equal(event.build.mode, "external");
+    assert.equal(event.build.dir, dist);
   }
-  assert.deepEqual(snapshot(), before, "check-only must not register, release or prune builds");
+  assert.deepEqual(snapshot(), before, "check-only must not modify the per-test dist directory");
   for (const flag of ["--demo-voices","--demo-backup","--enable-devices"]) {
     assert.match(invoke([flag, "--check-only", ...offline]).reason, /--rehearsal/);
   }
@@ -150,6 +180,7 @@ test("3B rejects event paths and missing rehearsal opt-in before service checks"
 test("event launcher protects the original backup and accepts only a completed, matching restore pair", async t => {
   const backup = require("../server/scripts/eventBackup.cjs");
   const root = fixture(t);
+  const dist = distFixture(t);
   const data = path.join(root, "data"), cache = path.join(root, "cache");
   fs.mkdirSync(data);
   fs.mkdirSync(cache);
@@ -183,7 +214,7 @@ test("event launcher protects the original backup and accepts only a completed, 
   assert.match(check(...dirs(first, path.join(second, "cache"))), /same completed restore/);
   assert.match(check(...dirs(first, path.join(first, "cahce"))), /same completed restore/);
   assert.equal(fs.existsSync(path.join(first, "cahce")), false);
-  const verified = invoke([...dirs(first), "--check-only"], 0);
+  const verified = invoke([...dirs(first), "--dist-dir", dist, "--check-only"], 0);
   assert.equal(verified.rehearsal, false);
   assert.equal(verified.eventData.participants, 2);
   assert.deepEqual(fs.readdirSync(path.join(first, "cache")), []);
@@ -249,9 +280,9 @@ test("resuming a whole-phrase rehearsal checks both the version marker and the i
 });
 
 test("occupied ports are never reused or stopped", async t => {
-  const dir = fixture(t);
   const other = await listen();
-  t.after(() => other.close());
+  t.after(() => new Promise(resolve => other.close(resolve)));
+  const dir = fixture(t);
   const p = await available();
   for (const i of [0, 1, 2]) {
     const selected = [...p];
@@ -290,14 +321,17 @@ test("explicit profile errors stop startup without reverting to the bundled refe
 
 test("isolated offline draw survives stop/start, duplicate cache ownership is refused", async t => {
   const dir = fixture(t);
+  const dist = distFixture(t);
   const ports = await available();
-  const old = await launch(ports, dir, offline, async (info, api) => {
-    assert.ok(["built", "reused"].includes(info.build.mode));
+  const old = await launch(ports, dir, [...offline, "--dist-dir", dist], async (info, api) => {
+    assert.equal(info.build.mode, "external");
+    assert.equal(info.build.dir, dist);
     assert.deepEqual(info.ports, [ports[0]]);
     const other = await available();
     const duplicate = invoke(options(other, dir, [...offline, "--dist-dir", info.build.dir]));
     assert.match(duplicate.reason, /cache is already in use/);
-    const formal = [...offline, "--check-only", "--offline", "--dist-dir", info.build.dir];
+    const [formalPort] = await available();
+    const formal = [...offline, "--check-only", "--offline", "--lottery-port", String(formalPort), "--dist-dir", info.build.dir];
     const data = path.join(dir, "data");
     const cache = path.join(dir, "results");
     assert.match(invoke([...formal, "--data-dir", data, "--cache-dir", cache]).reason, /not event data/);
@@ -341,8 +375,9 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
     assert.equal(round.round.status, "pending");
     return { epoch: stage.serverEpoch, round: await api("rounds/" + round.roundId), id: round.roundId };
   });
-  await launch(ports, dir, [...offline, "--no-build"], async (info, api) => {
-    assert.equal(info.build.mode, "reused");
+  await launch(ports, dir, [...offline, "--no-build", "--dist-dir", dist], async (info, api) => {
+    assert.equal(info.build.mode, "external");
+    assert.equal(info.build.dir, dist);
     const stage = await api("state");
     assert.ok(stage.serverEpoch > old.epoch);
     assert.equal(stage.round.status, "interrupted");
@@ -545,6 +580,41 @@ for (const [version, switchName, extended, automatic] of [
     });
 }
 
+test("local Studio Vite script sets exact headers and filters development plugins", t => {
+  const { VITE } = require(ENTRY);
+  const dir = fixture(t);
+  const vite = path.join(dir, "node_modules", "vite");
+  fs.mkdirSync(vite, { recursive: true });
+  fs.writeFileSync(path.join(vite, "package.json"), JSON.stringify({ type: "module", exports: "./index.js" }));
+  fs.writeFileSync(path.join(vite, "index.js"), `
+    export const version = "stub";
+    export function loadConfigFromFile() {
+      return { config: { plugins: [
+        { name: "vts-iphone-bridge" }, { name: "favicon-no-content" }, [{ name: "react" }],
+        { name: "presence-dev" }, { name: "langcore-agent-driver-bridge" }, { name: "other" }
+      ] } };
+    }
+    export function createServer({ server, plugins }) {
+      console.log(JSON.stringify({ headers: server.headers, plugins }));
+      return { listen() {}, close() {}, httpServer: { address: () => ({ port: server.port }) } };
+    }
+  `);
+  for (const policy of ["camera=(), microphone=()", "microphone=()", ""]) {
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", VITE, "5173", policy, dir],
+      { cwd: dir, windowsHide: true, encoding: "utf8", timeout: 5000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    const [config, ready] = result.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.equal(ready.ready, true);
+    const headers = { "X-Content-Type-Options": "nosniff" };
+    if (policy) headers["Permissions-Policy"] = policy;
+    assert.deepEqual(config.headers, headers);
+    assert.deepEqual(config.plugins, [
+      { name: "favicon-no-content" }, [{ name: "react" }], { name: "langcore-agent-driver-bridge" }
+    ]);
+  }
+});
+
 const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
 test("real local Studio and LLVC combinations, no browser or device", { skip: !integration }, async t => {
   let dist;
@@ -571,6 +641,7 @@ test("real local Studio and LLVC combinations, no browser or device", { skip: !i
         const res = await fetch(local(ports[1]) + "/", { signal: AbortSignal.timeout(3000) });
         assert.equal(res.status, 200);
         assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=()");
+        assert.equal(res.headers.get("x-content-type-options"), "nosniff");
       } else await available([ports[1]]);
       if (voice) {
         assert.equal(info.voice.protocol, "onigiri.llvc.1");
@@ -610,13 +681,15 @@ function eventFixture(t) {
 
 test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enforces disjoint paths", async t => {
   const { data, cache, mirror } = eventFixture(t);
+  const dist = distFixture(t);
   const ports = await available();
 
   // Rehearsal forbids --mirror-dir
   assert.match(invoke([...options(ports, fixture(t), offline), "--mirror-dir", mirror, "--check-only"]).reason, /forbids/);
 
   // Event check-only rejects overlapping/nested mirror paths
-  const eventBase = [...offline, "--offline", "--lottery-port", String(ports[0]), "--data-dir", data, "--cache-dir", cache];
+  const eventBase = [...offline, "--offline", "--lottery-port", String(ports[0]),
+    "--dist-dir", dist, "--data-dir", data, "--cache-dir", cache];
   assert.match(invoke([...eventBase, "--mirror-dir", cache, "--check-only"]).reason, /disjoint/i);
   assert.match(invoke([...eventBase, "--mirror-dir", path.join(data, "nested"), "--check-only"]).reason, /disjoint/i);
 
@@ -638,7 +711,7 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
   // PowerShell -MirrorDir forwards cleanly on Windows
   if (process.platform === "win32") {
     const psChk = invoke(["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice",
-      "-LotteryPort", String(ports[0]), "-DataDir", data, "-CacheDir", cache, "-MirrorDir", mirror], 0, true);
+      "-LotteryPort", String(ports[0]), "-DataDir", data, "-CacheDir", cache, "-MirrorDir", mirror, "-DistDir", dist], 0, true);
     assert.equal(psChk.mirror.path, mirror);
     assert.equal(fs.existsSync(mirror), false);
   }
@@ -652,12 +725,17 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
   child.stdin.on("error", () => {});
   child.stderr.resume();
   const lines = createInterface({ input: child.stdout });
+  const messages = [];
+  let sawReady = false;
+  let failure = null;
   try {
     for await (const line of lines) {
       if (!line.startsWith("{")) continue;
       const info = JSON.parse(line);
+      messages.push(info);
       if (info.event === "error") assert.fail(info.reason);
       if (info.event !== "ready") continue;
+      sawReady = true;
       assert.equal(info.mirror.path, mirror);
       const admin = await (await fetch(info.stage + "api/state?view=admin", { signal: AbortSignal.timeout(3000) })).json();
       assert.equal(admin.mirror.enabled, true);
@@ -678,11 +756,16 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
       assert.equal(mirrored, true, "committed state.json should mirror into --mirror-dir");
       break;
     }
+    assert.equal(sawReady, true, "Launcher exited before ready");
+  } catch (err) {
+    failure = err;
+    throw err;
   } finally {
+    lines.close();
     child.stdin.end("stop\n");
     const [exit] = await done;
     clearTimeout(timer);
-    assert.equal(exit, 0);
+    if (!failure) assert.equal(exit, 0, messages.find(m => m.event === "error")?.reason);
     await available(ports);
   }
 });
@@ -691,40 +774,42 @@ test("live PID leases protect old builds and Vite caches while dead and unleased
   const root = fixture(t);
   const live = "0123456789abcdef-live", vite = "vite-6.1.0-live";
   const { leaseBuild, BUILD_OWNER_MARKER } = require(ENTRY);
-  const lease = await leaseBuild(root, () => ({ dir: path.join(root, live, "dist") }), vite);
-  t.after(lease.release);
   const leases = path.join(root, ".leases");
-  const dead = "0123456789abcdef-dead", unused = "vite-6.2.0-unused";
-  const old = new Date(Date.now() - 3600000);
-  const build = "0123456789abcdef-";
-  const keep = [live, vite, "other", build + "unmarked", "vite-6.2.0-unmarked", build + "state",
-    "vite-6.2.0-data", build + "invalid"];
-  const remove = [dead, unused, build + "ready", build + "owned", "vite-6.2.0-dead"];
-  for (const name of [...keep, ...remove]) {
-    const dir = path.join(root, name);
-    fs.mkdirSync(dir);
-    if ([live, vite, unused, build + "owned", build + "state", "vite-6.2.0-data"].includes(name)) {
-      fs.writeFileSync(path.join(dir, BUILD_OWNER_MARKER), JSON.stringify({
-        managedBy: "startShow", kind: name.startsWith("vite-") ? "vite-cache" : "build"
-      }));
+  const lease = await leaseBuild(root, () => ({ dir: path.join(root, live, "dist") }), vite);
+  try {
+    const dead = "0123456789abcdef-dead", unused = "vite-6.2.0-unused";
+    const old = new Date(Date.now() - 3600000);
+    const build = "0123456789abcdef-";
+    const keep = [live, vite, "other", build + "unmarked", "vite-6.2.0-unmarked", build + "state",
+      "vite-6.2.0-data", build + "invalid"];
+    const remove = [dead, unused, build + "ready", build + "owned", "vite-6.2.0-dead"];
+    for (const name of [...keep, ...remove]) {
+      const dir = path.join(root, name);
+      fs.mkdirSync(dir);
+      if ([live, vite, unused, build + "owned", build + "state", "vite-6.2.0-data"].includes(name)) {
+        fs.writeFileSync(path.join(dir, BUILD_OWNER_MARKER), JSON.stringify({
+          managedBy: "startShow", kind: name.startsWith("vite-") ? "vite-cache" : "build"
+        }));
+      }
+      if (name === build + "ready") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k","output":"o"}');
+      if (name === build + "invalid") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k"}');
+      if (name === build + "state") fs.writeFileSync(path.join(dir, "state.json"), "{}");
+      if (name === "vite-6.2.0-data") fs.writeFileSync(path.join(dir, "participants.csv"), "");
+      fs.utimesSync(dir, old, old);
     }
-    if (name === build + "ready") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k","output":"o"}');
-    if (name === build + "invalid") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k"}');
-    if (name === build + "state") fs.writeFileSync(path.join(dir, "state.json"), "{}");
-    if (name === "vite-6.2.0-data") fs.writeFileSync(path.join(dir, "participants.csv"), "");
-    fs.utimesSync(dir, old, old);
+    const exited = spawnSync(process.execPath, ["-e", ""]);
+    fs.writeFileSync(path.join(leases, "dead.json"), JSON.stringify({
+      pid: exited.pid, distName: dead, viteCacheName: "vite-6.2.0-dead"
+    }));
+    const result = spawnSync(process.execPath, ["-e",
+      "require(process.argv[1]).leaseBuild(process.argv[2], () => ({dir: process.cwd()})).then(l => l.release())",
+      ENTRY, root], cwd);
+    assert.equal(result.status, 0, String(result.stderr));
+    for (const name of keep) assert.ok(fs.existsSync(path.join(root, name)), name);
+    for (const name of remove) assert.ok(!fs.existsSync(path.join(root, name)), name);
+  } finally {
+    lease.release();
   }
-  const exited = spawnSync(process.execPath, ["-e", ""]);
-  fs.writeFileSync(path.join(leases, "dead.json"), JSON.stringify({
-    pid: exited.pid, distName: dead, viteCacheName: "vite-6.2.0-dead"
-  }));
-  const result = spawnSync(process.execPath, ["-e",
-    "require(process.argv[1]).leaseBuild(process.argv[2], () => ({dir: process.cwd()})).then(l => l.release())",
-    ENTRY, root], cwd);
-  assert.equal(result.status, 0, String(result.stderr));
-  for (const name of keep) assert.ok(fs.existsSync(path.join(root, name)), name);
-  for (const name of remove) assert.ok(!fs.existsSync(path.join(root, name)), name);
-  lease.release();
   assert.deepEqual(fs.readdirSync(leases), []);
 });
 
@@ -748,6 +833,7 @@ test("event paths cannot overlap managed builds through CLI or direct verificati
 const windowsOnly = { skip: process.platform !== "win32" };
 test("PowerShell preserves spaced event paths and drive roots in native argv", windowsOnly, async t => {
   const { data, cache, mirror } = eventFixture(t);
+  const dist = distFixture(t);
   const dirs = [data, cache, mirror].map(dir => dir + " space");
   fs.renameSync(data, dirs[0]);
   fs.renameSync(cache, dirs[1]);
@@ -757,7 +843,7 @@ test("PowerShell preserves spaced event paths and drive roots in native argv", w
   for (const suffix of ["\\", "/"]) {
     const args = ["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice", "-LotteryPort", String((await available())[0]),
       "-DataDir", dirs[0] + suffix, "-CacheDir", dirs[1] + suffix, "-MirrorDir", dirs[2] + suffix];
-    const info = invoke(args, 0, true);
+    const info = invoke([...args, "-DistDir", dist], 0, true);
     assert.equal(info.mirror.path, dirs[2]);
     assert.equal(info.eventData.participants, 2);
     const result = spawnSync("powershell.exe", ["-NoProfile", "-File", PS, ...args, "-DistDir", root],
@@ -767,6 +853,17 @@ test("PowerShell preserves spaced event paths and drive roots in native argv", w
     for (const [i, name] of ["data", "cache", "mirror", "dist"].entries()) {
       assert.equal(argv[argv.indexOf("--" + name + "-dir") + 1], [...dirs, root][i]);
     }
+  }
+});
+
+test("PowerShell rejects embedded quotes in voice arguments", windowsOnly, () => {
+  for (const param of ["VoiceEngine", "MeanvcSteps"]) {
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-Command",
+      "& ./start-show.ps1 -Offline -CheckOnly -" + param + " ('a' + [char]34 + 'b')"],
+      { ...cwd, encoding: "utf8", timeout: 10000 });
+    assert.ifError(result.error);
+    assert.notEqual(result.status, 0);
+    assert.ok(result.stderr.includes("Invalid " + param + " (embedded quote)"), result.stderr);
   }
 });
 
@@ -945,6 +1042,7 @@ test("legacy wrapper forwards -VoicePython when probe succeeds and falls back wh
 
 test("check-only distinguishes manifest coverage from missing and corrupt WAV files", async t => {
   const { data, cache } = eventFixture(t);
+  const dist = distFixture(t);
   const { prepareJobs, reviewToken } = require("../server/audioPacks");
   const { timedSegments } = require("../server/audioFormat");
   const digest = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
@@ -978,7 +1076,7 @@ test("check-only distinguishes manifest coverage from missing and corrupt WAV fi
   const file = path.join(folder, "audio", sha256 + ".wav");
   const [port] = await available();
   const check = () => invoke([...offline, "--check-only", "--lottery-port", String(port),
-    "--data-dir", data, "--cache-dir", cache], 0).eventData.packs.rolesCoverage;
+    "--dist-dir", dist, "--data-dir", data, "--cache-dir", cache], 0).eventData.packs.rolesCoverage;
   for (const fault of ["missingFiles", "corruptFiles"]) {
     if (fault === "corruptFiles") fs.writeFileSync(file, Buffer.alloc(bytes.length, 1));
     const report = check();
@@ -1106,6 +1204,8 @@ test("formatErrorReason surfaces missing module detail and npm ci hint on MODULE
 
 test("verifyData separates media/pack I/O failures from lottery dataset mismatch", t => {
   const Module = require("node:module");
+  const origLoad = Module._load;
+  t.after(() => { Module._load = origLoad; });
   const root = fixture(t);
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
@@ -1113,7 +1213,6 @@ test("verifyData separates media/pack I/O failures from lottery dataset mismatch
   fs.mkdirSync(cacheDir);
   let stateMismatch = false;
   let videoIoError = false;
-  const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (parent?.filename === ENTRY) {
       if (request === "../csvData") {
@@ -1156,22 +1255,25 @@ test("verifyData separates media/pack I/O failures from lottery dataset mismatch
     }
     return origLoad.apply(this, arguments);
   };
-  t.after(() => { Module._load = origLoad; });
-  const { verifyData } = require(ENTRY);
+  try {
+    const { verifyData } = require(ENTRY);
 
-  const ok = verifyData({ dataDir, cacheDir }, true);
-  assert.equal(ok.participants, 2);
-  assert.equal(ok.missingAwardVideoCount, 0);
+    const ok = verifyData({ dataDir, cacheDir }, true);
+    assert.equal(ok.participants, 2);
+    assert.equal(ok.missingAwardVideoCount, 0);
 
-  stateMismatch = true;
-  assert.throws(() => verifyData({ dataDir, cacheDir }, true), /Event results do not match the dataset/);
-  stateMismatch = false;
+    stateMismatch = true;
+    assert.throws(() => verifyData({ dataDir, cacheDir }, true), /Event results do not match the dataset/);
+    stateMismatch = false;
 
-  videoIoError = true;
-  assert.throws(
-    () => verifyData({ dataDir, cacheDir }, true),
-    err => /Cannot inspect event audio packs or videos: EIO/.test(err.reason) && !/do not match the dataset/.test(err.reason)
-  );
+    videoIoError = true;
+    assert.throws(
+      () => verifyData({ dataDir, cacheDir }, true),
+      err => /Cannot inspect event audio packs or videos: EIO/.test(err.reason) && !/do not match the dataset/.test(err.reason)
+    );
+  } finally {
+    Module._load = origLoad;
+  }
 });
 
 test("PowerShell rejects empty and whitespace MeanvcSteps", { skip: process.platform !== "win32" }, () => {
@@ -1279,4 +1381,236 @@ test("synthetic RVC CUDA launcher health", { skip: !integration }, async t => {
     assert.equal(health.tuning.male_host.pitchShift, 7);
     assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
   });
+});
+
+
+
+test("PowerShell rejects network, device and URI mirror arguments", windowsOnly, () => {
+  for (const value of [String.raw`\\server\share\usb`, String.raw`\\?\C:\usb`, "file://server/share"]) {
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-File", PS, "-MirrorDir", value, "-CheckOnly"],
+      { ...cwd, encoding: "utf8", timeout: 10000 });
+    assert.ifError(res.error);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Use local paths only/i);
+  }
+});
+
+test("launcher rejects disguised UNC, URI and NUL paths before resolution", () => {
+  for (const key of ["--data-dir", "--mirror-dir"]) {
+    assert.match(invoke([key, String.raw` \\server\share`, "--check-only"]).reason, /Use local paths only/i);
+  }
+  for (const mirrorDir of [" //server/share", " x+1.2-z://server/share", "a\0b", String.raw`\\?\C:\usb`]) {
+    assert.throws(() => require(ENTRY).verifyMirror({ mirrorDir }), /Use local paths only|Invalid --mirror-dir/);
+  }
+});
+
+test("mirror preflight checks writable ancestors and state without creating files", t => {
+  const root = fixture(t);
+  const mirrorDir = path.join(root, "missing", "mirror");
+  const verify = () => require(ENTRY).verifyMirror({ mirrorDir });
+  assert.deepEqual(verify(), { path: mirrorDir, exists: false, writable: true });
+  assert.deepEqual(fs.readdirSync(root), []);
+  fs.mkdirSync(mirrorDir, { recursive: true });
+  assert.deepEqual(verify(), { path: mirrorDir, exists: true, writable: true });
+  assert.deepEqual(fs.readdirSync(mirrorDir), []);
+  const state = path.join(mirrorDir, "state.json");
+  fs.writeFileSync(state, "{}");
+  assert.equal(verify().writable, true);
+  fs.chmodSync(state, 0o444);
+  try {
+    assert.throws(verify, /not writable/i);
+  } finally {
+    fs.chmodSync(state, 0o666);
+  }
+});
+
+test("mirror preflight rejects links at the root, ancestor and state.json", t => {
+  const root = fixture(t);
+  const dest = path.join(root, "dest");
+  const link = path.join(root, "link");
+  fs.mkdirSync(dest);
+  fs.symlinkSync(dest, link, "junction");
+  for (const mirrorDir of [link, path.join(link, "nested")]) {
+    assert.throws(() => require(ENTRY).verifyMirror({ mirrorDir }), { code: "INVALID_MIRROR_PATH", reason: /symlinks or junctions/ });
+  }
+  const target = path.join(root, "target");
+  fs.writeFileSync(target, "{}");
+  const state = path.join(dest, "state.json");
+  try { fs.symlinkSync(target, state, "file"); }
+  catch (err) {
+    if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+    // Junctions exercise the same link check without Windows developer mode.
+    fs.symlinkSync(fs.mkdtempSync(path.join(root, "other-")), state, "junction");
+  }
+  assert.throws(() => require(ENTRY).verifyMirror({ mirrorDir: dest }), /regular file, not a link/i);
+});
+
+test("offline environment strips mixed-case proxies without changing CUDA cache or input", () => {
+  const { buildChildEnv } = require(ENTRY);
+  const keys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "Ftp_Proxy",
+    "GIT_HTTP_PROXY", "NPM_CONFIG_PROXY", "npm_config_https_proxy", "NODE_USE_ENV_PROXY"];
+  const base = Object.freeze({ ...Object.fromEntries(keys.map(k => [k, "proxy"])),
+    NO_PROXY: "example.org", CUDA_CACHE_DISABLE: "0", Agent_Driver_Allow_Lan: "1" });
+  const env = buildChildEnv(base, { offline: true });
+  for (const key of keys) assert.ok(!Object.hasOwn(env, key));
+  for (const key of ["MC_OFFLINE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE",
+    "HF_HUB_DISABLE_TELEMETRY", "DO_NOT_TRACK", "PIP_NO_INDEX"]) assert.equal(env[key], "1");
+  assert.equal(env.NO_PROXY, "127.0.0.1,localhost,::1");
+  assert.equal(env.no_proxy, env.NO_PROXY);
+  assert.equal(env.AGENT_DRIVER_ALLOW_LAN, "0");
+  assert.equal(env.CUDA_CACHE_DISABLE, "0");
+  assert.equal(buildChildEnv({}, { offline: true }).CUDA_CACHE_DISABLE, undefined);
+  assert.equal(buildChildEnv(base).no_proxy, env.NO_PROXY + ",example.org");
+  assert.equal(buildChildEnv(base).HTTP_PROXY, "proxy");
+});
+
+test("offline service passes sanitized environment into a live process", async t => {
+  const { service, closeChildren } = require(ENTRY);
+  const children = [];
+  t.after(() => closeChildren(children));
+  const proxy = "http://127.0.0.1:7890";
+  const script = `const { HTTP_PROXY, https_proxy, HF_HUB_OFFLINE, MC_OFFLINE } = process.env;
+    console.log(JSON.stringify({ ready: true, HTTP_PROXY, https_proxy, HF_HUB_OFFLINE, MC_OFFLINE }));
+    process.stdin.resume();`;
+  const ready = await service("stub", process.execPath, ["-e", script], ROOT, children,
+    { offline: true, env: { ...process.env, HTTP_PROXY: proxy, https_proxy: proxy } });
+  assert.deepEqual(ready, { ready: true, HF_HUB_OFFLINE: "1", MC_OFFLINE: "1" });
+});
+
+
+
+
+test("Studio pins the custom lottery port through offline child startup", async t => {
+  const { buildStudioEnv, startDependencies, service, closeChildren } = require(ENTRY);
+  const base = Object.freeze({
+    vite_stage_allowed_origins: "https://stale.invalid", VITE_STAGE_PARENT_ORIGIN: "http://localhost:18888",
+    vite_stage_allowed_ports: "18888", VITE_STAGE_PARENT_PORT: "18888", KEEP: "yes"
+  });
+  const expected = {
+    VITE_STAGE_ALLOWED_ORIGINS: "http://127.0.0.1:18889,http://localhost:18889",
+    VITE_STAGE_ALLOWED_PORTS: "18889", VITE_STAGE_PARENT_PORT: "18889"
+  };
+  assert.deepEqual(buildStudioEnv(base, 18889), { KEEP: "yes", ...expected });
+  for (const port of [0, 65536, 1.5, "18889", undefined]) {
+    assert.deepEqual(buildStudioEnv(base, port), { KEEP: "yes" });
+  }
+
+  const children = [];
+  t.after(() => closeChildren(children));
+  const rig = Buffer.from("stub");
+  const sha256 = require("node:crypto").createHash("sha256").update(rig).digest("hex");
+  const config = { studio: true, studioDir: ROOT, studioPort: 5173, lotteryPort: 18889, offline: true };
+  const details = { studio: { viteCacheName: "stub", vite: "test", sha256 } };
+  const script = `
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      /^(VITE_STAGE_(ALLOWED_ORIGINS|PARENT_ORIGIN|ALLOWED_PORTS|PARENT_PORT)|HTTP_PROXY|MC_OFFLINE|AGENT_DRIVER_ALLOW_LAN)$/i.test(key)));
+    console.log(JSON.stringify({ ready: true, port: 5173, engine: "Vite", version: "test", env }));
+    process.stdin.resume();`;
+  let observed;
+  await startDependencies(config, details, children, new AbortController().signal, {
+    buildRoot: fixture(t),
+    async spawnService(label, exe, args, dir, list, opts) {
+      assert.equal(label, "Studio");
+      assert.equal(opts.offline, true);
+      for (const [key, value] of Object.entries(expected)) assert.equal(opts.env[key], value);
+      assert.equal(opts.env.VITE_STAGE_PARENT_ORIGIN, undefined);
+      const env = { ...opts.env, HTTP_PROXY: "http://127.0.0.1:7890" };
+      const ready = await service(label, exe, ["-e", script], dir, list, { ...opts, env, startupTimeoutMs: 5000 });
+      observed = ready.env;
+      return ready;
+    },
+    fetchCheck(port, route) {
+      if (route === "/api/agent/status") {
+        return { ok: true, clients: [], connectedClients: 0, primaryClientId: null, queueLength: 0 };
+      }
+      return rig;
+    }
+  });
+  assert.deepEqual(observed, { ...expected, MC_OFFLINE: "1", AGENT_DRIVER_ALLOW_LAN: "0" });
+});
+
+for (const abort of [false, true]) {
+  test(abort ? "abort while Studio starts closes the process before fetch or Voice"
+    : "Studio status failure closes the ready process before rejection", async t => {
+    const { service, startDependencies, closeChildren } = require(ENTRY);
+    const children = [], calls = [], unhandled = [];
+    const stop = new AbortController();
+    const onError = err => unhandled.push(err);
+    process.on("unhandledRejection", onError);
+    t.after(async () => {
+      process.off("unhandledRejection", onError);
+      await closeChildren(children);
+    });
+    const buildRoot = fixture(t);
+    const c = { studio: true, voice: true, studioPort: 5173, studioDir: ROOT, offline: true };
+    const details = { studio: { viteCacheName: "stub", vite: "test" }, voice: {} };
+    const script = `require("fs").writeFileSync("pid", String(process.pid));
+      process.stdin.resume();
+      if (!${abort}) console.log(JSON.stringify({ ready: true, engine: "Vite", port: 5173, version: "test" }));`;
+    const pending = startDependencies(c, details, children, stop.signal, {
+      buildRoot,
+      spawnService(label, exe, args, dir, list, opts) {
+        calls.push(label);
+        assert.equal(label, "Studio");
+        assert.equal(opts.signal, stop.signal);
+        assert.equal(opts.offline, true);
+        const ready = service(label, exe, ["-e", script], buildRoot, list, { ...opts, startupTimeoutMs: 5000 });
+        if (abort) stop.abort();
+        return ready;
+      },
+      fetchCheck(port, route) {
+        calls.push(route);
+        assert.ok(children[0].running());
+        throw new Error("status failed");
+      }
+    });
+    await assert.rejects(pending, abort ? { reason: "Studio startup aborted", aborted: true } : /status failed/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, abort ? ["Studio"] : ["Studio", "/api/agent/status"]);
+    assert.equal(children[0].running(), false);
+    const pid = Number(fs.readFileSync(path.join(buildRoot, "pid"), "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.deepEqual(unhandled, []);
+  });
+}
+
+test("CUDA probe diagnostics are private and propagate through MeanVC2 and torch offline probes", () => {
+  const { classifyCudaProbeFailure, probeInference, gpuProfiles, voiceInfo } = require(ENTRY);
+  const provider = "CUDAExecutionProvider";
+  const versions = Object.fromEntries(fs.readFileSync(path.join(path.dirname(ENTRY), "requirements-voice-gpu.txt"), "utf8")
+    .split(/\r?\n/).filter(line => line.includes("==")).map(line => line.split("==")));
+  const manifest = { blockSizes: { male_host: 640 }, stepsByVoice: { male_host: 1 },
+    tuning: { male_host: { format: "rvc-pth-v2" } } };
+  const imports = { importsOk: true, versions, providers: [provider], cudnnAvailable: true };
+  const config = { offline: true, python: process.execPath };
+  for (const [failure, code, hint] of [
+    [{ stderr: String.raw`C:\Users\secret\venv\torch.py sm_120: no kernel image` }, "CUDA_KERNEL_INCOMPATIBLE", /sm_120.*cu128/],
+    [{ error: { code: "ETIMEDOUT" } }, "CUDA_PROBE_TIMEOUT", /PTX JIT.*ComputeCache/],
+    [{ stderr: "cudnn64_9.dll not found" }, "CUDA_LIBRARY_MISSING", /DLLs/],
+    [{ stderr: "CUDA driver version is insufficient" }, "CUDA_DRIVER_OR_DEVICE", /nvidia-smi/],
+    [{ stderr: "CUDA out of memory" }, "CUDA_OUT_OF_MEMORY", /out of memory/],
+    [{ stderr: "secret" }, "CUDA_PROBE_FAILED", /preflight probe failed/],
+    [{ stdout: "" }, null, /probe failed/]
+  ]) {
+    const res = { status: 1, ...failure };
+    const diagnostic = classifyCudaProbeFailure(res);
+    if (code) {
+      assert.equal(diagnostic.code, code);
+      assert.match(diagnostic.hint, hint);
+      assert.doesNotMatch(JSON.stringify(diagnostic), /secret|Users|torch\.py/);
+    } else assert.equal(diagnostic, null);
+    assert.deepEqual(probeInference("python.exe", provider, () => res),
+      { provider, ok: false, providers: [], ...(diagnostic ? { diagnostic } : {}) });
+    function sequence(...values) {
+      return (_, args, opts) => {
+        assert.equal(opts.env.MC_OFFLINE, "1");
+        assert.equal(opts.env.HTTP_PROXY, undefined);
+        const value = values.shift();
+        assert.equal(opts.env.CUDA_CACHE_DISABLE, value === manifest ? "1" : process.env.CUDA_CACHE_DISABLE);
+        return value ? { status: 0, stdout: JSON.stringify(value) } : res;
+      };
+    }
+    assert.throws(() => gpuProfiles({ ...config, voiceEngine: "rvc-cuda" }, sequence(manifest)), hint);
+    assert.throws(() => voiceInfo({ ...config, voiceEngine: "meanvc2-cuda" }, sequence(manifest, imports)), hint);
+  }
 });

@@ -148,6 +148,8 @@ def manual_reset(show):
             show.note("Static pose replaces transient motion", previous=preset)
             show.admin.bring_to_front()
             before, seq = press(label,preset)
+            # Keep Stage rAF unthrottled (background tabs drop to ~1 Hz on slow CI).
+            show.stage.bring_to_front()
             rig.wait_for_function("i=>replacedPoses[i].frames.some(f=>"+condition+")",arg=before)
             after, rest = press(stop,"")
             # Keep the projection fully visible while observing the release.
@@ -169,6 +171,43 @@ def manual_reset(show):
     assert not show.get_log("levels") and not show.api()["director"]["active"]
     show.note("No old gesture after static control", poses=checks)
     return checks
+
+
+def assert_no_camera(show, label):
+    captures = show.get_log("iframeCaptures")
+    assert not captures, (label, captures)
+    try:
+        rig = show.rig()
+    except StopIteration:
+        return
+    assert not rig.evaluate("captureLog.length"), label
+
+
+def check_non_text_inputs(show, page, label):
+    page.bring_to_front()
+    rig = show.rig()
+    count = 0
+    for input_type in ("checkbox", "range", "radio"):
+        try:
+            focused = page.evaluate("""type => {
+              const el = document.createElement('input');
+              window.__shortcutInput = el;
+              el.type = type;
+              document.body.appendChild(el);
+              el.focus({preventScroll:true});
+              return document.activeElement === el;
+            }""", input_type)
+            assert focused, (label, input_type)
+            n = rig.evaluate("keyMotions.length")
+            with page.expect_response(lambda r: urlsplit(r.url).path == CONTROL and r.request.method == "POST"
+                                      and (r.request.post_data_json or {}).get("motionPreset") == "listening") as reply:
+                page.keyboard.press("Shift+L")
+            assert reply.value.status == 200, (label, input_type, reply.value.status)
+            rig.wait_for_function("n => keyMotions.slice(n).some(m => m.preset === 'listening')", arg=n)
+            count += 1
+        finally:
+            page.evaluate("window.__shortcutInput?.remove(); delete window.__shortcutInput")
+    return count
 
 
 def run_shortcuts(show):
@@ -307,6 +346,8 @@ def run_shortcuts(show):
     stage.wait_for_function("measurements.visuals.some(v=>v.status==='configured' && v.mode==='manual')")
     stats["staticPoseRelease"] = manual_reset(show)
     show.rig().evaluate(WATCH_RIG)
+    stats["nonTextInputs"] = (check_non_text_inputs(show, show.admin, "operator") +
+                              check_non_text_inputs(show, stage, "projection"))
     check_inputs(show.admin, "operator form/IME/modifiers")
     check_inputs(stage, "projection form/IME/modifiers")
     matrix(show.admin, "single-console")
@@ -372,6 +413,7 @@ def run_shortcuts(show):
         page.wait_for_function("document.querySelector('#mc-callout').textContent.includes('影片')")
     ignored(lambda: [all_keys(p) for p in (show.admin, show.assistant, stage)], "movie")
     show.video("stop")
+    assert_no_camera(show, "before human mode")
     show.change_mode("human")
     show.wait_mc(lambda d: not d["stage"]["rigReady"])
     for page in (show.admin, show.assistant):
@@ -384,6 +426,7 @@ def run_shortcuts(show):
     show.note("Panic while playing, disabled cards and manual restore")
     abort = send(stage, "A")
     cancelled = playing("insert", texts["bonus_hype"], expect=abort)
+    assert_no_camera(show, "before panic")
     show.spin("Shift+X", show.assistant)
     stop = show.until(lambda s: not s["avatar"]["enabled"] and s["director"]["mute"] == "confirmed")
     assert stop["director"]["paused"] and not stop["director"]["active"]
@@ -415,7 +458,7 @@ def run_shortcuts(show):
         assert not show.get_log("levels", page)
         assert not any(e.get("event") in ("started", "live-started") for e in show.get_log(page=page))
     assert all(not show.get_log("media", p) for p in (show.admin, show.assistant, stage, show.preview))
-    assert not show.rig().evaluate("captureLog.length")
+    assert_no_camera(show, "end of shortcuts")
     intact()
     stats.update(starts=len(cues), sourceStarts=source_starts, ended=len(completed),
                  names=2, cancelled=1, lotteryWrites=len(forbidden))

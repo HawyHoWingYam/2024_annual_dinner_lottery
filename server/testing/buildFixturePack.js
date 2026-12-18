@@ -5,7 +5,7 @@
 const os = require("node:os");
 const fs = require("node:fs");
 const path = require("node:path");
-const {prepareJobs, createPackStore, reviewToken} = require("../audioPacks");
+const {prepareJobs, createPackStore, reviewToken, readBytes} = require("../audioPacks");
 const {audioInfo, timedSegments} = require("../audioFormat");
 const {digest} = require("../speechPlan");
 const burst = Buffer.from(
@@ -28,18 +28,54 @@ const burst = Buffer.from(
   "base64"
 );
 
+function realPath(dir) {
+  return (fs.realpathSync.native || fs.realpathSync)(dir);
+}
+
+function inside(root, dir) {
+  const rel = path.relative(root, dir);
+  return rel && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+}
+
+function checkCache(cacheDir) {
+  const invalid = new Error("Fixture packs are restricted to isolated temporary directories.");
+  if (typeof cacheDir !== "string" || !cacheDir.trim() || cacheDir.includes("\0")) throw invalid;
+  const cache = path.resolve(cacheDir);
+  const temp = path.resolve(os.tmpdir());
+  const expanded = realPath(temp);
+  const root = inside(temp, cache) ? temp : expanded;
+  if (!inside(root, cache)) throw invalid;
+
+  // Validate before recursive mkdir, including dangling junctions and existing packs.
+  let current = root;
+  let expected = expanded;
+  for (const part of path.relative(root, path.join(cache, "packs")).split(path.sep)) {
+    current = path.join(current, part);
+    expected = path.join(expected, part);
+    const stat = fs.lstatSync(current, {throwIfNoEntry:false});
+    if (!stat) break;
+    if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(expected, realPath(current)) !== "") {
+      throw invalid;
+    }
+  }
+  return cache;
+}
+
 async function buildFixturePack({
   cacheDir, awardsSections = [], prizes = [], version = "synthetic-1",
   voiceIds = ["female_lively", "male_host"], roles = voiceIds.map(voiceId=>({voiceId})), edgeOnly = true
 }) {
-  const cache = path.resolve(cacheDir);
-  const temp = path.resolve(os.tmpdir());
-  const relative = path.relative(temp, cache);
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
-    throw new Error("Fixture packs are restricted to isolated temporary directories.");
-  }
+  const cache = checkCache(cacheDir);
+  const packs = path.join(cache, "packs");
+  const packsStat = fs.lstatSync(packs, {throwIfNoEntry:false});
   const target = path.join(cache, ".synthetic-testing");
-  if (!fs.existsSync(target)) {
+  const marker = fs.lstatSync(target, {throwIfNoEntry:false});
+  if (marker) {
+    if (!marker.isFile() || marker.isSymbolicLink() ||
+        new TextDecoder("utf-8", {fatal:true, ignoreBOM:true}).decode(readBytes(target, 64)) !== "synthetic") {
+      throw new Error("Invalid synthetic test marker.");
+    }
+  } else {
     if (fs.existsSync(cache) && fs.readdirSync(cache).length) throw new Error("Use an empty test cache.");
     fs.mkdirSync(cache, {recursive:true});
     fs.writeFileSync(target, "synthetic", {flag:"wx"});
@@ -56,14 +92,19 @@ async function buildFixturePack({
     entry.approval = reviewToken(entry);
   }
   const source = fs.mkdtempSync(path.join(cache, ".tone-"));
-  fs.mkdirSync(path.join(source, "audio"));
-  fs.writeFileSync(path.join(source,"audio",sha256 + ".mp3"), bytes);
-  fs.writeFileSync(path.join(source,"manifest.json"), JSON.stringify({...jobs,synthetic:true}));
   try {
+    fs.mkdirSync(path.join(source, "audio"));
+    fs.writeFileSync(path.join(source,"audio",sha256 + ".mp3"), bytes);
+    fs.writeFileSync(path.join(source,"manifest.json"), JSON.stringify({...jobs,synthetic:true}));
     return await createPackStore(cache).importPack(source,data);
+  } catch (error) {
+    if (!packsStat) {
+      try { fs.rmdirSync(packs); } catch { /* Missing or in use. Preserve the import error. */ }
+    }
+    throw error;
   } finally {
-    if (path.dirname(source) === cache && path.basename(source).startsWith(".tone-")) {
-      fs.rmSync(source, {recursive:true, force:true});
+    if (fs.lstatSync(source, {throwIfNoEntry:false})?.isDirectory()) {
+      fs.rmSync(source, {recursive:true, force:true, maxRetries:5, retryDelay:25});
     }
   }
 }

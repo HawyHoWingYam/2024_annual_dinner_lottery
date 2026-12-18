@@ -18,8 +18,19 @@ async function raceFixture(t) {
   let nowMs = 100000;
   const services = [];
   t.after(async () => {
-    for (const s of services) await s.close();
-    await rm(root, { recursive: true, force: true });
+    let firstError;
+    try {
+      for (const s of services.reverse()) {
+        try {
+          await s.close();
+        } catch (err) {
+          firstError ??= err;
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+    if (firstError) throw firstError;
   });
   await store.ready;
   async function service(extra = {}) {
@@ -354,17 +365,23 @@ test('P1-8: cardSafety avoids numeric participantId SVG/HTML false positives and
 
 test('P1-9: downloadsWatcher sorts by mtimeMs ascending and enforces file size cap before readFile', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'phase5b-watch-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  let watcher;
+  t.after(async () => {
+    try {
+      await watcher?.stop();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   assert.equal(MAX_WATCH_FILE_BYTES, 15 * 1024 * 1024);
 
   const imported = [];
-  const watcher = createDownloadsWatcher({
+  watcher = createDownloadsWatcher({
     onFileReady: async file => imported.push(file.fileName),
     pollIntervalMs: 60000,
     settleMs: 30,
     maxFileBytes: 128,
   });
-  t.after(() => watcher.stop());
 
   // z-older.xlsx sorts alphabetically AFTER a-newer.xlsx, but has an OLDER mtimeMs -> must import FIRST!
   const older = path.join(root, 'z-older.xlsx');

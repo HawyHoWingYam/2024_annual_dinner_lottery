@@ -1,13 +1,13 @@
 const { randomUUID } = require("node:crypto");
 const { computeQuotaStats, drawForPrize, findNextPrizeId } = require("../product/src/lottery/lotteryEngine.cjs");
 const { identifier, digest, drawRequestHash, datasetDigest } = require("./lotteryState");
-const { sanitizeNonTieredText, sanitizeDepartment } = require("./speechPlan");
+const { sanitizeNonTieredText, sanitizeDepartment, sanitizePrizeItemName, sanitizeWinnerName } = require("./speechPlan");
 
 function publicPrize(prize, isRedraw = prize.isRedraw) {
   return {
     prizeId: prize.prizeId,
     displayLabel: sanitizeNonTieredText(prize.label || ""),
-    itemName: sanitizeNonTieredText(prize.itemName),
+    itemName: sanitizePrizeItemName(prize.itemName),
     isRedraw: Boolean(isRedraw)
   };
 }
@@ -19,7 +19,7 @@ function publicAward(award) {
     title: sanitizeNonTieredText(award.title),
     subtitle: sanitizeNonTieredText(award.subtitle),
     winners: award.winners.map(winner => ({
-      name: winner.name,
+      name: sanitizeWinnerName(winner.name),
       department: sanitizeDepartment(winner.department),
       note: sanitizeNonTieredText(winner.note)
     }))
@@ -42,7 +42,7 @@ function resultFor(state, round) {
     prize: publicPrize(records[0], round.isRedraw),
     winners: records.map(record => ({
       recordId: record.recordId,
-      name: record.name,
+      name: sanitizeWinnerName(record.name),
       department: sanitizeDepartment(record.department),
       subItem: sanitizeNonTieredText(record.subItem || "")
     }))
@@ -52,6 +52,17 @@ function resultFor(state, round) {
 function blockedByShow(showState) {
   return showState.stageMode !== "lottery" ||
     (showState.video.active && showState.video.mode === "fullscreen");
+}
+
+function isStageDrawRequest(req) {
+  const body = req?.body;
+  const headers = req?.headers ?? {};
+  if (body && Object.hasOwn(body, "stageId") && body.stageId !== undefined) return true;
+  if (Object.hasOwn(headers, "x-stage-id") && headers["x-stage-id"] !== undefined) return true;
+  const normalize = value => typeof value === "string" ? value.trim().toLowerCase() : "";
+  const values = value => Array.isArray(value) ? value : [value];
+  return values(headers["x-client-role"]).some(value => normalize(value) === "stage") ||
+    values(headers["x-stage-client"]).some(value => !["", "0", "false"].includes(normalize(value)));
 }
 
 function attachLotteryRounds(router, {
@@ -86,6 +97,9 @@ function attachLotteryRounds(router, {
   }
 
   router.post("/draw", (req, res) => {
+    if (isStageDrawRequest(req) && !isPrimaryStage(req)) {
+      return fail(res, 409, "STAGE_NOT_PRIMARY", "只接受主投影或控制台開抽。");
+    }
     const { requestId, prizeId, roundId, expectedVersion, expectedShowSeq = null } = req.body || {};
     const state = store.state;
     if (!identifier(requestId)) return fail(res, 400, "INVALID_REQUEST", "請提供有效開抽識別碼。");
@@ -229,4 +243,4 @@ function attachLotteryRounds(router, {
   });
 }
 
-module.exports = { publicPrize, publicAward, summary, blockedByShow, attachLotteryRounds };
+module.exports = { isStageDrawRequest, publicPrize, publicAward, summary, blockedByShow, attachLotteryRounds };

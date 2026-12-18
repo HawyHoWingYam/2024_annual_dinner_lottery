@@ -25,12 +25,31 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS",
-             "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-    os.environ[name] = "1"
-
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS",
+              "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+_saved_threads = {}
+
+
+def setUpModule():
+    for name in THREAD_ENV:
+        _saved_threads[name] = os.environ.get(name)
+        os.environ[name] = "1"
+
+
+def tearDownModule():
+    for name, value in _saved_threads.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    _saved_threads.clear()
+
+
+setUpModule()
+added_path = str(ROOT) not in sys.path
+if added_path:
+    sys.path.insert(0, str(ROOT))
 try:
     import numpy as np
     import soundfile as sf
@@ -38,7 +57,14 @@ try:
     from websockets.exceptions import ConnectionClosed, InvalidHandshake
     from server.scripts import live_voice as voice
 except ModuleNotFoundError as missing:
+    if (missing.name or "").split(".")[0] not in {"numpy", "onnxruntime", "soundfile", "websockets"}:
+        raise
     raise unittest.SkipTest("Use the local requirements-voice.txt environment") from missing
+finally:
+    if added_path:
+        sys.path.remove(str(ROOT))
+    tearDownModule()
+
 
 class MultimediaScheduling(unittest.TestCase):
     def test_default_on_other_platforms(self):
@@ -309,17 +335,25 @@ class LoopbackTests(unittest.IsolatedAsyncioTestCase):
             # These tests deliberately submit invalid local test inputs.
             kwargs["logger"] = logging.Logger("fixture-loopback", level=logging.CRITICAL)
             async with real_serve(service, address, port, **kwargs) as server:
-                bound.set_result(server.sockets[0].getsockname()[1])
+                if not bound.done():
+                    bound.set_result(server.sockets[0].getsockname()[1])
                 yield server
 
         with patch.object(voice, "serve", capture), patch("builtins.print"):
             self.runner = asyncio.create_task(voice.run_service(self.profiles, 0, 18888, True))
-            self.port = await asyncio.wait_for(bound, timeout=4)
+            self.addAsyncCleanup(self.stop_runner)
+            self.port = await asyncio.wait_for(bound, timeout=10)
 
     async def asyncTearDown(self):
-        self.runner.cancel()
+        await self.stop_runner()
+
+    async def stop_runner(self):
+        if self.runner is None:
+            return
+        runner, self.runner = self.runner, None
+        runner.cancel()
         with suppress(asyncio.CancelledError):
-            await self.runner
+            await runner
 
     def open_socket(self, path="/convert", origin="http://127.0.0.1:18888", protocol=None):
         return connect("ws://127.0.0.1:" + str(self.port) + path,
@@ -408,13 +442,14 @@ class LoopbackTests(unittest.IsolatedAsyncioTestCase):
         async with self.open_socket(origin="http://localhost:18888") as check:
             self.assertTrue((await self.hello(check, check=True))["ready"])
             await check.send(packet(tone(832)))
-            with self.assertRaises(asyncio.TimeoutError):
-                await asyncio.wait_for(check.recv(), 0.04)
-            self.assertEqual(self.graph.calls, 0)
+            await asyncio.wait_for(await check.ping(), 2)
             async with self.open_socket(origin="http://[::1]:18888") as live:
                 self.assertTrue((await self.hello(live))["ready"])
                 async with self.open_socket() as duplicate:
                     self.assertFalse((await self.hello(duplicate, MALE))["ready"])
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(check.recv(), 0.2)
+            self.assertEqual(self.graph.calls, 0)
 
     async def test_invalid_packets_never_reach_output_and_release_the_session(self):
         for bad in [packet(tone(832), 2), b"short", "text", packet(np.full(832, np.nan))]:

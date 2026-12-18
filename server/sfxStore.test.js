@@ -46,11 +46,15 @@ test("sfxStore rejects traversal, symlinks, invalid extensions and oversized fil
   const target = path.join(tmp, "real.wav");
   fs.writeFileSync(target, fs.readFileSync(path.join(DEFAULT_SFX_DIR, "award_chime.wav")));
   const link = path.join(tmp, "linked.wav");
+  let symlinkCreated = false;
   try {
     fs.symlinkSync(target, link, "file");
+    symlinkCreated = true;
+  } catch (err) {
+    if (err?.code !== "EPERM" && err?.code !== "EACCES") throw err;
+  }
+  if (symlinkCreated) {
     assert.equal(resolveSfxFile("linked.wav", tmp).ok, false);
-  } catch {
-    // Symlink privilege unavailable on unprivileged Windows hosts; test empty file instead
   }
   fs.writeFileSync(path.join(tmp, "empty.wav"), Buffer.alloc(0));
   assert.equal(resolveSfxFile("empty.wav", tmp).status, 404);

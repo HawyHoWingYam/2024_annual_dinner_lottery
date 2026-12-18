@@ -5,6 +5,14 @@ services:
       dockerfile: Dockerfile
     init: true
     read_only: true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "node", "../../server/scripts/container-health.js"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     security_opt:
       - no-new-privileges:true
     # The rehearsal starts without the separate Studio and live voice services.

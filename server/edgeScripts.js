@@ -1,5 +1,23 @@
 "use strict";
 
+const MAX_KEY_LENGTH = 128;
+const MAX_SCRIPT_LENGTH = 512;
+const MAX_RAW_LENGTH = 65536;
+
+function isRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === null) &&
+    !Object.getOwnPropertyNames(value).some(name =>
+      name === "__proto__" || name === "constructor" || name === "prototype");
+}
+
+function boundedString(value, limit) {
+  return typeof value === "string" && value.length > 0 && value.length <= limit;
+}
+
+const unsafeSuffix = /[\s\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800/\\]|\.\./u;
+
 // Closed public vocabulary shared by the pilot and optional full-show renderer.
 // Text is never interpolated from CSV, job manifests or admin input.
 const phrases = {
@@ -20,7 +38,7 @@ const phrases = {
 };
 
 
-const publicPhrases = {
+const soundboardPhrases = {
   ...phrases,
   welcome: [
     ["哈囉！各位同事、嘉賓朋友，晚上好！", "+5%", "+4Hz", 0, 220],
@@ -35,6 +53,10 @@ const publicPhrases = {
     ["哎呀，得獎同事暫時唔喺現場？", "+1%", "+3Hz", 0, 260],
     ["機會留俾下一位好運同事，準備補抽！", "+6%", "+4Hz", 1, 0]
   ],
+};
+
+const publicPhrases = {
+  ...soundboardPhrases,
   "lottery-open": [
     ["開獎喇！", "+6%", "+6Hz", 1, 230],
     ["邊位咁好彩呢？", "+2%", "+4Hz", 0, 0]
@@ -57,52 +79,94 @@ const publicPhrases = {
   ]
 };
 
-function partsFor({category, key}) {
-  if (category === "award-winner") return null;
-  let code = category;
-  if (category === "soundboard") code = key.slice("soundboard_".length);
-  if (category === "lottery-congrats") {
-    code = key.startsWith("lottery_congrats_single_") ? "lottery-single" : "lottery-multi";
+function deepFreeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
   }
-  if (!Object.hasOwn(publicPhrases, code)) throw new Error("沒有對應的公開預設句。");
+  return value;
+}
+deepFreeze(phrases);
+deepFreeze(soundboardPhrases);
+deepFreeze(publicPhrases);
+
+const CUES = deepFreeze([
+  ["lottery-open", "lottery_open_", "lottery-open", "opening", "auto_open"],
+  ["lottery-redraw", "lottery_redraw_", "lottery-redraw", "opening", "auto_redraw"],
+  ["lottery-congrats", "lottery_congrats_single_", "lottery-single", "congrats", "auto_single"],
+  ["lottery-congrats", "lottery_congrats_multi_", "lottery-multi", "congrats", "auto_multi"],
+  ["award-cover", "award_cover_", "award-cover", "cover", "auto_cover"]
+]);
+
+function hasSuffix(key, prefix) {
+  if (!boundedString(key, MAX_KEY_LENGTH) || key.length <= prefix.length || !key.startsWith(prefix)) return false;
+  const suffix = key.slice(prefix.length);
+  if (unsafeSuffix.test(suffix)) return false;
+  const normalized = suffix.normalize("NFKC");
+  return normalized.length > 0 && !unsafeSuffix.test(normalized);
+}
+
+function resolvePublicCode(item) {
+  if (!isRecord(item) || !Object.hasOwn(item, "category") || !Object.hasOwn(item, "key")) return null;
+  const { category, key } = item;
+  if (!boundedString(category, 64) || !boundedString(key, MAX_KEY_LENGTH)) return null;
+  if (category === "soundboard" && hasSuffix(key, "soundboard_")) {
+    const code = key.slice("soundboard_".length);
+    return Object.hasOwn(soundboardPhrases, code) ? code : null;
+  }
+  return CUES.find(([type, prefix]) => type === category && hasSuffix(key, prefix))?.[2] ?? null;
+}
+
+function partsFor(item) {
+  if (isRecord(item) && Object.hasOwn(item, "category") && item.category === "award-winner") return null;
+  const code = resolvePublicCode(item);
+  if (!code) throw new Error("沒有對應的公開預設句。");
   return publicPhrases[code];
 }
 
 // A rhythm identifier can only leave the server for a complete fixed line.
-// Never expose the prize key, uploaded text or a participant in this hint.
 function automaticPhrase(item, spokenText) {
-  if (!spokenText || item.silent || typeof item.clipKey !== "string") return;
-  const {kind,clipKey:key} = item;
-  let code, category;
-  if (kind === "opening" && key.startsWith("lottery_open_")) {
-    code = "auto_open"; category = "lottery-open";
-  } else if (kind === "opening" && key.startsWith("lottery_redraw_")) {
-    code = "auto_redraw"; category = "lottery-redraw";
-  } else if (kind === "congrats" && /^lottery_congrats_(single|multi)_/.test(key)) {
-    code = key.startsWith("lottery_congrats_single_") ? "auto_single" : "auto_multi";
-    category = "lottery-congrats";
-  } else if (kind === "cover" && key.startsWith("award_cover_")) {
-    code = "auto_cover"; category = "award-cover";
+  if (!isRecord(item) || !boundedString(spokenText, MAX_SCRIPT_LENGTH) || item.silent ||
+      !Object.hasOwn(item, "kind") || !Object.hasOwn(item, "clipKey")) return;
+  const { kind: purpose, clipKey: key } = item;
+  if (!boundedString(purpose, 64) || !boundedString(key, MAX_KEY_LENGTH)) return;
+  for (const [category, prefix, , kind, code] of CUES) {
+    if (purpose === kind && (!Object.hasOwn(item, "category") || item.category === category) &&
+        hasSuffix(key, prefix) && spokenText === publicText({category, key})) return code;
   }
-  if (code && spokenText === publicText({category,key})) return code;
 }
 
 function publicText(item) {
-  const parts = partsFor(item);
+  return renderParts(partsFor(item));
+}
+
+function renderParts(parts) {
   return parts && parts.map(([text,,,,,lang]) => lang === "ja" ? "[JA]" + text + "[/JA]" : text).join("");
 }
 
+const PERSONALITY_TUNING = deepFreeze({
+  lively: [0,0,1], playful: [2,2,0.92], warm: [-4,-1,1.1],
+  calm: [-6,-2,1.15], formal: [-2,0,1.06]
+});
+const EMOTION_TUNING = deepFreeze({
+  neutral: [0,0,1], happy: [2,2,1], excited: [5,4,0.94], surprised: [1,5,1.15],
+  tense: [-3,-1,1.25], touched: [-4,-2,1.18], playful: [3,3,1.05]
+});
+
 function score(row) {
+  if (!isRecord(row) || !Object.hasOwn(row, "personality") || !Object.hasOwn(row, "emotion")) {
+    throw new Error("未知性格或情緒，請重新選擇。");
+  }
+  const { personality, emotion, spokenText } = row;
+  if (!boundedString(personality, 64) || !Object.hasOwn(PERSONALITY_TUNING, personality) ||
+      !boundedString(emotion, 64) || !Object.hasOwn(EMOTION_TUNING, emotion)) {
+    throw new Error("未知性格或情緒，請重新選擇。");
+  }
   const parts = partsFor(row);
-  if (!parts || publicText(row) !== row.spokenText) throw new Error("只可合成指定公開句。");
-  const [pace, pitch, gap] = {
-    lively: [0,0,1], playful: [2,2,0.92], warm: [-4,-1,1.1],
-    calm: [-6,-2,1.15], formal: [-2,0,1.06]
-  }[row.personality];
-  const [rateDelta, pitchDelta, stretch] = {
-    neutral: [0,0,1], happy: [2,2,1], excited: [5,4,0.94], surprised: [1,5,1.15],
-    tense: [-3,-1,1.25], touched: [-4,-2,1.18], playful: [3,3,1.05]
-  }[row.emotion];
+  if (!parts || !Object.hasOwn(row, "spokenText") || !boundedString(spokenText, MAX_SCRIPT_LENGTH) ||
+      renderParts(parts) !== spokenText) throw new Error("只可合成指定公開句。");
+  const [pace, pitch, gap] = PERSONALITY_TUNING[personality];
+  const [rateDelta, pitchDelta, stretch] = EMOTION_TUNING[emotion];
   function format(n, unit) {
     n = Math.max(-14, Math.min(14, n));
     return (n >= 0 ? "+" : "") + n + unit;
@@ -117,61 +181,56 @@ function score(row) {
 // Explicit, reviewed public choreography metadata for colloquial cues so prize-aware
 // Cantonese takes retain stage motion when automaticPhrase() does not match legacy Edge text.
 // Contains only reviewed public presets and props, never prize names or participant data.
-const COLLOQUIAL_CHOREOGRAPHY = Object.freeze({
-  welcome: Object.freeze({
+const COLLOQUIAL_CHOREOGRAPHY = deepFreeze({
+  welcome: {
     scene: "colloquial_welcome", motionPreset: "greet_wave", fallbackPreset: "greet_wave",
-    expression: "happy", props: Object.freeze([])
-  }),
-  countdown: Object.freeze({
+    expression: "happy", props: []
+  },
+  countdown: {
     scene: "colloquial_countdown", motionPreset: "roof_open_hype", fallbackPreset: "anticipation",
-    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
-  }),
-  congrats: Object.freeze({
+    expression: "starry", props: ["prop_matsuri_fan"]
+  },
+  congrats: {
     scene: "colloquial_congrats", motionPreset: "greet_wave", fallbackPreset: "congrats_bow",
-    expression: "happy", props: Object.freeze([])
-  }),
-  claim_remind: Object.freeze({
+    expression: "happy", props: []
+  },
+  claim_remind: {
     scene: "colloquial_claim_remind", motionPreset: "greet_wave", fallbackPreset: "photo",
-    expression: "wink", props: Object.freeze([])
-  }),
-  void_redraw: Object.freeze({
+    expression: "wink", props: []
+  },
+  void_redraw: {
     scene: "colloquial_void_redraw", motionPreset: "void_shrug", fallbackPreset: "listening",
-    expression: "pout", props: Object.freeze(["prop_void_sweat"])
-  }),
-  bonus_hype: Object.freeze({
+    expression: "pout", props: ["prop_void_sweat"]
+  },
+  bonus_hype: {
     scene: "colloquial_bonus_hype", motionPreset: "roof_open_hype", fallbackPreset: "greet_wave",
-    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
-  }),
-  "lottery-open": Object.freeze({
+    expression: "starry", props: ["prop_matsuri_fan"]
+  },
+  "lottery-open": {
     scene: "colloquial_open", motionPreset: "roof_open_hype", fallbackPreset: "greet_wave",
-    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
-  }),
-  "lottery-redraw": Object.freeze({
+    expression: "starry", props: ["prop_matsuri_fan"]
+  },
+  "lottery-redraw": {
     scene: "colloquial_redraw", motionPreset: "roof_open_hype", fallbackPreset: "greet_wave",
-    expression: "starry", props: Object.freeze(["prop_matsuri_fan"])
-  }),
-  "lottery-single": Object.freeze({
+    expression: "starry", props: ["prop_matsuri_fan"]
+  },
+  "lottery-single": {
     scene: "colloquial_single", motionPreset: "congrats_bow", fallbackPreset: "greet_wave",
-    expression: "happy", props: Object.freeze(["prop_golden_onigiri"])
-  }),
-  "lottery-multi": Object.freeze({
+    expression: "happy", props: ["prop_golden_onigiri"]
+  },
+  "lottery-multi": {
     scene: "colloquial_multi", motionPreset: "congrats_bow", fallbackPreset: "greet_wave",
-    expression: "happy", props: Object.freeze([])
-  }),
-  "award-cover": Object.freeze({
+    expression: "happy", props: []
+  },
+  "award-cover": {
     scene: "colloquial_cover", motionPreset: "greet_wave", fallbackPreset: "introduce",
-    expression: "happy", props: Object.freeze(["prop_matsuri_fan"])
-  })
+    expression: "happy", props: ["prop_matsuri_fan"]
+  }
 });
 
-function colloquialChoreography({category, key} = {}) {
-  if (!category || category === "award-winner") return null;
-  let code = category;
-  if (category === "soundboard") code = String(key || "").slice("soundboard_".length);
-  if (category === "lottery-congrats") {
-    code = String(key || "").startsWith("lottery_congrats_single_") ? "lottery-single" : "lottery-multi";
-  }
-  if (!Object.hasOwn(COLLOQUIAL_CHOREOGRAPHY, code)) return null;
+function colloquialChoreography(item = {}) {
+  const code = resolvePublicCode(item);
+  if (!code) return null;
   const spec = COLLOQUIAL_CHOREOGRAPHY[code];
   return {
     scene: spec.scene,
@@ -182,4 +241,79 @@ function colloquialChoreography({category, key} = {}) {
   };
 }
 
-module.exports = {phrases, publicText, score, automaticPhrase, COLLOQUIAL_CHOREOGRAPHY, colloquialChoreography};
+function cleanSpaces(text) {
+  return text.replace(/\s+/gu, " ").replace(/ ([，。！？、：；）])/g, "$1");
+}
+
+function normalizePass(raw, limit) {
+  // Fold runs between punctuation marks so combining kana stay together.
+  const text = raw.replace(/[\r\n\t]/g, " ")
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]+/gu, "")
+    .replace(/[^！，？：；（）～、。「」『』【】]+/gu, run => run.normalize("NFKC"));
+  const tokens = text.split(/(\[\/?(?:JA|EN|YUE)\])/i);
+  let depth = 0;
+  let plain = "";
+  let result = "";
+  let remaining = limit;
+  // Odd tokens are tags. Keep only adjacent, matching tag pairs at depth zero.
+  for (let i = 0; i < tokens.length; i += 2) {
+    plain += tokens[i];
+    const open = tokens[i + 1]?.toUpperCase();
+    if (!open) break;
+    if (open.startsWith("[/")) {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    const close = "[/" + open.slice(1);
+    if (depth || tokens[i + 3]?.toUpperCase() !== close) {
+      depth++;
+      continue;
+    }
+    const body = cleanSpaces(tokens[i + 2]).trim();
+    i += 2;
+    if (!body) continue;
+    const prefix = Array.from(cleanSpaces(result ? plain : plain.trimStart()));
+    result += prefix.slice(0, remaining).join("");
+    remaining -= prefix.length;
+    plain = "";
+    const budget = remaining - open.length - close.length;
+    if (budget < 1) return result.trimEnd();
+    const points = Array.from(body);
+    result += open + points.slice(0, budget).join("").trimEnd() + close;
+    if (points.length >= budget) return result;
+    remaining = budget - points.length;
+  }
+  const tail = cleanSpaces(result ? plain : plain.trimStart());
+  return result + Array.from(tail).slice(0, remaining).join("").trimEnd();
+}
+
+function normalizeEdgeScript(rawText, options = {}) {
+  if (typeof rawText !== "string" || !rawText) return "";
+  const requested = options?.maxLength;
+  const limit = Number.isInteger(requested) && requested > 0
+    ? Math.min(requested, MAX_SCRIPT_LENGTH) : MAX_SCRIPT_LENGTH;
+  // A full prefix of simple starters cannot contain markup or whitespace.
+  // Require one extra starter so a later combining mark cannot affect the cut.
+  if (rawText.length > limit) {
+    const prefix = rawText.slice(0, 2 * (limit + 1));
+    if (/^[a-zA-Z0-9一-鿿ぁ-ゖァ-ヶ\u{1F300}-\u{1FAFF}]+$/u.test(prefix)) {
+      const points = Array.from(prefix);
+      if (points.length > limit) return points.slice(0, limit).join("");
+    }
+  }
+  // Scan the full bounded input for closing tags before applying the output budget.
+  let text = rawText.slice(0, MAX_RAW_LENGTH).replace(/^[\s\u200B-\u200F\u2060]+/, "");
+  // Removing markup can join combining marks or expose another tag. After the
+  // first pass only the bounded output is revisited, until those joins settle.
+  for (let pass = 0; pass < 8; pass++) {
+    const next = normalizePass(text, limit);
+    if (next === text) return next;
+    text = next;
+  }
+  return text;
+}
+
+module.exports = {
+  phrases, publicText, score, automaticPhrase, COLLOQUIAL_CHOREOGRAPHY, colloquialChoreography,
+  MAX_KEY_LENGTH, MAX_SCRIPT_LENGTH, normalizeEdgeScript
+};

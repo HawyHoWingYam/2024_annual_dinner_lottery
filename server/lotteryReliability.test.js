@@ -60,13 +60,17 @@ test("recovery rechecks the audit before saving damaged bytes", t => {
   const audit = path.join(f.cacheDir, help.AUDIT_CSV_FILENAME);
   const read = help.readOptional;
   let reads = 0;
-  t.mock.method(help, "readOptional", file => {
+  const readMock = t.mock.method(help, "readOptional", file => {
     if (file === audit && ++reads === 2) fs.writeFileSync(file, "changed");
     return read(file);
   });
-  assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), /Audit changed/);
-  assert.equal(fs.readFileSync(f.stateFile, "utf8"), "damaged");
-  assert.equal(fs.readdirSync(f.cacheDir).some(name => name.startsWith("state.damaged-")), false);
+  try {
+    assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), /Audit changed/);
+    assert.equal(fs.readFileSync(f.stateFile, "utf8"), "damaged");
+    assert.equal(fs.readdirSync(f.cacheDir).some(name => name.startsWith("state.damaged-")), false);
+  } finally {
+    readMock.mock.restore();
+  }
 });
 
 for (const phase of ["after inspection", "during damaged copy", "changed corrupt bytes"]) {
@@ -76,14 +80,18 @@ for (const phase of ["after inspection", "during damaged copy", "changed corrupt
       lottery.encode({ ...lottery.decode(f.original), datasetDigest: "b".repeat(64) });
     const read = help.readOptional;
     let reads = 0;
-    t.mock.method(help, "readOptional", file => {
+    const readMock = t.mock.method(help, "readOptional", file => {
       if (file === f.stateFile && ++reads === (phase === "during damaged copy" ? 4 : 3)) {
         fs.writeFileSync(file, replacement);
       }
       return read(file);
     });
-    assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), { code: "PRIMARY_CHANGED" });
-    assert.equal(fs.readFileSync(f.stateFile, "utf8"), replacement);
+    try {
+      assert.throws(() => recovery.restore(f.cacheDir, f.dataDir, f.hash), { code: "PRIMARY_CHANGED" });
+      assert.equal(fs.readFileSync(f.stateFile, "utf8"), replacement);
+    } finally {
+      readMock.mock.restore();
+    }
   });
 }
 
@@ -110,19 +118,23 @@ test("startup preserves newer USB and warns once on unsynced shutdown", async t 
   const bytes = lottery.encode({ ...f.state, version: 5 });
   fs.writeFileSync(f.dest, bytes);
   const warn = t.mock.method(console, "warn", () => {});
-  const store = f.open();
-  const result = await store.flushMirror();
-  assert.equal(result.flushed, false);
-  assert.equal(result.status.status, "error");
-  assert.match(result.status.error, /divergent.*newer/i);
-  assert.ok(result.status.lagCommits > 0);
-  assert.equal((await store.closeMirror()).flushed, false);
-  assert.equal((await store.closeMirror()).flushed, false);
-  assert.equal(warn.mock.callCount(), 1);
-  const warning = JSON.stringify(warn.mock.calls[0].arguments);
-  assert.match(warning, /unsynced USB mirror/);
-  assert.doesNotMatch(warning, /PERSON-|T-\d|示例|Small/);
-  assert.equal(fs.readFileSync(f.dest, "utf8"), bytes);
+  try {
+    const store = f.open();
+    const result = await store.flushMirror();
+    assert.equal(result.flushed, false);
+    assert.equal(result.status.status, "error");
+    assert.match(result.status.error, /divergent.*newer/i);
+    assert.ok(result.status.lagCommits > 0);
+    assert.equal((await store.closeMirror()).flushed, false);
+    assert.equal((await store.closeMirror()).flushed, false);
+    assert.equal(warn.mock.callCount(), 1);
+    const warning = JSON.stringify(warn.mock.calls[0].arguments);
+    assert.match(warning, /unsynced USB mirror/);
+    assert.doesNotMatch(warning, /PERSON-|T-\d|示例|Small/);
+    assert.equal(fs.readFileSync(f.dest, "utf8"), bytes);
+  } finally {
+    warn.mock.restore();
+  }
 });
 
 test("empty failover cache reports USB winners immediately and protects them on commit", async t => {
@@ -132,6 +144,7 @@ test("empty failover cache reports USB winners immediately and protects them on 
   const cache = path.join(f.cacheDir, "..", "fresh");
   fs.mkdirSync(cache);
   const store = f.open(cache);
+  await store.flushMirror();
   const status = store.getMirrorStatus();
   assert.equal(status.status, "error");
   assert.equal(status.consecutiveFailures, 1);
@@ -176,25 +189,29 @@ test("USB swap rejects newer, different dataset and split winner history until r
 test("older USB subset catches up and an in-session reset syncs without shutdown warning", async t => {
   const f = mirrorFixture(t);
   const warn = t.mock.method(console, "warn", () => {});
-  const older = { ...f.state, version: 1, records: f.state.records.slice(0, 1), rounds: [], legacyRecords: 1 };
-  fs.writeFileSync(f.dest, lottery.encode(older));
-  const store = f.open();
-  assert.equal((await store.flushMirror()).status.status, "synced");
-  assert.deepEqual(fs.readFileSync(f.dest), fs.readFileSync(f.stateFile));
-  store.commit({ records: [], rounds: [], legacyRecords: 0 }, f.data);
-  const result = await store.closeMirror();
-  assert.equal(result.flushed, true);
-  assert.equal(result.status.status, "synced");
-  assert.equal(result.status.lagCommits, 0);
-  assert.deepEqual(lottery.decode(fs.readFileSync(f.dest)).records, []);
-  assert.equal(warn.mock.callCount(), 0);
+  try {
+    const older = { ...f.state, version: 1, records: f.state.records.slice(0, 1), rounds: [], legacyRecords: 1 };
+    fs.writeFileSync(f.dest, lottery.encode(older));
+    const store = f.open();
+    assert.equal((await store.flushMirror()).status.status, "synced");
+    assert.deepEqual(fs.readFileSync(f.dest), fs.readFileSync(f.stateFile));
+    store.commit({ records: [], rounds: [], legacyRecords: 0 }, f.data);
+    const result = await store.closeMirror();
+    assert.equal(result.flushed, true);
+    assert.equal(result.status.status, "synced");
+    assert.equal(result.status.lagCommits, 0);
+    assert.deepEqual(lottery.decode(fs.readFileSync(f.dest)).records, []);
+    assert.equal(warn.mock.callCount(), 0);
+  } finally {
+    warn.mock.restore();
+  }
 });
 
 
 const participants = [
   "ticket_no,participant_id,name,department,group,role,eligible",
   ...Array.from({ length: 18 }, (_, i) =>
-    ["T-" + i, "PERSON-" + i, i ? "示例" + i : "Small", i ? "PT" : "", "DEMO", "FT", "Y"].join(","))
+    ["T-" + i, "PERSON-" + i, i ? "示例" + i : "John Small", i ? "PT" : "", "DEMO", "FT", "Y"].join(","))
 ].join("\n");
 const prizes = [
   "prize_id,label,item_name,sub_items,tier,count,draw_count",
@@ -203,7 +220,7 @@ const prizes = [
 ].join("\n");
 const quotas = "pool,group,role,winner_quota,allowed_tiers\nTEAM,DEMO,FT,11,Grand|Small";
 const awards = "section_id,section_title,name,department,note,winner_id,pronunciation\n" +
-  "A1,Large Bag,Guest,FT,票號 777,PRIVATE-ID,PRIVATE-NAME";
+  "A1,Large Bag,Mary Guest,FT,票號 777,PRIVATE-ID,PRIVATE-NAME";
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-commit-"));
@@ -227,6 +244,7 @@ function fixture(t) {
     server = null;
   }
   t.after(async () => {
+    t.mock.reset();
     await close();
     fs.rmSync(root, { recursive: true, force: true });
   });
@@ -303,7 +321,7 @@ test("lost HTTP response, concurrent draws, presenter ACK ordering, restart and 
   assert.deepEqual(a.winners, b.winners);
   assert.equal(a.winners.length, 10);
   assert.equal(a.prize.itemName, "Grand Hyatt");
-  assert.equal(a.winners[0].name, "Small");
+  assert.equal(a.winners[0].name, "John Small");
   assert.equal(a.winners[0].subItem, "Small World");
   assert.equal((await f.admin()).currentRoundPrizeId, body.prizeId);
   assert.ok(!Object.hasOwn(await f.stage(), "currentRoundPrizeId"));
@@ -668,17 +686,21 @@ test("sharing locks on the backup never turn a committed draw into a retry or lo
   const body = await f.drawRequest();
   const rename = fs.renameSync;
   const mirror = path.join(f.cacheDir, help.BACKUP_FILENAME);
+  let saved;
   const failures = t.mock.method(fs, "renameSync", (src, dest) => {
     // Windows can canonicalize an 8.3 temporary directory to its longer path.
     if (path.basename(dest) === help.BACKUP_FILENAME) throw Object.assign(new Error("locked"), { code: "EPERM" });
     rename(src, dest);
   });
-  const saved = await f.request("/draw", body);
-  assert.equal((await f.admin()).backupAvailable, false);
-  assert.equal((await f.request("/draw", body)).replayed, true);
-  assert.equal(f.samples(), 10);
-  assert.equal(fs.readdirSync(f.cacheDir).some(file => file.endsWith(".tmp")), false);
-  failures.mock.restore();
+  try {
+    saved = await f.request("/draw", body);
+    assert.equal((await f.admin()).backupAvailable, false);
+    assert.equal((await f.request("/draw", body)).replayed, true);
+    assert.equal(f.samples(), 10);
+    assert.equal(fs.readdirSync(f.cacheDir).some(file => file.endsWith(".tmp")), false);
+  } finally {
+    failures.mock.restore();
+  }
   await f.complete(saved.round);
   assert.equal((await f.admin()).backupAvailable, true);
   assert.deepEqual(fs.readFileSync(f.stateFile), fs.readFileSync(mirror));
@@ -730,41 +752,54 @@ test("failed primary, locked audit, repair and failed edits never publish uncomm
   const body = await f.drawRequest();
   const fail = () => { throw Object.assign(new Error("private test error"), { code: "EBUSY" }); };
   const mainFailure = t.mock.method(help, "saveStateAtomic", fail);
-  const failed = await f.request("/draw", body, 503);
-  assert.equal(failed.state.version, 1);
-  assert.equal(failed.state.round, null);
-  assert.doesNotMatch(JSON.stringify(failed), /private test error|EBUSY/);
-  assert.equal(fs.existsSync(f.stateFile), false);
-  assert.equal((await f.admin()).records.length, 0);
-  mainFailure.mock.restore();
+  try {
+    const failed = await f.request("/draw", body, 503);
+    assert.equal(failed.state.version, 1);
+    assert.equal(failed.state.round, null);
+    assert.doesNotMatch(JSON.stringify(failed), /private test error|EBUSY/);
+    assert.equal(fs.existsSync(f.stateFile), false);
+    assert.equal((await f.admin()).records.length, 0);
+  } finally {
+    mainFailure.mock.restore();
+  }
 
+  let stateBytes;
+  let saved;
   const auditFailure = t.mock.method(help, "writeAuditCsv", fail);
-  const saved = await f.request("/draw", body);
-  assert.equal(saved.auditPending, true);
-  assert.equal((await f.request("/draw", body)).replayed, true);
-  await f.complete(saved.round);
-  const stateBytes = fs.readFileSync(f.stateFile);
-  assert.equal(help.loadState(f.cacheDir).records.length, 10);
-  await f.start();
-  assert.equal((await f.admin()).auditPending, true);
-  auditFailure.mock.restore();
+  try {
+    saved = await f.request("/draw", body);
+    assert.equal(saved.auditPending, true);
+    assert.equal((await f.request("/draw", body)).replayed, true);
+    await f.complete(saved.round);
+    stateBytes = fs.readFileSync(f.stateFile);
+    assert.equal(help.loadState(f.cacheDir).records.length, 10);
+    await f.start();
+    await f.primary();
+    assert.equal((await f.admin()).auditPending, true);
+  } finally {
+    auditFailure.mock.restore();
+  }
   assert.equal((await f.request("/admin/audit/repair", {})).state.auditPending, false);
   assert.equal(fs.readFileSync(path.join(f.cacheDir, help.AUDIT_CSV_FILENAME), "utf8"),
     help.buildAuditCsv(help.loadState(f.cacheDir).records));
 
+  let edit;
   const failEdits = t.mock.method(help, "saveStateAtomic", fail);
-  const edit = await f.edit();
-  await f.request("/admin/void", { recordId: saved.winners[0].recordId, ...edit }, 503);
-  await f.request("/admin/reset", edit, 503);
-  await f.request("/stage/select-prize", { prizeId: "P01" }, 503);
-  const csvText = prizes.replace("Medium Roast", "Updated");
-  await f.request("/admin/csv/apply", await f.preview("prizes", csvText), 503);
-  assert.equal(fs.readFileSync(path.join(f.dataDir, "prizes.csv"), "utf8"), prizes);
-  assert.deepEqual(fs.readFileSync(f.stateFile), stateBytes);
-  const admin = await f.admin();
-  assert.equal(admin.version, 2);
-  assert.equal(admin.stats.totals.totalValidWinners, 10);
-  failEdits.mock.restore();
+  try {
+    edit = await f.edit();
+    await f.request("/admin/void", { recordId: saved.winners[0].recordId, ...edit }, 503);
+    await f.request("/admin/reset", edit, 503);
+    await f.request("/stage/select-prize", { prizeId: "P01", stageId: "main" }, 503);
+    const csvText = prizes.replace("Medium Roast", "Updated");
+    await f.request("/admin/csv/apply", await f.preview("prizes", csvText), 503);
+    assert.equal(fs.readFileSync(path.join(f.dataDir, "prizes.csv"), "utf8"), prizes);
+    assert.deepEqual(fs.readFileSync(f.stateFile), stateBytes);
+    const admin = await f.admin();
+    assert.equal(admin.version, 2);
+    assert.equal(admin.stats.totals.totalValidWinners, 10);
+  } finally {
+    failEdits.mock.restore();
+  }
   await f.request("/admin/reset", edit);
   await f.start();
   assert.equal((await f.request("/draw", body, 409)).code, "REQUEST_RETIRED");
@@ -841,7 +876,7 @@ test("award and full-screen controls block draws despite unchanged version, corn
   const { expectedShowSeq, ...withoutSeq } = body;
   await f.request("/admin/awards/present", { sectionId: "A1", skipCover: true });
   const award = (await f.stage()).award;
-  assert.equal(award.winners[0].name, "Guest");
+  assert.equal(award.winners[0].name, "Mary Guest");
   assert.equal(award.winners[0].department, "");
   assert.equal(award.title, "Large Bag");
   assert.doesNotMatch(JSON.stringify(award), /PRIVATE|777|pronunciation|winnerId/);
@@ -1099,6 +1134,22 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   const eventPaths = require("./scripts/eventPaths.cjs");
   const lotteryState = require("./lotteryState");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-"));
+  let unplugged = false;
+  let releaseGate;
+  let store = null;
+  t.after(async () => {
+    try {
+      unplugged = true;
+      releaseGate?.();
+      if (store) {
+        await store.closeMirror(200);
+        await store._mirrorInFlight;
+      }
+    } finally {
+      t.mock.reset();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
   const mirrorDir = path.join(root, "usb-mirror");
@@ -1115,7 +1166,6 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   assert.equal(eventPaths.checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: mirrorDir }).mirror, eventPaths.canonicalPath(mirrorDir));
 
   const data = csvData.loadDataFiles(dataDir);
-  let unplugged = false;
   let blockNextWrite = null;
   let renameCount = 0;
   const fsp = fs.promises;
@@ -1142,15 +1192,7 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
     unlink: p => fsp.unlink(p)
   };
 
-  const store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 120, mirrorFs });
-  let releaseGate;
-  t.after(async () => {
-    unplugged = true;
-    releaseGate?.();
-    await store.closeMirror(200);
-    await store._mirrorInFlight;
-    fs.rmSync(root, { recursive: true, force: true });
-  });
+  store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 120, mirrorFs });
 
   // 1. Initial regular commit writes immutable bytes + SHA-256 digest atomically to mirrorDir
   store.commit({ selectedPrizeId: "P01" }, data);
@@ -1298,7 +1340,18 @@ test("USB mirror keeps active waits alive and allows idle retry to exit", async 
 for (const swapAt of ["before open", "before rename", "state link"]) {
   test("USB mirror preserves the last snapshot after a junction swap " + swapAt, async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-swap-"));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    let store = null;
+    t.after(async () => {
+      try {
+        if (store) {
+          await store.closeMirror();
+          await store._mirrorInFlight;
+        }
+      } finally {
+        t.mock.reset();
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
     const dataDir = path.join(root, "data");
     const cacheDir = path.join(root, "cache");
     const mirrorDir = path.join(root, "mirror");
@@ -1328,8 +1381,7 @@ for (const swapAt of ["before open", "before rename", "state link"]) {
       }
     };
     const data = csvData.loadDataFiles(dataDir);
-    const store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorFs });
-    t.after(() => store.closeMirror());
+    store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorFs });
     store.commit({ selectedPrizeId: "P01" }, data);
     const first = (await store.flushMirror()).status;
     assert.equal(first.status, "synced");
@@ -1358,7 +1410,18 @@ for (const swapAt of ["before open", "before rename", "state link"]) {
 test("USB mirror recovers across spare-stick replug (changed dev/ino and ENOENT) while rejecting backup markers", async t => {
   const lotteryState = require("./lotteryState");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-replug-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let store = null;
+  t.after(async () => {
+    try {
+      if (store) {
+        await store.closeMirror(200);
+        await store._mirrorInFlight;
+      }
+    } finally {
+      t.mock.reset();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
   const mirrorDir = path.join(root, "usb-mirror");
@@ -1369,8 +1432,7 @@ test("USB mirror recovers across spare-stick replug (changed dev/ino and ENOENT)
     fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
   }
   const data = csvData.loadDataFiles(dataDir);
-  const store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorRetryMs: 120 });
-  t.after(() => store.closeMirror(200));
+  store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorRetryMs: 120 });
 
   // Initial sync pins directory identity.
   store.commit({ selectedPrizeId: "P01" }, data);
@@ -1422,6 +1484,20 @@ test("USB mirror recovers across spare-stick replug (changed dev/ino and ENOENT)
 
 test("createApp defaults staticDir away from process.cwd() and protects external dataDir during mirror swaps", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-static-default-"));
+  let app = null;
+  let server = null;
+  t.after(async () => {
+    try {
+      if (app) await app.closeWatcher();
+      if (server) {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+      }
+    } finally {
+      t.mock.reset();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
   const mirrorDir = path.join(root, "mirror");
@@ -1431,7 +1507,7 @@ test("createApp defaults staticDir away from process.cwd() and protects external
     fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
   }
   const offline = () => ({ online: false, checkedAt: Date.now(), studioUrl: "http://127.0.0.1:5173" });
-  const app = createApp({
+  app = createApp({
     dataDir, cacheDir, mirrorDir, mirrorRetryMs: 500,
     avatarBridge: {
       studioUrl: offline().studioUrl, getCachedStatus: offline, checkStatus: async () => offline(),
@@ -1439,20 +1515,28 @@ test("createApp defaults staticDir away from process.cwd() and protects external
       interrupt: async () => ({ ok: true })
     }
   });
-  const server = await new Promise(resolve => {
+  server = await new Promise(resolve => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
   });
-  t.after(async () => {
-    await app.closeWatcher();
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    fs.rmSync(root, { recursive: true, force: true });
-  });
   const base = "http://127.0.0.1:" + server.address().port;
-  for (const leakPath of ["/server/package.json", "/package-lock.json", "/README.MD"]) {
+  const repoRoot = path.resolve(__dirname, "..");
+  const serverPkg = path.join(repoRoot, "server", "package.json");
+  assert.equal(fs.existsSync(serverPkg), true, "sentinel server/package.json must exist on disk");
+  const leakPaths = new Set(["/server/package.json", "/package-lock.json", "/README.MD"]);
+  const relativePkg = path.relative(process.cwd(), serverPkg);
+  if (!path.isAbsolute(relativePkg) && !relativePkg.startsWith(".." + path.sep)) {
+    leakPaths.add("/" + relativePkg.split(path.sep).join("/"));
+  }
+  let existingProbed = 0;
+  for (const leakPath of leakPaths) {
+    const file = leakPath.slice(1);
+    if (fs.existsSync(path.resolve(process.cwd(), file)) || fs.existsSync(path.join(repoRoot, file))) {
+      existingProbed += 1;
+    }
     const res = await fetch(base + leakPath);
     assert.equal(res.status, 404, `default staticDir must not serve repo file ${leakPath}`);
   }
+  assert.ok(existingProbed >= 1, "must probe at least one existing file outside staticDir");
   const initialAdmin = await (await fetch(base + "/api/state?view=admin")).json();
   const sel1 = await fetch(base + "/api/admin/select-prize", {
     method: "POST",

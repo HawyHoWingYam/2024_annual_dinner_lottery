@@ -36,6 +36,50 @@ class Invalid(ValueError):
     """User-facing errors must never echo arbitrary input or local paths."""
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+DRIVE_REMOTE = 4
+
+
+def _win_drive_type(root: str):
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _is_remote_path(path: Path) -> bool:
+    raw = str(path)
+    drive = path.drive
+    if raw.startswith("\\\\") or raw.startswith("//") or drive.startswith("\\\\"):
+        return True
+    if not drive:
+        return False
+    root = drive if drive.endswith("\\") else drive + "\\"
+    return _win_drive_type(root) == DRIVE_REMOTE
+
+
+def _has_symlink_component(path: Path) -> bool:
+    for candidate in (path, *path.parents):
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def check(ok, message):
     if not ok:
         raise Invalid(message)
@@ -64,10 +108,13 @@ def pcm(raw):
 
 
 def read_export(path):
-    path = Path(path).absolute()
+    raw_path = Path(path)
+    check(not _is_remote_path(raw_path), "請使用本機交接檔。")
+    path = raw_path.absolute()
     name = re.fullmatch(r"host-takes-([A-Za-z0-9][A-Za-z0-9_-]{0,79})\.json", path.name)
-    check(name and path.parent == ARTIFACTS and not path.drive.startswith("\\\\")
-          and not path.is_symlink() and path.resolve() == path and path.is_file(),
+    check(not _is_remote_path(path) and not _is_remote_path(ARTIFACTS)
+          and name and path.parent == ARTIFACTS and not _has_symlink_component(path)
+          and path.resolve() == path and path.is_file(),
           "請使用 artifacts 內原本嘅 host-takes-編號.json。")
     with path.open("rb") as source:
         data = source.read(MAX_INPUT+1)
@@ -121,6 +168,7 @@ def references(whole, audio):
         for cue in CUES:
             _, direct, converted = whole.paths(voice, cue)
             for path, _, _ in (direct, converted):
+                check(not _is_remote_path(path) and not _has_symlink_component(path), "請使用本機原始參考檔。")
                 h.physical(path)
                 check(path.is_file() and 0 < path.stat().st_size <= 3*1024*1024, "公開交接參考檔案不完整。")
             _, stage = audio.source(*direct)
@@ -135,7 +183,13 @@ def references(whole, audio):
 def target_level(levels):
     # One level for all twenty files, including both uses of every improv reference.
     # The extra margin allows for integer rounding before the final true-peak check.
-    return min(TARGET, min(level + CEILING - .02 - peak for level, peak in levels))
+    items = list(levels)
+    check(bool(items) and all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                              and math.isfinite(value) for level, peak in items for value in (level, peak)),
+          "音量或峰值無效。")
+    result = min(TARGET, min(level + CEILING - .02 - peak for level, peak in items))
+    check(math.isfinite(result), "目標音量無效。")
+    return result
 
 
 def matched(replies):
@@ -147,16 +201,23 @@ def matched(replies):
     meter = audio.loudness.Meter(RATE)
 
     def measure(signal):
+        check(len(signal) > 0 and bool(np.isfinite(signal).all()), "交接音訊含無效取樣。")
         level = float(meter.integrated_loudness(signal))
-        peak = float(np.max(np.abs(audio.resample_poly(signal,4,1))))
+        oversampled = audio.resample_poly(signal, 4, 1)
+        check(len(oversampled) > 0 and bool(np.isfinite(oversampled).all()), "峰值量度失敗。")
+        peak = float(np.max(np.abs(oversampled)))
         check(math.isfinite(level) and math.isfinite(peak) and peak > 0, "音量不足或無法量度。")
-        return level, 20 * math.log10(peak)
+        peak_db = 20 * math.log10(peak)
+        check(math.isfinite(peak_db), "峰值量度無效。")
+        return level, peak_db
 
     levels = {k:measure(x) for k,x in signals.items()}
     target = target_level(levels.values())
     for key, signal in signals.items():
-        y = signal * 10**((target-levels[key][0])/20)
-        check(float(np.max(np.abs(y))) < 1, "片段峰值過高。")
+        gain = 10 ** ((target - levels[key][0]) / 20)
+        check(math.isfinite(gain), "交接增益無效。")
+        y = signal * gain
+        check(bool(np.isfinite(y).all()) and float(np.max(np.abs(y))) < 1, "片段峰值過高。")
         wav = io.BytesIO()
         audio.sf.write(wav, y, RATE, format="WAV", subtype="PCM_16")
         raw = wav.getvalue()
@@ -185,6 +246,7 @@ def build(path: Path):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     args = sys.argv[1:] if argv is None else argv
     try:
         check(len(args)==1, "請指定一份本機交接匯出檔。")
@@ -201,5 +263,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.stderr.reconfigure(encoding="utf-8")
+    _configure_utf8_stdio()
     raise SystemExit(main())

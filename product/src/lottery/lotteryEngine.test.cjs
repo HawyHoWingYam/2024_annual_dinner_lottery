@@ -1,9 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
 
 const {
   TIERS,
+  MAX_PRIZE_COUNT,
   LARGE_GRAND_TIERS,
   SMALL_MEDIUM_TIERS,
   isFtPool,
@@ -100,6 +103,16 @@ function buildStandard700Dataset() {
 
 test("standard CSV quotas preserve the complete seeded 32-round draw and void output", () => {
   const data = buildStandard700Dataset();
+  const csv = readFileSync(path.resolve(__dirname, "../../../server/data/pool_quotas.csv"), "utf8");
+  const [header, ...rows] = csv.replace(/^\uFEFF/, "").trimEnd().split(/\r?\n/);
+  assert.equal(header, "pool,group,role,winner_quota,allowed_tiers");
+  const pools = rows.map(row => {
+    const [pool, group, role, quota, tiers] = row.split(",");
+    return { pool, group, role, winnerQuota: Number(quota), allowedTiers: tiers.split("|") };
+  });
+  assert.equal(pools.length, 7);
+  assert.deepEqual(pools, data.poolQuotas);
+  data.poolQuotas = pools;
   const random = createSeededRandom(42);
   const nowIso = () => "2026-01-01T00:00:00.000Z";
   const digest = createHash("sha256");
@@ -1102,4 +1115,234 @@ test("ordered A/B sub_items assignment and slot-preserving Void & Redraw restore
   assert.equal(drawGrand.ok, true);
   assert.equal(drawGrand.drawnRecords[0].slotIndex, 0);
   assert.equal(drawGrand.drawnRecords[0].subItem, "");
+});
+
+function batchDataset() {
+  const { participants, poolQuotas, prizes } = mixedFtDataset(3, 12);
+  poolQuotas[0].winnerQuota = 6;
+  return {
+    participants: participants.slice(0, 12),
+    poolQuotas: poolQuotas.slice(0, 1),
+    prizes: [{ ...prizes[0], count: 6, drawCount: 2 }]
+  };
+}
+
+test("partial batches clear redraw only after every voided slot is occupied again", () => {
+  const data = batchDataset();
+  let records = [];
+  function check(expected) {
+    const prize = computeQuotaStats({ ...data, records }).prizes[0];
+    assert.equal(prize.isRedraw, expected);
+    assert.equal(prize.status, expected ? "needs_redraw" : "in_progress");
+  }
+  function draw(...slots) {
+    const result = drawForPrize({ ...data, records, prizeId: "0", random: () => 0 });
+    assert.ok(result.ok, result.error);
+    assert.deepEqual(result.drawnRecords.map(r => r.slotIndex), slots);
+    records = result.records;
+  }
+  function cancel(slot) {
+    const { recordId } = records.find(r => r.slotIndex === slot && r.status === "VALID");
+    records = voidWinnerRecord({ records, recordId }).records;
+    check(true);
+  }
+  draw(0, 1);
+  check(false);
+  cancel(0);
+  draw(0, 2);
+  check(false);
+  data.prizes[0].count = 8;
+  check(false);
+  data.prizes[0].count = 6;
+  data.prizes[0].drawCount = 1;
+  cancel(0);
+  cancel(2);
+  draw(0);
+  check(true);
+  draw(2);
+  check(false);
+  cancel(0);
+});
+
+test("legacy voids require distinct later winners outside explicit and inferred refills", () => {
+  const prizes = [{ prizeId: "p", count: 1e9, drawCount: 1 }];
+  const redraw = (...records) => computeQuotaStats({ prizes, records }).prizes[0].isRedraw;
+  const cancel = (voidedAt, slotIndex) => ({ prizeId: "p", status: "VOIDED", voidedAt, slotIndex });
+  const win = (drawnAt, slotIndex) => ({ prizeId: "p", status: "VALID", drawnAt, slotIndex });
+  const a = "1960-01-01", b = "2026-01-02", c = "2026-01-03";
+  assert.equal(redraw(cancel(a), win(b)), false);
+  assert.equal(redraw(cancel(b), win(b), win(a)), true);
+  assert.equal(redraw(cancel(), win(c)), true);
+  assert.equal(redraw(cancel("bad"), win(c)), true);
+  assert.equal(redraw(cancel(b), cancel(a), win(c)), true);
+  assert.equal(redraw(cancel(b), cancel(a), win(c), win(b)), false);
+  assert.equal(redraw(cancel(a, 0), cancel(b), win(c, 0)), true);
+  assert.equal(redraw(cancel(a, 1), cancel(b), win(a, 0), win(c)), true);
+  assert.equal(redraw(cancel(a, 1), cancel(b), win(a, 0), win(c), win(c, 2)), false);
+});
+
+test("expansion bounds counts and quantities before allocation or iteration", () => {
+  assert.equal(MAX_PRIZE_COUNT, 10000);
+  assert.equal(expandPrizeSubItems({ count: MAX_PRIZE_COUNT }).length, 10000);
+  for (const count of [10001, 1e9]) assert.throws(() => expandPrizeSubItems({ count }), RangeError);
+  assert.deepEqual(expandPrizeSubItems({ count: 5, subItems: [{ name: "Voucher", quantity: 1e9 }] }),
+    Array(5).fill("Voucher"));
+});
+
+test("oversized prizes fail validation and drawing even with existing winners", () => {
+  const data = batchDataset();
+  const { records } = drawForPrize({ ...data, prizeId: "0", random: () => 0 });
+  assert.equal(records.length, 2);
+  for (const patch of [
+    { count: 1e9 }, { drawCount: 10001 },
+    { subItems: [{ name: "A", quantity: 1e9 }] },
+    { subItems: [{ name: "A", quantity: 10000 }, { name: "B", quantity: 1 }] }
+  ]) {
+    const prizes = [{ ...data.prizes[0], ...patch }];
+    for (const existingRecords of [[], records]) {
+      const result = validateDataset({ ...data, prizes, existingRecords });
+      assert.equal(result.ok, false);
+      const failed = key => result.checks.some(c => c.key === key && c.status === "ERROR");
+      assert.ok(failed(patch.subItems ? "prize_sub_items" : "valid_prizes"));
+      if (patch.count && existingRecords.length) assert.ok(failed("existing_records_compatibility"));
+      assert.equal(drawForPrize({ ...data, prizes, records: existingRecords, prizeId: "0" }).ok, false);
+    }
+  }
+});
+
+function sequenceDataset(officeQuota, mixed, guestCount = 4) {
+  const { poolQuotas, prizes } = mixedFtDataset();
+  poolQuotas[0].winnerQuota = officeQuota;
+  poolQuotas[1].winnerQuota = Number(mixed);
+  if (!mixed) poolQuotas.splice(1, 1);
+  poolQuotas.push({ pool: "Guest", group: "GUEST", role: "Guest", winnerQuota: 1, allowedTiers: ["Small", "Medium"] });
+  const participants = poolQuotas.flatMap(({ group, role, winnerQuota }, index) =>
+    Array.from({ length: role === "Guest" ? guestCount : winnerQuota + 3 }, (_, i) => ({
+      group, role, eligible: i !== 0, participantId: `P${index}-${i}`, ticketNo: `T${index}-${i}`,
+      name: `Person ${index}-${i}`, department: group
+    }))
+  );
+  const count = officeQuota + Number(mixed) - 1;
+  prizes.splice(2, 2);
+  Object.assign(prizes[0], {
+    count, drawCount: 1,
+    subItems: Array.from({ length: count }, (_, i) => ({ name: `Gift ${i}`, quantity: 1 }))
+  });
+  return { poolQuotas, participants, prizes };
+}
+
+test("each ticket gets one equal interval across open pools with unequal quotas", () => {
+  const data = sequenceDataset(4, true, 32);
+  const candidates = data.participants.filter(p => p.eligible);
+  for (const [i, person] of candidates.entries()) {
+    const random = () => (i + 0.5) / candidates.length;
+    const result = drawForPrize({ ...data, prizeId: "0", random });
+    assert.ok(result.ok, result.error);
+    assert.equal(result.drawnRecords[0].ticketNo, person.ticketNo);
+  }
+});
+
+test("500 seeded draw and void sequences preserve reservations, history, slots and quotas", () => {
+  const nowIso = () => "2026-02-01T00:00:00Z";
+  const voidedTiers = new Set();
+  let guardedTraineeWins = 0;
+  for (let seed = 1; seed <= 500; seed++) {
+    const random = createSeededRandom(seed);
+    const index = n => Math.floor(random() * n);
+    const data = sequenceDataset(3 + index(2), seed % 2 === 0);
+    const order = data.prizes.slice();
+    data.prizes[0].drawCount = 1 + index(data.prizes[0].count - 1);
+    if (seed % 3 === 1) order.reverse();
+    if (seed % 3 === 2) {
+      for (let i = order.length - 1; i > 0; i--) {
+        const j = index(i + 1);
+        [order[i], order[j]] = [order[j], order[i]];
+      }
+    }
+    const tickets = new Set(), people = new Set(), cancelled = new Set();
+    const holes = new Set();
+    let records = [];
+    let stats = computeQuotaStats(data);
+    function check(next, target) {
+      assert.ok(stats.ft.validSmallMedium <= stats.ft.smallMediumCap);
+      for (const prize of stats.prizes) {
+        const missing = [...holes].some(key => key.startsWith(prize.prizeId + "/"));
+        assert.equal(prize.isRedraw, missing, `seed ${seed}, prize ${prize.prizeId}`);
+      }
+      for (let i = 0; i < next.length; i++) {
+        const rec = next[i];
+        if (i < records.length && records[i] !== target) assert.equal(rec, records[i]);
+        if (cancelled.has(rec.recordId)) {
+          assert.equal(rec.status, "VOIDED");
+          assert.ok(rec.voidedAt);
+        } else assert.equal(rec.status, "VALID");
+        Object.freeze(rec);
+      }
+      records = next;
+    }
+    function draw(prize) {
+      // Trainees are first in candidate order once the Office FT reserve closes.
+      const traineeOpen = stats.pools.some(p => p.pool === "Trainee FT" && p.effectiveRemainingQuota > 0);
+      if (stats.ft.safeguardActive && SMALL_MEDIUM_TIERS.has(prize.tier) && traineeOpen) {
+        const probe = drawForPrize({ ...data, records, prizeId: prize.prizeId, random: () => 0, nowIso });
+        assert.equal(probe.drawnRecords[0]?.pool, "Trainee FT");
+      }
+      const result = drawForPrize({ ...data, records, prizeId: prize.prizeId, random, nowIso });
+      assert.ok(result.ok, `seed ${seed}: ${result.error}`);
+      const open = Array.from({ length: prize.count }, (_, i) => i).filter(i =>
+        !records.some(r => r.status === "VALID" && r.prizeId === prize.prizeId && r.slotIndex === i));
+      assert.equal(result.drawnRecords.length, Math.min(open.length, prize.drawCount));
+      assert.equal(result.records.length, records.length + result.drawnRecords.length);
+      for (const [i, rec] of result.drawnRecords.entries()) {
+        assert.equal(result.records[records.length + i], rec);
+        assert.equal(rec.prizeId, prize.prizeId);
+        assert.equal(rec.tier, prize.tier);
+        assert.equal(rec.slotIndex, open[i]);
+        assert.equal(rec.subItem, prize.subItems?.[open[i]].name ?? "");
+        holes.delete(rec.prizeId + "/" + rec.slotIndex);
+        assert.ok(!tickets.has(rec.ticketNo) && !people.has(rec.participantId));
+        tickets.add(rec.ticketNo);
+        people.add(rec.participantId);
+        const person = data.participants.find(p => p.ticketNo === rec.ticketNo);
+        assert.equal(person.eligible, true);
+        assert.equal(person.participantId, rec.participantId);
+        const pool = data.poolQuotas.find(p => p.group === person.group && p.role === person.role);
+        assert.equal(rec.pool, pool.pool);
+        assert.ok(pool.allowedTiers.includes(rec.tier));
+        if (LARGE_GRAND_TIERS.has(rec.tier)) assert.equal(person.role, "FT");
+        else if (stats.ft.safeguardActive) {
+          assert.ok(!pool.allowedTiers.some(t => LARGE_GRAND_TIERS.has(t)));
+          if (pool.pool === "Trainee FT") guardedTraineeWins++;
+        }
+      }
+      stats = result.stats;
+      check(result.records);
+    }
+    const cancelAt = new Set([index(order.length), index(order.length)]);
+    for (const [i, prize] of order.entries()) {
+      draw(prize);
+      if (cancelAt.has(i)) {
+        const valid = records.filter(r => r.status === "VALID");
+        const target = valid[index(valid.length)];
+        const result = voidWinnerRecord({ records, recordId: target.recordId, nowIso });
+        assert.ok(result.ok);
+        assert.equal(result.records.length, records.length);
+        assert.deepEqual(result.records[records.indexOf(target)], { ...target, status: "VOIDED", voidedAt: nowIso() });
+        cancelled.add(target.recordId);
+        voidedTiers.add(target.tier);
+        holes.add(target.prizeId + "/" + target.slotIndex);
+        stats = computeQuotaStats({ ...data, records: result.records });
+        check(result.records, target);
+      }
+    }
+    for (const prize of order) {
+      while (stats.prizes.find(p => p.prizeId === prize.prizeId).remaining) draw(prize);
+    }
+    assert.equal(holes.size, 0);
+    assert.equal(stats.totals.totalRemainingPrizeSlots, 0);
+    assert.equal(stats.totals.totalValidWinners, stats.totals.totalPrizeSlots);
+    for (const pool of stats.pools) assert.equal(pool.validWinners, pool.winnerQuota);
+  }
+  assert.deepEqual(voidedTiers, new Set(TIERS));
+  assert.ok(guardedTraineeWins > 0);
 });

@@ -2,13 +2,12 @@
 
 // Rehearsal-only reader. Playback never invokes Python or opens a production
 // workspace, comparison page, selection file, original library or review.
-const fs = require("node:fs");
 const path = require("node:path");
-const {exampleShow, demoJobs, checkCache, VOICES, VERSION: BASE} = require("./demoSpeech");
-const {physical} = require("./demoBackup");
+const {exampleShow,demoJobs,checkCache,VOICES,VERSION: BASE,physicalDir,matchesRoot,samePath,
+  resolvePath,decode,markerMatches,assertNonTieredEntries,importDemoPack} = require("./demoSpeech");
 const {digest, buildExpectedClipPlan, planSignature} = require("../speechPlan");
 const {audioInfo, timedSegments} = require("../audioFormat");
-const {createPackStore, validateManifest, readBytes, audioFileName} = require("../audioPacks");
+const {validateManifest, readBytes, audioFileName} = require("../audioPacks");
 
 const VERSION = "demo-whole-v1";
 const SOURCE = path.resolve(__dirname, "../../artifacts", VERSION);
@@ -24,14 +23,15 @@ const hex = s => typeof s==="string" && /^[a-f0-9]{64}$/.test(s);
 const eligible = r => VOICES.includes(r.voiceId) && r.personality==="lively" && r.emotion==="excited";
 
 function folderFor(source, root, extra, automatic=false) {
-  const folder=path.resolve(source), parent=path.dirname(folder);
-  if (folder!==(automatic ? AUTO_SOURCE : extra ? EXTRA_SOURCE : SOURCE)) {
-    if (path.basename(folder)!==(automatic ? AUTO_VERSION : extra ? EXTRA_VERSION : VERSION) || (root && root!==parent)) {
+  const folder=resolvePath(source), parent=path.dirname(folder);
+  if (!samePath(folder,automatic ? AUTO_SOURCE : extra ? EXTRA_SOURCE : SOURCE)) {
+    if (path.basename(folder)!==(automatic ? AUTO_VERSION : extra ? EXTRA_VERSION : VERSION) ||
+        (root && !matchesRoot(parent,root))) {
       throw new Error("只接受指定的全句綵排音庫。");
     }
     checkCache(path.join(parent,"data","audio_cache"));
   }
-  physical(parent);
+  physicalDir(parent);
   return folder;
 }
 
@@ -144,6 +144,7 @@ function validateInventory(manifest, whole, extra, automatic=false) {
       !Array.isArray(manifest.entries) || manifest.entries.length!==expected.entries.length) {
     throw new Error("虛構示範音庫版本、聲線或用途不符。");
   }
+  assertNonTieredEntries(manifest.entries);
   const takes=validateManifest(manifest,{...exampleShow(),synthetic:true});
   const hashes=new Set([...takes.values()].map(row=>row.sha256));
   if (takes.size!==802 || hashes.size!==takes.size) throw new Error("示範錄音缺漏或重複。");
@@ -191,13 +192,16 @@ function readWav(audio,row) {
 }
 
 function readWhole(folder,extra,automatic=false) {
-  physical(folder);
-  physical(path.join(folder,"audio"));
-  const bytes=readBytes(path.join(folder,"manifest.json"),8*1024*1024);
-  if (digest(bytes)!==readBytes(path.join(folder,"synthetic.only"),64).toString("ascii")) {
+  physicalDir(folder);
+  physicalDir(path.join(folder,"audio"));
+  let manifest;
+  try {
+    const bytes=readBytes(path.join(folder,"manifest.json"),8*1024*1024);
+    if (!markerMatches(path.join(folder,"synthetic.only"),digest(bytes))) throw new Error();
+    manifest=JSON.parse(decode(bytes));
+  } catch {
     throw new Error("全句示範索引已改動。");
   }
-  const manifest=JSON.parse(bytes.toString("utf8"));
   return {manifest,takes:validateInventory(manifest,true,extra,automatic)};
 }
 
@@ -225,7 +229,7 @@ async function install(cacheDir,{awardsSections,prizes},source,extra,automatic=f
   }
   readWhole(folder,extra,automatic);
   // The isolated import checks every actual WAV before switching only roles.
-  return createPackStore(cacheDir).importPack(folder,data);
+  return importDemoPack(cacheDir,folder,data);
 }
 
 async function installDemoWhole(cacheDir,data,source=SOURCE) { return install(cacheDir,data,source,false); }

@@ -1,7 +1,11 @@
 """Offline audition of public Cantonese sound cards. Never installs voices or updates the show."""
 import argparse
+from contextlib import suppress
+import errno
 import hashlib
 import json
+import math
+import tempfile
 import os
 from pathlib import Path
 import struct
@@ -42,7 +46,31 @@ EXTRA_SCENES = {
 DIRECTIONS = {**SCENES, **EXTRA_SCENES}
 
 
-def public_lines(include_extra=False):
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            with suppress(OSError, ValueError):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _drive_type(root):
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def _is_remote_or_unc(path: Path) -> bool:
+    drive = path.drive
+    letter = drive.removeprefix("\\\\?\\")
+    if (os.name == "nt" and len(letter) == 2 and letter.endswith(":")
+            and _drive_type(f"{letter}\\") == 4):
+        return True
+    return str(path).startswith(("\\\\", "//")) or drive.startswith("\\\\")
+
+
+def public_lines(include_extra=False, timeout=15):
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or
+            not 0 < timeout <= 300 or not math.isfinite(timeout)):
+        raise ValueError("Invalid public text timeout")
     # Only the public, fixed soundboard presets. No server, speech jobs, CSV or cache.
     code = """
     const { SOUNDBOARD_PRESETS } = require('./server/speechPlan.js')
@@ -52,7 +80,7 @@ def public_lines(include_extra=False):
     )))
     """
     wanted = DIRECTIONS if include_extra else SCENES
-    raw = subprocess.check_output(["node", "-e", code, *wanted], cwd=ROOT, timeout=15)
+    raw = subprocess.check_output(["node", "-e", code, *wanted], cwd=ROOT, timeout=timeout)
     lines = json.loads(raw)
     if lines.keys() != wanted.keys() or not all(isinstance(t, str) and t.strip() for t in lines.values()):
         raise ValueError("Missing public soundboard text")
@@ -93,9 +121,19 @@ def parse_args(argv):
     return args
 
 
+def _local_path(path):
+    if _is_remote_or_unc(path):
+        raise ValueError("Use a local path")
+    raw = path.absolute()
+    if (_is_remote_or_unc(raw) or any(p.is_symlink() for p in (*reversed(raw.parents), raw))
+            or raw.resolve() != raw):
+        raise ValueError("Use a physical local path without links")
+    return raw
+
+
 def artifact_path(path):
-    target = path.resolve()
-    if ARTIFACTS.resolve() not in target.parents or target.is_relative_to(CPU.resolve()):
+    target = _local_path(path)
+    if _local_path(ARTIFACTS) not in target.parents or target.is_relative_to(_local_path(CPU)):
         raise ValueError("Use a separate directory under artifacts/, outside expressive-cpu/")
     return target
 
@@ -107,9 +145,17 @@ def file_sha(path):
 
 def verify_assets():
     # Hash only once per invocation, independent of the number of seeds, voices and lines.
-    cli_sha = file_sha(Path(CLI[-1]))
+    cpu = _local_path(CPU)
+
+    def asset(path):
+        path = _local_path(path)
+        if cpu not in path.parents or not path.is_file():
+            raise ValueError(f"Invalid local asset: {path.name}")
+        return path
+
+    cli_sha = file_sha(asset(Path(CLI[-1])))
     for name, (size, sha) in PINS.items():
-        path = CPU / name
+        path = asset(CPU / name)
         if path.stat().st_size != size or file_sha(path) != sha:
             raise ValueError(f"Model size or SHA-256 mismatch: {name}")
     return cli_sha
@@ -158,8 +204,9 @@ def prefix(job):
 
 def checked_record(folder, lines, voice, expected=None):
     """Read only our successful audition files, checking the record before touching audio."""
+    folder = artifact_path(folder)
     record = folder / "run.json"
-    if folder.is_symlink() or record.is_symlink() or not record.is_file():
+    if record.is_symlink() or not record.is_file():
         raise ValueError("Missing audition record")
     run = json.loads(record.read_bytes())
     job = {key: run[key] for key in JOB_FIELDS}
@@ -188,7 +235,8 @@ INVALID_RECORD = (KeyError, TypeError, ValueError, OSError)
 def anchor_sha(args, lines):
     if not args.anchor:
         return None
-    if args.anchor.name != "raw.wav" or args.anchor.is_symlink() or args.anchor.parent.is_symlink():
+    _local_path(args.anchor)
+    if args.anchor.name != "raw.wav":
         raise ValueError("Use a generated raw.wav as the anchor")
     args.anchor = artifact_path(args.anchor)
     try:
@@ -198,7 +246,10 @@ def anchor_sha(args, lines):
 
 
 def command(job, folder, anchor):
+    folder = _local_path(folder)
+
     def relative(path):
+        path = _local_path(path)
         try:
             return os.path.relpath(path, folder)
         except ValueError:
@@ -213,10 +264,38 @@ def command(job, folder, anchor):
     return flags
 
 
+def _replace_with_retry(src, dst, retries=8, delay=0.02):
+    for attempt in range(retries + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as error:
+            transient = (isinstance(error, PermissionError) or
+                         getattr(error, "winerror", None) in (5, 32) or
+                         error.errno in (errno.EACCES, errno.EPERM, errno.EBUSY))
+            if not transient or attempt == retries:
+                raise
+            time.sleep(delay)
+
+
+def _atomic_write_bytes(path, data):
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.",
+                                         suffix=".tmp", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace_with_retry(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
 def save_record(folder, run):
-    tmp = folder / "run.tmp"
-    tmp.write_text(json.dumps(run, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(folder / "run.json")
+    data = json.dumps(run, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    _atomic_write_bytes(folder / "run.json", data.encode("utf-8"))
 
 
 def emit(data):
@@ -224,7 +303,12 @@ def emit(data):
 
 
 def render(args, lines, job):
-    for old in sorted(args.out.glob(prefix(job) + "*")):
+    timeout = args.timeout
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or
+            not 1 <= timeout <= 86400 or not math.isfinite(timeout)):
+        raise ValueError("Invalid render timeout")
+    out = artifact_path(args.out)
+    for old in sorted(out.glob(prefix(job) + "*")):
         try:
             previous = checked_record(old, lines, job["voiceId"], job)
         except INVALID_RECORD:
@@ -233,10 +317,10 @@ def render(args, lines, job):
         return True
 
     # Each attempt has its own cwd, including failed and interrupted attempts.
-    folder = args.out / (prefix(job) + uuid.uuid4().hex[:12])
+    folder = out / (prefix(job) + uuid.uuid4().hex[:12])
     folder.mkdir(parents=True, exist_ok=False)
     flags = command(job, folder, args.anchor)
-    (folder / "prompt.txt").write_bytes(job["prompt"].encode("utf-8"))
+    _atomic_write_bytes(folder / "prompt.txt", job["prompt"].encode("utf-8"))
     run = dict(**job, format=FORMAT, jobSha256=fingerprint(job), status="running",
                modelSha256={name: sha for name, (_, sha) in PINS.items()},
                sourceZipSha256=ZIP_SHA256, flags=flags, timeoutSec=args.timeout,
@@ -270,13 +354,19 @@ def render(args, lines, job):
                 run["sha256"] = file_sha(raw)
             except OSError:
                 pass
-        save_record(folder, run)
+        # Preserve an in-flight interrupt if recording it also fails.
+        if run["status"] == "interrupted":
+            with suppress(OSError):
+                save_record(folder, run)
+        else:
+            save_record(folder, run)
         emit(dict(take=folder.name, **{k: run.get(k) for k in
                                       ("status", "elapsedSec", "durationSec", "returnCode", "sha256", "error")}))
     return run["status"] == "ok"
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     args = parse_args(argv)
     try:
         args.out = artifact_path(args.out)
@@ -305,5 +395,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
     raise SystemExit(main())

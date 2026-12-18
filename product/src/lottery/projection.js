@@ -1,23 +1,46 @@
 import { createMcAudio } from "./mcAudio";
 const { presentationKeyframes } = require("./introduce.cjs");
 
+const PA_ROUTE_ERRORS = Object.freeze({
+  NotAllowedError: "未授權切換播音輸出裝置，請在主投影核對瀏覽器權限",
+  NotFoundError: "找不到所選播音輸出裝置，請重新掃描裝置",
+  NotReadableError: "無法啟用所選播音輸出裝置，請檢查是否被其他程式佔用",
+  AbortError: "切換播音輸出裝置已中斷，請再試一次",
+  InvalidStateError: "播音輸出裝置狀態未就緒，請先在主投影啟用音訊再重試"
+});
+
+function formatPaRouteError(err) {
+  if (err && typeof err.name === "string" && Object.hasOwn(PA_ROUTE_ERRORS, err.name)) {
+    return PA_ROUTE_ERRORS[err.name];
+  }
+  if (typeof err?.message === "string" && /\p{Script=Han}/u.test(err.message)) return err.message.trim();
+  return "切換播音輸出裝置失敗，請核對裝置及權限";
+}
+
+const RECONNECTING_WARNING = "角色連線中斷，正在自動重連";
 const CAMERA_MODES = new Set(["face", "upper", "full"]);
 const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
 const hidden = new Set(["audio", "video", "human"]);
 
 const { frameMeter } = require("./frameMeter.cjs");
 
-export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, onPanic, isVideoQuiet = () => true, audioUnlocked, phase }) {
+export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, onPanic, isVideoQuiet = () => true, audioUnlocked, phase,
+  panicTimeoutMs = 4500, awardSyncTimeoutMs = 2500 }) {
   const stageId = crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
   const preview = new URLSearchParams(location.search).has("preview");
   const MANUAL_CLAIM_WINDOW_MS = 6000;
   let primary = false;
   let epoch = "";
   let online = false;
+  let destroyed = false;
+  const sources = new Set();
+  let panicTimer, finishPanicWait;
   let lastSeq = 0;
   let localSeq = 0;
   let lastLease = 0;
   let leaseDeadline = 0;
+  let leaseTimer, leaseId = null, revokeGen = 0;
+  let pendingAwardPlay = null, playGateGen = 0;
   let posting = false;
   let queued = false;
   let mayClaim = !preview;
@@ -39,6 +62,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let latest;
   let selected = { input: "", output: "", camera: "", aecNs: true };
   let isPanicked = false;
+  let resumeAudio = false;
   let panicWatermark = null;
   let localPanicPending = false;
   let mounted = "";
@@ -72,13 +96,41 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     stats.trimRevision = newRevision();
     audio.invalidateCheck();
   }
-  const owns = () => primary && performance.now() < leaseDeadline && online;
+  function owns() {
+    if (primary && performance.now() >= leaseDeadline) lose();
+    return primary && online;
+  }
+  function armLeaseTimer() {
+    if (destroyed) return;
+    clearTimeout(leaseTimer);
+    let armed = false;
+    const armedAt = performance.now();
+    leaseTimer = setTimeout(() => {
+      if (!armed || !owns()) return;
+      if (performance.now() > armedAt) armLeaseTimer();
+    }, Math.max(0, Math.ceil(leaseDeadline - armedAt)));
+    armed = true;
+  }
   const audio = createMcAudio({
     report, frame, isOutput: owns, audioUnlocked,
     selected: () => ({ ...selected, port: latest?.director?.vcPort, voiceTrim: stats.voiceTrim }),
     status: info => { Object.assign(stats, info); announce(); }
   });
-  frameMeter(stats, announce);
+  // The current meter schedules its own frames and returns no disposer.
+  let meterFrame, meterReset;
+  const stopMeter = frameMeter(stats, announce, {
+    get hidden() { return document.hidden; },
+    addEventListener(type, listener) {
+      meterReset = listener;
+      document.addEventListener(type, listener);
+    },
+    removeEventListener(type, listener) {
+      document.removeEventListener?.(type, listener);
+    }
+  }, callback => {
+    if (!destroyed) meterFrame = requestAnimationFrame(callback);
+    return meterFrame;
+  });
 
   async function send(url, data, timeout = 1800) {
     const response = await fetch(url, {
@@ -127,13 +179,13 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     const token = previewToken;
     previewToken = "";
     post({ type: "AVATAR_STAGE_PREVIEW", enabled: false, token: "" });
-    previewChannel.postMessage({ type: "preview-stopped", token, reason });
+    previewChannel?.postMessage({ type: "preview-stopped", token, reason });
   }
   function previewHeartbeat({ data }) {
     if (data?.type !== "preview-heartbeat") return;
     const { enabled, token } = data;
     if (enabled === false) {
-      if (token === undefined || token === previewToken) stopPreview("closed");
+      if (typeof token === "string" && token.length > 0 && token === previewToken) stopPreview("closed");
       return;
     }
     if (enabled !== true || typeof token !== "string" || token.length < 8 || token.length > 128 || !canPreview()) return;
@@ -219,14 +271,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     post({ type: "AVATAR_AUDIO_FRAME", ...activeVisual, ...start, status, timeMs, durationMs, level });
     if (status !== "started" && status !== "playing") activeVisual = null;
   }
-  function stopVisual(stopCamera) {
+  function stopVisual(stopCamera, { panic = false } = {}) {
     if (stopCamera) stopPreview("stopped");
     activeVisual = null;
     rejoinCue = null;
     cameraConfig = null;
     faceSeq = poseSeq = 0;
     lastVisual = {};
-    post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera });
+    post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera, ...(panic ? { panic: true } : {}) });
     if (stopCamera) stats.cameraActive = false;
   }
   function config(data, seq) {
@@ -246,9 +298,21 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         else lastVisual.props = visual.props;
       }
     }
-    if (stopCamera) cameraConfig = null;
+    if (stopCamera) {
+      cameraConfig = null;
+      stopPreview("stopped");
+    }
     if (startCamera && !rigReady) cameraConfig = { mode: data.mode, until: performance.now() + 5500 };
-    if (!rigReady || !owns()) return;
+    if (!owns()) return;
+    if (!rigReady) {
+      if (stopCamera) {
+        stats.cameraActive = false;
+        post({ mode: visual.mode || latest?.director?.mode || "manual",
+          type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, stopCamera: true });
+        announce();
+      }
+      return;
+    }
     post({ ...visual, keyframes: directedFrames(visual), type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
       calibrate, deviceId: selected.camera || undefined });
   }
@@ -304,6 +368,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         Number.isFinite(item.start)) rejoinCue = item.cue;
   }
   function retry() {
+    if (destroyed) return;
     clearTimeout(probeTimer);
     if (rigReady || !mounted || !owns()) return;
     if (++attempts > 3) {
@@ -340,17 +405,19 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (url) retry();
     announce();
   }
-  iframe.addEventListener("load", () => {
+  function onIframeLoad() {
     if (!mounted) return;
     frameLoaded = true;
     post({ type: "AVATAR_STAGE_PING" });
-  });
-  window.addEventListener("message", event => {
+  }
+  iframe.addEventListener("load", onIframeLoad);
+  function onWindowMessage(event) {
     if (!mounted || event.source !== iframe.contentWindow || event.origin !== new URL(mounted).origin) return;
     const m = event.data;
     if (m?.type === "AVATAR_STAGE_CAMERA_PREVIEW") {
       if (m.protocol === 2 && m.characterId === "onigiri_mc" && m.stageInstance === stageInstance &&
-          previewToken && m.token === previewToken && m.bytes instanceof ArrayBuffer &&
+          // Drop late frames without sending any preview traffic from an expired lease.
+          performance.now() < leaseDeadline && previewToken && m.token === previewToken && m.bytes instanceof ArrayBuffer &&
           m.bytes.byteLength > 0 && m.bytes.byteLength <= 262144 && canPreview()) {
         previewChannel.postMessage({
           type: "preview-frame", token: m.token, width: m.width, height: m.height,
@@ -374,10 +441,22 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (m.type === "AVATAR_STAGE_READY") ready();
     if (m.type === "AVATAR_STAGE_NOT_READY") {
       loseRenderer(m.status === "context-lost" ? "角色畫面中斷，等候首幀" :
-        m.status === "unloading" ? "角色重新載入，等候首幀" : "角色載入失敗");
+        m.status === "unloading" ? "角色重新載入，等候首幀" :
+        m.status === "error" && typeof m.detail === "string" && /^[a-z-]{1,40}$/.test(m.detail)
+          ? "角色載入失敗（" + m.detail + "）" : "角色載入失敗");
     }
     if (m.type !== "AVATAR_STAGE_STATUS") return;
-    if (m.status === "tracker-preload" && preloadRequest && m.request === preloadRequest) {
+    if (m.status === "registration-reconnecting") {
+      if (rigWarning !== RECONNECTING_WARNING) {
+        rigWarning = RECONNECTING_WARNING;
+        announce();
+      }
+    } else if (m.status === "ready" || m.status === "registration-restored") {
+      if (rigWarning === RECONNECTING_WARNING) {
+        rigWarning = "";
+        announce();
+      }
+    } else if (m.status === "tracker-preload" && preloadRequest && m.request === preloadRequest) {
       finishPreload(["ready", "cancelled"].includes(m.result) ? m.result : "unavailable");
       announce();
     } else if (m.status === "error" && m.detail === "audio-frame-timeout" && activeVisual &&
@@ -427,7 +506,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       });
       if (m.status !== "tracking" || changed || delegatesChanged) announce();
     }
-  });
+  }
+  window.addEventListener("message", onWindowMessage);
 
   async function devices(ask = false) {
     try {
@@ -458,8 +538,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     } catch { deviceWarning = "未能讀取裝置，請核對本機權限"; }
     announce();
   }
-  navigator.mediaDevices?.addEventListener("devicechange", () => { if (owns()) void devices(); });
+  const onDeviceChange = () => { if (owns()) void devices(); };
+  navigator.mediaDevices?.addEventListener("devicechange", onDeviceChange);
   function announce() {
+    if (destroyed) return;
     clearTimeout(recheckTimer);
     if (!online || !primary) return;
     recheckTimer = setTimeout(beat, 36);
@@ -492,7 +574,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     return !expireManualClaim();
   }
   function claimPrimary() {
-    if (preview || owns()) return false;
+    if (destroyed || preview || owns()) return false;
     const nowWall = Date.now();
     const nowPerf = performance.now();
     manualClaimStartedAtWall = nowWall;
@@ -505,8 +587,20 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (online) void beat();
     return true;
   }
+  function resumeHiddenAudio() {
+    if (!resumeAudio || !owns() || isPanicked) return;
+    resumeAudio = false;
+    audio.unlock();
+  }
   function lose() {
     primary = false;
+    clearTimeout(leaseTimer);
+    leaseDeadline = 0;
+    lastLease = 0;
+    leaseId = null;
+    cancelPendingAwardPlay();
+    // hide() also suspends the AudioContext. Only resume previously unlocked audio.
+    resumeAudio ||= stats.audioReady;
     audio.hide();
     resetTrim();
     stopVisual(true);
@@ -515,6 +609,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     emitTakeoverState();
   }
   async function beat() {
+    if (destroyed) return;
     expireManualClaim();
     if (preview || !online || !mayClaim) return;
     if (posting) {
@@ -531,12 +626,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       const timeoutMs = claimingManually
         ? Math.min(1800, Math.max(250, claimDeadlineWall - Date.now()))
         : 1800;
+      const genAtSend = revokeGen;
+      const sentAt = performance.now();
       const r = await send("/api/stage/presence", { claim: true, instanceId: epoch, receivedSeq: lastSeq,
         activeLive: route?.live && !route.checking ? route.cue.cueId : null, stats: {
         ...stats, rigReady, selected, phase: phase(),
         warning: [document.hidden && "主投影分頁已隱藏，請切回舞台畫面", deviceWarning, stats.warning, rigWarning].filter(Boolean).join(" · ")
       } }, timeoutMs);
-      if (!online) return;
+      if (!online || revokeGen !== genAtSend) return;
       if (claimingManually && (!manualClaimUntilWall || Date.now() >= claimDeadlineWall)) {
         if (r.primary) {
           void send("/api/stage/presence", { release: true }, 900).catch(() => {});
@@ -544,7 +641,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         expireManualClaim();
         return;
       }
-      if (!r.primary) {
+      if (r.primary !== true) {
         if (!primary && (performance.now() < reclaimUntil || isManualClaimActive())) return;
         // A second stage remains a silent monitor, even when the first one goes away.
         mayClaim = false;
@@ -552,10 +649,19 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         else emitTakeoverState();
         return;
       }
-      const newServer = epoch !== r.instanceId;
-      if (newServer && primary) lose();
-      lastLease = performance.now();
-      leaseDeadline = lastLease + r.leaseMs - 350;
+      const leaseMs = Number(r.leaseMs);
+      const computedDeadline = sentAt + leaseMs - 350;
+      if (!Number.isFinite(leaseMs) || computedDeadline <= performance.now()) {
+        if (primary && performance.now() >= leaseDeadline) lose();
+        if (!primary) void send("/api/stage/presence", { release: true }, 900).catch(() => {});
+        return;
+      }
+      const newLease = epoch !== r.instanceId || (r.leaseId != null && leaseId !== r.leaseId);
+      if (newLease && primary) lose();
+      lastLease = sentAt;
+      leaseDeadline = newLease ? computedDeadline : Math.max(leaseDeadline, computedDeadline);
+      leaseId = r.leaseId ?? leaseId;
+      armLeaseTimer();
       if (!primary) {
         reclaimUntil = 0;
         const wasManual = claimingManually || manualClaimStartedAtWall > 0;
@@ -566,6 +672,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         manualClaimState = "idle";
         try { sessionStorage.setItem(primaryTab, "1"); } catch { /* Optional reload aid. */ }
         primary = true;
+        if (!isPanicked && latest?.avatar?.enabled !== false && latest?.director?.panicked !== true) {
+          audio.clearPanic?.();
+          if (!wasManual) resumeHiddenAudio();
+        }
         epoch = r.instanceId;
         lastSeq = r.seq;
         onOwner(true, { manualTakeover: wasManual, delayedTakeover });
@@ -574,7 +684,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         onRefresh();
       }
     } catch {
-      if (primary && !owns()) lose();
+      owns();
       expireManualClaim();
     } finally {
       posting = false;
@@ -584,10 +694,11 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       }
     }
   }
-  document.addEventListener("visibilitychange", () => { lastRender = performance.now(); });
-  setInterval(() => {
+  const onVisibilityChange = () => { lastRender = performance.now(); };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  let tickTimer = setInterval(() => {
     expireManualClaim();
-    if (primary && !owns()) lose();
+    if (owns()) checkPendingAwardPlay();
     // Studio sends a render interval every second. Missing four while
     // visibly running is a lost renderer, even if its HTTP service is up.
     if (rigReady && mounted && owns() && !renderPaused && !document.hidden &&
@@ -604,16 +715,52 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }, 250);
 
   function release() {
+    revokeGen++;
     if (!primary) return;
     lose();
-    navigator.sendBeacon("/api/stage/presence", new Blob([JSON.stringify({ stageId, release: true })],
+    navigator?.sendBeacon?.("/api/stage/presence", new Blob([JSON.stringify({ stageId, release: true })],
       { type: "application/json" }));
   }
-  window.addEventListener("pagehide", () => {
-    stopPreview("pagehide");
+  function destroy(reason = "pagehide") {
+    if (destroyed) return;
+    destroyed = true;
+    stopPreview(reason);
     online = false;
+    mayClaim = false;
     release();
-  });
+    cancelPendingAwardPlay();
+    if (typeof clearInterval === "function") clearInterval(tickTimer);
+    tickTimer = null;
+    clearTimeout(leaseTimer);
+    clearTimeout(previewExpiry);
+    clearTimeout(probeTimer);
+    clearTimeout(recheckTimer);
+    clearTimeout(preloadTimer);
+    clearTimeout(panicTimer);
+    // Stop waiting locally without aborting a safety command already in flight.
+    finishPanicWait?.();
+    if (typeof stopMeter === "function") stopMeter();
+    if (meterFrame != null) cancelAnimationFrame(meterFrame);
+    if (meterReset) document.removeEventListener?.("visibilitychange", meterReset);
+    if (previewChannel) {
+      previewChannel.onmessage = null;
+      previewChannel.close?.();
+      previewChannel = null;
+    }
+    iframe.removeEventListener?.("load", onIframeLoad);
+    window.removeEventListener?.("message", onWindowMessage);
+    window.removeEventListener?.("pagehide", onPageHide);
+    document.removeEventListener?.("visibilitychange", onVisibilityChange);
+    navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
+    for (const source of sources) {
+      source.removeEventListener?.("connected", onConnected);
+      source.removeEventListener?.("mc", handle);
+      source.removeEventListener?.("error", onSourceError);
+    }
+    sources.clear();
+  }
+  const onPageHide = () => destroy("pagehide");
+  window.addEventListener("pagehide", onPageHide);
 
   async function operator(cue) {
     switch (cue.action) {
@@ -673,7 +820,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         stats.output = stats.devices?.find(d => d.id === cue.output)?.label || "";
         audio.invalidateCheck();
         deviceWarning = "";
-        try { await audio.route(); } catch (err) { deviceWarning = err.message; }
+        try { await audio.route(); } catch (err) { deviceWarning = formatPaRouteError(err); }
         announce();
         break;
       }
@@ -704,39 +851,120 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
 
   function enterPanic(showSeq) {
+    cancelPendingAwardPlay();
     isPanicked = true;
     confirmPanic(showSeq);
     audio.panicCut();
-    stopVisual(true);
+    stopVisual(true, { panic: true });
     onPanic?.();
   }
 
   async function panic(submit) {
     // Until the server confirms this stop, no enabled snapshot can prove a restore.
-    if (localPanicPending) return;
+    if (destroyed || localPanicPending) return;
     panicWatermark = null;
     enterPanic();
-    if (!submit) return;
+    if (destroyed || !submit) return;
     localPanicPending = true;
     try {
-      const result = await submit();
+      const controller = new AbortController();
+      const submitPromise = Promise.resolve(submit(controller.signal));
+      submitPromise.catch(() => {});
+      const timeout = new Promise((resolve, reject) => {
+        if (destroyed) return resolve();
+        finishPanicWait = resolve;
+        let armed = false;
+        panicTimer = setTimeout(() => {
+          if (!armed) return;
+          controller.abort();
+          reject(new Error("Panic submission timed out"));
+        }, panicTimeoutMs);
+        armed = true;
+      });
+      const result = await Promise.race([submitPromise, timeout]);
       const stopped = result?.state;
       if (result?.ok && stopped?.avatar?.enabled === false) confirmPanic(stopped.showSeq);
     } catch {
       // Stay silenced. Only an authoritative panic followed by restore can release it.
     } finally {
+      clearTimeout(panicTimer);
+      finishPanicWait = null;
       localPanicPending = false;
+      if (!destroyed) onRefresh();
+    }
+  }
+
+  const REVEAL_PHASES = new Set(["drawing", "animating", "lockout", "holding", "fading"]);
+  function isAwardCue(cue) {
+    return (typeof cue?.awardRevision === "string" && cue.awardRevision.length > 0) || Number.isInteger(cue?.page);
+  }
+  function matchesRenderedAward(cue, view) {
+    return Boolean(view?.stageMode === "award" && view.award && !REVEAL_PHASES.has(phase?.()) &&
+      (!cue.awardRevision || view.awardRevision === cue.awardRevision) &&
+      (!Number.isInteger(cue.page) || view.award.page === cue.page) &&
+      (!cue.awardSectionId || view.award.sectionId === cue.awardSectionId) &&
+      (!cue.awardStep || view.award.step === cue.awardStep));
+  }
+  function cancelPendingAwardPlay() {
+    clearTimeout(pendingAwardPlay?.timer);
+    pendingAwardPlay = null;
+    playGateGen++;
+  }
+  function speechBlocked(view) {
+    return view?.video?.active || ["human", "video"].includes(view?.director?.mode) ||
+      view?.avatar?.slotOverride === "hidden";
+  }
+  function checkPendingAwardPlay(fromSync = false) {
+    if (!pendingAwardPlay) return;
+    const { cue, gen, deadline, lastRefreshAt } = pendingAwardPlay;
+    const now = performance.now();
+    if (now >= deadline) {
+      cancelPendingAwardPlay();
+      void report(cue, "failed", { detail: "舞台頒獎頁面尚未同步，請核對後重試" });
+    } else if (matchesRenderedAward(cue, latest)) {
+      clearTimeout(pendingAwardPlay.timer);
+      pendingAwardPlay = null;
+      // Let the caller finish rendering the award cards before starting audio.
+      Promise.resolve().then(() => {
+        if (gen === playGateGen && owns() && !isPanicked && !speechBlocked(latest) &&
+            matchesRenderedAward(cue, latest)) void audio.play(cue);
+      });
+    } else if (fromSync && now - lastRefreshAt >= 250) {
+      pendingAwardPlay.lastRefreshAt = now;
       onRefresh();
     }
+  }
+  function play(cue) {
+    cancelPendingAwardPlay();
+    if (isPanicked) return;
+    if (!isAwardCue(cue) || matchesRenderedAward(cue, latest)) {
+      void audio.play(cue);
+      return;
+    }
+    const now = performance.now();
+    let armed = false;
+    const timer = setTimeout(() => {
+      if (armed) checkPendingAwardPlay();
+    }, awardSyncTimeoutMs);
+    armed = true;
+    pendingAwardPlay = { cue, gen: playGateGen, deadline: now + awardSyncTimeoutMs, lastRefreshAt: now, timer };
+    onRefresh();
   }
 
   function handle(event) {
     let m;
     try { m = JSON.parse(event.data); } catch { return; }
-    if (!owns() || m.stageId !== stageId || epoch !== m.instanceId || m.seq <= lastSeq) return;
+    if (m.stageId !== stageId || (epoch === m.instanceId && m.seq <= lastSeq)) return;
+    if (m.type === "revoke" && (!primary || epoch === m.instanceId)) {
+      revokeGen++;
+      if (primary) lose();
+      return;
+    }
+    if (!owns() || epoch !== m.instanceId) return;
     lastSeq = m.seq;
     switch (m.type) {
       case "stop":
+        cancelPendingAwardPlay();
         if (m.panic) {
           enterPanic(m.showSeq);
           void report(m, audio.quiet() && isVideoQuiet() ? "muted" : "mute-failed");
@@ -749,25 +977,32 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         if (m.config.noRig) stopVisual(true);
         else config(m.config, m.seq);
         break;
-      case "live-start": if (!isPanicked) void audio.live(m); break;
+      case "live-start":
+        cancelPendingAwardPlay();
+        if (!isPanicked) void audio.live(m);
+        break;
       case "live-end": audio.endLive(m); break;
-      case "play": if (!isPanicked) void audio.play(m); break;
+      case "play": play(m); break;
       case "operator": void operator(m); break;
-      case "revoke": lose(); break;
     }
   }
+  function onConnected() {
+    if (destroyed) return;
+    online = true;
+    expireManualClaim();
+    void beat();
+  }
+  function onSourceError() {
+    online = false;
+    expireManualClaim();
+    release();
+  }
   function connect(source) {
-    source.addEventListener("connected", () => {
-      online = true;
-      expireManualClaim();
-      void beat();
-    });
+    if (destroyed || sources.has(source)) return;
+    sources.add(source);
+    source.addEventListener("connected", onConnected);
     source.addEventListener("mc", handle);
-    source.addEventListener("error", () => {
-      online = false;
-      expireManualClaim();
-      release();
-    });
+    source.addEventListener("error", onSourceError);
   }
 
   function sync(view) {
@@ -782,9 +1017,12 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       isPanicked = false;
       panicWatermark = null;
       audio.clearPanic();
+      resumeHiddenAudio();
     }
     latest = view;
     if (!owns()) return;
+    if (speechBlocked(view)) cancelPendingAwardPlay();
+    else checkPendingAwardPlay(true);
     audio.invalidateCheck(view.avatar?.voiceId);
     if (typeof view.director?.sfxMuted === "boolean" && audio.sfxState().muted !== view.director.sfxMuted) {
       audio.setSfxMuted(view.director.sfxMuted);
@@ -802,7 +1040,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
 
   return {
-    stageId, preview, owns, post, connect, sync, embed, claimPrimary, unlock: audio.unlock,
+    stageId, preview, owns, post, connect, destroy, sync, embed, claimPrimary, unlock: audio.unlock,
     playSfx: audio.playSfx, stopSfx: audio.stopSfx, sfxState: audio.sfxState,
     panic, panicked: () => isPanicked
   };

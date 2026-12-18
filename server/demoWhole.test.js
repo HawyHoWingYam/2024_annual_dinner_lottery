@@ -13,8 +13,26 @@ const {reviewToken,validateManifest}=require("./audioPacks");
 const {exampleShow,demoJobs}=require("./testing/demoSpeech");
 const {VERSION,SOURCE,checkSix,inventory,preflightDemoWhole,installDemoWhole,
   EXTRA_VERSION,EXTRA_SOURCE,checkTen,inventoryExtra,preflightDemoExtra,installDemoExtra,
-  AUTO_VERSION,automaticUses,inventoryAutomatic}=require("./testing/demoWhole");
+  AUTO_VERSION,automaticUses,inventoryAutomatic,preflightDemoAutomatic,installDemoAutomatic}=require("./testing/demoWhole");
 const {main,compose,composeExtra,composeAutomatic}=require("./scripts/demo_whole.cjs");
+
+function removeTempRoot(root,expectedPrefix) {
+  if (path.dirname(root)===path.resolve(os.tmpdir()) && path.basename(root).startsWith(expectedPrefix) &&
+      fs.lstatSync(root,{throwIfNoEntry:false})?.isDirectory()) {
+    fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:25});
+  }
+}
+
+function driveCase(file,upper) {
+  return process.platform==="win32" ? file.replace(/^[a-z](?=:)/i,c=>upper ? c.toUpperCase() : c.toLowerCase()) : file;
+}
+
+function tempRoot(t) {
+  const prefix="mc-e2e-whole-test-";
+  const root=fs.mkdtempSync(path.join(path.resolve(os.tmpdir()),prefix));
+  t.after(()=>removeTempRoot(root,prefix));
+  return root;
+}
 
 function mockAudio(n) {
   const b=Buffer.alloc(44+24000);
@@ -28,11 +46,21 @@ function mockAudio(n) {
   return b;
 }
 
-function setup(extra=false) {
-  const base=demoJobs();
+function setup(extra=false,audio) {
+  const base=demoJobs(), hashes=new Map();
   for (const r of base.entries) {
     Object.assign(r,{ext:"wav",sha256:digest("TEST ONLY "+r.takeId),durationMs:800,
       timingSource:r.category==="award-winner"?"estimated":"measured",segments:timedSegments(r.spokenText,800)});
+    if (audio) {
+      if (!hashes.has(r.takeId)) {
+        const bytes=mockAudio(1000+hashes.size);
+        hashes.set(r.takeId,digest(bytes));
+        audio.set(hashes.get(r.takeId),bytes);
+      }
+      r.sha256=hashes.get(r.takeId);
+      r.durationMs=500;
+      r.segments=timedSegments(r.spokenText,500);
+    }
     r.approval=reviewToken(r);
   }
   const baseBytes=Buffer.from(JSON.stringify(base));
@@ -333,8 +361,7 @@ test("rejects an unmarked base before loading and rejects a mismatched verified 
 });
 
 test("installer requires both local markers, the fixed fixture, and a sealed whole package",async t=>{
-  const root=fs.mkdtempSync(path.join(os.tmpdir(),"mc-e2e-whole-test-"));
-  t.after(()=>fs.rmSync(root,{force:true,recursive:true}));
+  const root=tempRoot(t);
   const cache=path.join(root,"data","audio_cache"), source=path.join(root,VERSION);
   fs.mkdirSync(cache,{recursive:true});
   fs.mkdirSync(path.join(source,"audio"),{recursive:true});
@@ -378,3 +405,113 @@ test("CLI requires explicit --extra, matching fixed inputs, and no extra check f
     await assert.rejects(main(argv),/demo_whole\.cjs build/);
   }
 });
+
+const editions=[
+  [VERSION,preflightDemoWhole,installDemoWhole,m=>inventory(m,true)],
+  [EXTRA_VERSION,preflightDemoExtra,installDemoExtra,inventoryExtra],
+  [AUTO_VERSION,preflightDemoAutomatic,installDemoAutomatic,inventoryAutomatic]
+];
+
+function isolated(t) {
+  const root=tempRoot(t), cache=path.join(root,"data","audio_cache");
+  fs.mkdirSync(cache,{recursive:true});
+  fs.writeFileSync(path.join(root,"synthetic.only"),"isolated");
+  fs.writeFileSync(path.join(cache,".synthetic-testing"),"synthetic");
+  return {root,cache};
+}
+
+test("all whole editions reject invalid paths, foreign roots and junctions",async t=>{
+  const {root,cache}=isolated(t), foreign=isolated(t), data=exampleShow();
+  for (const [version,preflight,install] of editions) {
+    const source=path.join(root,version);
+    for (const bad of [null,42,"","  ","bad\0path"]) {
+      const invalid={name:"Error",message:/路徑/};
+      assert.throws(()=>preflight(bad),invalid);
+      await assert.rejects(install(cache,data,bad),invalid);
+      await assert.rejects(install(bad,data,source),invalid);
+    }
+    const other=path.join(foreign.root,version);
+    fs.mkdirSync(other);
+    await assert.rejects(install(cache,data,other),/指定/);
+    for (const link of [source,path.join(source,"audio")]) {
+      fs.symlinkSync(other,link,"junction");
+      assert.throws(()=>preflight(source),/實體/);
+      await assert.rejects(install(cache,data,source),/實體/);
+      fs.unlinkSync(link);
+      fs.mkdirSync(link);
+    }
+    assert.deepEqual(fs.readdirSync(other),[]);
+    assert.deepEqual(fs.readdirSync(cache),[".synthetic-testing"]);
+  }
+});
+
+test("all whole editions reject malformed sealed JSON and inexact digest bytes",async t=>{
+  const {root,cache}=isolated(t);
+  for (const [version,preflight,install] of editions) {
+    const source=path.join(root,version), marker=path.join(source,"synthetic.only");
+    fs.mkdirSync(path.join(source,"audio"),{recursive:true});
+    const reject=async()=>{
+      const error={name:"Error",message:/全句示範索引已改動/};
+      assert.throws(()=>preflight(source),error);
+      await assert.rejects(install(cache,exampleShow(),source),error);
+      assert.deepEqual(fs.readdirSync(cache),[".synthetic-testing"]);
+    };
+    for (const bytes of [Buffer.from([34,255,34]),Buffer.from("\uFEFF{}"),Buffer.from("{")]) {
+      fs.writeFileSync(path.join(source,"manifest.json"),bytes);
+      fs.writeFileSync(marker,digest(bytes));
+      await reject();
+    }
+    fs.writeFileSync(path.join(source,"manifest.json"),"{}");
+    fs.unlinkSync(marker);
+    await reject();
+    fs.symlinkSync(cache,marker,"junction");
+    await reject();
+    fs.unlinkSync(marker);
+    const hash=digest("{}"), highBit=Buffer.from(hash);
+    highBit[0]|=128;
+    for (const bad of [hash+"\r\n",highBit,hash.toUpperCase(),"z".repeat(64)]) {
+      fs.writeFileSync(marker,bad);
+      await reject();
+    }
+  }
+});
+
+function packageFor(version,audio) {
+  const extra=version!==VERSION;
+  const {baseBytes,choices,reply}=setup(extra,audio);
+  const build=extra ? composeExtra : compose;
+  const {manifest}=build(baseBytes,choices,"offline",()=>reply);
+  for (const clip of reply.clips) audio.set(clip.sha256,Buffer.from(clip.audio,"base64"));
+  if (version!==AUTO_VERSION) return manifest;
+  const {payload}=automaticSource();
+  for (const clip of payload.clips) audio.set(clip.sha256,Buffer.from(clip.audio,"base64"));
+  return composeAutomatic(Buffer.from(JSON.stringify(manifest)),payload,baseBytes).manifest;
+}
+
+for (const [version,preflight,install,validate] of editions) {
+  test(version+" enforces ADR-0001, cleans failed staging and accepts mixed drive case",async t=>{
+    const {root,cache}=isolated(t), audio=new Map();
+    const source=driveCase(path.join(fs.realpathSync.native(root),version),true);
+    const folder=path.join(source,"audio");
+    fs.mkdirSync(folder,{recursive:true});
+    const manifest=packageFor(version,audio);
+    const first=manifest.entries[0];
+    for (const change of [{spokenText:"頭獎"},{text:"大獎"},{segments:[{text:"，FT，"}]},
+      {text:"PRIVATE-0"},{segments:[{text:"NAME-2-1"}]}]) {
+      manifest.entries[0]={...first,...change};
+      assert.throws(()=>validate(manifest),/分級/);
+    }
+    manifest.entries[0]=first;
+    const bytes=Buffer.from(JSON.stringify(manifest));
+    fs.writeFileSync(path.join(source,"manifest.json"),bytes);
+    fs.writeFileSync(path.join(source,"synthetic.only"),digest(bytes));
+    const target=driveCase(cache,false);
+    await assert.rejects(install(target,exampleShow(),source),{code:"ENOENT"});
+    assert.deepEqual(fs.readdirSync(cache),[".synthetic-testing"]);
+    for (const row of validate(manifest).values()) {
+      fs.writeFileSync(path.join(folder,row.sha256+".wav"),audio.get(row.sha256));
+    }
+    assert.equal(preflight(driveCase(source,false)).assets,802);
+    assert.equal((await install(target,exampleShow(),source)).activeVersion,version);
+  });
+}

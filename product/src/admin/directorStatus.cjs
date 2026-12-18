@@ -1,6 +1,7 @@
 const { isEditableTarget } = require("../lottery/mcKeys.cjs");
 const body = { frame:"新畫面", face:"面部", pose:"身體", leftHand:"左手", rightHand:"右手", leftFoot:"左腳", rightFoot:"右腳" };
 const alerts = {
+  "recalibrate-required": "鏡頭畫面比例已變更，請按「校正姿勢」重設正面基準",
   "calibration-unavailable": "未能校正，請先企回取景範圍",
   "low-fps": "鏡頭幀率低於 24 fps",
   "camera-start-timeout": "鏡頭啟動逾時，請檢查權限及手動重連",
@@ -14,6 +15,44 @@ const alerts = {
   OverconstrainedError: "鏡頭不支援此設定，請核對選擇",
   Error: "鏡頭或追蹤模型未就緒，請檢查裝置及本機資源"
 };
+
+const STUDIO_NOT_READY_DETAILS = {
+  "duplicate-primary": "偵測到重複主投影，已停用此角色實例，請關閉多餘分頁",
+  "registration-lost": "角色與 Studio 連線中斷，請檢查 Studio 服務並重載主投影",
+  "registration-failed": "角色無法向 Studio 註冊，請確認 Studio 服務正常執行",
+  "rig-timeout": "角色模型載入逾時，請檢查本機資源並重載主投影",
+  "render-failed": "角色畫面渲染異常，已自動停用，請核對顯示卡或重載主投影",
+  "rig-load-failed": "角色模型檔案載入失敗，請檢查本機模型資源",
+  "unknown-character": "找不到指定角色設定，請核對角色編號"
+};
+const STUDIO_STATUSES = {
+  "context-lost": "角色畫面中斷，等候首幀",
+  "unloading": "角色重新載入，等候首幀",
+  "registration-reconnecting": "角色連線中斷，正在自動重連"
+};
+
+function stageWarningNotice(warning, detail) {
+  if (warning && typeof warning === "object") {
+    ({ status: warning, detail } = warning);
+  }
+  const status = typeof warning === "string" ? warning.trim() : "";
+  if (!status) return "";
+  if (status === "error") {
+    return typeof detail === "string" && Object.hasOwn(STUDIO_NOT_READY_DETAILS, detail)
+      ? STUDIO_NOT_READY_DETAILS[detail] : "角色載入失敗";
+  }
+  const notices = warning.split(" · ").map(translateStageSegment).filter(Boolean);
+  return [...new Set(notices)].join(" · ");
+}
+
+function translateStageSegment(segment) {
+  const status = segment.trim();
+  const match = status.match(/[（(]\s*([a-z-]+)\s*[）)]|[:：]\s*([a-z-]+)$/);
+  const code = match?.[1] || match?.[2] || status;
+  if (Object.hasOwn(STUDIO_STATUSES, code)) return STUDIO_STATUSES[code];
+  if (Object.hasOwn(STUDIO_NOT_READY_DETAILS, code)) return STUDIO_NOT_READY_DETAILS[code];
+  return status;
+}
 
 function cameraNotice(signal) {
   if (!signal) return "";
@@ -100,11 +139,23 @@ function roleNotice(d, a) {
   if (mode === "audio") {
     return pack.edgeRoles?.some(r => r.voiceId === voiceId) ? "" : warning + "未有已核音 Edge 備援，唔會改播其他聲線";
   }
+  if (pack.rolesError) return "角色音庫異常，已停聲保護（不會回退原有聲線），請核對版本後恢復";
   if (!pack.activeVersion) return "使用原有聲線，性格及情緒控制表演。分句演繹音庫待核音及安裝";
   const found = pack.roles?.some(r => r.voiceId === voiceId && r.personality === personality && r.emotion === emotion);
   return found ? "" : warning + "嘅聲線、性格及情緒未有完整錄音。缺句會停聲，請先核對音庫";
 }
 
+
+function formatPackInfo({ pack = {}, rehearsal }) {
+  const roles = pack.rolesError
+    ? (pack.activeVersion || "") + "異常（已停聲保護，請核對恢復）"
+    : pack.activeVersion || "原有快取";
+  const edge = pack.edgeError
+    ? (pack.edgeVersion || "") + "異常（請重新驗證）"
+    : pack.edgeVersion || "未匯入";
+  return "角色音庫　" + roles + (rehearsal ? "　·　合成示範組合 " : "　·　已核音組合 ") +
+    (pack.roles?.length || 0) + "　·　Edge 備援 " + edge + "　·　上一版 " + (pack.previousVersion || "—");
+}
 
 // The selected prize already advances when a draw is saved. It cannot tell us
 // which result is still on the screen, especially after an interrupted reveal.
@@ -152,8 +203,35 @@ function roleChoices() {
         if (pending.get(id) === edit) pending.delete(id);
       };
     },
+    beginAll(entries) {
+      const finishes = entries.map(([id, value]) => this.begin(id, value));
+      return () => finishes.forEach(finish => finish());
+    },
     value(id, confirmed) { return pending.get(id)?.value ?? confirmed; },
     waiting(id) { return pending.has(id); }
+  };
+}
+
+function effectiveRole(d, a, choices) {
+  const role = { voiceId: a.voiceId, personality: d.personality, emotion: d.emotion, ...d.pendingRole };
+  return {
+    voiceId: choices.value("aimc-voice-select", role.voiceId),
+    personality: choices.value("mc-personality", role.personality),
+    emotion: choices.value("mc-emotion", role.emotion)
+  };
+}
+
+function guideActionGuard() {
+  let armed = null;
+  return {
+    arm(action, disabled = false) { armed = disabled ? "" : (action || ""); },
+    cancel() { armed = null; },
+    consume(liveAction, buttonAction, disabled = false) {
+      const expected = armed !== null ? armed : (buttonAction || "");
+      armed = null;
+      return !disabled && expected && liveAction && liveAction === expected && liveAction === (buttonAction || "")
+        ? liveAction : null;
+    }
   };
 }
 
@@ -195,15 +273,15 @@ function liveVoiceGuide(state, draft = {}) {
   const selectedOutput = st.selected?.output || "";
   const input = draft.input ?? selectedInput;
   const output = draft.output ?? selectedOutput;
-  if (!selectedInput && !input) {
+  if (!input) {
     return guide("setup", "步驟 1 / 3", "先授權並選擇你的耳麥（記得去主投影分頁按「允許」）",
       "refresh-devices", "授權並列出耳麥", busy);
   }
-  if (input && (input !== selectedInput || output !== selectedOutput)) {
+  if (input !== selectedInput || output !== selectedOutput) {
     return guide("setup", "步驟 2 / 3", "已選好裝置，按右邊一鍵套用並檢查變聲連線",
       "apply-and-check", "套用並自檢", busy);
   }
-  if (selectedInput && !st.liveReady) {
+  if (!st.liveReady) {
     return guide("setup", "步驟 2 / 3", "已綁定咪高峰，按右邊測試變聲器與咪高峰連線",
       "sound-check", "執行變聲自檢", busy);
   }
@@ -212,7 +290,7 @@ function liveVoiceGuide(state, draft = {}) {
 }
 
 module.exports = {
-  liveVoiceGuide, voiceLatencyNotice,
+  liveVoiceGuide, guideActionGuard, effectiveRole, formatPackInfo, voiceLatencyNotice,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
+  cameraNotice, stageWarningNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 };

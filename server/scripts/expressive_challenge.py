@@ -91,6 +91,7 @@ def options(voice=None, scene=None, seed=42, threads=3, maxTokens=160, timeout=1
 
 
 def destination(path):
+    require(not compare._is_remote_path(Path(path)), "請使用本機資料夾")
     path = Path(path).absolute()
     require(path.parent == compare.ARTIFACTS and re.fullmatch("expressive-challenge-[A-Za-z0-9_-]{1,40}", path.name),
             "請用 artifacts/expressive-challenge-01 一類嘅獨立目錄")
@@ -181,11 +182,17 @@ def decode(raw, ext, rate):
             return pcm
         require(rate == 48000, "合成輸出取樣率不符")
         x = compare.np.frombuffer(pcm, dtype="<i2").astype("float64")
+        require(len(x) > 0 and bool(compare.np.isfinite(x).all()), "合成原音含無效取樣")
         y = compare.mix.resample_poly(x, 1, 2)
+        require(len(y) > 0 and bool(compare.np.isfinite(y).all()), "合成音檔重取樣含無效取樣")
         return compare.np.rint(y).clip(-32768,32767).astype("<i2").tobytes()
     with compare.sf.SoundFile(io.BytesIO(raw)) as src:
         require((src.format, src.samplerate, src.channels) == ("MP3", SR, 1), "備援音檔規格不符")
-        return src.read(dtype="int16").astype("<i2").tobytes()
+        samples = src.read(dtype="int16")
+        require(samples.ndim == 1 and samples.size > 0, "備援音檔為空或聲道不符")
+        pcm = samples.astype("<i2").tobytes()
+        require(bool(pcm.strip(b"\0")), "備援音檔無聲")
+        return pcm
 
 
 def baseline_pcm(row, body):
@@ -242,8 +249,7 @@ def assemble(scene, row, baseline, rendered):
 
 
 def write_new(path, data):
-    with path.open("xb") as output:
-        output.write(data)
+    compare._write_atomic_exclusive(path, data, "輸出檔案已存在")
 
 
 def version(folder, voice, scene, kind, pcm, create, **fields):
@@ -306,7 +312,18 @@ def load_verified(folder):
     return expected
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
 def main(argv=None):
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", type=Path, default=compare.ARTIFACTS/"expressive-challenge-01")
     parser.add_argument("--dry-run", action="store_true", help="Verify sources and plan only. No model or audio libraries")
@@ -331,7 +348,7 @@ def main(argv=None):
         for name in compare.THREADS:
             os.environ[name] = "1"
         doc = build(folder, settings, pairs, create=True)
-        write_new(folder/"manifest.json", (json.dumps(doc, ensure_ascii=False, indent=2)+"\n").encode("utf-8"))
+        write_new(folder/"manifest.json", (json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False)+"\n").encode("utf-8"))
         pilot.emit(dict(status="ok", folder=folder.name, pairs=len(doc["groups"]), id=doc["id"]))
         return 0
     except (KeyError, ValueError, TypeError, OSError, EOFError, wave.Error, ImportError, RuntimeError) as error:
@@ -342,5 +359,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
+    _configure_utf8_stdio()
     raise SystemExit(main())

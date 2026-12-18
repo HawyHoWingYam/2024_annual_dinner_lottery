@@ -441,6 +441,7 @@ function roomFixture(t) {
     }
   };
   t.after(() => {
+    t.mock.reset();
     globalThis.Response = RealResponse;
     if (RealPair) globalThis.WebSocketPair = RealPair;
     else delete globalThis.WebSocketPair;

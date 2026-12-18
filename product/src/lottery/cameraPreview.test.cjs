@@ -36,16 +36,39 @@ test("tracking distinguishes unused, missing, fresh and latched regions", () => 
   assert.ok(off.regions.every(r => r.state !== "ok"));
 });
 
-function monitor(decodeBitmap) {
+test("recalibration needs visible face, shoulders and full-mode feet, but not hands", () => {
+  const lowered = { leftHand: false, rightHand: false };
+  for (const signal of [{ recalibrateRequired: true }, { warning: "recalibrate-required" },
+    { warning: "recalibrate-required,low-fps" }]) {
+    for (const mode of ["face", "upper", "full"]) {
+      const result = classify(mode, { ...signal, ...lowered });
+      assert.equal(result.recalibrateRequired, true);
+      assert.equal(result.hint, "鏡頭畫面比例已變更，請按「校正姿勢」重設正面基準");
+    }
+  }
+  const missing = { ...lowered, recalibrateRequired: true, leftFoot: false, rightFoot: false };
+  const off = classifyTrackingRegions("full", { ...missing, rearm: ["frame"] }, false);
+  assert.equal(off.recalibrateRequired, false);
+  assert.match(off.hint, /鏡頭未啟動/);
+  assert.match(classify("full", { ...missing, face: false, rearm: ["pose"] }).hint, /追蹤已鎖定/);
+  assert.match(classify("full", { ...missing, face: false, pose: false }).hint, /未偵測到面部/);
+  assert.match(classify("full", { ...missing, pose: false }).hint, /未偵測到雙肩/);
+  assert.equal(classify("full", missing).hint, "未偵測到左腳／右腳，請稍微站遠一點讓雙腳入鏡");
+  assert.match(classify("full", { ...missing, recalibrateRequired: false }).hint, /左手／右手/);
+  assert.match(classify("full", { warning: "recalibrate-required-extra" }).hint, /追蹤正常/);
+});
+
+function monitor(decodeBitmap, channelOverrides = {}) {
   const messages = [], statuses = [], draws = [], clears = [], timers = new Map();
   let channel, time = 0, serial = 0, closed = 0;
   const ctx = { drawImage: (...args) => draws.push(args), clearRect: (...args) => clears.push(args) };
+  const canvas = { width: 320, height: 180, getContext: () => ctx };
   const controller = createCameraPreviewController({
-    canvas: { width: 320, height: 180, getContext: () => ctx },
+    canvas,
     onStatus: status => statuses.push(status),
     createChannel(name) {
       assert.equal(name, channelName);
-      channel = { postMessage: m => messages.push(m), close: () => closed++ };
+      channel = { postMessage: m => messages.push(m), close: () => closed++, ...channelOverrides };
       return channel;
     },
     createToken: () => "private-" + ++serial,
@@ -54,7 +77,7 @@ function monitor(decodeBitmap) {
     clearInterval(fn) { timers.delete(fn); }
   });
   return {
-    ...controller, messages, draws, clears, timers,
+    ...controller, messages, draws, clears, timers, canvas, get channel() { return channel; },
     opened: () => !!channel, closed: () => closed, status: () => statuses.at(-1),
     tick(ms) {
       for (let i = 0; i < ms; i++) {
@@ -164,6 +187,65 @@ test("an unavailable local channel leaves preview off without starting timers", 
 
 const source = file => fs.readFileSync(path.join(__dirname, file), "utf8");
 const projection = source("projection.js");
+
+test("stop and panic invalidate frames even when channel and canvas teardown fail", async () => {
+  for (const panic of [false, true]) for (const lost of [false, true]) {
+    let decoded = 0;
+    const h = monitor(async () => { decoded++; return { close() {} }; });
+    h.start();
+    const receive = h.channel.onmessage;
+    const calls = [];
+    h.channel.postMessage = msg => { calls.push(msg); throw new Error("closed"); };
+    h.channel.close = () => { calls.push("close"); throw new Error("closed"); };
+    h.canvas.getContext = () => lost ? null : { clearRect() { throw new Error("lost"); } };
+    if (panic) h.syncContext({ connected: true, cameraActive: true, panic });
+    else h.stop("stopped");
+    assert.deepEqual(calls, [{ type: "preview-heartbeat", enabled: false, token: "private-1" }, "close"]);
+    assert.equal(h.channel.onmessage, null);
+    assert.equal(h.timers.size, 0);
+    await receive({ data: { type: "preview-frame", token: "private-1", bytes: new ArrayBuffer(8) } });
+    assert.equal(decoded, 0);
+    assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "stopped" });
+  }
+});
+
+test("lost drawing context releases the decoded bitmap and reports decode-error", async () => {
+  let closed = 0;
+  const h = monitor(async () => ({ close() { closed++; } }));
+  h.start();
+  h.canvas.getContext = () => null;
+  await h.send();
+  assert.equal(closed, 1);
+  assert.deepEqual(h.status(), { enabled: true, receiving: false, reason: "decode-error" });
+});
+
+test("heartbeat failure on start, renewal or resume shuts down preview", () => {
+  for (const phase of ["start", "renew", "resume"]) {
+    const fail = () => { throw new Error("closed"); };
+    const h = monitor(undefined, phase === "start" ? { postMessage: fail } : {});
+    h.start();
+    if (phase === "resume") h.syncContext({ connected: true, cameraActive: false });
+    h.channel.postMessage = fail;
+    if (phase === "resume") h.syncContext({ connected: true, cameraActive: true });
+    if (phase === "renew") h.tick(900);
+    assert.equal(h.closed(), 1);
+    assert.equal(h.timers.size, 0);
+    assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "unsupported" });
+  }
+});
+
+test("panic dispatches control before guarded preview cleanup", async () => {
+  const director = source("../admin/director.js");
+  const apply = director.slice(director.indexOf("async function apply(cmd)"), director.indexOf("\n  }", director.indexOf("async function apply(cmd)")) + 4);
+  const calls = [];
+  const dispatch = vm.runInNewContext("(" + apply + ")", {
+    state: () => ({ director: {} }), cueAllowed: () => true,
+    control(cmd) { calls.push(cmd.action); return "sent"; },
+    preview: { stop(reason) { calls.push(reason); throw new Error("broken preview"); } }
+  });
+  assert.equal(await dispatch({ action: "panic-hide" }), "sent");
+  assert.deepEqual(calls, ["panic-hide", "stopped"]);
+});
 
 test("only the private relay handles preview bytes and no host opens a video device", () => {
   const branch = projection.slice(projection.indexOf('if (m?.type === "AVATAR_STAGE_CAMERA_PREVIEW")'),

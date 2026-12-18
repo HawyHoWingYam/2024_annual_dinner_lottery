@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const winOnly = { skip: process.platform !== "win32" };
 const script = path.resolve(__dirname, "../scripts/start-xiaomi-bridge.ps1");
 const cable = "CABLE Input (VB-Audio Virtual Cable)";
 const serial = "MOCKSERIAL01";
@@ -119,7 +120,7 @@ function fixture(t) {
   return { dir, env, launch, calls };
 }
 
-test("Windows PowerShell 5.1 parses ASCII launcher and all parameters", () => {
+test("Windows PowerShell 5.1 parses ASCII launcher and all parameters", winOnly, () => {
   const bytes = fs.readFileSync(script);
   assert.ok(bytes.every(b => b < 128));
   assert.doesNotMatch(bytes.toString(), /&&|\|\||\?\?|ConvertFrom-Json.*-AsHashtable|ForEach-Object.*-Parallel/i);
@@ -136,7 +137,7 @@ test("Windows PowerShell 5.1 parses ASCII launcher and all parameters", () => {
   assert.deepEqual(names, ["Serial", "CameraFacing", "Resolution", "Fps", "WithMic", "AudioDevice", "NoObsLaunch", "CheckOnly"]);
 });
 
-test("rejects invalid input before discovery", t => {
+test("rejects invalid input before discovery", winOnly, t => {
   const { env } = fixture(t);
   for (const args of [["-CameraFacing", "invalid"], ["-Resolution", "bad"], ["-Resolution", "0x720"],
     ["-Fps", "0"], ["-Fps", "500"], ["-Serial", "MOCKSERIAL01;whoami"], ["-AudioDevice", "   "]]) {
@@ -148,7 +149,7 @@ test("rejects invalid input before discovery", t => {
   assert.ok(!fs.existsSync(env.BRIDGE_LOG));
 });
 
-test("check parses stderr cameras and plans mic without launching", t => {
+test("check parses stderr cameras and plans mic without launching", winOnly, t => {
   const { env, calls } = fixture(t);
   const r = check(env, "-WithMic");
   assert.equal(r.ready, true, r.issues.join(" "));
@@ -169,7 +170,7 @@ test("check parses stderr cameras and plans mic without launching", t => {
   assert.equal(check(env, "-CameraFacing", "back").ready, false);
 });
 
-test("missing device omits serial tokens and uses the configured canvas", t => {
+test("missing device omits serial tokens and uses the configured canvas", winOnly, t => {
   const { env } = fixture(t);
   env.MOCK_DEVICES = "";
   env.XIAOMI_BRIDGE_AUDIO_JSON = JSON.stringify([{ Name: cable, Status: "OK" }, { Name: " " }]);
@@ -185,7 +186,7 @@ test("missing device omits serial tokens and uses the configured canvas", t => {
 });
 
 for (const rate of [44100, 48000]) {
-  test("VB-Cable capture at " + rate + " Hz reports nonfatal format status", t => {
+  test("VB-Cable capture at " + rate + " Hz reports nonfatal format status", winOnly, t => {
     const { env } = fixture(t);
     const pair = formats(rate);
     env.XIAOMI_BRIDGE_AUDIO_FORMATS_JSON = JSON.stringify(pair);
@@ -199,7 +200,7 @@ for (const rate of [44100, 48000]) {
   });
 }
 
-test("partial VB-Cable data distinguishes unknown and known off-rate endpoints", t => {
+test("partial VB-Cable data distinguishes unknown and known off-rate endpoints", winOnly, t => {
   const { env } = fixture(t);
   for (const [value, expected] of [[null, null], [{}, null], [{ cableInput: formats(48000).cableInput }, null],
     [{ cableOutput: formats(44100).cableOutput }, true]]) {
@@ -208,7 +209,7 @@ test("partial VB-Cable data distinguishes unknown and known off-rate endpoints",
   }
 });
 
-test("unauthorized device blocks enumeration and launch", t => {
+test("unauthorized device blocks enumeration and launch", winOnly, t => {
   const { env, calls, launch } = fixture(t);
   env.MOCK_DEVICES = serial + " unauthorized";
   const r = check(env);
@@ -221,7 +222,7 @@ test("unauthorized device blocks enumeration and launch", t => {
   assert.ok(calls().every(c => c.tool === "adb" || c.argv[0] === "--version"));
 });
 
-test("multiple devices require an exact serial", t => {
+test("multiple devices require an exact serial", winOnly, t => {
   const { env } = fixture(t);
   env.MOCK_DEVICES += "\nother device";
   const r = check(env);
@@ -234,7 +235,7 @@ test("multiple devices require an exact serial", t => {
   assert.equal(selected.config.serialSelected, serial);
 });
 
-test("missing audio only blocks mic, missing scrcpy always blocks", t => {
+test("missing audio only blocks mic, missing scrcpy always blocks", winOnly, t => {
   const { env, dir } = fixture(t);
   env.XIAOMI_BRIDGE_AUDIO_JSON = "[]";
   assert.equal(check(env).ready, true);
@@ -248,7 +249,7 @@ test("missing audio only blocks mic, missing scrcpy always blocks", t => {
 });
 
 for (const withMic of [true, false]) {
-  test(withMic ? "launch scopes mic routing and sets OBS cwd" : "camera alone skips OBS and mic", async t => {
+  test(withMic ? "launch scopes mic routing and sets OBS cwd" : "camera alone skips OBS and mic", winOnly, async t => {
     const { env, calls, launch, dir } = fixture(t);
     env.SDL_AUDIODEVICE = "inherited endpoint";
     env.XIAOMI_BRIDGE_AUDIO_FORMATS_JSON = JSON.stringify(formats(44100));
@@ -290,7 +291,7 @@ for (const withMic of [true, false]) {
       assert.equal(obs, undefined);
     }
   });
-  test("live read-only preflight withMic=" + withMic, () => {
+  test("live read-only preflight withMic=" + withMic, winOnly, () => {
     check(clean, ...(withMic ? ["-WithMic"] : []));
   });
 }

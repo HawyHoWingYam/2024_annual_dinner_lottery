@@ -94,8 +94,8 @@ class DressChecks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check_fixture(show)
             show.url = "http://127.0.0.1:12345"
-            Path(folder, "synthetic.only").write_text("isolated")
-            Path(folder, "demo-voices").write_text("other")
+            Path(folder, "synthetic.only").write_text("isolated", encoding="utf-8")
+            Path(folder, "demo-voices").write_text("other", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 check_fixture(show)
             show.api.assert_not_called()

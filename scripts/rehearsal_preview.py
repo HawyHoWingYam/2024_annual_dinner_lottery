@@ -6,10 +6,8 @@ import itertools
 import json
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 if __package__:
@@ -96,6 +94,7 @@ def check_delivery(content):
 
 
 def source(root, name):
+    room.check_local_path(root)
     path = root / room.check_relative(name)
     if path.resolve() != path or not path.is_file() or not path.stat().st_size:
         raise ValueError(f"欠缺或無法核對 {name}")
@@ -110,9 +109,13 @@ def checked_opening(root, folder):
     result = subprocess.run(command, capture_output=True, check=False, timeout=180)
     if result.returncode:
         raise ValueError("請先以 opening_compare.py --verify 核對開獎試音及其原始合成檔")
-    proof = json.loads(result.stdout)
+    try:
+        proof = json.loads(result.stdout)
+        count, comparison_id = proof["count"], proof["comparisonId"]
+    except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError) as exc:
+        raise ValueError("開獎試音驗證結果格式有誤") from exc
     content = source(root, name)
-    if proof["count"] != 70 or proof["comparisonId"] != sha256(content).hexdigest():
+    if count != 70 or comparison_id != sha256(content).hexdigest():
         raise ValueError("試音頁內容已變更")
     return content
 
@@ -125,7 +128,8 @@ def note_for(opening_link):
 
 
 def build(root, showcase, destination, *, opening=None):
-    if root.resolve() != root or not re.fullmatch(r"run-whole[1-9][0-9]*", showcase):
+    room.check_local_path(root)
+    if not re.fullmatch(r"run-whole[1-9][0-9]*", showcase):
         raise ValueError("請指定十句版試演影片的資料夾")
     if not re.fullmatch(r"onigiri-preview-[a-zA-Z0-9_-]+\.zip", destination):
         raise ValueError("請用 onigiri-preview- 開頭的新 ZIP 檔名")
@@ -143,8 +147,8 @@ def build(root, showcase, destination, *, opening=None):
             not {SPEECH, WHOLE, room.MATCH, room.REPORT, *films} <= links.files):
         raise ValueError("請備妥試音和電腦報告，再建立完整的十句版試演包")
     players = {name:source(root, name) for name in (SPEECH, WHOLE)}
-    standard = take_files(players[SPEECH].decode(), False)
-    pairs = take_files(players[WHOLE].decode(), True)
+    standard = take_files(players[SPEECH].decode("utf-8"), False)
+    pairs = take_files(players[WHOLE].decode("utf-8"), True)
     if any(path != standard[key[:-2]] for key, path in pairs.items() if key.endswith("/A")):
         raise ValueError("整句對照與原節奏版本不同")
     if delivery:
@@ -155,9 +159,16 @@ def build(root, showcase, destination, *, opening=None):
     files = links.files | set(standard.values()) | set(pairs.values())
     digests = {}
     target = root / destination
-    if target.exists():
-        raise FileExistsError(destination)
-    with tempfile.TemporaryFile(dir=root) as tmp:
+
+    def verify(tmp_path):
+        with ZipFile(tmp_path) as bundle:
+            if (len(bundle.namelist()) != len(digests) + 1
+                    or set(bundle.namelist()) != set(digests) | {"SHA256SUMS.txt"}
+                    or bundle.read("SHA256SUMS.txt") != sums
+                    or any(sha256(bundle.read(name)).hexdigest() != digest for name, digest in digests.items())):
+                raise ValueError("試演壓縮檔驗證失敗")
+
+    with room._new_file(target, verify) as tmp:
         with ZipFile(tmp, "w", compression=ZIP_DEFLATED, compresslevel=1) as bundle:
             def add(name, content):
                 digest = sha256(content).hexdigest()
@@ -170,21 +181,16 @@ def build(root, showcase, destination, *, opening=None):
                 bundle.writestr(name, content, compress_type=kind)
 
             add("README.txt", note_for(opening_link).encode("utf-8-sig"))
-            add(room.EXTRA_NAME, html.encode())
+            add(room.EXTRA_NAME, html.encode("utf-8"))
             for name in sorted(files):
                 add(name, players[name] if name in players else source(root, name))
-            bundle.writestr("SHA256SUMS.txt", "".join(f"{d}  {n}\n" for n,d in digests.items()))
-        with ZipFile(tmp) as bundle:
-            if (set(bundle.namelist()) != set(digests) | {"SHA256SUMS.txt"}
-                    or any(sha256(bundle.read(name)).hexdigest() != digest for name,digest in digests.items())):
-                raise ValueError("試演壓縮檔驗證失敗")
-        tmp.seek(0)
-        with target.open("xb") as out:
-            shutil.copyfileobj(tmp, out)
+            sums = "".join(f"{d}  {n}\n" for n, d in digests.items()).encode("utf-8")
+            bundle.writestr("SHA256SUMS.txt", sums)
     return len(digests), target
 
 
 def main(argv=None):
+    room._configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--showcase", default="run-whole3")
     parser.add_argument("--out", default="onigiri-preview-03.zip")

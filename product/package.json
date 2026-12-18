@@ -6,7 +6,7 @@
   },
   "scripts": {
     "build": "webpack --mode=production",
-    "test": "node --test src/lottery/*.test.cjs",
+    "test": "node scripts/run-tests.cjs",
     "dev": "webpack-dev-server --config webpack.dev.js --mode=development",
     "start": "cd dist && node ../../server/server.js",
     "serve": "npm run build && npm run start"

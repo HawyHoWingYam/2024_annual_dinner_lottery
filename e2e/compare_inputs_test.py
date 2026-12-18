@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -24,6 +25,36 @@ def put(path, value=b"placeholder"):
         value = json.dumps(value).encode()
     path.write_bytes(value)
     return path
+
+
+class RealTreeTests(unittest.TestCase):
+    def test_allowlisted_files(self):
+        for folder, names in [(tool.ROOT, tool.CORE + tool.TEMPLATES), (tool.ROOT / "e2e", tool.SUITE),
+                              (tool.ROOT / "server/scripts", tool.VOICE)]:
+            for name in names:
+                self.assertTrue((folder / name).is_file(), name)
+        studio = tool.ROOT.parent / "langcore-live2d-studio"
+        if studio.exists():
+            self.check_studio(studio)
+
+    def check_studio(self, studio):
+        for name in tool.STUDIO:
+            self.assertTrue((studio / name).is_file(), name)
+        for source in ("src/StageApp.tsx", "src/engine/stageCamera.ts", "src/PetApp.tsx"):
+            path = studio / source
+            imports = re.findall(r"""\b(?:from\s*|import\s*\(?\s*)['"](\.\.?/[^'"]+)['"]""",
+                                 path.read_text(encoding="utf-8"))
+            self.assertTrue(imports, source)
+            for spec in imports:
+                target = (path.parent / spec).resolve().relative_to(studio).as_posix()
+                if not target.endswith(".ts"):
+                    target += ".ts"
+                if not re.fullmatch(r"src/(engine|types|characters)/[^/]+\.ts", target):
+                    continue
+                # PetApp's audio analyzer and agent driver are pet-only.
+                if source == "src/PetApp.tsx" and target in ("src/engine/faceTracker.ts", "src/engine/agentDriver.ts"):
+                    continue
+                self.assertIn(target, tool.STUDIO, source)
 
 
 class CompareInputsTests(unittest.TestCase):
@@ -99,6 +130,27 @@ class CompareInputsTests(unittest.TestCase):
         self.assertEqual(result, status, out.getvalue())
         self.assertNotIn("PRIVATE", out.getvalue())
         return json.loads(out.getvalue())
+
+    def test_runtime_provenance(self):
+        self.reference_copy()
+        for group, folder, allowlist, names in (
+            ("studio", self.b.parent / "studio", tool.STUDIO,
+             ["src/engine/stageOrigin.ts", "src/engine/stageRegistration.ts",
+              "src/engine/stageCameraPreview.ts", "src/engine/petEmbedGuard.ts"]),
+            ("voice", self.b / "server/scripts", tool.VOICE,
+             ["meanvc_engine.py", "rvc_engine.py", "requirements-voice-gpu.txt"]),
+            ("suite", self.b / "e2e", tool.SUITE, ["handoff_video.py", "showcase.py"]),
+        ):
+            for name in names:
+                with self.subTest(name=name):
+                    self.assertIn(name, allowlist)
+                    path = folder / name
+                    original = path.read_bytes()
+                    try:
+                        put(path, b"changed")
+                        self.assertEqual(self.run_tool(self.b, 1)["changed"], [group])
+                    finally:
+                        put(path, original)
 
     def reference_copy(self):
         self.run_tool(self.a, 0, "--out")

@@ -1,3 +1,4 @@
+const { randomInt, randomUUID } = require("node:crypto");
 const express = require("express");
 const bodyParser = require("body-parser");
 const path = require("path");
@@ -50,31 +51,100 @@ function resolveBindHost(rawHost = process.env.HOST) {
   return trimmed || "127.0.0.1";
 }
 
-function isAllowedCorsOrigin(origin, hostHeader) {
-  if (typeof origin !== "string" || !origin.trim()) return false;
-  let parsed;
+const MAX_SPEAK_RAW_TEXT_LENGTH = 2000;
+
+function neutralizeCsvFormulaCell(value) {
+  const str = String(value ?? "");
+  return /^[ ]*[=+\-@\t\r]/.test(str) ? "'" + str : str;
+}
+
+// Keep the recovery audit byte-for-byte intact. Only downloads get spreadsheet escaping.
+function buildDownloadAuditCsv(records = []) {
+  const rows = records.map(rec => help.recordToAuditRow(rec).map(neutralizeCsvFormulaCell));
+  return csvData.formatCsv(help.AUDIT_HEADERS, rows, { bom: true });
+}
+
+function cryptoRandomFloat() {
+  return randomInt(0, 0x100000000) / 0x100000000;
+}
+
+function bareHostname(hostname) {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "");
+}
+
+function isLoopback(host) {
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+function parseHostHeader(hostHeader) {
+  if (typeof hostHeader !== "string" || !hostHeader || /[\s@/?#\\]/.test(hostHeader)) return null;
   try {
-    parsed = new URL(origin);
-  } catch (_) {
+    const parsed = new URL("http://" + hostHeader);
+    return parsed.host === hostHeader.toLowerCase() ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedHostHeader(hostHeader, { bindHost } = {}) {
+  const parsed = parseHostHeader(hostHeader);
+  if (!parsed) return false;
+  const host = bareHostname(parsed.hostname);
+  if (isLoopback(host)) return true;
+  const bind = bareHostname(String(bindHost || "").trim());
+  return bind === "0.0.0.0" || bind === "::" ? net.isIP(host) !== 0 : host === bind;
+}
+
+function parseLoopbackStudioOrigin(raw) {
+  if (typeof raw !== "string" || /[\\\x00-\x1f\x7f]/.test(raw) ||
+      !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/i.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password || url.port === "0" || url.pathname !== "/") return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedCorsOrigin(origin, hostHeader, {
+  bindHost,
+  studioUrl = avatarBridgeModule.DEFAULT_STUDIO_URL,
+  extraLoopbackPorts = [8888]
+} = {}) {
+  const target = parseHostHeader(hostHeader);
+  if (!target || typeof origin !== "string") return false;
+  const host = bareHostname(target.hostname);
+  const bind = bareHostname(String(bindHost || "").trim());
+  const allowedTarget = bind
+    ? isAllowedHostHeader(hostHeader, { bindHost: bind })
+    : isLoopback(host) || net.isIP(host) !== 0;
+  if (!allowedTarget) return false;
+
+  try {
+    const parsed = new URL(origin);
+    if (!["http:", "https:"].includes(parsed.protocol) || parsed.origin !== origin.toLowerCase()) return false;
+    const local = isLoopback(bareHostname(parsed.hostname));
+    if (parsed.host === target.host || (local && isLoopback(host) && parsed.port === target.port)) return true;
+    if (local && parsed.protocol === "http:" && extraLoopbackPorts.includes(Number(parsed.port || 80))) return true;
+
+    const studio = parseLoopbackStudioOrigin(studioUrl);
+    if (!studio) return false;
+    return local && parsed.protocol === studio.protocol && parsed.port === studio.port;
+  } catch {
     return false;
   }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  const hostname = parsed.hostname.toLowerCase();
-  if (
-    hostname === "127.0.0.1" ||
-    hostname === "localhost" ||
-    hostname === "[::1]" ||
-    hostname === "::1"
-  ) {
-    return true;
-  }
-  const normalizedHost = String(hostHeader || "").trim().toLowerCase();
-  const bareHost = hostname.replace(/^\[|\]$/g, "");
-  return Boolean(
-    normalizedHost &&
-    net.isIP(bareHost) !== 0 &&
-    parsed.host.toLowerCase() === normalizedHost
-  );
+}
+
+function setHtmlHeaders(res, filePath) {
+  if (!/\.html?$/i.test(filePath)) return;
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+}
+
+function setStaticMediaHeaders(res) {
+  res.setHeader("X-Content-Type-Options", "nosniff");
 }
 
 function sortRecordsNewestFirst(records = []) {
@@ -204,7 +274,227 @@ function resolveCanonicalDir(targetPath) {
   }
 }
 
+function extractStageId(req) {
+  const body = req.body;
+  const bodyId = body && typeof body === "object" && Object.hasOwn(body, "stageId") ? body.stageId : undefined;
+  const headerId = req.headers?.["x-stage-id"];
+  const trimmedHeader = typeof headerId === "string" ? headerId.trim() : null;
+  if (bodyId !== undefined && (typeof bodyId !== "string" || !bodyId.length)) return null;
+  if (headerId !== undefined && !trimmedHeader) return null;
+  if (bodyId !== undefined && trimmedHeader !== null && bodyId !== trimmedHeader) return null;
+  return bodyId ?? trimmedHeader ?? null;
+}
+
+function isWindowsReservedFilename(filename) {
+  if (typeof filename !== "string") return false;
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(filename.split(".", 1)[0].trim());
+}
+
+function invalidPathSegment(name) {
+  return !name || name.startsWith(".") || /[. ]$|[\/\\\u0000-\u001f\u007f<>:"|?*]/.test(name) ||
+    isWindowsReservedFilename(name);
+}
+
+function validateExactVideoFilename(filename) {
+  if (typeof filename !== "string" || filename.length > 255 || invalidPathSegment(filename) ||
+      filename.includes("..") || path.basename(filename) !== filename ||
+      !mediaStore.isAllowedVideoFilename(filename) || !path.parse(filename).name.trim()) {
+    return { ok: false, error: "無效的影片檔名" };
+  }
+  return { ok: true, filename };
+}
+
+function strictlyInside(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+async function retryVideoOperation(operation, { maxAttempts = 5, baseDelayMs = 20 }) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return operation();
+    } catch (err) {
+      if (attempt >= maxAttempts || !["EPERM", "EBUSY", "EACCES"].includes(err.code)) throw err;
+      await new Promise(resolve => setTimeout(resolve, baseDelayMs * attempt));
+    }
+  }
+}
+
+function renameFileWithWindowsRetry(srcPath, destPath, { fsImpl = fs, ...options } = {}) {
+  return retryVideoOperation(() => fsImpl.renameSync(srcPath, destPath), options);
+}
+
+async function unlinkFileWithRetry(filePath, { fsImpl = fs, ...options } = {}) {
+  try {
+    await retryVideoOperation(() => fsImpl.unlinkSync(filePath), options);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+}
+
+function wantsStageView(req) {
+  const view = req?.query?.view;
+  return [view].flat().some(value => typeof value === "string" && value.trim().toLowerCase() === "stage") ||
+    lotteryRounds.isStageDrawRequest({ headers: req?.headers });
+}
+
+function computePlaylistRevision(playlist) {
+  return digest(JSON.stringify(playlist.map(item => [
+    item.filename, item.title, item.defaultMode, Boolean(item.defaultLoop),
+    item.defaultEndBehavior, item.sizeBytes, item.mtimeMs
+  ])));
+}
+
+function createSseHub({
+  maxBufferedBytes = 256 * 1024,
+  maxBackpressureWrites = 3,
+  heartbeatMs = 20000,
+  maxClients = 32
+} = {}) {
+  const clientLimit = Number.isInteger(maxClients) && maxClients > 0 ? maxClients : 32;
+  const clients = new Map();
+
+  function remove(res, { destroy = false } = {}) {
+    const meta = clients.get(res);
+    if (!meta) return;
+    clients.delete(res);
+    res.off("drain", meta.onDrain);
+    res.off("close", meta.onClose);
+    res.off("error", meta.onClose);
+    meta.req?.off("close", meta.onClose);
+    if (destroy) {
+      const socket = res.socket;
+      try {
+        if (res.destroy) res.destroy();
+        else res.end();
+      } catch (_) { /* Still attempt socket teardown. */ }
+      try {
+        if (socket && !socket.destroyed) socket.destroy();
+      } catch (_) { /* Already disconnected. */ }
+    }
+  }
+
+  function add(res, req) {
+    if (clients.has(res)) return true;
+    if (clients.size >= clientLimit) return false;
+    const meta = {
+      req, backpressured: false, stalledWrites: 0, drainAttached: false,
+      onClose: () => remove(res),
+      onDrain() {
+        meta.backpressured = false;
+        meta.stalledWrites = 0;
+        meta.drainAttached = false;
+      }
+    };
+    clients.set(res, meta);
+    res.once("close", meta.onClose);
+    res.once("error", meta.onClose);
+    req?.once("close", meta.onClose);
+    return true;
+  }
+
+  function bufferedBytes(res) {
+    return (Number.isFinite(res.writableLength) ? res.writableLength : 0) +
+      (Number.isFinite(res.socket?.writableLength) ? res.socket.writableLength : 0);
+  }
+
+  function writeClient(res, payload, { isHeartbeat = false } = {}) {
+    const meta = clients.get(res);
+    if (!meta || res.destroyed || res.writableEnded || res.socket?.destroyed) {
+      remove(res);
+      return false;
+    }
+    const current = bufferedBytes(res);
+    const overflow = !isHeartbeat && current + Buffer.byteLength(payload) > maxBufferedBytes;
+    if (current > maxBufferedBytes) {
+      remove(res, { destroy: true });
+      return false;
+    }
+    if (meta.backpressured) {
+      meta.stalledWrites += 1;
+      if (meta.stalledWrites >= maxBackpressureWrites || overflow) {
+        remove(res, { destroy: true });
+        return false;
+      }
+      if (isHeartbeat) return false;
+    } else if (current > 0 && overflow) {
+      remove(res, { destroy: true });
+      return false;
+    }
+
+    let ready;
+    try {
+      ready = res.write(payload);
+    } catch (_) {
+      remove(res, { destroy: true });
+      return false;
+    }
+    if (bufferedBytes(res) > maxBufferedBytes) {
+      remove(res, { destroy: true });
+      return false;
+    }
+    if (!ready && !meta.drainAttached && clients.has(res)) {
+      meta.backpressured = true;
+      meta.drainAttached = true;
+      res.once("drain", meta.onDrain);
+    }
+    return ready;
+  }
+
+  const format = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+  function broadcast(name, data) {
+    if (!clients.size) return;
+    const payload = format(name, data);
+    for (const res of clients.keys()) writeClient(res, payload);
+  }
+  function heartbeat() {
+    for (const res of clients.keys()) writeClient(res, ": ping\n\n", { isHeartbeat: true });
+  }
+  const timer = setInterval(heartbeat, heartbeatMs);
+  timer.unref();
+
+  function close() {
+    clearInterval(timer);
+    for (const res of clients.keys()) {
+      remove(res);
+      try { res.end(); } catch (_) { /* Already disconnected. */ }
+    }
+  }
+  return {
+    add, remove, broadcast, heartbeat, close, size: () => clients.size,
+    canAccept: () => clients.size < clientLimit, maxClients: clientLimit,
+    sendInitial: (res, name, data) => writeClient(res, format(name, data))
+  };
+}
+
+function asyncHandler(fn) {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+const JSON_MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function isJsonContentType(header) {
+  return typeof header === "string" && header.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
+function hasRequestBody(req) {
+  if (req.headers["transfer-encoding"] !== undefined) return true;
+  const length = req.headers["content-length"];
+  if (length === undefined || length === "") return false;
+  const parsed = Number(length);
+  return !Number.isFinite(parsed) || parsed > 0;
+}
+
 function createApp({
+  sseMaxBufferedBytes = 256 * 1024,
+  sseMaxBackpressureWrites = 3,
+  sseHeartbeatMs = 20000,
+  sseMaxClients = 32,
+  maxVideoUploadBytes = mediaStore.MAX_VIDEO_UPLOAD_BYTES,
+  videoFs = fs,
+  videoRenameRetryMs = 20,
   dataDir = path.join(__dirname, "data"),
   cacheDir = path.join(__dirname, "cache"),
   mirrorDir = null,
@@ -214,12 +504,16 @@ function createApp({
   watchFiles = false,
   rehearsal = null,
   offline = false,
-  random = Math.random,
+  bindHost = resolveBindHost(),
+  random = cryptoRandomFloat,
   ttsService,
   avatarBridge,
   live2dStudioUrl = avatarBridgeModule.DEFAULT_STUDIO_URL,
   awardInterWinnerPauseMs = 420
 } = {}) {
+  const resolvedBindHost = resolveBindHost(bindHost);
+  let prebakeInFlight = false;
+  let videoUploadInFlight = false;
   const resolvedDataDir = resolveCanonicalDir(dataDir);
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedMirrorDir =
@@ -230,6 +524,8 @@ function createApp({
           mirror: String(mirrorDir).trim()
         }).mirror
       : null;
+  const activeVideoFs = videoFs;
+  const videoRetry = { fsImpl: activeVideoFs, baseDelayMs: videoRenameRetryMs };
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
   if (rehearsal?.demoAuto && rehearsal.demoExtra !== true) {
@@ -268,6 +564,7 @@ function createApp({
   const resolvedStaticDir = hasExplicitStaticDir ? path.resolve(staticDir) : fallbackDistDir;
 
   const app = express();
+  app.disable("x-powered-by");
 
   let dataset = csvData.loadDataFiles(resolvedDataDir);
   let awardsDataset = csvData.loadAwardsFile(resolvedDataDir);
@@ -288,31 +585,14 @@ function createApp({
   const settings = preferences(resolvedCacheDir);
   Object.assign(showState.avatar, settings.initial?.avatar);
 
-  const sseClients = new Set();
-  const sseHeartbeat = setInterval(() => {
-    for (const res of sseClients) {
-      try {
-        res.write(": ping\n\n");
-      } catch (_) {
-        sseClients.delete(res);
-      }
-    }
-  }, 20000);
-  if (typeof sseHeartbeat.unref === "function") {
-    sseHeartbeat.unref();
-  }
-
-  function broadcastSse(eventName, data) {
-    if (sseClients.size === 0) return;
-    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of sseClients) {
-      try {
-        res.write(payload);
-      } catch (_) {
-        sseClients.delete(res);
-      }
-    }
-  }
+  const sseHub = createSseHub({
+    maxClients: sseMaxClients,
+    maxBufferedBytes: sseMaxBufferedBytes,
+    maxBackpressureWrites: sseMaxBackpressureWrites,
+    heartbeatMs: sseHeartbeatMs
+  });
+  const broadcastSse = sseHub.broadcast;
+  app.getSseClientCount = () => sseHub.size();
 
   function broadcastStateChange(reason = "update") {
     broadcastSse("update", {
@@ -352,7 +632,8 @@ function createApp({
     return !d.active && d.live === "off" && !d.segment;
   });
   function isPrimaryStage(req) {
-    return channel.owns(req.body?.stageId);
+    const stageId = extractStageId(req);
+    return Boolean(stageId && channel.owns(stageId));
   }
   function handleLotteryRoundEvent(event, roundResult) {
     director.round(event, roundResult);
@@ -411,11 +692,11 @@ function createApp({
     playlistCache?.invalidate();
   }
 
-  function getCurrentPlaylist() {
+  function getCurrentPlaylist({ reconcile = true } = {}) {
     const playlist = playlistCache
       ? playlistCache.get(mediaConfig)
       : mediaStore.buildVideoPlaylist(resolvedVideosDir, mediaConfig);
-    showState = showController.reconcileVideoStateWithPlaylist(showState, playlist);
+    if (reconcile) showState = showController.reconcileVideoStateWithPlaylist(showState, playlist);
     return playlist;
   }
 
@@ -581,7 +862,7 @@ function createApp({
     };
   }
 
-  function buildAdminState() {
+  function buildAdminState(playlist = getCurrentPlaylist()) {
     const health = computeCurrentHealth();
     const stats = getQuotaStats();
 
@@ -591,7 +872,6 @@ function createApp({
       state.selectedPrizeId
     );
 
-    const playlist = getCurrentPlaylist();
     const availableVideos = new Set(playlist.map(item => item.filename));
     const activeAward =
       showState.stageMode === "award"
@@ -669,6 +949,7 @@ function createApp({
         missingVideos: missingAwardVideos
       },
       videos: {
+        revision: computePlaylistRevision(playlist),
         items: playlist,
         active: showController.buildStageVideoView(showState, playlist),
         telemetry: showState.telemetry
@@ -853,40 +1134,54 @@ function createApp({
     });
   }
 
-  // Body parsers (5MB limit for CSV uploads)
-  app.use(bodyParser.json({ limit: "5mb" }));
-  app.use(bodyParser.urlencoded({ extended: true, limit: "5mb" }));
-
-  // Handle malformed JSON cleanly under /api
-  app.use((err, req, res, next) => {
-    if (err && err.type === "entity.parse.failed" && req.path.startsWith("/api")) {
-      return res.status(400).json({ ok: false, error: "無效的 JSON 請求內容" });
-    }
-    return next(err);
-  });
-
-  // Scoped CORS & cross-origin guard for /api routes ONLY (loopback & same-origin only)
   app.use("/api", (req, res, next) => {
+    if (!isAllowedHostHeader(req.headers.host, { bindHost: resolvedBindHost })) {
+      return res.status(403).json({ ok: false, error: "不允許的主機位址" });
+    }
     const origin = req.headers.origin;
     res.setHeader("Vary", "Origin");
     if (origin !== undefined) {
-      if (!isAllowedCorsOrigin(origin, req.headers.host)) {
+      if (!isAllowedCorsOrigin(origin, req.headers.host, {
+        studioUrl: activeAvatarBridge.studioUrl ?? null,
+        bindHost: resolvedBindHost
+      })) {
         return res.status(403).json({ ok: false, error: "不允許的跨來源請求" });
       }
       res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name, X-Stage-Id, X-Stage-Client, X-Client-Role");
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
     }
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
+    if (JSON_MUTATION_METHODS.has(req.method)) {
+      const isUpload = req.method === "POST" && req.path.replace(/\/+$/, "") === "/admin/videos/upload";
+      const contentType = req.headers["content-type"];
+      if (!isUpload && (hasRequestBody(req) || contentType !== undefined) && !isJsonContentType(contentType)) {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        req.resume();
+        return res.status(415).json({
+          ok: false, code: "UNSUPPORTED_MEDIA_TYPE", error: "請求須使用 application/json 格式"
+        });
+      }
+    }
     return next();
   });
+
+  // Body parsers (5MB limit for CSV uploads)
+  app.use(bodyParser.json({ limit: "5mb" }));
 
   const apiRouter = express.Router();
 
   // 0. GET /api/events — real-time SSE stream for instant Stage <-> Admin sync
   apiRouter.get("/events", (req, res) => {
+    if (!sseHub.canAccept() || !sseHub.add(res, req)) {
+      res.setHeader("Retry-After", "5");
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(503).json({
+        ok: false, code: "SSE_CAPACITY_EXCEEDED", error: "即時連線數已達上限，請稍候重試"
+      });
+    }
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
@@ -894,16 +1189,7 @@ function createApp({
     if (typeof res.flushHeaders === "function") {
       res.flushHeaders();
     }
-    sseClients.add(res);
-    res.write(
-      `event: connected\ndata: ${JSON.stringify({
-        version: state.version,
-        showSeq: showState.showSeq
-      })}\n\n`
-    );
-    req.on("close", () => {
-      sseClients.delete(res);
-    });
+    sseHub.sendInitial(res, "connected", { version: state.version, showSeq: showState.showSeq });
   });
 
   apiRouter.post("/stage/presence", (req, res) => {
@@ -968,7 +1254,7 @@ function createApp({
   apiRouter.post("/stage/select-prize", (req, res) => {
     if (!canEditLottery(req, res)) return;
     const body = req.body || {};
-    if ((body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+    if (!isPrimaryStage(req)) {
       return res.status(409).json({ ok: false, code: "NOT_PRIMARY", error: "只接受主投影切換獎項。" });
     }
     if (lotteryRounds.blockedByShow(showState)) {
@@ -1236,7 +1522,8 @@ function createApp({
   // 10. GET /api/admin/export/csv
   apiRouter.get("/admin/export/csv", (req, res) => {
     if (lotteryStore.error) return res.status(503).json({ ok: false, error: lotteryStore.error });
-    const csvContent = help.buildAuditCsv(state.records);
+    const csvContent = buildDownloadAuditCsv(state.records);
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", 'attachment; filename="lottery_audit_results.csv"');
     return res.send(Buffer.from(csvContent, "utf8"));
@@ -1263,7 +1550,7 @@ function createApp({
     const stale = body.expectedAwardRevision != null
       ? !revision || revision !== body.expectedAwardRevision
       : body.expectedShowSeq != null && body.expectedShowSeq !== showState.showSeq;
-    if (fromStage && (body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+    if (fromStage && !isPrimaryStage(req)) {
       res.status(409).json({ ok: false, error: "只接受正式主投影翻頁" });
       return false;
     }
@@ -1385,9 +1672,21 @@ function createApp({
   // 13. Seamless Video Deck & Playlist Endpoints
   apiRouter.post("/admin/videos/control", (req, res) => {
     const playlist = getCurrentPlaylist();
-    const result = showController.applyVideoControl(showState, playlist, req.body || {});
+    const result = showController.applyVideoControl(
+      showState,
+      playlist,
+      req.body || {},
+      { liveRevision: director.view().liveRevision }
+    );
     if (!result.ok) {
-      return res.status(400).json({ ok: false, error: result.error });
+      const stale = typeof result.code === "string" && /^STALE_/i.test(result.code);
+      const status = Number.isInteger(result.status) ? result.status : stale ? 409 : 400;
+      return res.status(status).json({
+        ok: false,
+        ...(result.code ? { code: result.code } : {}),
+        error: result.error,
+        ...(status === 409 ? { state: buildAdminState() } : {})
+      });
     }
     // Check the resolved mode, including playlist defaults and next/prev.
     if (lotteryStore.active() && result.showState.video.active && result.showState.video.mode === "fullscreen") {
@@ -1404,90 +1703,126 @@ function createApp({
   });
 
   apiRouter.post("/admin/videos/upload", (req, res) => {
+    if (videoUploadInFlight) {
+      req.resume();
+      return res.status(409).json({
+        ok: false, code: "UPLOAD_IN_PROGRESS", error: "目前已有影片正在上傳中，請稍候完成後再試。"
+      });
+    }
     const rawFilename = req.headers["x-file-name"] || req.query.filename || "";
     const sanitized = mediaStore.sanitizeVideoFilename(rawFilename);
-    if (!sanitized.ok) {
+    const targetPath = sanitized.ok && path.resolve(resolvedVideosDir, sanitized.filename);
+    if (!sanitized.ok || isWindowsReservedFilename(sanitized.filename) || !strictlyInside(resolvedVideosDir, targetPath)) {
       req.resume();
-      return res.status(400).json({ ok: false, error: sanitized.error });
+      return res.status(400).json({ ok: false, error: sanitized.error || "無效的影片檔名" });
     }
 
-    fs.mkdirSync(resolvedVideosDir, { recursive: true });
-    const targetPath = path.join(resolvedVideosDir, sanitized.filename);
-    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-    const writeStream = fs.createWriteStream(tmpPath);
-
+    const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+    videoUploadInFlight = true;
+    let lockReleased = false;
+    const releaseUploadLock = () => {
+      if (lockReleased) return;
+      lockReleased = true;
+      videoUploadInFlight = false;
+    };
+    let writeStream;
+    try {
+      activeVideoFs.mkdirSync(resolvedVideosDir, { recursive: true });
+      writeStream = activeVideoFs.createWriteStream(tmpPath, { flags: "wx" });
+    } catch (err) {
+      releaseUploadLock();
+      console.error("[video] 寫入影片檔案失敗", err);
+      req.resume();
+      return res.status(500).json({ ok: false, code: "VIDEO_WRITE_FAILED", error: "寫入影片檔案失敗" });
+    }
     let receivedBytes = 0;
     let failed = false;
+    let finished = false;
+    let streamClosed = false;
+    let ownsTmpFile = true;
 
-    const failUpload = (statusCode, errorMsg) => {
+    const failUpload = (statusCode, errorMsg, code) => {
       if (failed) return;
       failed = true;
+      req.unpipe(writeStream);
+      req.resume();
+      const cleanup = async () => {
+        try {
+          if (ownsTmpFile) await unlinkFileWithRetry(tmpPath, videoRetry);
+        } catch (err) {
+          console.error("[video] 清理暫存檔失敗", err);
+        } finally {
+          releaseUploadLock();
+        }
+        if (!res.headersSent && !res.writableEnded) {
+          if (statusCode === 413) res.setHeader("Connection", "close");
+          res.status(statusCode).json({ ok: false, error: errorMsg, ...(code ? { code } : {}) });
+        }
+      };
+      if (streamClosed || writeStream.closed) return cleanup();
+      writeStream.once("close", cleanup);
       writeStream.destroy();
-      try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      } catch (_) {
-        // Ignore cleanup failure
-      }
-      if (!res.headersSent) {
-        res.status(statusCode).json({ ok: false, error: errorMsg });
-      }
     };
 
     req.on("data", chunk => {
       if (failed) return;
       receivedBytes += chunk.length;
-      if (receivedBytes > mediaStore.MAX_VIDEO_UPLOAD_BYTES) {
-        req.pause();
-        failUpload(413, "影片檔案超過 2GB 上限");
-      }
+      if (receivedBytes > maxVideoUploadBytes) failUpload(413, "影片檔案超過 2GB 上限");
     });
-
-    req.on("aborted", () => {
-      failUpload(499, "影片上傳已中斷");
+    req.on("aborted", () => failUpload(499, "影片上傳已中斷"));
+    req.on("close", () => {
+      if (!req.complete && !finished && !failed) failUpload(499, "影片上傳已中斷");
     });
-
     req.on("error", err => {
-      failUpload(400, `讀取上傳串流失敗：${err.message}`);
+      console.error("[video] 讀取上傳串流失敗", err);
+      failUpload(400, "讀取上傳串流失敗", "VIDEO_UPLOAD_STREAM_ERROR");
     });
-
     writeStream.on("error", err => {
-      failUpload(500, `寫入影片檔案失敗：${err.message}`);
+      if (err.code === "EEXIST") ownsTmpFile = false;
+      console.error("[video] 寫入影片檔案失敗", err);
+      failUpload(500, "寫入影片檔案失敗", "VIDEO_WRITE_FAILED");
     });
 
-    writeStream.on("finish", () => {
-      if (failed) return;
-      if (receivedBytes <= 0) {
-        failUpload(400, "上傳的影片內容為空");
+    writeStream.once("finish", () => { finished = true; });
+    writeStream.once("close", async () => {
+      streamClosed = true;
+      if (failed || !finished) {
+        if (!failed) releaseUploadLock();
         return;
       }
+      if (receivedBytes <= 0) return failUpload(400, "上傳的影片內容為空");
       try {
-        fs.renameSync(tmpPath, targetPath);
+        await renameFileWithWindowsRetry(tmpPath, targetPath, videoRetry);
       } catch (err) {
-        failUpload(500, `儲存影片檔案失敗：${err.message}`);
-        return;
+        console.error("[video] 儲存影片檔案失敗", err);
+        return failUpload(500, "儲存影片檔案失敗", "VIDEO_SAVE_FAILED");
       }
 
-      invalidateVideoCache();
-      const currentPlaylist = getCurrentPlaylist();
-      mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
-        items: currentPlaylist.map(item => ({
-          filename: item.filename,
-          title: item.title,
-          defaultMode: item.defaultMode,
-          defaultLoop: item.defaultLoop,
-          defaultEndBehavior: item.defaultEndBehavior
-        }))
-      });
-      showState.showSeq += 1;
-      broadcastStateChange("video-upload");
-
-      if (!res.headersSent) {
-        res.json({
-          ok: true,
-          filename: sanitized.filename,
-          sizeBytes: receivedBytes,
-          state: buildAdminState()
+      try {
+        invalidateVideoCache();
+        const currentPlaylist = getCurrentPlaylist();
+        mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
+          items: currentPlaylist.map(item => ({
+            filename: item.filename,
+            title: item.title,
+            defaultMode: item.defaultMode,
+            defaultLoop: item.defaultLoop,
+            defaultEndBehavior: item.defaultEndBehavior
+          }))
         });
+        showState.showSeq += 1;
+        broadcastStateChange("video-upload");
+        const state = buildAdminState();
+        releaseUploadLock();
+        if (!res.headersSent) {
+          res.json({ ok: true, filename: sanitized.filename, sizeBytes: receivedBytes, state });
+        }
+      } catch (err) {
+        console.error("[video] 儲存影片檔案失敗", err);
+        releaseUploadLock();
+        if (!res.headersSent) {
+          res.status(500).json({ ok: false, code: "VIDEO_SAVE_FAILED", error: "儲存影片檔案失敗" });
+        }
       }
     });
 
@@ -1499,28 +1834,48 @@ function createApp({
     if (!incomingItems) {
       return res.status(400).json({ ok: false, error: "請提供有效的 items 清單陣列" });
     }
+    const { expectedShowSeq, expectedPlaylistRevision } = req.body;
     invalidateVideoCache();
+    if (expectedShowSeq != null || expectedPlaylistRevision != null) {
+      // Reconciliation can advance showSeq if the playing file vanished.
+      const currentPlaylist = getCurrentPlaylist({ reconcile: false });
+      const staleSeq = expectedShowSeq != null &&
+        (!Number.isSafeInteger(expectedShowSeq) || expectedShowSeq !== showState.showSeq);
+      const staleRevision = expectedPlaylistRevision != null &&
+        (typeof expectedPlaylistRevision !== "string" ||
+          expectedPlaylistRevision.trim() !== computePlaylistRevision(currentPlaylist));
+      if (staleSeq || staleRevision) {
+        return res.status(409).json({
+          ok: false, code: "PLAYLIST_CHANGED",
+          error: "影片播放清單已被其他操作更新，請重新核對最新清單後再儲存。",
+          state: buildAdminState(currentPlaylist)
+        });
+      }
+    }
     mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, { items: incomingItems });
-    getCurrentPlaylist();
+    const updatedPlaylist = getCurrentPlaylist();
     showState.showSeq += 1;
     broadcastStateChange("video-playlist-update");
-    return res.json({ ok: true, state: buildAdminState() });
+    return res.json({ ok: true, playlistRevision: computePlaylistRevision(updatedPlaylist), state: buildAdminState(updatedPlaylist) });
   });
 
   apiRouter.delete("/admin/videos/:filename", (req, res) => {
-    const sanitized = mediaStore.sanitizeVideoFilename(req.params.filename || "");
-    if (!sanitized.ok) {
-      return res.status(400).json({ ok: false, error: sanitized.error });
+    const validated = validateExactVideoFilename(req.params.filename);
+    if (!validated.ok) return res.status(400).json(validated);
+    const { filename } = validated;
+    const targetPath = path.resolve(resolvedVideosDir, filename);
+    if (!strictlyInside(resolvedVideosDir, targetPath)) {
+      return res.status(400).json({ ok: false, error: "無效的影片檔名" });
     }
-    const targetPath = path.join(resolvedVideosDir, sanitized.filename);
+    const missing = () => res.status(404).json({ ok: false, error: `找不到影片檔案：${filename}` });
     let fileStat;
     try {
-      fileStat = fs.statSync(targetPath);
+      fileStat = activeVideoFs.lstatSync(targetPath);
+      if (!fileStat.isFile() || fileStat.isSymbolicLink()) return missing();
     } catch (err) {
-      if (err.code === "ENOENT") {
-        return res.status(404).json({ ok: false, error: `找不到影片檔案：${sanitized.filename}` });
-      }
-      return res.status(500).json({ ok: false, error: `讀取影片資訊失敗：${err.message}` });
+      if (err.code === "ENOENT") return missing();
+      console.error("[video] 讀取影片資訊失敗", err);
+      return res.status(500).json({ ok: false, code: "VIDEO_STAT_FAILED", error: "讀取影片資訊失敗" });
     }
 
     const rawExpectedSize = req.query.expectedSizeBytes ?? req.body?.expectedSizeBytes;
@@ -1539,26 +1894,27 @@ function createApp({
         return res.status(409).json({
           ok: false,
           code: "VIDEO_CHANGED",
-          error: `影片「${sanitized.filename}」在確認期間已被覆蓋或更新，已取消刪除。請核對最新清單後再操作。`,
+          error: `影片「${filename}」在確認期間已被覆蓋或更新，已取消刪除。請核對最新清單後再操作。`,
           state: buildAdminState()
         });
       }
     }
 
-    if (showState.video.active && showState.video.filename === sanitized.filename) {
+    if (showState.video.active && showState.video.filename === filename) {
       const stopped = showController.applyVideoControl(showState, getCurrentPlaylist(), { action: "stop" });
       if (stopped.ok) showState = stopped.showState;
     }
 
     try {
-      fs.unlinkSync(targetPath);
+      activeVideoFs.unlinkSync(targetPath);
     } catch (err) {
-      return res.status(500).json({ ok: false, error: `刪除影片失敗：${err.message}` });
+      console.error("[video] 刪除影片失敗", err);
+      return res.status(500).json({ ok: false, code: "VIDEO_DELETE_FAILED", error: "刪除影片失敗" });
     }
 
     invalidateVideoCache();
     mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
-      items: (mediaConfig.items || []).filter(item => item.filename !== sanitized.filename)
+      items: (mediaConfig.items || []).filter(item => item.filename !== filename)
     });
     getCurrentPlaylist();
     showState.showSeq += 1;
@@ -1567,10 +1923,13 @@ function createApp({
   });
 
   apiRouter.post("/stage/video-telemetry", (req, res) => {
-    if ((req.body?.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+    if (!isPrimaryStage(req)) {
       return res.status(409).json({ok:false, error:"只接受正式主投影回報"});
     }
     const result = showController.applyVideoTelemetry(showState, req.body || {});
+    if (result.ignored === true) {
+      return res.json({ ok: true, stateChanged: false, ignored: true });
+    }
     showState = result.showState;
     broadcastSse("telemetry", showState.telemetry);
     if (result.stateChanged) {
@@ -1580,16 +1939,17 @@ function createApp({
   });
 
   // 14. AI MC Director, TTS Pre-bake & Fallback Audio Endpoints
-  apiRouter.get("/admin/avatar/status", async (req, res) => {
+  apiRouter.get("/admin/avatar/status", asyncHandler(async (req, res) => {
+    res.set("Cache-Control", "no-store");
     const health = await activeAvatarBridge.checkStatus({ force: Boolean(req.query.force) });
     return res.json({
       ok: true,
       live2dHealth: health,
       cacheCoverage: cacheCoverage()
     });
-  });
+  }));
 
-  apiRouter.post("/admin/avatar/control", async (req, res) => {
+  apiRouter.post("/admin/avatar/control", asyncHandler(async (req, res) => {
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
     if (command === "set-draw-key-lock") {
@@ -1598,7 +1958,7 @@ function createApp({
       }
       showState = showController.applyAvatarControl(showState, body).showState;
       broadcastStateChange(command);
-      return res.json({ ok: true, drawKeyLocked: showState.drawKeyLocked, state: buildAdminState() });
+      return res.json({ ok: true, drawKeyLocked: showState.drawKeyLocked, state: wantsStageView(req) ? buildStageState() : buildAdminState() });
     }
     if (rehearsal && !rehearsal.enableDevices && (
       ["takeover", "sound-check", "refresh-devices", "set-devices", "set-aec-ns", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
@@ -1623,16 +1983,16 @@ function createApp({
     if (body.action === "refresh-pack") {
       const d = director.view();
       if (d.segment || d.active || d.live !== "off") return res.status(409).json({ ok: false, error: "請先完成環節並停聲再更新音庫" });
-      activeTtsService.refreshPacks?.();
+      await activeTtsService.refreshPacks?.();
       if (!activeTtsService.setPackChangeHandler) packChanged();
     } else {
       const result = director.control(body);
       if (!result.ok) return res.status(400).json(result);
     }
-    return res.json({ ok: true, state: buildAdminState() });
-  });
+    return res.json({ ok: true, state: wantsStageView(req) ? buildStageState() : buildAdminState() });
+  }));
 
-  apiRouter.post("/admin/avatar/speak", async (req, res) => {
+  apiRouter.post("/admin/avatar/speak", asyncHandler(async (req, res) => {
     const body = req.body || {};
     if (showState.video.active) {
       return res.status(400).json({ ok: false, error: "目前正在播放影片，請先暫停或關閉影片後再使用 AI MC 播報" });
@@ -1676,7 +2036,11 @@ function createApp({
         motionPreset = "roof_open_hype";
       }
     } else {
-      text = ttsModule.sanitizeNonTieredText(String(body.text || "").trim());
+      const rawText = String(body.text || "");
+      if (rawText.length > MAX_SPEAK_RAW_TEXT_LENGTH) {
+        return res.status(400).json({ ok: false, error: "單次臨時播報台詞內容過長，請縮減至 2000 字以內" });
+      }
+      text = ttsModule.sanitizeNonTieredText(rawText.trim());
       if (!text) {
         return res.status(400).json({ ok: false, error: "請輸入要由 AI MC 播報的台詞" });
       }
@@ -1700,44 +2064,77 @@ function createApp({
     if (!cueRes.ok) return res.status(409).json(cueRes);
     return res.json({
       ...cueRes, spokenText: text,
-      state: buildAdminState()
+      state: wantsStageView(req) ? buildStageState() : buildAdminState()
     });
-  });
+  }));
 
-  apiRouter.post("/admin/avatar/prebake", async (req, res) => {
+  apiRouter.post("/admin/avatar/prebake", asyncHandler(async (req, res) => {
     if (offlinePlayback) return res.status(409).json({ok:false, error:"離線播放中。請用「重新核對音庫」檢查本機檔案。"});
-    const body = req.body || {};
-    const targetVoices = body.allVoices
-      ? Object.keys(ttsModule.VOICE_PROFILES)
-      : [showState.avatar.voiceId];
-    const summary = await activeTtsService.prebakeDataset({
-      voiceIds: targetVoices,
-      awardsSections: awardsDataset.sections,
-      prizes: dataset.prizes,
-      concurrency: 3,
-      force: Boolean(body.force),
-      timeoutMs: 10000
-    });
-    return res.json({
-      ok: summary.ok,
-      summary,
-      state: buildAdminState()
-    });
-  });
+    if (prebakeInFlight) {
+      return res.status(409).json({
+        ok: false, code: "PREBAKE_IN_PROGRESS", error: "語音預熱正在進行中，請稍候完成後再操作。"
+      });
+    }
+    prebakeInFlight = true;
+    try {
+      const body = req.body || {};
+      const targetVoices = body.allVoices
+        ? Object.keys(ttsModule.VOICE_PROFILES)
+        : [showState.avatar.voiceId];
+      const summary = await activeTtsService.prebakeDataset({
+        voiceIds: targetVoices,
+        awardsSections: awardsDataset.sections,
+        prizes: dataset.prizes,
+        concurrency: 3,
+        force: Boolean(body.force),
+        timeoutMs: 10000
+      });
+      return res.json({
+        ok: summary.ok,
+        summary,
+        state: buildAdminState()
+      });
+    } catch (err) {
+      console.error("[tts] 語音預熱失敗", err);
+      return res.status(500).json({ ok: false, code: "PREBAKE_FAILED", error: "語音預熱失敗" });
+    } finally {
+      prebakeInFlight = false;
+    }
+  }));
 
   apiRouter.get("/avatar/audio/*", (req, res) => {
-    const rawRel = String(req.params[0] || "").trim();
-    if (!rawRel || rawRel.includes("..") || !/\.(mp3|wav)$/i.test(rawRel)) {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const rawRel = String(req.params[0] || "");
+    const parts = rawRel.split("/");
+    const filename = parts.at(-1);
+    const ext = path.extname(filename).toLowerCase();
+    if (parts.some(invalidPathSegment) || ![".mp3", ".wav"].includes(ext) || !path.parse(filename).name.trim()) {
       return res.status(400).json({ ok: false, error: "無效的音訊路徑" });
     }
-    const target = path.resolve(activeTtsService.cacheDir, rawRel);
-    const cacheRootWithSep = activeTtsService.cacheDir.endsWith(path.sep)
-      ? activeTtsService.cacheDir
-      : activeTtsService.cacheDir + path.sep;
-    if (!target.startsWith(cacheRootWithSep) || !fs.existsSync(target)) {
-      return res.status(404).json({ ok: false, error: "找不到對應的快取音訊檔" });
+    const missing = () => res.status(404).json({ ok: false, error: "找不到對應的快取音訊檔" });
+    let realTarget;
+    try {
+      let dir = path.resolve(activeTtsService.cacheDir);
+      const isDirectory = name => {
+        const stat = fs.lstatSync(name);
+        return stat.isDirectory() && !stat.isSymbolicLink();
+      };
+      if (!isDirectory(dir)) return missing();
+      const canonicalRoot = fs.realpathSync(dir);
+      for (const part of parts.slice(0, -1)) {
+        dir = path.join(dir, part);
+        if (!isDirectory(dir)) return missing();
+      }
+      const target = path.join(dir, filename);
+      const stat = fs.lstatSync(target);
+      if (!stat.isFile() || stat.isSymbolicLink()) return missing();
+      realTarget = fs.realpathSync(target);
+      if (!strictlyInside(canonicalRoot, realTarget)) return missing();
+    } catch {
+      return missing();
     }
-    return res.sendFile(target);
+    res.type(ext === ".wav" ? "audio/wav" : "audio/mpeg");
+    return res.sendFile(realTarget);
   });
 
   // 15. Local CC0 SFX stinger endpoints (/api/sfx, /api/sfx/:name)
@@ -1745,14 +2142,14 @@ function createApp({
 
   // Unknown /api routes -> clean 404 JSON
   apiRouter.use((req, res) => {
-    res.status(404).json({ ok: false, error: `找不到 API 路徑：${req.originalUrl}` });
+    res.status(404).json({ ok: false, code: "NOT_FOUND", error: "找不到 API 路徑" });
   });
 
   app.use("/api", apiRouter);
 
   // Serve prize/static images and streamed videos explicitly from dataDir
-  app.use("/server/data/img", express.static(path.join(resolvedDataDir, "img")));
-  app.use("/server/data/videos", express.static(resolvedVideosDir));
+  app.use("/server/data/img", express.static(path.join(resolvedDataDir, "img"), { setHeaders: setStaticMediaHeaders }));
+  app.use("/server/data/videos", express.static(resolvedVideosDir, { setHeaders: setStaticMediaHeaders }));
 
   // Admin shortcut redirect
   app.get("/admin", (req, res) => {
@@ -1768,11 +2165,13 @@ function createApp({
   app.get("/", (req, res, next) => {
     const primaryIndex = path.join(resolvedStaticDir, "index.html");
     if (fs.existsSync(primaryIndex)) {
+      setHtmlHeaders(res, primaryIndex);
       return res.sendFile(primaryIndex);
     }
     if (!hasExplicitStaticDir) {
       const fallbackIndex = path.join(fallbackDistDir, "index.html");
       if (fs.existsSync(fallbackIndex)) {
+        setHtmlHeaders(res, fallbackIndex);
         return res.sendFile(fallbackIndex);
       }
     }
@@ -1780,10 +2179,29 @@ function createApp({
   });
 
   // Static files
-  app.use(express.static(resolvedStaticDir));
+  app.use(express.static(resolvedStaticDir, { setHeaders: setHtmlHeaders }));
   if (!hasExplicitStaticDir && fallbackDistDir !== resolvedStaticDir && fs.existsSync(fallbackDistDir)) {
-    app.use(express.static(fallbackDistDir));
+    app.use(express.static(fallbackDistDir, { setHeaders: setHtmlHeaders }));
   }
+
+  app.use((err, req, res, next) => {
+    if (res.headersSent) return next(err);
+    res.set("X-Content-Type-Options", "nosniff");
+    if (err?.type === "entity.parse.failed") {
+      return res.status(400).json({ ok: false, code: "INVALID_JSON", error: "無效的 JSON 請求內容" });
+    }
+    if (err?.type === "entity.too.large" || err?.status === 413 || err?.statusCode === 413) {
+      return res.status(413).json({ ok: false, code: "PAYLOAD_TOO_LARGE", error: "請求內容過大" });
+    }
+    const status = [err?.status, err?.statusCode].find(value =>
+      Number.isInteger(value) && value >= 400 && value < 500
+    );
+    if (status) {
+      return res.status(status).json({ ok: false, code: "BAD_REQUEST", error: "無效的請求內容" });
+    }
+    console.error("[server] 未處理請求錯誤", err);
+    return res.status(500).json({ ok: false, code: "INTERNAL_ERROR", error: "伺服器內部錯誤" });
+  });
 
   // Optional file watcher for external edits on disk
   let watcher = null;
@@ -1805,6 +2223,10 @@ function createApp({
         stabilityThreshold: 300,
         pollInterval: 100
       }
+    });
+
+    watcher.on("error", err => {
+      console.warn("檔案監聽暫時異常:", err?.message || err);
     });
 
     const handleExternalChange = filePath => {
@@ -1911,25 +2333,26 @@ function createApp({
   }
 
   app.flushMirror = timeoutMs => lotteryStore.flushMirror(timeoutMs);
-  app.closeWatcher = async () => {
-    director.close();
-    channel.close();
-    activeTtsService.close?.();
-    clearInterval(sseHeartbeat);
-    for (const res of sseClients) {
+  let closePromise = null;
+  app.closeWatcher = () => {
+    closePromise ??= Promise.resolve().then(async () => {
       try {
-        res.end();
-      } catch (_) {
-        // Ignore already-closed client
+        director.close();
+        channel.close();
+        activeTtsService.close?.();
+        sseHub.close();
+        const activeWatcher = watcher;
+        watcher = null;
+        try {
+          await activeWatcher?.close();
+        } catch (err) {
+          console.error("[server] 關閉檔案監聽失敗", err);
+        }
+      } finally {
+        await lotteryStore.closeMirror(2500);
       }
-    }
-    sseClients.clear();
-    if (watcher) {
-      const activeWatcher = watcher;
-      watcher = null;
-      await activeWatcher.close();
-    }
-    await lotteryStore.closeMirror(2500);
+    });
+    return closePromise;
   };
 
   return app;
@@ -1960,6 +2383,48 @@ function parseRunArgs(argv = []) {
   };
 }
 
+function wireGracefulShutdown(server, app, {
+  processRef = process, exit = code => process.exit(code), timeoutMs = 4000
+} = {}) {
+  let shuttingDown = false;
+  function detach() {
+    processRef.off("SIGINT", onSignal);
+    processRef.off("SIGTERM", onSignal);
+  }
+
+  async function onSignal() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    detach();
+    const closeWatcherPromise = Promise.resolve(app.closeWatcher?.()).catch(err => {
+      console.error("[server] 關閉監聽與備份鏡像失敗", err);
+    });
+    const serverClosed = new Promise(resolve => {
+      if (!server.listening) return resolve();
+      server.close(() => resolve());
+      server.closeIdleConnections?.();
+    });
+    let timer;
+    try {
+      await Promise.race([
+        Promise.allSettled([closeWatcherPromise, serverClosed]),
+        new Promise(resolve => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    exit(0);
+  }
+
+  processRef.on("SIGINT", onSignal);
+  processRef.on("SIGTERM", onSignal);
+  server.once("close", detach);
+  return { shutdown: onSignal, detach };
+}
+
 function run(...args) {
   const parsed =
     args.length === 1 && typeof args[0] === "object" && args[0] !== null && !Array.isArray(args[0])
@@ -1979,7 +2444,7 @@ function run(...args) {
   }
 
   const host = resolveBindHost(parsed.hostOverride);
-  const app = createApp({ watchFiles: true, mirrorDir: parsed.mirrorDir || null });
+  const app = createApp({ bindHost: host, watchFiles: true, mirrorDir: parsed.mirrorDir || null });
   const server = app.listen(port, host, () => {
     const address = server.address();
     const listeningPort = typeof address === "object" && address ? address.port : port;
@@ -1995,6 +2460,7 @@ function run(...args) {
   server.on("close", () => {
     app.closeWatcher().catch(() => {});
   });
+  wireGracefulShutdown(server, app);
 
   return server;
 }
@@ -2004,9 +2470,20 @@ if (require.main === module) {
 }
 
 module.exports = {
+  neutralizeCsvFormulaCell,
+  buildDownloadAuditCsv,
+  createSseHub,
+  isWindowsReservedFilename,
+  validateExactVideoFilename,
+  renameFileWithWindowsRetry,
+  unlinkFileWithRetry,
   createApp,
+  wireGracefulShutdown,
   run,
   parseRunArgs,
+  MAX_SPEAK_RAW_TEXT_LENGTH,
+  cryptoRandomFloat,
+  isAllowedHostHeader,
   isAllowedCorsOrigin,
   resolveBindHost
 };

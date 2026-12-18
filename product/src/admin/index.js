@@ -3,6 +3,7 @@ import { setupDirector } from "./director";
 const { roundNotice, showContext } = require("./directorStatus.cjs");
 const { SPEECH_KEYS, REACTIONS } = require("../lottery/mcKeys.cjs");
 const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
+const { buildPlaylistSavePayload, reconcilePlaylistSaveFailure } = require("../lottery/stageClientSeams.cjs");
 let director;
 
 const POLL_INTERVAL_DISCONNECTED_MS = 2000;
@@ -65,6 +66,10 @@ const ui = {
   isMutating: false,
   pollTimer: null,
   eventSource: null,
+  tornDown: false,
+  lastSyncAnnounceKey: null,
+  clearPresentedSubmitting: false,
+  voidPreviousFocus: null,
   isSeeking: false,
   uploadingVideos: false,
   uploadProgressText: "",
@@ -290,6 +295,7 @@ function showToast(message, type = "info", durationMs = 4200) {
   const toast = document.createElement("div");
   toast.className = `toast is-${type}`;
   toast.textContent = message;
+  while (stack.children.length >= 6) stack.firstElementChild?.remove();
   stack.appendChild(toast);
   window.setTimeout(() => {
     toast.style.transition = "opacity 0.2s, transform 0.2s";
@@ -297,6 +303,16 @@ function showToast(message, type = "info", durationMs = 4200) {
     toast.style.transform = "translateY(8px)";
     window.setTimeout(() => toast.remove(), 220);
   }, durationMs);
+}
+
+function formatAdminNetworkError(err) {
+  if (err?.name === "AbortError") return "連線已中斷，請重試";
+  if (err instanceof SyntaxError) return "伺服器回應格式異常";
+  const msg = String(err?.message || "").trim();
+  if (!msg || err instanceof TypeError || /failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(msg)) {
+    return "無法連線至伺服器";
+  }
+  return msg;
 }
 
 async function apiRequest(url, options = {}) {
@@ -345,7 +361,7 @@ async function apiRequest(url, options = {}) {
       httpOk: false,
       status: 0,
       data: null,
-      networkError: err?.message || "無法連線至伺服器"
+      networkError: formatAdminNetworkError(err)
     };
   } finally {
     clearTimeout(timer);
@@ -451,7 +467,7 @@ function mountShell() {
 
         <div class="header-controls">
           <span id="show-context" data-kind="unknown" role="status">場次待核對</span>
-          <div id="sync-pill" class="sync-pill" aria-live="polite">
+          <div id="sync-pill" class="sync-pill">
             <span class="sync-dot" aria-hidden="true"></span>
             <span id="sync-text">連線中…</span>
             <button
@@ -462,6 +478,7 @@ function mountShell() {
               aria-label="立即同步最新狀態"
             >↻</button>
           </div>
+          <span id="sync-live-status" class="sr-only" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0"></span>
           <a class="btn btn-secondary btn-sm" href="/api/admin/export/csv" download>
             匯出稽核 CSV
           </a>
@@ -522,7 +539,7 @@ function mountShell() {
 
       <div id="admin-sections" hidden>
         <!-- Top Live Stage Overview Strip -->
-        <section id="live-stage-banner" class="live-stage-banner" aria-label="大螢幕即時狀態總覽"></section>
+        <section id="live-stage-banner" class="live-stage-banner" aria-label="大屏幕即時狀態總覽"></section>
         <section id="mirror-status-bar" aria-label="USB 鏡像同步狀態" hidden style="margin-bottom:14px;"></section>
         <div id="stage-audio-unlock-banner" class="alert-banner is-error" role="alert" hidden style="margin-bottom:14px;border-width:2px;">
           <div class="alert-body">
@@ -612,7 +629,7 @@ function mountShell() {
                   <th class="num">人數 / 頁數</th>
                   <th>關聯影片（選填）</th>
                   <th>狀態</th>
-                  <th>大螢幕切換操作</th>
+                  <th>大屏幕切換操作</th>
                 </tr>
               </thead>
               <tbody id="awards-table-body"></tbody>
@@ -729,7 +746,7 @@ function mountShell() {
               <div class="panel-kicker">PRIZE QUEUE &amp; NEXT DRAW</div>
               <h2 class="panel-title">獎項輪次與下一輪控制</h2>
               <p class="panel-subtitle">
-                依實際開抽順序（第 1 輪 → 最後一輪）排列；此控台顯示內部資格層級（Tier），投影大螢幕則保持無分級顯示。
+                依實際開抽順序（第 1 輪 → 最後一輪）排列；此控台顯示內部資格層級（Tier），投影大屏幕則保持無分級顯示。
               </p>
             </div>
           </div>
@@ -1211,6 +1228,19 @@ function bindEvents() {
   }
 
   document.addEventListener("keydown", event => {
+    if (event.key === "Tab") {
+      const activeModal = getActiveModal();
+      if (!activeModal) return;
+      const elements = getModalFocusableElements(activeModal);
+      const first = elements[0];
+      const last = elements.at(-1);
+      const current = document.activeElement;
+      if (!elements.includes(current) || current === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+      return;
+    }
     if (event.key === "Escape") {
       if (ui.confirmModal) {
         closeConfirmModal(false);
@@ -1245,6 +1275,25 @@ function applyDeskView(viewId) {
       ? "目前顯示：全覽（所有控台區塊）"
       : `目前工作視圖：${view.label}（點擊頁首導覽可隨時切回全覽）`;
   }
+}
+
+function setAdminBackgroundInert(active) {
+  if (!active && (ui.confirmModal || ui.voidModalRecord)) return;
+  for (const el of document.querySelectorAll("header.admin-header, main.admin-shell, #live-dock")) {
+    el.inert = Boolean(active);
+  }
+}
+
+function getActiveModal() {
+  const confirm = ui.confirmModal && document.getElementById("confirm-modal");
+  if (confirm && !confirm.hidden) return confirm;
+  const voidModal = ui.voidModalRecord && document.getElementById("void-modal");
+  return voidModal && !voidModal.hidden ? voidModal : null;
+}
+
+function getModalFocusableElements(modal) {
+  return Array.from(modal.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'))
+    .filter(el => !el.disabled && !el.hidden && !el.closest("[hidden]"));
 }
 
 function renderConfirmModalStep() {
@@ -1303,6 +1352,7 @@ function openConfirmModal(options = {}) {
       previousFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
       resolve
     };
+    setAdminBackgroundInert(true);
     renderConfirmModalStep();
   });
 }
@@ -1328,7 +1378,8 @@ function closeConfirmModal(result) {
     delete modal.dataset.confirmKind;
     delete modal.dataset.confirmStep;
   }
-  if (ctx.previousFocus && ctx.previousFocus.isConnected && !result) {
+  setAdminBackgroundInert(false);
+  if (ctx.previousFocus?.isConnected && !ctx.previousFocus.disabled) {
     try { ctx.previousFocus.focus(); } catch (_) {}
   }
   ctx.resolve(Boolean(result));
@@ -1345,22 +1396,30 @@ function updateSyncPill() {
     tag.textContent = context.label;
   }
 
+  let announceKey;
+  let announceText;
+  pill.classList.toggle("is-error", Boolean(ui.connectionError));
   if (ui.connectionError) {
-    pill.classList.add("is-error");
-    textEl.textContent = ui.state
+    announceKey = `error:${ui.state ? "v" + (ui.state.version ?? "?") : ui.connectionError}`;
+    announceText = ui.state
       ? `同步中斷（上次 v${ui.state.version ?? "?"}）· 自動重試中`
       : `連線中斷：${ui.connectionError}`;
-    return;
+    textEl.textContent = announceText;
+  } else if (!ui.state) {
+    announceKey = "connecting";
+    announceText = "連線中…";
+    textEl.textContent = announceText;
+  } else {
+    const ver = ui.state.version ?? 0;
+    textEl.textContent = `即時同步 v${ver} · ${formatClock(ui.lastSyncAt)}`;
+    announceKey = `synced-v${ver}`;
+    announceText = `已同步至第 ${ver} 版`;
   }
-
-  pill.classList.remove("is-error");
-  if (!ui.state) {
-    textEl.textContent = "連線中…";
-    return;
+  if (announceKey !== ui.lastSyncAnnounceKey) {
+    const status = document.getElementById("sync-live-status");
+    if (status) status.textContent = announceText;
+    ui.lastSyncAnnounceKey = announceKey;
   }
-
-  const ver = ui.state.version ?? 0;
-  textEl.textContent = `即時同步 v${ver} · ${formatClock(ui.lastSyncAt)}`;
 }
 
 function renderNavCounts() {
@@ -2536,7 +2595,7 @@ function renderLiveStageBanner() {
 
   container.innerHTML = `
     <div class="live-banner-slot">
-      <div class="live-banner-label">大螢幕底層畫面</div>
+      <div class="live-banner-label">大屏幕底層畫面</div>
       <div class="live-banner-main">${stageSummary}</div>
       <div class="live-banner-actions">
         ${
@@ -2628,13 +2687,13 @@ function renderAwardsSection() {
                   `<span class="award-winner-chip ${idx === activeHl ? "is-speaking-chip" : ""}"><span data-voice-icon ${idx === activeHl ? "" : "hidden"}>🔊 </span>${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
               )
               .join("")}</div>`
-          : `<div class="panel-subtitle" style="margin:6px 0 0;">目前大螢幕正顯示「獎項標題封面頁」（共 ${activeAward.totalWinners} 位得獎人，分 ${activeAward.totalPages} 頁）。準備好時請點擊「揭曉名單」。</div>`;
+          : `<div class="panel-subtitle" style="margin:6px 0 0;">目前大屏幕正顯示「獎項標題封面頁」（共 ${activeAward.totalWinners} 位得獎人，分 ${activeAward.totalPages} 頁）。準備好時請點擊「揭曉名單」。</div>`;
 
       spotlight.innerHTML = `
         <div class="spotlight-card is-award-live">
           <div class="spotlight-main">
             <div class="spotlight-kicker">
-              LIVE ON STAGE · 大螢幕頒獎進行中
+              LIVE ON STAGE · 大屏幕頒獎進行中
               <span class="badge badge-teal">${activeAward.step === "cover" ? "標題封面頁" : `名單第 ${activeAward.page + 1} / ${activeAward.totalPages} 頁`}</span>
             </div>
             <div class="spotlight-title">${escapeHtml(activeAward.title)}</div>
@@ -2670,7 +2729,7 @@ function renderAwardsSection() {
       spotlight.innerHTML = `
         <div class="spotlight-card is-award-standby">
           <div class="spotlight-main">
-            <div class="spotlight-kicker">STAGE STANDBY · 目前大螢幕位於抽獎舞台</div>
+            <div class="spotlight-kicker">STAGE STANDBY · 目前大屏幕位於抽獎舞台</div>
             <div class="spotlight-meta">點擊下方任一頒獎部分的「顯示標題封面」或「直接顯示名單」即可無縫切入；頒獎結束一鍵即可接續原本的抽獎輪次。</div>
           </div>
           ${
@@ -2698,7 +2757,7 @@ function renderAwardsSection() {
   tbody.innerHTML = sections
     .map(sec => {
       const statusBadge = sec.isActive
-        ? `<span class="badge badge-teal">大螢幕顯示中</span>`
+        ? `<span class="badge badge-teal">大屏幕顯示中</span>`
         : sec.presented
           ? `<span class="badge badge-ok">已頒發</span>`
           : `<span class="badge badge-neutral">未頒發</span>`;
@@ -3515,7 +3574,16 @@ function currentPollIntervalMs() {
   return sseOpen && !ui.connectionError ? POLL_INTERVAL_SSE_OPEN_MS : POLL_INTERVAL_DISCONNECTED_MS;
 }
 
+function teardownAdminResources() {
+  ui.tornDown = true;
+  ui.eventSource?.close();
+  ui.eventSource = null;
+  window.clearTimeout(ui.pollTimer);
+  ui.pollTimer = null;
+}
+
 function scheduleNextPoll() {
+  if (ui.tornDown) return;
   if (ui.pollTimer) window.clearTimeout(ui.pollTimer);
   ui.pollTimer = window.setTimeout(async () => {
     await refreshAdminEvents();
@@ -3572,6 +3640,7 @@ function openVoidModal(recordId) {
     return;
   }
 
+  ui.voidPreviousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   ui.voidModalRecord = { ...rec, expected: editExpectation(ui.state) };
   ui.voidSubmitting = false;
 
@@ -3617,15 +3686,23 @@ function openVoidModal(recordId) {
   }
   if (modal) {
     modal.hidden = false;
-    if (confirmBtn) confirmBtn.focus();
+    setAdminBackgroundInert(true);
+    (document.getElementById("void-modal-cancel") || confirmBtn)?.focus();
   }
 }
 
 function closeVoidModal() {
   if (ui.voidSubmitting) return;
+  const prevFocus = ui.voidPreviousFocus;
+  ui.voidPreviousFocus = null;
   ui.voidModalRecord = null;
   const modal = document.getElementById("void-modal");
   if (modal) modal.hidden = true;
+  setAdminBackgroundInert(false);
+  try {
+    const target = prevFocus?.isConnected && !prevFocus.disabled ? prevFocus : document.getElementById("record-search");
+    target?.focus();
+  } catch (_) {}
 }
 
 async function handleConfirmVoid() {
@@ -3707,7 +3784,7 @@ async function handleResetAll() {
       },
       {
         title: "最終確認：清空所有抽獎紀錄",
-        message: "【再次確認】重置後無法復原！\n\n建議先點選「匯出稽核 CSV / Excel」留存備份。確定立即清空所有抽獎紀錄嗎？",
+        message: "【再次確認】重置後無法復原！\n\n建議先點擊「匯出稽核 CSV / Excel」留存備份。確定立即清空所有抽獎紀錄嗎？",
         confirmLabel: "確定立即重置",
         variant: "danger"
       }
@@ -3899,7 +3976,7 @@ async function handlePresentAward({ sectionId, skipCover = false, playLinkedVide
   showToast(
     data.state?.videos?.active?.active && !displayOnly
       ? `已切入頒獎「${title}」並同步於小角落播放關聯影片`
-      : `已將大螢幕切至頒獎「${title}」（${skipCover ? "名單頁" : "標題封面"}）`,
+      : `已將大屏幕切至頒獎「${title}」（${skipCover ? "名單頁" : "標題封面"}）`,
     "success",
     2600
   );
@@ -3935,18 +4012,44 @@ async function handleExitAward({ stopVideo = false } = {}) {
 }
 
 async function handleClearPresentedAwards() {
-  const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/clear-presented", {
-    method: "POST",
-    body: JSON.stringify({})
-  });
-  if (networkError || !httpOk || !data?.ok) {
-    showToast(data?.error || networkError || "清除標記失敗", "error");
+  if (ui.clearPresentedSubmitting || ui.isMutating || ui.confirmModal) return;
+  const presented = ui.state?.awards?.presentedSectionIds ?? ui.state?.awards?.presentedIds ?? [];
+  if (!Array.isArray(presented) || presented.length === 0) {
+    showToast("目前沒有「已頒發」標記", "info", 2200);
     return;
   }
-  if (data.state) {
-    applyAdminState(data.state, true);
+  const confirmed = await openConfirmModal({
+    kind: "clear-presented",
+    title: "確認清除所有「已頒發」標記",
+    message: `確定要清除目前 ${presented.length} 個頒獎部分的「已頒發」標記嗎？\n\n此操作只清除控台勾選標記，不會影響抽獎紀錄。`,
+    confirmLabel: "確認清除",
+    cancelLabel: "取消",
+    variant: "danger"
+  });
+  if (!confirmed) return;
+  if (ui.clearPresentedSubmitting || ui.isMutating) return;
+
+  const btn = document.getElementById("btn-clear-presented");
+  if (btn) btn.disabled = true;
+  ui.clearPresentedSubmitting = true;
+  ui.isMutating = true;
+  try {
+    const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/clear-presented", {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    if (networkError || !httpOk || !data?.ok) {
+      showToast(data?.error || networkError || "清除標記失敗", "error");
+      if (networkError) void fetchAdminState();
+      return;
+    }
+    if (data.state) applyAdminState(data.state, true);
+    showToast("已清除所有「已頒發」標記", "info", 2200);
+  } finally {
+    ui.clearPresentedSubmitting = false;
+    ui.isMutating = false;
+    if (btn) btn.disabled = false;
   }
-  showToast("已清除所有「已頒發」標記", "info", 2200);
 }
 
 async function handleVideoControl(payload, { silent = false } = {}) {
@@ -4057,12 +4160,13 @@ async function handleAvatarCheckHealth() {
 }
 
 async function savePlaylistItems(nextItems) {
-  const { httpOk, data, networkError } = await apiRequest("/api/admin/videos/playlist", {
+  const { httpOk, status, data, networkError } = await apiRequest("/api/admin/videos/playlist", {
     method: "PUT",
-    body: JSON.stringify({ items: nextItems })
+    body: JSON.stringify(buildPlaylistSavePayload(nextItems, ui.state))
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "儲存播放清單設定失敗", "error");
+    await reconcilePlaylistSaveFailure({ status, data, networkError, applyAdminState, fetchAdminState });
     return;
   }
   if (data.state) {
@@ -4149,7 +4253,7 @@ function uploadSingleVideoStream(file, onProgress) {
         reject(new Error(data?.error || `上傳失敗（HTTP ${xhr.status}）`));
       }
     };
-    xhr.onerror = () => reject(new Error("網路錯誤，影片上傳中斷"));
+    xhr.onerror = () => reject(new Error("網絡錯誤，影片上傳中斷"));
     xhr.send(file);
   });
 }
@@ -4196,8 +4300,10 @@ async function handleUploadVideos(files) {
 }
 
 async function init() {
+  window.addEventListener("pagehide", teardownAdminResources);
   mountShell();
   await fetchAdminState({ forceRender: true });
+  if (ui.tornDown) return;
   handleAvatarCheckHealth().catch(() => {});
   connectAdminEvents();
   scheduleNextPoll();

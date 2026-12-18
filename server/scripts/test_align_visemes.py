@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -74,6 +76,30 @@ class AlignVisemesTest(unittest.TestCase):
             limit=None,
         )
         return argparse.Namespace(**{**defaults, **overrides})
+
+    def test_read_wav_info_rejects_short_pcm(self):
+        write_test_wav(self.wav_path, dur_s=0.1)
+        raw = self.wav_path.read_bytes()
+        self.assertEqual(len(raw), 44 + 2400 * 2)
+        self.wav_path.write_bytes(raw[:-2])
+        with self.assertRaisesRegex(ValueError, "Truncated WAV"):
+            av.read_wav_info(self.wav_path)
+
+    def test_atomic_alignment_outputs_preserve_prior_files(self):
+        sidecar = self.wav_path.with_suffix(".segments.json")
+        report = self.work / "alignment-report.json"
+        for path, write in (
+            (sidecar, lambda: av.write_sidecar(sidecar, {"segments": []})),
+            (report, lambda: av.align_workspace(self.make_args(limit=0), aligner=object())),
+        ):
+            path.write_bytes(b"previous")
+            for owner, method, error in ((av.os, "fsync", KeyboardInterrupt), (Path, "replace", OSError)):
+                with self.subTest(path=path, method=method):
+                    with patch.object(owner, method, side_effect=error), self.assertRaises(error):
+                        write()
+                    self.assertEqual(path.read_bytes(), b"previous")
+                    self.assertEqual(list(self.work.rglob("*.tmp")), [])
+
 
     def test_cantonese_english_japanese_viseme_mapping(self):
         self.assertEqual(av.jyutping_to_viseme("gung1"), "U")
@@ -185,6 +211,124 @@ class AlignVisemesTest(unittest.TestCase):
         result = aligner.align_emissions(np.array([[0., -10.]]), 20, [{"lang": "en", "text": "A!"}])
         self.assertTrue(result["ok"])
 
+    def test_homophone_index(self):
+        vocab = {"寫": 4, "些": 2, "舍": 1, "空": 0, "英": True, "字": -1, "多字": 5,
+                 "A": 6, "壞": None, "錯": 7, "亂": 8, "缺": 9}
+        calls = []
+
+        def reading(ch):
+            calls.append(ch)
+            return {"錯": [("別", "se1")], "亂": [(ch, "se1se2")], "缺": [(ch, None)]}.get(
+                ch, [(ch, "se3" if ch == "舍" else "SE1")])
+
+        index = av.build_jyutping_homophone_index(vocab, jyutping_fn=reading)
+        self.assertEqual(calls, list("舍些寫錯亂缺"))
+        self.assertEqual(index, av.build_jyutping_homophone_index(
+            dict(reversed(vocab.items())), jyutping_fn=reading))
+        self.assertEqual(av.resolve_oov_homophone(" SE1 ", vocab, index), (2, "exact"))
+        self.assertEqual(av.resolve_oov_homophone("se2", vocab, index), (1, "base"))
+        self.assertEqual(av.resolve_oov_homophone("se1", vocab, index, blank_id=2), (1, "base"))
+        self.assertIsNone(av.resolve_oov_homophone("se1", {}, index))
+        self.assertIsNone(av.resolve_oov_homophone("zi6", vocab, index))
+
+    def test_oov_alignment_and_private_report(self):
+        original, replacements = "奢忱瓷茗鏽", "些心詞明秀"
+        readings = dict(zip(original + replacements,
+                            "se1 sam4 ci4 ming5 sau3 se1 sam1 ci4 ming4 sau3".split()))
+
+        def pronounce(text):
+            return [(text, "".join(readings[ch] for ch in text))]
+
+        aligner = av.CtcCantoneseAligner.__new__(av.CtcCantoneseAligner)
+        aligner.vocab = {ch: n for n, ch in enumerate(replacements, 1)}
+        aligner.blank_id = 0
+        aligner.jyutping_fn = pronounce
+        aligner.homophone_index = av.build_jyutping_homophone_index(aligner.vocab, jyutping_fn=pronounce)
+        probs = np.full((11, 6), -20.0)
+        probs[::2, 0] = 0
+        probs[1::2, 1:] = np.where(np.eye(5), 0, -20)
+        aligner.align_take = lambda samples, rate, duration, chunks: aligner.align_emissions(
+            probs, duration, chunks)
+        row = {"takeId": self.take_id, "text": original}
+        (self.work / "render.json").write_text(json.dumps([row]), encoding="utf-8")
+        stdout = io.StringIO()
+        with patch.object(av, "load_aligner", return_value=aligner), patch("sys.stdout", stdout):
+            self.assertEqual(av.main(["--work", str(self.work), "--require-all-aligned"]), 0)
+        report = json.loads((self.work / "alignment-report.json").read_bytes())
+        self.assertTrue(report["alignerAvailable"])
+        self.assertEqual(report["aligned"], 1)
+        self.assertEqual(report["oovSubstitutions"], 5)
+        self.assertEqual(report["takes"][0]["oovSubstitutions"], 5)
+        self.assertEqual(report["takes"][0]["oovMatchCounts"], {"exact": 3, "base": 2})
+        summary = json.loads(stdout.getvalue())
+        self.assertNotIn("takes", summary)
+        for secret in [*readings, *readings.values()]:
+            self.assertNotIn(secret, json.dumps([report, summary], ensure_ascii=False))
+        data = json.loads(self.wav_path.with_suffix(".segments.json").read_bytes())
+        self.assertEqual(set(data), {"sha256", "timingSource", "segments"})
+        segment = data["segments"][0]
+        self.assertEqual(set(segment), {"lang", "text", "startMs", "endMs", "visemes"})
+        self.assertEqual(segment["text"], original)
+        for mark in segment["visemes"]:
+            self.assertEqual(set(mark), {"startMs", "endMs", "viseme"})
+        self.assertEqual([m["viseme"] for m in segment["visemes"] if m["viseme"] != "REST"],
+                         [av.jyutping_to_viseme(readings[ch]) for ch in original])
+
+        del aligner.vocab["秀"]
+        with patch.object(av, "load_aligner", return_value=aligner), patch("sys.stdout", io.StringIO()):
+            self.assertEqual(av.main(["--work", str(self.work)]), 0)
+            self.assertEqual(av.main(["--work", str(self.work), "--require-all-aligned"]), 1)
+        fallback = json.loads((self.work / "alignment-report.json").read_bytes())
+        self.assertEqual(fallback["oovSubstitutions"], 4)
+        self.assertEqual(fallback["takes"][0]["oovMatchCounts"], {"exact": 2, "base": 2})
+
+    def test_real_ctc_vocab_homophones(self):
+        model_dir = os.environ.get("W2V2_YUE_CTC_DIR")
+        if not model_dir:
+            self.skipTest("W2V2_YUE_CTC_DIR is not set")
+        path = Path(model_dir) / "vocab.json"
+        if not path.is_file():
+            self.skipTest("Local Cantonese CTC vocabulary unavailable")
+        try:
+            import pycantonese
+        except ImportError:
+            self.skipTest("pycantonese unavailable")
+        vocab = json.loads(path.read_bytes())
+        index = av.build_jyutping_homophone_index(vocab)
+        self.assertEqual(index, av.build_jyutping_homophone_index(dict(reversed(vocab.items()))))
+        for ch in "奢忱瓷茗鏽":
+            with self.subTest(ch=ch):
+                self.assertNotIn(ch, vocab)
+                syl = pycantonese.characters_to_jyutping(ch)[0][1]
+                match = av.resolve_oov_homophone(syl, vocab, index)
+                self.assertIsNotNone(match)
+                self.assertEqual(match[1], "exact" if ch in "奢瓷鏽" else "base")
+
+    def test_private_fallback_diagnostics(self):
+        class FailedAligner:
+            def align_take(self, *args):
+                return {"ok": False, "reason": "奢 ce1", "oovSubstitutions": 1,
+                        "oovMatchCounts": {"exact": "1", "base": 0, "text": "奢 ce1"}}
+
+        report = av.align_workspace(self.make_args(), aligner=FailedAligner())
+        self.assertEqual(report["takes"][0]["reason"], "alignment-failed")
+        self.assertEqual(report["takes"][0]["oovMatchCounts"], {"exact": 1, "base": 0})
+        with patch.object(av, "load_aligner", side_effect=ValueError("奢 ce1")):
+            report = av.align_workspace(self.make_args())
+        self.assertEqual(report["takes"][0]["reason"], "aligner-unavailable")
+
+    def test_require_all_aligned_unavailable(self):
+        for flags, code in [([], 0), (["--require-all-aligned"], 1)]:
+            argv = ["--work", str(self.work), *flags]
+            with patch("sys.stdout", io.StringIO()):
+                self.assertEqual(av.main(argv), code)
+            result = subprocess.run([sys.executable, "-B", "-X", "utf8", av.__file__, *argv],
+                                    capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertFalse(json.loads(result.stdout)["alignerAvailable"])
+            if code:
+                self.assertIn(b"incomplete", result.stderr)
+
     def test_real_punctuated_cantonese_workspace(self):
         artifacts = Path(__file__).resolve().parents[2] / "artifacts"
         model = artifacts / "tts-models/wav2vec2-cantonese-ctc"
@@ -196,11 +340,11 @@ class AlignVisemesTest(unittest.TestCase):
         text = next(line["text"] for line in lines if line["id"] == audio.stem)
         self.wav_path.write_bytes(audio.read_bytes())
         receipt = self.work / "render-receipts" / f"{self.take_id}.json"
-        receipt.write_text(json.dumps({"sha256": av.sha256_bytes(audio.read_bytes())}))
-        (self.work / "render.json").write_text(json.dumps([{"takeId": self.take_id, "text": text}]))
+        receipt.write_text(json.dumps({"sha256": av.sha256_bytes(audio.read_bytes())}), encoding="utf-8")
+        (self.work / "render.json").write_text(json.dumps([{"takeId": self.take_id, "text": text}]), encoding="utf-8")
         python = artifacts / "tts-gpu-env/Scripts/python.exe"
         subprocess.run([str(python if python.exists() else sys.executable), "-B", "-X", "utf8",
-                        av.__file__, "--work", str(self.work), "--model-dir", str(model)], check=True)
+                        av.__file__, "--work", str(self.work), "--model-dir", str(model)], check=True, timeout=120)
         report = json.loads((self.work / "alignment-report.json").read_bytes())
         self.assertEqual(report["aligned"], 1, report)
         data = json.loads(self.wav_path.with_suffix(".segments.json").read_bytes())
@@ -223,10 +367,10 @@ class AlignVisemesTest(unittest.TestCase):
         sidecar = self.wav_path.with_suffix(".segments.json")
         for aligner in (Low(), None, Failed(), BadTiming()):
             raw = json.dumps({"sha256": self.wav_sha, "timingSource": "aligned", "segments": []})
-            sidecar.write_text(raw)
+            sidecar.write_text(raw, encoding="utf-8")
             report = av.align_workspace(self.make_args(dry_run=True), aligner)
             self.assertTrue(report["takes"][0]["wouldRemoveStaleSidecar"])
-            self.assertEqual(sidecar.read_text(), raw)
+            self.assertEqual(sidecar.read_text(encoding="utf-8"), raw)
             report = av.align_workspace(self.make_args(), aligner)
             self.assertTrue(report["takes"][0]["staleSidecarRemoved"])
             self.assertFalse(sidecar.exists())
@@ -236,12 +380,12 @@ class AlignVisemesTest(unittest.TestCase):
         data = {"sha256": self.wav_sha, "timingSource": "measured",
                 "segments": [{"startMs": 0, "endMs": 800}]}
         raw = json.dumps(data, indent=2)
-        sidecar.write_text(raw)
+        sidecar.write_text(raw, encoding="utf-8")
         av.align_workspace(self.make_args())
-        self.assertEqual(sidecar.read_text(), raw)
+        self.assertEqual(sidecar.read_text(encoding="utf-8"), raw)
         stale = json.loads(raw)
         stale["segments"][0]["visemes"] = [{"viseme": "U"}]
-        sidecar.write_text(json.dumps(stale))
+        sidecar.write_text(json.dumps(stale), encoding="utf-8")
         report = av.align_workspace(self.make_args())
         self.assertTrue(report["takes"][0]["staleVisemesCleared"])
         self.assertEqual(json.loads(sidecar.read_bytes()), data)

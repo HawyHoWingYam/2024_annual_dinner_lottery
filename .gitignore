@@ -48,5 +48,36 @@ interaction/audio/*.mp3
 
 # local migration packs & agent scratch (never commit to public repo)
 shenzhen-migration-assets-*/
+migration-assets*/
+*-migration-assets*/
 .codex-tasks/
 SHENZHEN_SETUP.md
+
+# Python environments and caches
+.venv/
+venv/
+.venv-*/
+*.pyo
+.pytest_cache/
+
+# Playwright browsers and reports
+.browsers/
+playwright-report/
+test-results/
+
+# Local ML and voice model weights
+*.onnx
+*.pth
+*.pt
+*.safetensors
+*.ckpt
+*.bin
+
+# Temporary files, backups and OS metadata
+*.tmp
+*.bak
+Thumbs.db
+
+# Local secrets
+.env
+.env.*.local

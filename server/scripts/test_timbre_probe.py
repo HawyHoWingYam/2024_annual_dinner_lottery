@@ -1,8 +1,11 @@
 """Probe checks on numbers and synthetic sine tones. No inference, WAV files or devices."""
 
+import json
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import timbre_probe as p
@@ -11,11 +14,53 @@ else:
 
 try:
     import numpy as np
-except ImportError:
+except ModuleNotFoundError as exc:
+    if (exc.name or "").split(".", 1)[0] != "numpy":
+        raise
     np = None
 
 
+def _import_live_voice(importer=None):
+    try:
+        if importer is not None:
+            return importer()
+        if __package__:
+            from . import live_voice as live
+        else:
+            import live_voice as live
+        return live
+    except ModuleNotFoundError as exc:
+        root = (exc.name or "").split(".", 1)[0]
+        if root not in {"numpy", "soundfile", "websockets"}:
+            raise
+        raise unittest.SkipTest(
+            f"Use the local mc-onnx Python for postprocessor imports (missing {root})"
+        ) from exc
+
+
 class Limits(unittest.TestCase):
+    def test_local_paths(self):
+        with self.assertRaisesRegex(ValueError, "UNC"):
+            p.local_physical(Path(r"\\host\share\test"))
+        path = p.h.ART / "timbre-probe-test.json"
+        with patch.object(type(path), "drive", "Z:"), patch.object(p, "_drive_type", return_value=4) as drive:
+            with self.assertRaisesRegex(ValueError, "DRIVE_REMOTE"):
+                p.local_physical(path)
+            drive.assert_called_once_with("Z:\\")
+        for attr in ("is_junction", "is_symlink"):
+            with patch.object(Path, attr, lambda part: part == path.parent, create=True):
+                with self.assertRaisesRegex(ValueError, "junctions"):
+                    p.output_path(path)
+
+    def test_live_voice_skips_only_missing_optional_dependencies(self):
+        for name in ("numpy", "soundfile", "websockets.client"):
+            with self.subTest(name=name), self.assertRaisesRegex(unittest.SkipTest, name.split(".")[0]):
+                _import_live_voice(Mock(side_effect=ModuleNotFoundError(name=name)))
+        for error in (ModuleNotFoundError(name="live_voice"), ImportError("broken import")):
+            with self.subTest(error=error), self.assertRaises(type(error)) as caught:
+                _import_live_voice(Mock(side_effect=error))
+            self.assertIs(caught.exception, error)
+
     def test_fixed_input_sets_and_wrong_holdout(self):
         self.assertEqual(p.inputs(False), list(p.h.PINS))
         self.assertEqual(len(set(p.inputs(True))), 10)
@@ -27,6 +72,49 @@ class Limits(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "保留組"):
                 p.sources(True)
             self.assertEqual(load.call_count, 1)
+
+    def test_timeout_and_empty_records(self):
+        with self.assertRaises(ValueError):
+            p.join(np, [])
+        for bad in (0, -1, True, "1", 1.5, 86401):
+            with self.assertRaisesRegex(ValueError, "Timeout"):
+                p.build(None, timeout=bad)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.multiple(p.h, ART=Path(folder).resolve(), stage_settings=Mock(return_value={}),
+                               prepare=Mock(return_value={}), audio_tools=Mock()), \
+                patch.object(p.h, "np", Mock(), create=True), \
+                patch.object(p, "sources", return_value=({}, {}, "manifest")), \
+                patch.object(p.subprocess, "run", side_effect=subprocess.TimeoutExpired("probe", 7)) as run:
+            out = p.h.ART / "timbre-probe-new.json"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                p.build(out, timeout=7)
+            self.assertEqual(run.call_args.kwargs["timeout"], 7)
+            self.assertFalse(out.exists())
+            run.side_effect = None
+            run.return_value.stdout = json.dumps(dict(clips=[], groups=[{}]*4))
+            p.build(out)
+            self.assertEqual(run.call_args.kwargs["timeout"], 180)
+            self.assertTrue(json.loads(out.read_bytes())["synthetic"])
+            self.assertTrue(out.read_bytes().endswith(b"\n"))
+            self.assertEqual(list(out.parent.iterdir()), [out])
+
+    def test_atomic_failure_and_destination_race(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)/"report.json"
+            with patch.object(p.os, "fsync", side_effect=OSError), self.assertRaises(OSError):
+                p._atomic_write_new(out, b"data")
+            self.assertEqual(list(out.parent.iterdir()), [])
+            out.write_bytes(b"original")
+            with self.assertRaises(FileExistsError):
+                p._atomic_write_new(out, b"replacement")
+            with patch.object(p.os, "link", side_effect=OSError):
+                with self.assertRaises(FileExistsError):
+                    p._atomic_write_new(out, b"replacement")
+                self.assertEqual(out.read_bytes(), b"original")
+                out.unlink()
+                p._atomic_write_new(out, b"fallback")
+            self.assertEqual(out.read_bytes(), b"fallback")
+            self.assertEqual(list(out.parent.iterdir()), [out])
 
     def test_json_only_and_no_overwrite(self):
         for path in (Path("probe.json"), p.h.ART/"timbre-probe-01.wav", p.h.ART/"nested/timbre-probe-a.json"):
@@ -99,13 +187,7 @@ class Analysis(unittest.TestCase):
 
     def test_replay_matches_real_postprocessing_and_detects_drift(self):
         # Use the actual NumPy postprocessor without loading any graph.
-        try:
-            if __package__:
-                from . import live_voice as live
-            else:
-                import live_voice as live
-        except ImportError:
-            self.skipTest("Use the local mc-onnx Python for postprocessor imports")
+        live = _import_live_voice()
         t = np.arange(416*12) / 16000
         synthetic = (.012*np.sin(2*np.pi*200*t) + .025*np.sin(2*np.pi*4050*t)*(t>.1)).astype(np.float32)
         for role in p.h.ROLES:

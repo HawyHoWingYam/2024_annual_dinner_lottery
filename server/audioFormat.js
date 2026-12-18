@@ -10,14 +10,15 @@ function check(test, message = "音檔格式錯誤或不完整。") {
 }
 
 function wavInfo(bytes) {
-  check(bytes.length >= 44 && bytes.toString("ascii", 0, 4) === "RIFF" &&
-    bytes.toString("ascii", 8, 12) === "WAVE" && bytes.readUInt32LE(4) + 8 === bytes.length);
-  let offset = 12, rate, channels, frames;
+  check(bytes.length >= 44 && bytes.toString("latin1", 0, 4) === "RIFF" &&
+    bytes.toString("latin1", 8, 12) === "WAVE" && bytes.readUInt32LE(4) + 8 === bytes.length);
+  let offset = 12, chunks = 0, rate, channels, frames;
   while (offset + 8 <= bytes.length) {
-    const id = bytes.toString("ascii", offset, offset + 4);
+    check(++chunks <= 4096);
+    const id = bytes.toString("latin1", offset, offset + 4);
     const length = bytes.readUInt32LE(offset + 4);
     offset += 8;
-    check(offset + length <= bytes.length);
+    check(offset + length + length % 2 <= bytes.length);
     if (id === "fmt ") {
       check(!rate && length >= 16 && bytes.readUInt16LE(offset) === 1 &&
         bytes.readUInt16LE(offset + 14) === 16, "請使用 PCM 16-bit WAV。");
@@ -40,17 +41,26 @@ function wavInfo(bytes) {
 
 function mp3Info(bytes) {
   let offset = 0, rate, channels, samples = 0, count = 0;
-  if (bytes.toString("ascii", 0, 3) === "ID3") {
+  if (bytes.toString("latin1", 0, 3) === "ID3") {
     check(bytes.length > 10 && [2, 3, 4].includes(bytes[3]));
+    const version = bytes[3];
+    check(bytes[4] !== 255 && !(bytes[5] & (version === 2 ? 63 : version === 3 ? 31 : 15)));
     let size = 0;
     for (const n of bytes.subarray(6, 10)) {
       check(n < 128);
       size = size * 128 + n;
     }
-    offset = 10 + size + (bytes[3] === 4 && (bytes[5] & 16) ? 10 : 0);
+    offset = 10 + size;
+    if (bytes[5] & 16) {
+      check(offset + 10 <= bytes.length);
+      check(bytes.toString("latin1", offset, offset + 3) === "3DI" &&
+        bytes.subarray(offset + 3, offset + 10).equals(bytes.subarray(3, 10)));
+      offset += 10;
+    }
   }
-  const end = bytes.length >= 128 && bytes.toString("ascii", bytes.length - 128, bytes.length - 125) === "TAG"
+  const end = bytes.length >= 128 && bytes.toString("latin1", bytes.length - 128, bytes.length - 125) === "TAG"
     ? bytes.length - 128 : bytes.length;
+  check(offset < end);
   while (offset + 4 <= end) {
     const header = bytes.readUInt32BE(offset);
     const version = (header >>> 19) & 3;
@@ -61,9 +71,10 @@ function mp3Info(bytes) {
     const sampleRate = [44100,48000,32000][(header >>> 10) & 3] / (v1 ? 1 : version === 2 ? 2 : 4);
     const frameChannels = ((header >>> 6) & 3) === 3 ? 1 : 2;
     check((header >>> 21) === 2047 && version !== 1 && ((header >>> 17) & 3) === 1 &&
-      kbps && sampleRate && (!count || (rate === sampleRate && channels === frameChannels)));
+      Number.isFinite(kbps) && kbps > 0 && Number.isFinite(sampleRate) && sampleRate > 0 &&
+      (!count || (rate === sampleRate && channels === frameChannels)));
     const length = Math.floor((v1 ? 144000 : 72000) * kbps / sampleRate) + ((header >>> 9) & 1);
-    check(offset + length <= end);
+    check(Number.isInteger(length) && length >= 4 && offset + length <= end);
     offset += length;
     rate = sampleRate;
     channels = frameChannels;
@@ -76,15 +87,18 @@ function mp3Info(bytes) {
 
 function audioInfo(buffer, ext) {
   check(Buffer.isBuffer(buffer) && buffer.length > 0 && buffer.length <= MAX_AUDIO_BYTES);
-  check(["wav", "mp3"].includes(ext), "只接受 WAV 或 MP3。");
+  check(typeof ext === "string" && ["wav", "mp3"].includes(ext), "只接受 WAV 或 MP3。");
   const result = ext === "wav" ? wavInfo(buffer) : mp3Info(buffer);
-  check(result.durationMs > 0 && result.durationMs <= 120000, "請將過長的對白分段。");
+  check([result.durationMs, result.rate].every(n => Number.isInteger(n) && n > 0) &&
+    [1, 2].includes(result.channels));
+  check(result.durationMs <= 120000, "請將過長的對白分段。");
   return result;
 }
 
 // Edge keeps Cantonese and code-switched English in the same synthesis call.
 // The renderer still needs separate spans and must never mouth the [JA] tags.
 function languageChunks(text) {
+  if (typeof text !== "string") return [];
   const result = [];
   for (const part of splitMultilingualSegments(text)) {
     if (part.lang !== "yue") {
@@ -106,6 +120,10 @@ function languageChunks(text) {
 }
 
 function timedSegments(text, durationMs, originMs = 0) {
+  if (!Number.isFinite(durationMs) || !Number.isFinite(originMs) || originMs < 0) return [];
+  durationMs = Math.floor(durationMs);
+  originMs = Math.floor(originMs);
+  if (!Number.isSafeInteger(originMs + durationMs)) return [];
   const segments = languageChunks(text);
   if (!segments.length || durationMs < segments.length) return [];
   const weights = segments.map(s => Math.max(1, Array.from(s.text).length * (s.lang === "en" ? 0.4 : 1)));
@@ -131,9 +149,9 @@ function validateVisemes(visemes, segStartMs, segEndMs, remainingBudget) {
   check(Array.isArray(visemes) && visemes.length > 0 && visemes.length <= remainingBudget,
     "口型標記數量或格式無效。");
   let prevEnd = segStartMs;
-  return visemes.map(mark => {
+  return Array.from(visemes, mark => {
     check(mark && typeof mark === "object" && !Array.isArray(mark), "口型標記格式無效。");
-    const keys = Object.keys(mark);
+    const keys = Object.getOwnPropertyNames(mark);
     check(keys.length === 3 && keys.every(k => VISEME_KEYS.has(k)), "口型標記包含未經核准欄位。");
     const { startMs, endMs, viseme } = mark;
     check(Number.isInteger(startMs) && Number.isInteger(endMs) &&
@@ -145,15 +163,17 @@ function validateVisemes(visemes, segStartMs, segEndMs, remainingBudget) {
 }
 
 function validateSegments(text, segments, durationMs) {
+  check(typeof text === "string" && Number.isSafeInteger(durationMs) && durationMs > 0);
   const expected = languageChunks(text);
   check(Array.isArray(segments) && segments.length > 0 && segments.length <= 256 &&
     expected.length === segments.length, "口型時間資料不完整。");
   let last = 0;
   let usedVisemes = 0;
-  return segments.map((seg, i) => {
+  return Array.from(segments, (seg, i) => {
     check(seg && typeof seg === "object" && !Array.isArray(seg), "口型時間資料格式錯誤。");
-    const keys = Object.keys(seg);
-    check(keys.every(k => SEGMENT_KEYS.has(k)), "口型時間段落包含未經核准欄位。");
+    const keys = Object.getOwnPropertyNames(seg);
+    check(keys.every(k => SEGMENT_KEYS.has(k)) &&
+      ["lang", "text", "startMs", "endMs"].every(k => Object.hasOwn(seg, k)), "口型時間段落包含未經核准欄位。");
     const { lang, text: segText, startMs, endMs } = seg;
     check(lang === expected[i].lang && segText === expected[i].text &&
       Number.isInteger(startMs) && Number.isInteger(endMs) &&

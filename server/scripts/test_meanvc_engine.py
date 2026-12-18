@@ -1,4 +1,4 @@
-"""Synthetic fixture tests only. No model files, event data, or hardware needed."""
+"""Synthetic fixtures and an optional hybrid CUDA benchmark."""
 import hashlib
 import json
 import os
@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
@@ -48,6 +49,211 @@ class ModelFixture:
         a = np.zeros((1,321,6), np.float32)
         a[:,4,:] = 22
         return a, np.zeros_like(a)
+
+
+MODELS_DIR = Path(os.environ.get("MEANVC_MODELS_DIR") or vc.DEFAULT)
+try:
+    import onnxruntime as ort
+    CUDA = "CUDAExecutionProvider" in ort.get_available_providers()
+except ImportError:
+    CUDA = False
+
+
+class StabilityTests(unittest.TestCase):
+    def check_frame(self, frame):
+        self.assertEqual(frame.shape, (640,))
+        self.assertEqual(frame.dtype, np.dtype("<f4"))
+        self.assertTrue(frame.flags.c_contiguous)
+        self.assertTrue(np.isfinite(frame).all())
+        self.assertLessEqual(np.abs(frame).max(), np.float32(.97))
+
+    def test_dc_blocker_and_limiter(self):
+        voice = vc.Voice(ModelFixture(), np.ones((1, 256)))
+        for _ in range(6):
+            dc = voice._dc_block(np.full(vc.BLOCK, .4))
+        self.assertLess(np.max(np.abs(dc)), .02)
+        tone = np.sin(2 * np.pi * 440 * np.arange(vc.BLOCK) / vc.RATE)
+        self.assertGreater(np.linalg.norm(voice._dc_block(tone)), .98 * np.linalg.norm(tone))
+        voice.close()
+        self.assertEqual((voice._dc_x1, voice._dc_y1), (0., 0.))
+        linear = np.linspace(-.8, .8, 101)
+        np.testing.assert_array_equal(vc.soft_limit(linear), linear)
+        with np.errstate(over="raise"):
+            limited = vc.soft_limit([1., 2.5, 1e300, -1e300])
+        self.assertTrue(.8 < limited[0] < limited[1] < .97)
+        np.testing.assert_array_equal(limited[2:], [.97, -.97])
+
+    def test_scaled_delayed_dry(self):
+        window = np.random.default_rng(42).normal(0, .1, 2000).astype(np.float32)
+        pcm = window[-vc.BLOCK:]
+        self.assertTrue(vc.matches_scaled_dry_window(.8 * pcm, window))
+        self.assertTrue(vc.matches_scaled_dry_window(.3 * window[37:37+vc.BLOCK], window))
+        for block in (-pcm, 1 / (1 + np.exp(-pcm)), np.zeros_like(pcm), pcm[:0]):
+            self.assertFalse(vc.matches_scaled_dry_window(block, window))
+        voice = vc.Voice(ModelFixture(), np.ones((1, 256)))
+        with patch.object(voice, "_wave", return_value=.8 * pcm), self.assertRaises(RuntimeError):
+            voice.convert(pcm)
+        self.assertEqual((voice._dc_x1, voice._dc_y1), (0., 0.))
+
+    def test_content_rejects_nonfinite_before_commit(self):
+        lane = vc._Content()
+        att, conv = lane.att, lane.conv
+        for i in range(3):
+            outputs = [np.zeros((1, 2, 256)), att.copy(), conv.copy()]
+            outputs[i].flat[0] = np.nan
+            model = Mock()
+            model.run.return_value = outputs
+            with self.subTest(index=i), self.assertRaisesRegex(ValueError, "Incorrect content features"):
+                lane.encode(model, np.zeros(2000, np.float32))
+            self.assertIs(lane.att, att)
+            self.assertIs(lane.conv, conv)
+            self.assertEqual(lane.pos, 4)
+
+    def test_clamp_finite_frame(self):
+        for bad in ([np.nan], [np.inf], [-np.inf], ["1"], [[1]], [], 1):
+            with self.assertRaisesRegex(RuntimeError, "Invalid or non-finite audio frame"):
+                vc.clamp_finite_frame(bad, 1)
+        with np.errstate(over="raise"):
+            out = vc.clamp_finite_frame(np.array([2.5, -2.5, 1e300, -1e300])[::-1], 4)
+        self.assertTrue(out.flags.c_contiguous)
+        self.assertEqual(out.dtype, np.dtype("<f4"))
+        np.testing.assert_array_equal(out, np.array([-.97, .97] * 2, "<f4"))
+
+    def test_invalid_vocoder_and_muted_gate(self):
+        voice = vc.Voice(ModelFixture(), np.ones((1, 256)))
+        for bad in (np.nan, np.inf, -np.inf):
+            with patch.object(vc, "istft", return_value=np.full(800, bad)), self.assertRaises(RuntimeError):
+                voice._wave(np.zeros((1, 80, 4)))
+            self.assertIsNone(voice.previous_mel)
+            np.testing.assert_array_equal(voice.tail, 0)
+            for frame in (np.full(640, bad), np.zeros((640, 1))):
+                with self.assertRaises(RuntimeError):
+                    voice._gate(frame, 0)
+
+    def test_invalid_flow_preserves_history(self):
+        voice = vc.Voice(Mock(), np.ones((1, 256)))
+        voice.offset = 4000
+        voice.keys = voice.values = np.ones((4, 1, 2, 4, 64))
+        old, noise = voice.keys, voice.noise
+        for i, bad in enumerate((np.nan, np.inf, -np.inf)):
+            outputs = [np.zeros((1, 8, 80)), old.copy(), old.copy()]
+            outputs[i].flat[0] = bad
+            voice.models.flow.run.return_value = outputs
+            with self.assertRaisesRegex(RuntimeError, "Non-finite flow output"):
+                voice._mel(None)
+            self.assertIs(voice.keys, old)
+            self.assertIs(voice.values, old)
+            self.assertIs(voice.noise, noise)
+            self.assertEqual(voice.offset, 4000)
+
+    def test_vocoder_clamp_and_stream_close(self):
+        models = ModelFixture()
+        models.close = Mock()
+        voice = vc.Voice(models, np.ones((1, 256)))
+        with patch.object(vc, "istft", return_value=np.tile([3., -3.], 400)):
+            out = voice.convert(np.full(640, .1))
+        self.check_frame(out)
+        np.testing.assert_array_equal(out[-2:], np.array([.97, -.97], "<f4"))
+        voice.close()
+        voice.close()
+        self.assertIsNone(voice.models)
+        self.assertIsNone(voice.keys)
+        models.close.assert_not_called()
+
+    def test_model_teardown_and_partial_init(self):
+        sessions = [Mock() for _ in range(3)]
+        for session in sessions:
+            session.get_providers.return_value = ["CPUExecutionProvider"]
+        with patch.object(vc, "session", side_effect=sessions), vc.Models() as models:
+            self.assertIs(models.encoder, sessions[0])
+        models.close()
+        self.assertEqual((models.encoder, models.flow, models.synth), (None,) * 3)
+        for session in sessions:
+            session.close.assert_called_once_with()
+        encoder = Mock()
+        with patch.object(vc, "session", side_effect=[encoder, KeyboardInterrupt]), self.assertRaises(KeyboardInterrupt):
+            vc.Models()
+        encoder.close.assert_called_once_with()
+
+    def test_hybrid_report_and_bounds(self):
+        fixture = ModelFixture()
+        providers = {}
+        names = {vc.ENCODER: "encoder", vc.FLOW: "flow", vc.SYNTH: "synth"}
+
+        def session(folder, name, threads, provider):
+            ep = [vc.PROVIDERS[provider]]
+            providers[names[name]] = ep
+            return SimpleNamespace(run=fixture.run, get_providers=lambda: ep)
+
+        convert = vc.Voice.convert
+
+        def checked(stream, pcm):
+            frame = convert(stream, pcm)
+            self.check_frame(frame)
+            return frame
+
+        with (patch.object(vc, "session", session), patch.object(vc.Voice, "convert", checked),
+              patch.object(sys, "argv", ["bench", "--provider", "cuda", "--encoder-threads", "3",
+                                         "--warmup", "1", "--blocks", "2"]),
+              patch.object(vc, "query_gpu_used_mb", return_value=None),
+              patch.object(vc, "query_vram_mb", return_value=None),
+              patch.object(vc.time, "perf_counter", side_effect=[0, .02, 0, .05, 1, 1.01]),
+              patch("builtins.print") as output):
+            vc._main()
+        report = json.loads(output.call_args.args[0])
+        self.assertEqual(report["encoderProvider"], "cpu")
+        self.assertEqual(report["encoderThreads"], 3)
+        self.assertEqual(report["activeProviders"], providers)
+        self.assertEqual(providers, dict(encoder=["CPUExecutionProvider"], flow=["CUDAExecutionProvider"],
+                                         synth=["CUDAExecutionProvider"]))
+        self.assertEqual(report["rtf"], .75)
+        self.assertEqual(report["slowerThanFrame"], 1)
+        self.assertEqual(report["maxLagMs"], 10)
+
+    def test_benchmark_rejects_nonfinite_metrics_before_printing(self):
+        def session(folder, name, threads, provider):
+            return SimpleNamespace(run=ModelFixture().run, get_providers=lambda: [vc.PROVIDERS[provider]])
+
+        for metric in (float("nan"), float("inf"), float("-inf")):
+            with (self.subTest(metric=metric), patch.object(vc, "session", session),
+                  patch.object(sys, "argv", ["bench", "--provider", "cuda", "--warmup", "1", "--blocks", "1"]),
+                  patch.object(vc, "query_gpu_used_mb", return_value=None),
+                  patch.object(vc, "query_vram_mb", return_value=metric),
+                  patch("builtins.print") as output):
+                with self.assertRaisesRegex(ValueError, "Out of range float"):
+                    vc._main()
+                output.assert_not_called()
+
+    @unittest.skipUnless(CUDA and MODELS_DIR.is_dir(), "Local hybrid CUDA models required")
+    def test_real_hybrid_latency_and_gate(self):
+        with vc.Models(MODELS_DIR, threads=1, provider="cuda") as models:
+            self.assertEqual(models.encoder_provider, "cpu")
+            self.assertEqual(models.active_providers["encoder"], ["CPUExecutionProvider"])
+            for key in ("flow", "synth"):
+                self.assertEqual(models.active_providers[key][0], "CUDAExecutionProvider")
+            speaker = np.ones((1, 256), np.float32) / 16
+            vc.warmup(models, speaker, blocks=6)
+            stream = vc.Voice(models, speaker)
+            silence = np.zeros(640, "<f4")
+            cold = stream.convert(silence)
+            self.check_frame(cold)
+            np.testing.assert_array_equal(cold, 0)
+            tone = (.1 * np.sin(2 * np.pi * 220 * np.arange(640) / vc.RATE)).astype("<f4")
+            costs = []
+            for _ in range(24):
+                start = time.perf_counter()
+                frame = stream.convert(tone)
+                costs.append((time.perf_counter() - start) * 1000)
+                self.check_frame(frame)
+            limit = 40.0 if os.environ.get("MEANVC_STRICT_LATENCY") == "1" else 250.0
+            self.assertLess(np.mean(costs), limit)
+            for gain in [1.] * 8 + [.5, 0., 0.]:
+                frame = stream.convert(silence)
+                self.check_frame(frame)
+                self.assertEqual(stream._gate_gain, gain)
+            np.testing.assert_array_equal(frame, 0)
+            stream.close()
+        self.assertEqual((models.encoder, models.flow, models.synth), (None,) * 3)
 
 
 class VoiceCases(unittest.TestCase):
@@ -144,7 +350,10 @@ class GateTests(unittest.TestCase):
 
     def stream(self, **settings):
         voice = vc.Voice(ModelFixture(), np.ones((1, 256)), **settings)
-        voice._wave = Mock(return_value=np.full(vc.BLOCK, .5, np.float32))
+        carrier = np.where(np.arange(vc.BLOCK) % 2 == 0, .5, -.5).astype(np.float32)
+        # Start in steady state so the assertions isolate the gate envelope.
+        voice._dc_x1 = voice._dc_y1 = float(carrier[-1])
+        voice._wave = Mock(return_value=carrier)
         return voice
 
     def test_cold_silence_and_noise_keep_pipeline_running(self):
@@ -163,29 +372,29 @@ class GateTests(unittest.TestCase):
     def test_attack_hysteresis_hold_and_release(self):
         voice = self.stream()
         np.testing.assert_array_equal(voice.convert(self.band), self.silence)
-        gain = voice.convert(self.active) * 2
+        gain = np.abs(voice.convert(self.active)) * 2
         np.testing.assert_allclose(gain[:160], np.arange(1, 161)/160)
         np.testing.assert_array_equal(gain[160:], 1)
         for x in [self.silence]*7 + [self.band]*10 + [self.silence]*8:
-            np.testing.assert_array_equal(voice.convert(x), .5)
+            np.testing.assert_array_equal(np.abs(voice.convert(x)), .5)
         release = np.concatenate([voice.convert(self.silence) for _ in range(2)])
-        np.testing.assert_allclose(release * 2, np.arange(1279, -1, -1)/1280)
+        np.testing.assert_allclose(np.abs(release) * 2, np.arange(1279, -1, -1)/1280)
         self.assertEqual(voice._gate_gain, 0)
         np.testing.assert_array_equal(voice.convert(self.band), 0)
 
     def test_retrigger_mid_release(self):
         voice = self.stream(gate_hold_ms=0)
         voice.convert(self.active)
-        self.assertEqual(voice.convert(self.silence)[-1], .25)
-        gain = voice.convert(self.active)*2
+        self.assertEqual(voice.convert(self.silence)[-1], -.25)
+        gain = np.abs(voice.convert(self.active))*2
         np.testing.assert_allclose(gain[:80], .5 + np.arange(1, 81)/160)
         np.testing.assert_array_equal(gain[80:], 1)
 
     def test_disabled_and_instant_gate(self):
         voice = self.stream(gate_open_rms=0, gate_close_rms=0)
-        np.testing.assert_array_equal(voice.convert(self.silence), .5)
+        np.testing.assert_array_equal(np.abs(voice.convert(self.silence)), .5)
         voice = self.stream(gate_hold_ms=0, gate_attack_ms=0, gate_release_ms=0)
-        np.testing.assert_array_equal(voice.convert(self.active), .5)
+        np.testing.assert_array_equal(np.abs(voice.convert(self.active)), .5)
         np.testing.assert_array_equal(voice.convert(self.silence), 0)
 
     def test_invalid_settings(self):
@@ -195,6 +404,8 @@ class GateTests(unittest.TestCase):
                     self.stream(**{key: value})
         with self.assertRaises(ValueError):
             self.stream(gate_close_rms=.005)
+        with self.assertRaisesRegex(ValueError, "Invalid silence gate settings"):
+            self.stream(gate_open_rms=.004, gate_close_rms=0)
 
 
 class RuntimeTests(unittest.TestCase):
@@ -219,6 +430,43 @@ class RuntimeTests(unittest.TestCase):
             "flow": [vc.PROVIDERS[provider]],
             "synth": [vc.PROVIDERS[provider]],
         })
+
+    def test_cuda_strict_ep_opt_in(self):
+        for options in ({}, {"strict_ep": True}):
+            ort = Mock()
+            ort.get_available_providers.return_value = [vc.PROVIDERS["cuda"]]
+            session = ort.InferenceSession.return_value
+            session.get_providers.return_value = [vc.PROVIDERS["cuda"]]
+            with (patch.dict(sys.modules, onnxruntime=ort), patch.object(vc, "_ensure_cuda_dlls"),
+                  patch.object(vc, "local_file"), patch.object(vc, "check_file", return_value=b"model")):
+                vc.session(".", vc.FLOW, 1, provider="cuda", **options)
+            entries = ort.SessionOptions.return_value.add_session_config_entry.call_args_list
+            self.assertEqual(call("session.disable_cpu_ep_fallback", "1") in entries, bool(options))
+            session.disable_fallback.assert_called_once_with()
+
+    def test_warmup_placement_and_stats(self):
+        active = {key: [vc.PROVIDERS["cuda"]] for key in ("flow", "synth")}
+        models = SimpleNamespace(provider="cuda", active_providers=active)
+        self.assertIsNone(vc.warmup(models, blocks=0))
+        for key in active:
+            with patch.dict(active, {key: [vc.PROVIDERS["cpu"]]}), self.assertRaisesRegex(RuntimeError, "CUDAExecutionProvider"):
+                vc.warmup(models)
+        with patch.object(vc, "Voice") as voice, patch.object(vc.time, "perf_counter", side_effect=[0, .01, .01, .04]):
+            stats = vc.warmup(models, blocks=2)
+            voice.return_value.close.assert_called_once_with()
+        self.assertEqual(stats["blocks"], 2)
+        self.assertEqual(stats["frameMs"], 40)
+        np.testing.assert_allclose([stats[k] for k in ("meanMs", "p95Ms", "maxMs")], [20, 29, 30])
+
+    def test_gpu_probe_bytes(self):
+        with patch.object(subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = b"282\r\n\xff\xfe"
+            self.assertEqual(vc.query_gpu_used_mb(), 282)
+            run.return_value.stdout = b"123, 282\r\n\xff\xfe"
+            self.assertEqual(vc.query_vram_mb(pid=123), 282)
+            for invocation in run.call_args_list:
+                self.assertNotIn("text", invocation.kwargs)
 
     def test_cuda_defaults_to_cpu_encoder(self):
         for count, expected in ((16, 4), (2, 2), (None, 4)):

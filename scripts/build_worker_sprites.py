@@ -1,6 +1,10 @@
 import os
 import pathlib
+import re
+import sys
+import tempfile
 from collections import deque
+
 import numpy as np
 from PIL import Image, ImageFilter
 
@@ -16,38 +20,108 @@ CANVAS_W = 384
 CANVAS_H = 512
 TARGET_CHAR_H = 426
 FOOT_BASELINE_Y = 490
+SAFE_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            configure = getattr(stream, "reconfigure", None)
+            if callable(configure):
+                configure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def resize_lanczos(im: Image.Image, size: tuple[int, int]) -> Image.Image:
+    if im.size == size:
+        return im.copy()
+    # Pin pass order and premultiply only once across both passes.
+    tw, th = size
+    result = im.convert("RGBa") if im.mode == "RGBA" else im
+    if result.width != tw:
+        result = result.resize((tw, result.height), Image.Resampling.LANCZOS)
+    if result.height != th:
+        result = result.resize((tw, th), Image.Resampling.LANCZOS)
+    return result.convert("RGBA") if im.mode == "RGBA" else result
+
+
+def is_reparse_or_link(path: pathlib.Path) -> bool:
+    try:
+        return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+    except OSError:
+        return True  # Fail closed when the path cannot be inspected.
+
+
+def ensure_local_path(path: pathlib.Path, *, root: pathlib.Path | None = None) -> pathlib.Path:
+    unc = ("\\\\", "//")
+    if os.fspath(path).startswith(unc) or path.drive.startswith(unc):
+        raise ValueError(f"UNC path: {path}")
+    absolute = path.absolute()
+    if root is not None:
+        root = ensure_local_path(root)
+        relative = absolute.relative_to(root)
+        if ".." in relative.parts:
+            raise ValueError(f"Path escapes root: {path}")
+        current = root
+        for part in relative.parts[:-1]:
+            current /= part
+            if is_reparse_or_link(current):
+                raise ValueError(f"Linked directory: {current}")
+    if is_reparse_or_link(path):
+        raise ValueError(f"Linked path: {path}")
+    resolved = path.resolve(strict=False)
+    if str(resolved).startswith(unc):
+        raise ValueError(f"Resolved UNC path: {path}")
+    if root is not None and not resolved.is_relative_to(root.resolve(strict=False)):
+        raise ValueError(f"Path escapes root: {path}")
+    return absolute
+
+
+def save_image_atomic(img: Image.Image, dest: pathlib.Path, fmt: str, **kwargs) -> None:
+    parent = ensure_local_path(dest.parent)
+    dest = ensure_local_path(dest)
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=parent, prefix=f".{dest.stem}-", suffix=f"{dest.suffix}.tmp", delete=False
+        ) as tmp:
+            tmp_path = pathlib.Path(tmp.name)
+            img.save(tmp, fmt, **kwargs)
+        os.replace(tmp_path, dest)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def latest_artifact(prefix: str) -> pathlib.Path:
-    if ART_DIR is None or not ART_DIR.exists():
+    if not isinstance(prefix, str) or not SAFE_PREFIX_RE.fullmatch(prefix):
+        raise ValueError(f"Invalid artifact prefix: {prefix!r}")
+    if ART_DIR is None or not ensure_local_path(ART_DIR).exists():
         raise FileNotFoundError(
             f"Missing committed source asset for '{prefix}'. Place PNG grids in assets-src/workers/ or set WORKER_ARTIFACTS_DIR."
         )
-    matches = sorted(ART_DIR.glob(f"{prefix}_*.*"), key=lambda p: p.stat().st_mtime)
+    matches = []
+    for candidate in ART_DIR.glob(f"{prefix}_*.*"):
+        ensure_local_path(candidate, root=ART_DIR)
+        if candidate.is_file():
+            matches.append(candidate)
     if not matches:
         raise FileNotFoundError(f"Missing generated artifact for prefix: {prefix}")
-    return matches[-1]
+    return max(matches, key=lambda p: (p.stat().st_mtime, p.name))
 
 
 def stage_raw_sources() -> None:
-    SHEETS_DIR.mkdir(parents=True, exist_ok=True)
-    SRC_WORKERS_DIR.mkdir(parents=True, exist_ok=True)
-    SRC_MC_DIR.mkdir(parents=True, exist_ok=True)
-    OUT_WORKER_DIR.mkdir(parents=True, exist_ok=True)
+    for directory in (SHEETS_DIR, SRC_WORKERS_DIR, SRC_MC_DIR, OUT_WORKER_DIR):
+        ensure_local_path(directory).mkdir(parents=True, exist_ok=True)
 
     sheet_map = {
         "onigiri_mc_sheet": SHEETS_DIR / "onigiri_mc_sheet.png",
         "staff_female_sheet": SHEETS_DIR / "staff_female_sheet.png",
         "staff_male_sheet": SHEETS_DIR / "staff_male_sheet.png",
+        "parts_chroma_sheet": SRC_MC_DIR / "parts_chroma_sheet.png",
     }
-    for prefix, dest in sheet_map.items():
-        if not dest.exists():
-            src = latest_artifact(prefix)
-            Image.open(src).convert("RGB").save(dest, "PNG")
-
-    mc_chroma_dest = SRC_MC_DIR / "parts_chroma_sheet.png"
-    if not mc_chroma_dest.exists():
-        Image.open(latest_artifact("parts_chroma_sheet")).convert("RGB").save(mc_chroma_dest, "PNG")
 
     worker_grids = [
         "female_walk_grid",
@@ -57,10 +131,11 @@ def stage_raw_sources() -> None:
         "male_put_grid",
         "male_wave_grid",
     ]
-    for grid in worker_grids:
-        dest = SRC_WORKERS_DIR / f"{grid}.png"
-        if not dest.exists():
-            Image.open(latest_artifact(grid)).convert("RGB").save(dest, "PNG")
+    sheet_map.update({grid: SRC_WORKERS_DIR / f"{grid}.png" for grid in worker_grids})
+    for prefix, dest in sheet_map.items():
+        if not ensure_local_path(dest).exists():
+            with Image.open(latest_artifact(prefix)) as opened:
+                save_image_atomic(opened.convert("RGB"), dest, "PNG")
 
 
 def chroma_key_rgba(img_rgb: Image.Image) -> Image.Image:
@@ -68,6 +143,8 @@ def chroma_key_rgba(img_rgb: Image.Image) -> Image.Image:
     Border-seeded chroma flood-fill + soft edge alpha & chroma-spill suppression.
     Protects interior whites (T-shirts, sneakers, rice balls) while cleanly removing #00FF00 background.
     """
+    if img_rgb.width <= 0 or img_rgb.height <= 0:
+        raise ValueError("Image dimensions must be positive")
     arr = np.array(img_rgb.convert("RGB"), dtype=np.float32)
     h, w, _ = arr.shape
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
@@ -126,7 +203,7 @@ def chroma_key_rgba(img_rgb: Image.Image) -> Image.Image:
     b_clean = np.where(spill_mask, np.clip(b + spill * 0.08, 0, 255), b)
 
     out = np.stack([r_clean, g_clean, b_clean, alpha], axis=-1).clip(0, 255).astype(np.uint8)
-    rgba = Image.fromarray(out, mode="RGBA")
+    rgba = Image.fromarray(out)
 
     # Light alpha cleanup to remove 1px dust specks
     a_ch = rgba.getchannel("A").filter(ImageFilter.MedianFilter(size=3))
@@ -135,9 +212,17 @@ def chroma_key_rgba(img_rgb: Image.Image) -> Image.Image:
 
 
 def extract_grid_frames(src_png: pathlib.Path, cols: int, rows: int, out_prefix: str) -> int:
-    img = Image.open(src_png).convert("RGB")
-    rgba = chroma_key_rgba(img)
-    w, h = rgba.size
+    if type(cols) is not int or cols <= 0 or type(rows) is not int or rows <= 0:
+        raise ValueError("Grid dimensions must be positive integers")
+    if not isinstance(out_prefix, str) or not SAFE_PREFIX_RE.fullmatch(out_prefix):
+        raise ValueError(f"Invalid output prefix: {out_prefix!r}")
+    src_png = ensure_local_path(src_png)
+    output = ensure_local_path(OUT_WORKER_DIR)
+    with Image.open(src_png) as opened:
+        w, h = opened.size
+        if w < cols or h < rows:
+            raise ValueError("Image too small for grid")
+        rgba = chroma_key_rgba(opened)
     cell_w = w / cols
     cell_h = h / rows
 
@@ -164,19 +249,20 @@ def extract_grid_frames(src_png: pathlib.Path, cols: int, rows: int, out_prefix:
             scale = TARGET_CHAR_H / float(th)
             new_w = max(1, min(CANVAS_W - 8, int(round(tw * scale))))
             new_h = TARGET_CHAR_H
-            resized = trimmed.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            resized = resize_lanczos(trimmed, (new_w, new_h))
 
             canvas = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
             paste_x = (CANVAS_W - new_w) // 2
             paste_y = FOOT_BASELINE_Y - new_h
             canvas.paste(resized, (paste_x, paste_y), resized)
 
-            out_webp = OUT_WORKER_DIR / f"{out_prefix}-{count:02d}.webp"
-            canvas.save(out_webp, "WEBP", quality=92, method=6)
+            out_webp = output / f"{out_prefix}-{count:02d}.webp"
+            save_image_atomic(canvas, out_webp, "WEBP", quality=92, method=6)
     return count
 
 
 def main() -> None:
+    configure_utf8_streams()
     stage_raw_sources()
     jobs = [
         ("female_walk_grid.png", 4, 2, "female-walk"),

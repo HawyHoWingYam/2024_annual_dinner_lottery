@@ -10,6 +10,7 @@ production installation. Only explicit checks/benchmarks import the inference st
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import struct
@@ -48,7 +49,7 @@ def candidate_path(directory=LAB):
 
 
 def _varint(n):
-    require(0 <= n < 1 << 64, "Invalid LLVC integer")
+    require(isinstance(n, int) and not isinstance(n, bool) and 0 <= n < 1 << 64, "Invalid LLVC integer")
     buf = bytearray()
     while n >= 128:
         buf.append(128 | (n & 127))
@@ -58,6 +59,10 @@ def _varint(n):
 
 
 def _entry(number, value):
+    require(isinstance(number, int) and not isinstance(number, bool) and 1 <= number < 1 << 29,
+            "Invalid field number")
+    require(isinstance(value, (int, bytes, bytearray)) and not isinstance(value, bool),
+            "Invalid field value")
     if isinstance(value, int):
         return _varint(number << 3) + _varint(value)
     return _varint(number << 3 | 2) + _varint(len(value)) + value
@@ -189,19 +194,26 @@ def derive(raw):
     return graph
 
 
+def _check_path(path):
+    llvc_blocks._check_local(path)
+    require(not any(llvc_blocks._is_link(parent) for parent in path.parents)
+            and path.resolve() == path, "Expected a local LLVC graph path")
+
+
 def _verified(path, expected):
     path = Path(path).absolute()
-    require(not path.drive.startswith("\\\\") and not path.is_symlink() and path.is_file() and
-            path.resolve() == path and path.stat().st_size < 14_000_000, "Expected an existing local LLVC graph")
+    _check_path(path)
+    require(path.is_file() and 0 < path.stat().st_size < llvc_blocks.MODEL_LIMIT,
+            "Expected an existing local LLVC graph")
     raw = path.read_bytes()
+    require(0 < len(raw) < llvc_blocks.MODEL_LIMIT, "Invalid LLVC graph size")
     require(digest(raw) == expected, "LLVC checksum mismatch")
     return raw
 
 
 def build(directory=LAB, *, source=SOURCE):
     dst = candidate_path(directory).absolute()
-    require(not dst.drive.startswith("\\\\") and dst.resolve() == dst and not dst.is_symlink(),
-            "Expected a local LLVC graph path")
+    _check_path(dst)
     if dst.exists():
         raise FileExistsError("State graph already exists. Use --check, or choose a fresh output directory.")
     graph = derive(_verified(source, SOURCE_SHA))
@@ -210,6 +222,13 @@ def build(directory=LAB, *, source=SOURCE):
 
 def _summary(ms):
     # Linear interpolation as in the existing LLVC block-size comparison.
+    try:
+        ms = list(ms)
+        valid = bool(ms) and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                 and math.isfinite(x) and x >= 0 for x in ms)
+    except (TypeError, OverflowError):
+        valid = False
+    require(valid, "Invalid inference timings")
     times = sorted(ms)
 
     def percentile(p):
@@ -223,7 +242,8 @@ def _summary(ms):
 
 def compare(path, blocks, benchmark):
     """Exercise every output, never feeding the candidate the reference's next state."""
-    require(2 <= blocks <= 4096, "Choose 2 to 4096 blocks")
+    require(isinstance(benchmark, bool), "Expected boolean benchmark")
+    require(isinstance(blocks, int) and not isinstance(blocks, bool) and 2 <= blocks <= 4096, "Choose 2 to 4096 blocks")
     _verified(SOURCE, SOURCE_SHA)
     _verified(path, STATE_SHA)
     import numpy as np
@@ -234,11 +254,25 @@ def compare(path, blocks, benchmark):
         import live_voice
 
     sessions = (live_voice.load_session(SOURCE, SOURCE_SHA), live_voice.load_session(path, STATE_SHA))
+    names = [name.decode() for name in INPUTS]
+    state_shapes = None
     for session in sessions:
-        require(session.get_outputs()[0].shape == [1,1,BLOCK], "Unexpected output length")
+        inputs = session.get_inputs()
+        require([i.name for i in inputs] == names, "Unexpected LLVC input names")
+        for i in inputs:
+            require(isinstance(i.shape, (list, tuple)) and i.shape
+                    and all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in i.shape),
+                    f"Invalid shape for {i.name}")
+        require(tuple(inputs[0].shape) == (1, 1, BLOCK + 32), "Unexpected PCM shape")
+        shapes = [tuple(i.shape) for i in inputs[1:]]
+        require(state_shapes is None or shapes == state_shapes, "Mismatched recurrent shapes")
+        state_shapes = shapes
+        metadata = session.get_outputs()
+        require(metadata and metadata[0].shape == [1, 1, BLOCK], "Unexpected output length")
+    expected_shapes = [(1, 1, BLOCK), *state_shapes]
     rng = np.random.default_rng(416)
-    states = [{i.name: np.zeros(i.shape, np.float32) for i in session.get_inputs()[1:]}
-              for session in sessions]
+    states = [{name: np.zeros(shape, np.float32) for name, shape in zip(names[1:], state_shapes)}
+              for _ in sessions]
     context = np.zeros(32, np.float32)
     times = ([], [])
     hashes = {name.decode(): hashlib.sha256() for name in OUTPUTS}
@@ -277,10 +311,11 @@ def compare(path, blocks, benchmark):
                 times[j].append(elapsed)
             states[j] = dict(zip(states[j],outputs[j][1:]))
         require(len(outputs[0]) == len(outputs[1]) == len(OUTPUTS), "Missing LLVC outputs")
-        for raw_name, a, b in zip(OUTPUTS, *outputs):
+        for raw_name, shape, a, b in zip(OUTPUTS, expected_shapes, *outputs):
             name = raw_name.decode()
-            require(a.dtype == b.dtype == np.float32 and a.shape == b.shape and
-                    np.isfinite(a).all() and np.array_equal(a.view(np.uint32), b.view(np.uint32)),
+            require(a.dtype == b.dtype == np.float32 and tuple(a.shape) == tuple(b.shape) == shape and
+                    np.isfinite(a).all() and np.isfinite(b).all() and
+                    np.array_equal(a.view(np.uint32), b.view(np.uint32)),
                     f"LLVC output differs or nonfinite at block {frame}: {name}")
             hashes[name].update(a.tobytes())
         if frame >= 0 and np.max(np.abs(outputs[0][0])) > 1e-6:
@@ -292,7 +327,7 @@ def compare(path, blocks, benchmark):
                   runtime=ort.__version__, numpy=np.__version__)
     if benchmark:
         report["inferenceMs"] = dict(reference=_summary(times[0]), optimized=_summary(times[1]))
-        report["speedup"] = round(sum(times[0])/sum(times[1]), 4)
+        report["speedup"] = round(sum(times[0])/sum(times[1]), 4) if sum(times[1]) > 0 else None
     return report
 
 

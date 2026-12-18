@@ -17,12 +17,36 @@ import tempfile
 import time
 import unittest
 
-for env in ("OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","OMP_NUM_THREADS","NUMEXPR_NUM_THREADS"):
-    os.environ[env] = "1"
-
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT))
-from server.scripts import llvc_blocks as blocks
+THREAD_ENV = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+_saved_threads = {}
+
+
+def setUpModule():
+    for name in THREAD_ENV:
+        _saved_threads[name] = os.environ.get(name)
+        os.environ[name] = "1"
+
+
+def tearDownModule():
+    for name, value in _saved_threads.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    _saved_threads.clear()
+
+
+setUpModule()
+added_path = str(ROOT) not in sys.path
+if added_path:
+    sys.path.insert(0, str(ROOT))
+try:
+    from server.scripts import llvc_blocks as blocks
+finally:
+    if added_path:
+        sys.path.remove(str(ROOT))
+    tearDownModule()
 
 SIZES = (832,416,208)
 ROLES = ("female_lively","male_host")
@@ -40,7 +64,14 @@ def dependencies():
     global np, ort, voice
     import numpy as np
     import onnxruntime as ort
-    from server.scripts import live_voice as voice
+    added_path = str(ROOT) not in sys.path
+    if added_path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        from server.scripts import live_voice as voice
+    finally:
+        if added_path:
+            sys.path.remove(str(ROOT))
 
 
 def sessions(folder):
@@ -153,19 +184,25 @@ class BuildTests(unittest.TestCase):
     def test_standalone_build_without_external_packages(self):
         with tempfile.TemporaryDirectory() as folder:
             subprocess.run([sys.executable,"-I","-S","-B",str(blocks.__file__),"--out",folder],
-                           check=True,capture_output=True)
+                           check=True, capture_output=True, timeout=30)
             for n,expected in blocks.BLOCK_SHA.items():
                 data = blocks.candidate_path(n,folder).read_bytes()
                 self.assertEqual(hashlib.sha256(data).hexdigest(),expected)
 
     def test_onnx_checker_and_byte_exact_recovery(self):
-        sys.path.insert(0,str(ROOT / "artifacts/graph-tools"))
+        tools_str = str(ROOT / "artifacts/graph-tools")
+        added_tools = tools_str not in sys.path
+        if added_tools:
+            sys.path.insert(0, tools_str)
         try:
             import onnx
         except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] not in {"onnx", "google"}:
+                raise
             raise unittest.SkipTest("ONNX optional full graph audit unavailable") from exc
         finally:
-            sys.path.pop(0)
+            if added_tools:
+                sys.path.remove(tools_str)
         original = blocks.SOURCE.read_bytes()
         for n in SIZES[1:]:
             derived = onnx.load_from_string(blocks.derive(original,n))
@@ -182,6 +219,8 @@ class BlockTests(unittest.TestCase):
         try:
             dependencies()
         except ModuleNotFoundError as exc:
+            if (exc.name or "").split(".")[0] not in {"numpy", "onnxruntime", "soundfile", "websockets"}:
+                raise
             raise unittest.SkipTest("Local voice environment required") from exc
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
@@ -198,13 +237,13 @@ class BlockTests(unittest.TestCase):
             blocks.derive(b"wrong",416)
         with self.assertRaises(ValueError):
             blocks.derive(blocks.SOURCE.read_bytes(),320)
-        dest = self.folder/"existing"
-        dest.mkdir()
-        path = blocks.candidate_path(208,dest)
-        path.write_bytes(b"existing")
-        with self.assertRaises(FileExistsError):
-            blocks.build(208,dest)
-        self.assertEqual(path.read_bytes(),b"existing")
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder)
+            path = blocks.candidate_path(208,dest)
+            path.write_bytes(b"existing")
+            with self.assertRaises(FileExistsError):
+                blocks.build(208,dest)
+            self.assertEqual(path.read_bytes(),b"existing")
 
     def test_streaming_parity_across_recurrent_boundaries(self):
         t = np.arange(832*7)/16000
@@ -227,7 +266,11 @@ if __name__ == "__main__":
         parser.add_argument("--loops",type=int,default=1)
         parser.add_argument("--out",type=Path,default=blocks.LAB/"comparison.json")
         args = parser.parse_args()
-        dependencies()
-        benchmark(args.out,args.loops)
+        setUpModule()
+        try:
+            dependencies()
+            benchmark(args.out,args.loops)
+        finally:
+            tearDownModule()
     else:
         unittest.main()

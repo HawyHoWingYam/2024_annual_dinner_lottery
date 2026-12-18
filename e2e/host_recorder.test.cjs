@@ -95,3 +95,70 @@ test("worklet closes at exactly twenty seconds even when main thread is late",()
   assert.equal(d.messages.at(-1).pcm.length,320000);
   assert.ok(d.messages.at(-1).pcm.every(s=>s===16384));
 });
+
+function worklet(sampleRate=48000) {
+  let node;
+  const messages = [];
+  class Processor {
+    constructor() {
+      this.port = {postMessage(data,transfer) {
+        if (data.type==="take") assert.deepEqual(Array.from(transfer),[data.pcm.buffer]);
+        messages.push(structuredClone(data,{transfer}));
+      }};
+    }
+  }
+  vm.runInNewContext(source,{sampleRate,AudioWorkletProcessor:Processor,
+    registerProcessor(name,Type) { node = new Type(); }});
+  return {node,messages};
+}
+
+test("every channel on every output bus stays silent during and after capture",()=>{
+  const {node,messages} = worklet();
+  const channel = ()=>new Float32Array(128).fill(.5);
+  for (const active of [true,false]) {
+    const outputs = [[channel(),channel()],[channel()]];
+    assert.equal(node.process([[channel()]],outputs),active);
+    for (const bus of outputs) for (const samples of bus) assert.ok(samples.every(v=>v===0));
+    node.port.onmessage({data:"abort"});
+    assert.equal(node.level,0);
+    assert.equal(node.samples,null);
+  }
+  assert.deepEqual(messages,[]);
+});
+
+test("malformed events are ignored and immediate finish transfers exactly one empty take",()=>{
+  const {node,messages} = worklet();
+  for (const event of [undefined,null,{},{data:"unknown"},{data:42}]) node.port.onmessage(event);
+  assert.equal(node.ended,false);
+  assert.deepEqual(messages,[]);
+  for (const data of ["finish","finish","abort"]) node.port.onmessage({data});
+  assert.equal(node.process([[[1,1,1]]]),false);
+  assert.equal(node.invalid(),false);
+  assert.deepEqual(messages,[{type:"take",pcm:new Int16Array(0)}]);
+});
+
+test("absent inputs wait for audio while invalid buffers and samples terminate once",()=>{
+  const idle = worklet();
+  for (const inputs of [null,undefined,[[]]]) assert.equal(idle.node.process(inputs,[]),true);
+  assert.deepEqual(idle.messages,[]);
+  for (const input of [[NaN],[undefined],["0.5"],[{}],{},{length:"1"},{length:-1},{length:.5},
+      "wrong rate","missing buffer"]) {
+    const {node,messages} = worklet(input==="wrong rate" ? 44100 : 48000);
+    if (input==="missing buffer") node.samples = null;
+    assert.equal(node.process([[typeof input==="string" ? [1] : input]],[]),false);
+    assert.equal(node.process(null,[]),false);
+    assert.equal(node.invalid(),false);
+    for (const data of ["finish","abort"]) node.port.onmessage({data});
+    assert.equal(node.samples,null);
+    assert.equal(node.level,0);
+    assert.deepEqual(messages,[{type:"invalid"}]);
+  }
+});
+
+test("straddled frames quantize signed zero, full scale and clipped peaks exactly",()=>{
+  const d = desk();
+  const frames = [-1,1,-0,-1.5,1.5,.5].flatMap(v=>[0,0,v]);
+  for (let i=0; i<frames.length; i+=4) assert.ok(d.push(frames.slice(i,i+4)));
+  d.signal("finish");
+  assert.deepEqual(Array.from(d.messages[0].pcm),[-32768,32767,0,-32768,32767,16384]);
+});

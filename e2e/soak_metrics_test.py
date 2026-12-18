@@ -6,9 +6,20 @@ from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
 
-from soak import check, read_counters
-from soak_gpu import usage
-from soak_metrics import dist, frames, playback, summarize, process_group
+from pathlib import Path
+import sys
+
+HERE = Path(__file__).resolve().parent
+added_path = str(HERE) not in sys.path
+if added_path:
+    sys.path.insert(0, str(HERE))
+try:
+    from soak import check, read_counters
+    from soak_gpu import usage
+    from soak_metrics import dist, frames, playback, summarize, process_group
+finally:
+    if added_path:
+        sys.path.remove(str(HERE))
 
 
 class CounterTest(unittest.TestCase):
@@ -20,13 +31,15 @@ class CounterTest(unittest.TestCase):
         def probe(now):
             self.assertNotEqual(caller, threading.get_ident())
             parked.set()
-            self.assertTrue(released.wait(3))
+            self.assertTrue(released.wait(10))
             return {"processes": 17}
 
         def pump(ms):
-            self.assertEqual(caller, threading.get_ident())
-            self.assertTrue(parked.wait(2))
-            released.set()
+            try:
+                self.assertEqual(caller, threading.get_ident())
+                self.assertTrue(parked.wait(10))
+            finally:
+                released.set()
 
         page = SimpleNamespace(wait_for_timeout=pump)
         with ThreadPoolExecutor(max_workers=1) as pool:

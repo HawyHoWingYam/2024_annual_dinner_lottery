@@ -66,7 +66,7 @@ class MachineReportTest(unittest.TestCase):
             for wrong in (True,0,"2",None,1,3):
                 item=blank()
                 item["schema"]=wrong
-                src.write_text(json.dumps(item))
+                src.write_text(json.dumps(item), encoding="utf-8")
                 with self.assertRaises(ValueError):
                     report.read_run(src)
             item=blank()

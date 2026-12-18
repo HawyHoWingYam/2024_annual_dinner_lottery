@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sys
 
 if __package__:
     from . import opening_readings as readings, whole_handoff
@@ -207,6 +206,7 @@ def data_for(folder, seeds, roles):
 
 
 def path_for(name, prefix, *, create=False):
+    readings._reject_remote_drive(name)
     folder = compare.local(name)
     require(folder.parent == compare.ARTIFACTS and re.fullmatch(prefix+r"-[0-9]{2,6}", folder.name),
             f"請用獨立本機目錄，例如 artifacts/{prefix}-01")
@@ -244,17 +244,19 @@ def create(folder, out, seeds, group=None):
                   reference=challenge.MANIFESTS[challenge.SPEECH],
                   recordings=folder.name, group=group, seeds={r:seeds[r] for r in roles}, data=data,
                   pageSha256=sha(html) if html else None)
-    # Generate only after every input passes. Never overwrite a previous round.
-    out.mkdir(exist_ok=False)
+    metrics_bytes = compare.encoded(report)
     if preview:
-        for role, row in zip(roles, data["rows"], strict=True):
-            with (out / (role.replace("/", "-")+".wav")).open("xb") as f:
-                f.write(base64.b64decode(media[row["whole"]["sha256"]], validate=True))
+        files = {role.replace("/", "-")+".wav": base64.b64decode(media[row["whole"]["sha256"]], validate=True)
+                 for role, row in zip(roles, data["rows"], strict=True)}
     else:
-        with (out/"index.html").open("xb") as f:
-            f.write(html)
-    with (out/"metrics.json").open("xb") as f:
-        f.write(compare.encoded(report))
+        files = {"index.html": html}
+    files["metrics.json"] = metrics_bytes
+
+    def populate(stage):
+        for name, payload in files.items():
+            readings._write_bytes_atomic(stage / name, payload)
+
+    readings._publish_staged_dir(out, populate, exists_message="請保留舊版並使用新輸出目錄")
     return dict(rows=len(roles), targetLufs=data["targetLufs"], pageSha256=report["pageSha256"],
                 unknownPauses=["/".join([r["voiceId"],r["personality"],r["emotion"]])
                                for r in data["rows"] if r["whole"]["answerMs"] is None])
@@ -294,6 +296,7 @@ def verified(out, *, export=False):
 
 
 def main(argv=None):
+    readings._configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--recordings", type=Path)
@@ -322,5 +325,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
     main()
