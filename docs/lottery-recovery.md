@@ -30,9 +30,41 @@
 
 ## 主檔損壞或遺失
 
-1. 停止抽獎服務，完整複製 `server/cache` 及 `server/data` 到受管制位置，保留原始資料。切勿把兩個目錄清空後重開。
-2. 在專案根目錄執行 `node server/scripts/recover-lottery.js --status`。此命令只讀取資料，輸出版本、筆數、最近輪次及副本摘要，不會列出得獎者姓名。
-3. 核對原輪次、筆數、稽核內容及副本版本，確認 `canRestore` 為 `true` 後，執行 `node server/scripts/recover-lottery.js --restore <backupHash>`，將整個 `<backupHash>` 替換為上一步的摘要。壞檔會另外保留為 `state.damaged-*.json`。
-4. 再次檢查 `--status`，確認 `primary` 為 `valid`、`audit` 為 `matched`，再啟動單一抽獎服務並核對控台紀錄。
+先停止抽獎服務，完整複製本機 cache 和 data 目錄到受管制位置，保留原始資料。切勿把兩個目錄清空後重開。
 
-若主檔仍有效、原始名單不同、副本無效、稽核缺失或不一致，復原命令會拒絕寫入。請保留原始檔案，暫停抽獎並交由負責人逐筆核對。名單與配額曾在外部變更時，先核對並復原當時使用的設定檔。
+### 先核對本機副本
+
+在專案根目錄執行。每次只選 `--status` 或 `--restore` 其中一項。兩者均可省略 `--data` 和 `--cache`，預設分別為 `server/data` 和 `server/cache`。如需指定其他本機目錄，查核、復原和覆查須沿用同一對路徑。工具拒絕空白、UNC 或 URL 路徑。
+
+~~~powershell
+node server/scripts/recover-lottery.js --status --data server/data --cache server/cache
+if ($LASTEXITCODE -ne 0) { throw '查核失敗，請暫停復原' }
+~~~
+
+`--status` 只讀取資料，不會列出得獎者姓名。先看 `cacheLocked` 是否為 `false`。副本有效且符合名單時，核對最近輪次 `backupRound`、版本 `backupVersion`、筆數 `backupRecords` 和副本摘要 `backupHash`。確認稽核檔與副本相符（`auditMatchesBackup=true`），並與控台紀錄逐項核對。
+
+**只在 `canRestore=true` 且人手核對無誤後才執行下一步。** 主檔必須遺失或損壞，名單及設定有效，副本有效且符合當次資料，稽核檔齊全相符，cache 亦未被鎖定。主檔仍可讀、資料不符或任何一項未通過，工具均拒絕覆寫。
+
+### 復原及覆查
+
+輸入剛才核對的 `backupHash`，須為 64 個小寫十六進位字元（`0–9`、`a–f`）。
+
+~~~powershell
+$backupHash = Read-Host '請貼上已核對的 backupHash'
+node server/scripts/recover-lottery.js --restore $backupHash --data server/data --cache server/cache
+if ($LASTEXITCODE -ne 0) { throw '復原失敗，請保留原檔' }
+node server/scripts/recover-lottery.js --status --data server/data --cache server/cache
+if ($LASTEXITCODE -ne 0) { throw '覆查失敗，請勿重開服務' }
+~~~
+
+查核或復原完成均回傳 `0`，即使 `canRestore=false` 也一樣。參數或復原出錯回傳 `1`，包括摘要格式錯誤（`INVALID_HASH`）、無法取得鎖（`CACHE_LOCKED`）及復原期間主檔變更（`PRIMARY_CHANGED`）。覆查確認 `primary` 為 `valid`、`audit` 為 `matched`，才啟動單一抽獎服務並核對控台紀錄。
+
+復原工具與[啟動器](start-show.md) `startShow.cjs` 共用每個 cache 目錄的 Windows 具名管道鎖 `\\.\pipe\onigiri-<32-hex-id>`，同一時間只容許一方取得鎖。取得鎖後會重新核對副本摘要、名單及稽核內容，寫入前再確認主檔未變。副本、稽核內容或主檔有變便停止。只有原來存在的壞檔才會另存為 `state.damaged-*.json`，主檔遺失時沒有壞檔副本。
+
+如有疑問，請保留原始檔案，暫停抽獎並交由負責人逐筆核對。名單與配額曾在外部變更時，先核對並復原當時使用的設定檔。
+
+### 另行核對 USB
+
+如有啟用 USB，`state.json` 會非同步複製，可能落後。先查看同步延誤及錯誤。若 USB 版本較新、有額外得獎紀錄、名單衝突或紀錄 ID 分歧，鏡像保護會拒絕覆寫。保留 USB 原檔供逐筆核對，切勿把 `--cache` 指向 USB 目錄。
+
+上述步驟只用本機 `state.json.bak` 復原。[整場備份](event-backup.md)工具 `eventBackup.cjs` 的 `mirror` 只比較本機 `.bak` 和主檔，不能據此確認 USB 已同步。

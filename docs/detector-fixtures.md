@@ -8,6 +8,14 @@
 
 三項都用獨立的臨時演出資料、瀏覽器模擬裝置和本機連線，測試程式不會開啟實體鏡頭或咪高峰。相片只交給瀏覽器的檔案攝影機，抽獎伺服器不接收影像。原有[六模式整機長測](soak-test.md)使用活動圖案，可另查非追蹤模式、讀名及聲音流程。
 
+## 2026-12-18 更新（19d4f76）
+
+沿用 Python 3.12，變聲環境放在 `artifacts\mc-onnx`。第二項 `e2e/motion_path.py` 和第三項 `e2e/tracked_soak.py` 均可用 `--gpu default|software|d3d11` 選瀏覽器繪圖方式，另用 `--inference cpu|auto` 選推理方式，預設分別為 `default` 和 `cpu`。
+
+第一項 `e2e/landmarks.py` 沒有這兩個選項。第二項送入合成動作，即使投影用 GPU 繪圖，也不能證明 MediaPipe 實際用 GPU 辨識。
+
+第三項 `tracked_soak.py` 的結束碼為 `0` 表示完成且無待覆核項目，`3` 表示須覆核，`1` 表示測試失敗。
+
 ## 準備測試環境
 
 在抽獎專案根目錄開 PowerShell，備妥[瀏覽器測試環境](ci.md)、相鄰的 Studio 和最新前端。每次執行請用全新的 `artifacts` 子目錄，保留 Python 斷言。可以用 `--studio` 指定 Studio 目錄。測量期間避免同時建置或執行其他綵排。
