@@ -127,6 +127,7 @@ jobs:
             /server/scripts/align_visemes.py
             /server/scripts/test_align_visemes.py
             /server/scripts/voice_pack.js
+            /server/scripts/prebake_tts.js
             /e2e/*.py
             /e2e/machine_report.html
             /e2e/*.js

@@ -17,9 +17,12 @@ async function fixture(t, options = {}) {
   const cacheDir = path.join(root, "cache");
   const staticDir = path.join(root, "static");
   for (const dir of [dataDir, cacheDir, staticDir]) fs.mkdirSync(dir);
-  for (const name of ["participants.csv", "prizes.csv", "pool_quotas.csv", "awards.csv"]) {
+  for (const name of ["participants.csv", "prizes.csv", "pool_quotas.csv"]) {
     fs.copyFileSync(path.join(__dirname, "data", name), path.join(dataDir, name));
   }
+  // CI replaces server/data/awards.csv with synthetic sections, so pin a known section here.
+  fs.writeFileSync(path.join(dataDir, "awards.csv"),
+    "\uFEFFsection_id,section_title,name,department\r\nAWD-01,測試環節一,示例0001,測試部\r\n", "utf8");
   const app = createApp({ dataDir, cacheDir, staticDir, ...options });
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
