@@ -178,7 +178,7 @@ function collectStageTargets(stage) {
   return [stage, ...(stage.querySelectorAll?.('*') ?? [])];
 }
 
-function createTimedRenderer(stage, intervals) {
+function createTimedRenderer(stage, intervals, createRace) {
   const original = globalThis.setInterval;
   try {
     globalThis.setInterval = (...args) => {
@@ -186,7 +186,7 @@ function createTimedRenderer(stage, intervals) {
       intervals.add(id);
       return id;
     };
-    return createRaceRenderer(stage);
+    return createRace(stage);
   } finally {
     globalThis.setInterval = original;
   }
@@ -194,7 +194,7 @@ function createTimedRenderer(stage, intervals) {
 
 export function createProjectionController({
   doc = document, stream = new EventSource('/api/interaction/events'),
-  race, audio,
+  race, createRace = createRaceRenderer, audio,
   windowObj = typeof window !== 'undefined' ? window : undefined,
   mediaDevices = windowObj?.navigator?.mediaDevices ?? globalThis.navigator?.mediaDevices,
   audioEl = doc?.getElementById?.('gameAudio') ?? null,
@@ -210,7 +210,7 @@ export function createProjectionController({
   const guardedGsap = gsapObj && createGuardedGsap(gsapObj, () => gsapMode);
   const killStage = () => safeCall(() => guardedGsap?.killAll(collectStageTargets(stageEl)));
   let destroyed = false, lastStopSeq = 0, lastAudioRevision = -1;
-  race ??= createTimedRenderer(stageEl, intervals);
+  race ??= createTimedRenderer(stageEl, intervals, createRace);
   if (!audio) {
     audio = createGameAudioController({
       documentObj: doc, audioEl: audioGuard.element,
@@ -352,8 +352,8 @@ export function createProjectionController({
     gsapMode.destroyed = true;
     audioGuard.destroy();
     stopRotation();
-    for (const id of intervals) safeCall(() => clearInterval(id));
-    safeCall(() => race?.destroy?.());
+    if (typeof race?.destroy === 'function') safeCall(() => race.destroy());
+    else for (const id of intervals) safeCall(() => clearInterval(id));
     killStage();
     if (windowObj && guardedGsap) safeCall(() => {
       if (originalGsap) Object.defineProperty(windowObj, 'gsap', originalGsap);

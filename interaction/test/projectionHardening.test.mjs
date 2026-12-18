@@ -105,6 +105,34 @@ function stopped(raw) {
   assert.equal(raw.onerror, null);
 }
 
+test('pagehide delegates interval cleanup to the renderer exactly once', t => {
+  let destroyCalls = 0;
+  const { win, cleared } = fixture(t, {
+    race: undefined,
+    createRace: () => {
+      const id = setInterval(() => {}, 80);
+      const render = () => {};
+      render.destroy = () => { destroyCalls++; clearInterval(id); };
+      return render;
+    },
+  });
+  win.emit('pagehide');
+  assert.equal(destroyCalls, 1);
+  assert.deepEqual(cleared.map(item => item.delay), [80]);
+});
+
+test('pagehide clears the captured interval once for a renderer without destroy', t => {
+  const { win, cleared } = fixture(t, {
+    race: undefined,
+    createRace: () => {
+      setInterval(() => {}, 80);
+      return () => {};
+    },
+  });
+  win.emit('pagehide');
+  assert.deepEqual(cleared.map(item => item.delay), [80]);
+});
+
 test('pagehide releases listeners, draw timer, sound, tweens and SSE exactly once', t => {
   const { controller, win, mediaDevices, raw, gsap, killed, send, stream, races, cleared, get } = fixture(t);
   const bindings = [[win, 'pagehide'], [win, 'interaction:race-cue'], [mediaDevices, 'devicechange'], [stream, 'projection']];
