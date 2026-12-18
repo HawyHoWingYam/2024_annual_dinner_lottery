@@ -15,6 +15,11 @@ function isFtPool(poolConfig) {
   return Boolean(poolConfig && normalizeKeyPart(poolConfig.role) === "FT");
 }
 
+function isLargeGrandEligibleFtPool(poolConfig) {
+  return isFtPool(poolConfig) && Array.isArray(poolConfig.allowedTiers) &&
+    poolConfig.allowedTiers.some(tier => LARGE_GRAND_TIERS.has(tier));
+}
+
 function buildPoolLookup(poolQuotas = []) {
   const byGroupRole = new Map();
   const byName = new Map();
@@ -368,6 +373,10 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
   const totalFtQuota = poolQuotas
     .filter(p => isFtPool(p))
     .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
+  const totalLargeGrandEligibleFtQuota = poolQuotas
+    .filter(isLargeGrandEligibleFtPool)
+    .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
+  const totalSmallMediumOnlyFtQuota = totalFtQuota - totalLargeGrandEligibleFtQuota;
   const totalNonFtQuota = totalWinnerQuota - totalFtQuota;
 
   const totalPrizeSlots = prizes.reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
@@ -390,19 +399,20 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
         : `全體組別總配額（${totalWinnerQuota}）少於總獎項名額（${totalPrizeSlots}），缺少 ${totalPrizeSlots - totalWinnerQuota} 個名額`
   });
 
+  const ftSmallMediumCap = Math.max(0, totalLargeGrandEligibleFtQuota - totalLargeGrandSlots) + totalSmallMediumOnlyFtQuota;
+  const quotaLabel = totalSmallMediumOnlyFtQuota > 0 ? "可抽 Large 或 Grand 的正職總配額" : "正職總配額";
   pushCheck({
     key: "ft_quota_vs_large_grand",
-    label: "全體正職（FT）配額 ≥ Large + Grand 名額",
-    actual: totalFtQuota,
+    label: totalSmallMediumOnlyFtQuota > 0 ? `${quotaLabel} ≥ Large + Grand 名額` : "全體正職（FT）配額 ≥ Large + Grand 名額",
+    actual: totalLargeGrandEligibleFtQuota,
     expected: `≥ ${totalLargeGrandSlots}`,
-    status: totalFtQuota >= totalLargeGrandSlots ? "OK" : "ERROR",
+    status: totalLargeGrandEligibleFtQuota >= totalLargeGrandSlots ? "OK" : "ERROR",
     detail:
-      totalFtQuota >= totalLargeGrandSlots
-        ? `正職總配額 ${totalFtQuota}，足以涵蓋 Large + Grand 共 ${totalLargeGrandSlots} 名（FT Small/Medium 上限 ${totalFtQuota - totalLargeGrandSlots}）`
-        : `正職總配額（${totalFtQuota}）不足以涵蓋 Large + Grand 總名額（${totalLargeGrandSlots}）`
+      totalLargeGrandEligibleFtQuota >= totalLargeGrandSlots
+        ? `${quotaLabel} ${totalLargeGrandEligibleFtQuota}，足以涵蓋 Large + Grand 共 ${totalLargeGrandSlots} 名（FT Small/Medium 上限 ${ftSmallMediumCap}）`
+        : `${quotaLabel}（${totalLargeGrandEligibleFtQuota}）不足以涵蓋 Large + Grand 總名額（${totalLargeGrandSlots}）`
   });
 
-  const ftSmallMediumCap = Math.max(0, totalFtQuota - totalLargeGrandSlots);
   const smallMediumCapacity = totalNonFtQuota + ftSmallMediumCap;
 
   pushCheck({
@@ -714,15 +724,17 @@ function computeQuotaStats({ participants = [], prizes = [], poolQuotas = [], re
   });
 
   const ftPools = pools.filter(p => p.isFt);
+  const ftLargeGrandPools = ftPools.filter(isLargeGrandEligibleFtPool);
   const ftTotalQuota = ftPools.reduce((sum, p) => sum + p.winnerQuota, 0);
-  const ftEffectiveRemainingTotal = ftPools.reduce((sum, p) => sum + p.effectiveRemainingQuota, 0);
+  const ftLargeGrandTotalQuota = ftLargeGrandPools.reduce((sum, p) => sum + p.winnerQuota, 0);
+  const ftEffectiveRemainingTotal = ftLargeGrandPools.reduce((sum, p) => sum + p.effectiveRemainingQuota, 0);
   const totalLargeGrandSlots = prizeStats
     .filter(p => LARGE_GRAND_TIERS.has(p.tier))
     .reduce((sum, p) => sum + p.count, 0);
   const remainingLargeGrandSlots = prizeStats
     .filter(p => LARGE_GRAND_TIERS.has(p.tier))
     .reduce((sum, p) => sum + p.remaining, 0);
-  const smallMediumCap = Math.max(0, ftTotalQuota - totalLargeGrandSlots);
+  const smallMediumCap = Math.max(0, ftLargeGrandTotalQuota - totalLargeGrandSlots) + (ftTotalQuota - ftLargeGrandTotalQuota);
   const smallMediumRemaining = Math.max(0, ftEffectiveRemainingTotal - remainingLargeGrandSlots);
 
   const ft = {
@@ -916,7 +928,7 @@ function drawForPrize({
           if (!poolStat.allowedTiers.includes(prize.tier)) return false;
           if (LARGE_GRAND_TIERS.has(prize.tier) && !poolStat.isFt) return false;
           if (poolStat.effectiveRemainingQuota <= 0) return false;
-          if (isSmallOrMedium && poolStat.isFt && !ftCanDrawSmallMedium) return false;
+          if (isSmallOrMedium && isLargeGrandEligibleFtPool(poolStat) && !ftCanDrawSmallMedium) return false;
           return true;
         })
         .map(poolStat => poolStat.pool)
