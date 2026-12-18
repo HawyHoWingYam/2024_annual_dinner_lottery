@@ -137,6 +137,33 @@ test("Windows PowerShell 5.1 parses ASCII launcher and all parameters", winOnly,
   assert.deepEqual(names, ["Serial", "CameraFacing", "Resolution", "Fps", "WithMic", "AudioDevice", "NoObsLaunch", "CheckOnly"]);
 });
 
+test("Start-BridgeProcess rejects quotes and line breaks before batch launch", winOnly, t => {
+  const { dir } = fixture(t);
+  const helper = path.join(dir, "bridge-process.ps1");
+  const result = powershell({ ...clean, SCRIPT_PATH: script, HELPER_PATH: helper }, ["-Command", [
+    "$ErrorActionPreference = 'Stop'",
+    "$tokens=$null; $errors=$null",
+    "$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:SCRIPT_PATH,[ref]$tokens,[ref]$errors)",
+    "$fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-BridgeProcess' }, $true)",
+    // Replace the launch call with a failure so a regression cannot run cmd.exe.
+    "$source = $fn.Extent.Text.Replace('return [System.Diagnostics.Process]::Start($info)', \"throw 'Unexpected process launch'\")",
+    "if ($source -eq $fn.Extent.Text) { throw 'Launch call changed' }",
+    "Set-Content -LiteralPath $env:HELPER_PATH -Value $source -Encoding ASCII",
+    ". $env:HELPER_PATH",
+    "foreach ($ext in '.cmd', '.bat') {",
+    "  foreach ($char in [char]34, [char]13, [char]10) {",
+    "    try { Start-BridgeProcess ('bad' + $char + 'tool' + $ext) @() @{} }",
+    "    catch { $_.Exception.Message; continue }",
+    "    throw 'Invalid path accepted'",
+    "  }",
+    "}",
+  ].join("\n")]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const messages = result.stdout.trim().split(/\r?\n/);
+  assert.equal(messages.length, 6);
+  for (const message of messages) assert.match(message, /Invalid batch tool path/i);
+});
+
 test("rejects invalid input before discovery", winOnly, t => {
   const { env } = fixture(t);
   for (const args of [["-CameraFacing", "invalid"], ["-Resolution", "bad"], ["-Resolution", "0x720"],
