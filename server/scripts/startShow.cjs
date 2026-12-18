@@ -428,10 +428,15 @@ const INFERENCE_PROBE = [
   "print(json.dumps({'ok': ok, 'providers': active}))"
 ].join("\n");
 
-function probeInference(python, provider) {
-  const res = spawnSync(python, ["-B", "-X", "utf8", "-c", INFERENCE_PROBE, provider], {
-    windowsHide: true, encoding: "utf8", timeout: 15000,
-    env: { ...process.env, CUDA_CACHE_DISABLE: "1" }
+function probeInference(python, provider, runProbe = spawnSync) {
+  const isCuda = provider === "CUDAExecutionProvider";
+  // Keep NVIDIA PTX ComputeCache enabled and allow cold Blackwell (sm_120)
+  // PTX JIT (~30s first run, <1s warm) to complete cleanly.
+  const res = runProbe(python, ["-B", "-X", "utf8", "-c", INFERENCE_PROBE, provider], {
+    windowsHide: true,
+    encoding: "utf8",
+    timeout: isCuda ? 90000 : 15000,
+    env: { ...process.env }
   });
   if (res.status === 0) {
     try {
@@ -1172,7 +1177,7 @@ function formatErrorReason(err) {
   return err?.code || "Invalid local configuration or missing dependency";
 }
 
-module.exports = { leaseBuild, gpuProfiles, verifyData, formatErrorReason };
+module.exports = { leaseBuild, gpuProfiles, probeInference, verifyData, formatErrorReason };
 
 if (require.main === module) {
   main(process.argv.slice(2)).catch(err => {

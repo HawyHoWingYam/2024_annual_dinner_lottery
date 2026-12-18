@@ -207,7 +207,7 @@ def resample_to_24k(signal: np.ndarray, src_rate: int) -> np.ndarray:
         positions = np.arange(n_out, dtype=np.float64) * (src_rate / TARGET_RATE)
         cutoff = min(1.0, TARGET_RATE / src_rate) * 0.92
         half = 12
-        offsets = np.arange(-half, half + 1, dtype=np.float64)
+        offsets = np.arange(-half, half + 1, dtype=np.int64)
         base = np.floor(positions).astype(np.int64)
         frac = positions - base
         idx = base[:, None] + offsets[None, :]

@@ -527,7 +527,9 @@ class RenderVoiceGpuTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 rgpu._apply_mascot_dsp(np.ones(24000), 24000, pitch, formant)
         args.mascot_pitch = 6.5
-        with patch.object(rgpu, "_dsp_engine", return_value="ffmpeg") as engine:
+        with patch.object(rgpu, "_dsp_engine", return_value="ffmpeg") as engine, \
+                patch.object(rgpu, "_ffmpeg_path", return_value="ffmpeg"), \
+                patch.object(rgpu, "_has_rubberband", return_value=True):
             pitch_only = rgpu.compute_config_sha(args)
             args.mascot_formant = 0.35
             both = rgpu.compute_config_sha(args)

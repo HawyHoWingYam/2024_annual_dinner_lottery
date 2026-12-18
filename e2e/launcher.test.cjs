@@ -898,6 +898,37 @@ test("torch-only preflight reports CUDA and cuDNN only after a successful probe"
   assert.equal(info.inferenceProbeOk, true);
 });
 
+test("probeInference allows NVIDIA PTX cache and uses 90s timeout for CUDA probes", t => {
+  const { probeInference } = require(ENTRY);
+  const prevCacheDisable = process.env.CUDA_CACHE_DISABLE;
+  delete process.env.CUDA_CACHE_DISABLE;
+  t.after(() => {
+    if (prevCacheDisable === undefined) delete process.env.CUDA_CACHE_DISABLE;
+    else process.env.CUDA_CACHE_DISABLE = prevCacheDisable;
+  });
+
+  const calls = [];
+  const spy = (python, args, opts) => {
+    calls.push({ python, args, opts });
+    const provider = args.at(-1);
+    return { status: 0, stdout: JSON.stringify({ ok: true, providers: [provider] }) + "\n" };
+  };
+
+  const cuda = probeInference("python.exe", "CUDAExecutionProvider", spy);
+  assert.deepEqual(cuda, { provider: "CUDAExecutionProvider", providers: ["CUDAExecutionProvider"], ok: true });
+  assert.equal(calls[0].opts.timeout, 90000);
+  assert.notEqual(calls[0].opts.env.CUDA_CACHE_DISABLE, "1");
+  assert.equal(calls[0].opts.env.CUDA_CACHE_DISABLE, undefined);
+
+  const cpu = probeInference("python.exe", "CPUExecutionProvider", spy);
+  assert.deepEqual(cpu, { provider: "CPUExecutionProvider", providers: ["CPUExecutionProvider"], ok: true });
+  assert.equal(calls[1].opts.timeout, 15000);
+  assert.notEqual(calls[1].opts.env.CUDA_CACHE_DISABLE, "1");
+
+  const failed = probeInference("python.exe", "CUDAExecutionProvider", () => ({ status: 1, stdout: "" }));
+  assert.deepEqual(failed, { provider: "CUDAExecutionProvider", ok: false, providers: [] });
+});
+
 test("formatErrorReason surfaces missing module detail and npm ci hint on MODULE_NOT_FOUND", () => {
   const { formatErrorReason } = require(ENTRY);
   const missing = Object.assign(new Error("Cannot find module 'express'\nRequire stack:\n- server/server.js"), {
