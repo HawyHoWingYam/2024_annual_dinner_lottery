@@ -55,6 +55,7 @@ export class RaceRoom {
     this.adminOpsCount = null;
     this.lastAdminOpAt = null;
     const core = this.core;
+    core.telemetry.alarmSkips ??= 0;
     this.resumed = !!row && core.active;
     this.lobbyReconciled = false;
     if (core.active && core.startAt !== null) {
@@ -128,12 +129,15 @@ export class RaceRoom {
     if (alarm) this.alarmScheduled = false;
     if (!core.active) return;
     if (core.state === 'LOBBY') this.reconcileLobbySeats(now);
-    if (alarm) core.telemetry.alarmInvocations++;
     core.advanceClock(now);
     if (alarm || !core.active) {
       // Park clean lobbies even with open sockets. Flush disconnected seats once.
       const lobby = core.state === 'LOBBY';
-      if (lobby && !this.checkpointDirty) return;
+      if (lobby && !this.checkpointDirty) {
+        if (alarm) core.telemetry.alarmSkips = (core.telemetry.alarmSkips ?? 0) + 1;
+        return;
+      }
+      if (alarm) core.telemetry.alarmInvocations++;
       const schedule = lobby ? this.ctx.getWebSockets('player').some(ws => ws.readyState === 1) : core.active;
       if (schedule || !alarm) core.telemetry.alarmWrites++;
       try {

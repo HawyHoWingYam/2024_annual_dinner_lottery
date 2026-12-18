@@ -228,6 +228,45 @@ test('empty lobby parks, joins and heartbeats wake it, clean frames never checkp
   assert.equal(f.checkpoints(), baseline + 2);
 });
 
+test('alarm telemetry separates clean lobby skips from checkpoint writes across reloads', async t => {
+  const f = roomFixture(t);
+  async function telemetry() {
+    const response = await f.room.fetch(new Request('https://room/admin/snapshot'));
+    return (await response.json()).telemetry;
+  }
+  const fresh = await telemetry();
+  assert.equal(fresh.alarmSkips, 0);
+  assert.equal(fresh.alarmInvocations, 0);
+
+  async function checkAlarm(ms, state, writes) {
+    const before = await telemetry();
+    const checkpoints = f.checkpoints();
+    await f.fire(ms);
+    assert.equal(f.room.core.state, state);
+    const after = await telemetry();
+    assert.equal(f.checkpoints(), checkpoints + writes);
+    assert.equal(after.sqliteWrites, before.sqliteWrites + writes);
+    assert.equal(after.alarmInvocations, before.alarmInvocations + writes);
+    assert.equal(after.alarmSkips, before.alarmSkips + (writes ? 0 : 1));
+    assert.ok(after.sqliteWrites >= after.alarmInvocations);
+  }
+
+  await f.post('round', round);
+  for (const ms of [1000, 2000]) await checkAlarm(ms, 'LOBBY', 0);
+  await f.join();
+  await checkAlarm(3000, 'LOBBY', 1);
+  for (const ms of [4000, 5000]) await checkAlarm(ms, 'LOBBY', 0);
+  const { startAt } = await f.post('countdown');
+  await checkAlarm(startAt - 1, 'COUNTDOWN', 1);
+  await checkAlarm(startAt, 'RUNNING', 1);
+  await checkAlarm(f.room.core.endAt, 'SETTLING', 1);
+  f.cold();
+  const restored = await telemetry();
+  assert.equal(restored.alarmSkips, 4);
+  assert.equal(restored.alarmInvocations, 4);
+  assert.ok(restored.sqliteWrites >= restored.alarmInvocations);
+});
+
 test('successful batches mark the running checkpoint dirty until the next alarm', async t => {
   const f = roomFixture(t);
   await f.post('round', round);
