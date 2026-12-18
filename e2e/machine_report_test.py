@@ -14,12 +14,10 @@ def blank():
     def rows(count):
         return {mode: dict(status="missing", **dict.fromkeys(report.FIELDS))
                 for mode in report.MODES[:count]}
-    return dict(schema=2, cases=dict.fromkeys(report.LOCAL_SHOW, "missing"),
+    return dict(schema=3, cases=dict.fromkeys(report.LOCAL_SHOW, "missing"),
                 soak=rows(6), tracked=rows(3),
-                latency={key:dict.fromkeys(("p95","glitches","missing","browserOutput"))
-                         for key in ("female_lively","male_host")},
-                motion=dict(p95=None,missed=None),lipsync=dict(name=None,live=None),
-                dress=dict(seconds=None,loops=None,gaps=None))
+                motion=dict(p95=None,missed=None),lipsync=dict(name=None),
+                dress=dict(seconds=None,loops=None))
 
 
 class MachineReportTest(unittest.TestCase):
@@ -51,7 +49,7 @@ class MachineReportTest(unittest.TestCase):
                 item["soak"]["auto"]["seconds"]=bad
                 with self.assertRaises(ValueError):
                     report.write_report(base/"never",blank(),item)
-            for section in ("cases","latency","lipsync","dress"):
+            for section in ("cases","lipsync","dress"):
                 item=blank()
                 item[section]["extra"]="no extra keys"
                 with self.assertRaises(ValueError):
@@ -63,7 +61,7 @@ class MachineReportTest(unittest.TestCase):
     def test_rejects_changed_version_or_status_and_large_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             src=Path(tmp)/"test.json"
-            for wrong in (True,0,"2",None,1,3):
+            for wrong in (True,0,"3",None,1,2):
                 item=blank()
                 item["schema"]=wrong
                 src.write_text(json.dumps(item), encoding="utf-8")

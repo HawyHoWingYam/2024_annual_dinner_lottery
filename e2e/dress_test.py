@@ -17,19 +17,16 @@ def audio(kinds):
     events, levels, routes = [], [], []
     for i, kind in enumerate(kinds):
         cid, t = str(i), i * 1200
-        live = kind == "live"
-        events.append(dict(ms=t, type="live-start" if live else "play", cueId=cid, voiceId=VOICE, name=kind == "name"))
-        events.append(dict(ms=t + 30, event="live-started" if live else "started", cueId=cid))
+        events.append(dict(ms=t, type="play", cueId=cid, voiceId=VOICE, name=kind == "name"))
+        events.append(dict(ms=t + 30, event="started", cueId=cid))
         levels.extend([dict(ms=t + 130, audible=True), dict(ms=t + 950, audible=False)])
-        if live:
-            events.append(dict(ms=t + 980, type="live-end", cueId=cid))
         if kind == "panic":
             events.append(dict(ms=t + 1000, event="muted"))
         else:
-            events.append(dict(ms=t + 1000, event="live-ended" if live else "ended", cueId=cid))
+            events.append(dict(ms=t + 1000, event="ended", cueId=cid))
         for action, count in (("connect", 1), ("disconnect", 0)):
-            routes.append(dict(action=action, count=count, kind="live" if live else "clip"))
-    sample = dict(output=dict(primary=True, state="running", mic=0, routes=0), routes=routes, worker=[])
+            routes.append(dict(action=action, count=count, kind="clip"))
+    sample = dict(output=dict(primary=True, state="running", routes=0), routes=routes)
     return events, levels, sample
 
 
@@ -67,7 +64,7 @@ class DressChecks(unittest.TestCase):
         for seconds in (60, 1800):
             with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as out:
                 show = MagicMock(out=Path(out), measurements={})
-                show.args = SimpleNamespace(seconds=seconds, normal=True, mic_wav="public.wav")
+                show.args = SimpleNamespace(seconds=seconds, normal=True)
                 show.pages = dict(admin=show.admin, stage=show.stage)
                 show.extra_pages.side_effect = lambda: show.pages.update(second=show.assistant, preview=show.preview)
                 show.api.return_value = dict(director=dict(mode="auto", stage=dict(rigReady=True, cameraActive=False)))
@@ -112,8 +109,8 @@ class DressChecks(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check_records(records, 10, 1)
 
-    def test_name_and_mic_handoff_requires_every_accepted_cue_and_post_gain_signal(self):
-        expected = ["name"] * 3 + ["live"] + ["name"] * 7
+    def test_name_sequence_requires_every_accepted_cue_and_post_gain_signal(self):
+        expected = ["name"] * 3 + ["clip"] + ["name"] * 7
         events, levels, sample = audio(expected)
         check_output(events, levels, expected, VOICE)
         self.assertEqual(check_routes(sample, expected)["peak"], 1)
@@ -123,30 +120,6 @@ class DressChecks(unittest.TestCase):
             check_output(events[:-1], levels, expected, VOICE)
         with self.assertRaises(AssertionError):
             check_output(events, levels, ["name"] * 10, VOICE)
-
-    def test_live_route_preserves_missing_reports_and_transient_starvation_for_review(self):
-        _, _, sample = audio(["live"])
-        self.assertIn("review", check_routes(sample, ["live"]))
-        sample["worker"] = [dict(sessionId=1, glitches=0, maxGapMs=0, queueDrops=0)]
-        self.assertIn("review", check_routes(sample, ["live"]))
-        sample["worklet"] = [dict(sessionId=1, reason="started"),
-                             dict(**sample["worker"][0], final=True, reason="final", startupLateMs=0,
-                                  maxTripMs=17, totalGapMs=0, gapCount=0, clockFrame=48000, sampleRate=48000)]
-        for field in ("queueDrops", "maxGapMs"):
-            last = sample["worker"][0].pop(field)
-            self.assertIn("review", check_routes(sample, ["live"]))
-            sample["worker"][0][field] = last
-        final = sample["worklet"][-1]
-        for field in ("startupLateMs", "queueDrops", "totalGapMs", "maxGapMs", "sessionId"):
-            final[field] += 1
-            self.assertIn("review", check_routes(sample, ["live"]))
-            final[field] -= 1
-        self.assertNotIn("review", check_routes(sample, ["live"]))
-        sample["worker"].insert(0, dict(sessionId=1, glitches=1, maxGapMs=2.5, queueDrops=0, peakMs=77))
-        result = check_routes(sample, ["live"])
-        self.assertIn("review", result)
-        self.assertEqual((result["maxReportedGlitches"], result["maxGapMs"], result["peakMs"]), (1,2.5,77))
-        self.assertEqual(result["telemetry"], sample["worker"])
 
     def test_playout_stats_detect_real_deltas_without_misreporting_unsupported_browsers(self):
         _,_,sample = audio(["name"])
@@ -163,18 +136,18 @@ class DressChecks(unittest.TestCase):
         end["fallbackEvents"] = 1
         self.assertIn("review", check_routes(sample, ["name"]))
 
-    def test_live_cannot_start_while_a_name_is_active(self):
-        events, levels, sample = audio(["name", "live"])
+    def test_clip_cannot_start_while_a_name_is_active(self):
+        events, levels, sample = audio(["name", "clip"])
         events[2], events[3] = events[3], events[2]
         with self.assertRaises(AssertionError):
-            check_output(events, levels, ["name", "live"], VOICE)
+            check_output(events, levels, ["name", "clip"], VOICE)
         sample["routes"][1], sample["routes"][2] = sample["routes"][2], sample["routes"][1]
         with self.assertRaises(AssertionError):
-            check_routes(sample, ["name", "live"])
+            check_routes(sample, ["name", "clip"])
 
-    def test_open_mic_and_repeated_output_are_rejected(self):
+    def test_unreleased_route_and_repeated_output_are_rejected(self):
         events, levels, sample = audio(["clip", "clip"])
-        sample["output"]["mic"] = 1
+        sample["output"]["routes"] = 1
         with self.assertRaises(AssertionError):
             check_routes(sample, ["clip", "clip"])
         events[3]["cueId"] = events[0]["cueId"]
@@ -200,7 +173,7 @@ class DressChecks(unittest.TestCase):
     def test_failure_is_recorded_and_propagated(self):
         with tempfile.TemporaryDirectory() as folder:
             show = SimpleNamespace(out=Path(folder), errors=[], measurements={},
-                                   args=SimpleNamespace(seconds=60, normal=True, mic_wav=None))
+                                   args=SimpleNamespace(seconds=60, normal=True))
             with patch.object(Dress, "run", side_effect=AssertionError("test fault")):
                 with self.assertRaisesRegex(AssertionError, "test fault"):
                     run_dress(show)

@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import wave
 
-from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
@@ -45,6 +44,7 @@ def make_test_panel(folder):
 
 
 def run(browser, folder, panel):
+    from playwright.sync_api import expect
     assert panel["testOnly"] is True
     ctx = browser.new_context(accept_downloads=True, service_workers="block")
     ctx.route("**/*", lambda r: r.continue_() if r.request.url.startswith("file:") else r.abort())
@@ -107,6 +107,7 @@ def run(browser, folder, panel):
 
 
 if __name__ == "__main__":
+    from playwright.sync_api import sync_playwright
     with tempfile.TemporaryDirectory(prefix="listening-TEST-") as tmp, sync_playwright() as pw:
         directory = Path(tmp) / "test-only"
         study = make_test_panel(directory)

@@ -100,7 +100,7 @@ CHECK = r"""async () => {
               Math.abs(pcm.duration*1000-take.durationMs)<=1, 'duration');
         const cue={phrase:'auto_open',motionPreset:'roof_open_hype',text:data.line,
           segments:[{lang:'yue',text:data.line,startMs:0,endMs:take.durationMs}]};
-        for (const field of ['nameReading','live','silent','noRig']) {
+        for (const field of ['nameReading','silent','noRig']) {
           check(!module.exports.decodedMotion({...cue,[field]:true},pcm),field);
         }
         const motion=module.exports.decodedMotion(cue,pcm);

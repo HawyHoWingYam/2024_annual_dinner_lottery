@@ -29,11 +29,11 @@ class PreviewTest(unittest.TestCase):
         self.show = "run-whole42"
         self.folders = {**room.EXTRA, "showcase":self.show}
         html = room.render_html(room.TEMPLATE.read_text("utf-8"), self.folders,
-                                extra=True, hardware=True, audition=True)
+                                extra=True, hardware=True)
         menu = room.LocalLinks()
         menu.feed(html)
         menu.close()
-        for name in menu.files | {"activity.json", "listening-whole/vote-1.json", "demo-speech-v1/audio/private.wav"}:
+        for name in menu.files | {"activity.json", "listening-panel/vote-1.json", "demo-speech-v1/audio/private.wav"}:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"TEST ONLY")
@@ -61,12 +61,12 @@ class PreviewTest(unittest.TestCase):
 
     def test_only_linked_sources_and_verified_media(self):
         n, path = preview.build(self.root, self.show, self.out)
-        self.assertEqual(n, 23 + 420 + 10 + 2)
+        self.assertEqual(n, 20 + 420 + 10 + 2)
         with ZipFile(path) as bundle:
             self.assertEqual(len(bundle.namelist()), n+1)
             self.assertEqual(bundle.read(room.EXTRA_NAME), self.page.read_bytes())
             self.assertNotIn("activity.json", bundle.namelist())
-            self.assertNotIn("listening-whole/vote-1.json", bundle.namelist())
+            self.assertNotIn("listening-panel/vote-1.json", bundle.namelist())
             self.assertNotIn("demo-speech-v1/audio/private.wav", bundle.namelist())
             for line in bundle.read("SHA256SUMS.txt").decode().splitlines():
                 digest, name = line.split("  ")
@@ -88,7 +88,7 @@ class PreviewTest(unittest.TestCase):
         stale = expected + b'<a href="activity.json">TEST</a>'
         self.page.write_bytes(stale)
         n, path = preview.build(self.root, self.show, self.out)
-        self.assertEqual(n, 455)
+        self.assertEqual(n, 452)
         with ZipFile(path) as bundle:
             self.assertEqual(bundle.read(room.EXTRA_NAME), expected)
             self.assertNotIn("activity.json", bundle.namelist())
@@ -112,23 +112,22 @@ class PreviewTest(unittest.TestCase):
         (lab.parent / "metrics.json").write_bytes(b"TEST ONLY")
         (lab.parent / "other.html").write_bytes(b"TEST ONLY")
         n, path = preview.build(self.root, self.show, self.out)
-        self.assertEqual(n, 456)
+        self.assertEqual(n, 453)
         with ZipFile(path) as bundle:
-            self.assertEqual(len(bundle.namelist()), 457)
+            self.assertEqual(len(bundle.namelist()), 454)
             self.assertEqual([p for p in bundle.namelist() if p.startswith("delivery-lab-02/")], [room.DELIVERY])
             self.assertEqual(bundle.read(room.DELIVERY), lab.read_bytes())
             menu = bundle.read(room.EXTRA_NAME).decode()
             self.assertIn('href="delivery-lab-02/index.html"', menu)
-            self.assertIn("-NoStudio -NoVoice -DemoVideo", menu)
+            self.assertIn("-NoStudio -DemoVideo", menu)
             sums = bundle.read("SHA256SUMS.txt").decode().splitlines()
             self.assertEqual(len(sums), n)
             self.assertIn(f"{sha256(lab.read_bytes()).hexdigest()}  {room.DELIVERY}", sums)
         self.assertFalse(self.page.exists())
 
     def films(self):
-        # Build separate handoff and reciprocal award fixtures, never an input from the user.
-        for i, first in enumerate((None, *preview.VOICES)):
-            d = self.root / "automatic-01" / first if first else self.root / "handoff-run-01"
+        for i, first in enumerate(preview.VOICES):
+            d = self.root / "automatic-01" / first
             d.mkdir(parents=True)
             data = b"TESTftyp ONLY projection " + bytes([i])
             (d / "onigiri-rehearsal.mp4").write_bytes(data)
@@ -137,16 +136,11 @@ class PreviewTest(unittest.TestCase):
                          width=1440, height=810, channels=1, rate=48000, seconds=34)
             (d / "recording.json").write_text(json.dumps(stats), encoding="utf-8")
             report = dict(success=True, errors=[], metrics={}, events=[])
-            if first:
-                other, = set(preview.VOICES)-{first}
-                rows = [dict(key=k, voice=first if index < 2 else other) for index, k in enumerate(films.AUTO)]
-                rows.append(dict(key="example", motion="name_read", voice=other))
-                report["metrics"]["autoCues"] = rows
-                report["events"].append(dict(step="Automatic trial", devices=0, filmed=True))
-            else:
-                rows = [dict(voice=v, inputVoice=alt, graph=dict(peak=1, workerSamples=16))
-                        for v, alt in zip(preview.VOICES, preview.VOICES[::-1])]
-                report["metrics"]["handoffs"] = dict(synthetic=True, sha256=list("abcd"), segments=rows)
+            other, = set(preview.VOICES)-{first}
+            rows = [dict(key=k, voice=first if index < 2 else other) for index, k in enumerate(films.AUTO)]
+            rows.append(dict(key="example", motion="name_read", voice=other))
+            report["metrics"]["autoCues"] = rows
+            report["events"].append(dict(step="Automatic trial", devices=0, filmed=True))
             (d / "summary.json").write_text(json.dumps(report), encoding="utf-8")
 
     def test_explicit_opening_checks_proof_and_omits_every_sibling(self):
@@ -177,12 +171,12 @@ class PreviewTest(unittest.TestCase):
 
     def test_projection_movies_verified_then_allowlisted_in_archive(self):
         self.films()
-        hashes = films.stage(self.root, "handoff-run-01", "automatic-01")
+        hashes = films.stage(self.root, "automatic-01")
         self.assertEqual(room.film_hashes(self.root), hashes)
         with self.assertRaises(FileExistsError):
-            films.stage(self.root, "handoff-run-01", "automatic-01")
+            films.stage(self.root, "automatic-01")
         menu, count = room.render(self.folders, self.root, extra=True)
-        self.assertEqual(count, 26)
+        self.assertEqual(count, 22)
         self.assertIn("按播放", menu)
         self.assertNotIn("films.json", menu)
         self.assertNotIn("demo-whole-v3", menu)
@@ -191,7 +185,7 @@ class PreviewTest(unittest.TestCase):
         lab.parent.mkdir()
         lab.write_bytes(delivery_page())
         total, path = preview.build(self.root, self.show, self.out)
-        self.assertEqual(total, 459)
+        self.assertEqual(total, 455)
         with ZipFile(path) as bundle:
             self.assertEqual(set(n for n in bundle.namelist() if n.startswith("mc-films")), set(room.FILMS))
             self.assertFalse(any(n.endswith(("do-not-include.txt", ".json")) for n in bundle.namelist()))
@@ -205,18 +199,18 @@ class PreviewTest(unittest.TestCase):
     def test_wrong_projection_rejected_before_staging(self):
         self.films()
         with self.assertRaises(ValueError):
-            films.stage(self.root, "handoff-run-01/..", "automatic-01")
+            films.stage(self.root, "automatic-01/..")
         folder = self.root / "automatic-01" / preview.VOICES[0]
         data = (folder / "summary.json").read_bytes()
         report = json.loads(data)
         report["metrics"]["autoCues"][-1]["voice"] = preview.VOICES[0]
         (folder / "summary.json").write_text(json.dumps(report), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "換角"):
-            films.stage(self.root, "handoff-run-01", "automatic-01")
+            films.stage(self.root, "automatic-01")
         (folder / "summary.json").write_bytes(data)
         (folder / "onigiri-rehearsal.mp4").write_bytes(b"TESTftyp different")
         with self.assertRaisesRegex(ValueError, "錄製結果"):
-            films.stage(self.root, "handoff-run-01", "automatic-01")
+            films.stage(self.root, "automatic-01")
         self.assertFalse((self.root / room.FILM_DIR).exists())
 
     def test_optional_lab_does_not_replace_a_required_report(self):

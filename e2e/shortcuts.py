@@ -237,7 +237,7 @@ def run_shortcuts(show):
         state = show.api()
         for field in ("records", "round", "nextRoundId", "selectedPrizeId", "version"):
             assert state[field] == initial[field], ("unexpected lottery change", field)
-        assert state["director"]["live"] == "off" and not state["director"]["stage"]["cameraActive"]
+        assert not state["director"]["stage"]["cameraActive"]
 
     def ignored(fn, label):
         before = len(commands)
@@ -342,6 +342,16 @@ def run_shortcuts(show):
         return result;
       };
     }""")
+    def unused_keys(page):
+        page.keyboard.down("Shift")
+        try:
+            for code in ("Digit9", "KeyM", "KeyB"):
+                page.keyboard.press(code)
+        finally:
+            page.keyboard.up("Shift")
+
+    for page in (show.admin, stage):
+        ignored(lambda: unused_keys(page), "unassigned shortcuts")
     show.change_mode("manual")
     stage.wait_for_function("measurements.visuals.some(v=>v.status==='configured' && v.mode==='manual')")
     stats["staticPoseRelease"] = manual_reset(show)
@@ -453,10 +463,10 @@ def run_shortcuts(show):
     assert [c for c in cues if c not in completed] == [cancelled]
     source_starts = stage.evaluate("shortcutStarts")
     assert source_starts == len(cues), ("Web Audio source count", source_starts, len(cues))
-    assert not [e for e in events if e.get("event") in ("failed", "live-started")]
+    assert not [e for e in events if e.get("event") == "failed"]
     for page in (show.admin, show.assistant, show.preview):
         assert not show.get_log("levels", page)
-        assert not any(e.get("event") in ("started", "live-started") for e in show.get_log(page=page))
+        assert not any(e.get("event") == "started" for e in show.get_log(page=page))
     assert all(not show.get_log("media", p) for p in (show.admin, show.assistant, stage, show.preview))
     assert_no_camera(show, "end of shortcuts")
     intact()

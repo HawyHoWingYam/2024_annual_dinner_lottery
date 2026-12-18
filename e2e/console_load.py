@@ -115,7 +115,6 @@ def _console_show_class():
                                    str(self.args.dist.resolve()), str(self.port), str(self.studio_port),
                                    "stage" if self.args.stage_only else "studio"], ROOT, self.out / "show.log")
             else:
-                assert which != "vc" or not enabled
                 super().service(which, enabled)
 
     return ConsoleShow
@@ -140,7 +139,7 @@ def fixture(show):
     assert manifest["synthetic"] and manifest["channel"] == "edge"
     state = show.api()
     d = state["director"]
-    assert d["voiceDisabled"] and d["offline"] and not d["rehearsal"]["enableDevices"]
+    assert d["offline"] and not d["rehearsal"]["enableDevices"]
     assert d["pack"]["edgeVersion"] == "console-tones" and d["pack"]["activeVersion"] == "synthetic-1"
     assert not state["records"] and state["datasetSummary"]["participants"] == 32
     files = {e["sha256"] + ".mp3" for e in manifest["entries"]}
@@ -185,7 +184,7 @@ def panic(show, operator):
     show.stage.wait_for_function("measurements.levels.at(-1)?.audible===true")
     posted(operator, CONTROL, lambda: show.spin("Shift+X", operator))
     state = show.until(lambda s: not s["avatar"]["enabled"] and s["director"]["mute"] == "confirmed", 4, "mute")
-    assert not state["director"]["active"] and state["director"]["live"] == "off"
+    assert not state["director"]["active"]
     press = operator.evaluate("measurements.events.filter(e=>e.key==='KeyX').at(-1).ms")
     show.stage.wait_for_function("""t=>measurements.levels.at(-1)?.audible===false &&
         measurements.muted.some(e=>e.ms>=t && e.zero)""", arg=press)
@@ -501,15 +500,15 @@ def main():
     if (not __debug__ or (ROOT / "artifacts").resolve() not in args.out.resolve().parents
             or args.out.resolve() != args.out.absolute()):
         raise ValueError("Use a new folder under artifacts with checks enabled")
-    if not (args.dist / "mc-voice-worklet.js").is_file():
+    if not all((args.dist / name).is_file() for name in ("index.html", "lottery.js", "admin.js")):
         raise ValueError("Pass the built projection and console directory using --dist")
     args.out.mkdir(exist_ok=False)
-    options = SimpleNamespace(**vars(args), suite="console-load", normal=True, mic_wav=None, inference="cpu")
+    options = SimpleNamespace(**vars(args), suite="console-load", normal=True, inference="cpu")
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = _console_show_class()(options, temp)
         ok, windows, files = False, [], []
         try:
-            show.launch(pw, with_rig=not args.stage_only, voice=False)
+            show.launch(pw, with_rig=not args.stage_only)
             cache, files = fixture(show)
             compare(show, windows, cache, files)
             raw = collect(show, windows, files)

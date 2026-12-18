@@ -20,7 +20,7 @@ class VideoRehearsal(Show):
         assert which == "show" and self.temp.parent.resolve() == Path(tempfile.gettempdir()).resolve()
         assert self.temp.name.startswith("mc-e2e-") and not list(self.temp.iterdir())
         args = ["node","server/scripts/startShow.cjs","--rehearsal","--demo-voices","--demo-backup",
-                "--no-studio","--no-voice","--demo-video","--rehearsal-dir",str(self.temp),
+                "--no-studio","--demo-video","--rehearsal-dir",str(self.temp),
                 "--dist-dir",str(self.args.dist),"--lottery-port",str(self.port)]
         self.show = start(args, ROOT, self.out/"launcher.log", ready='"event":"ready"')
 
@@ -66,7 +66,7 @@ def exercise(show):
     assert data == (ROOT/"server/testing/fixtures"/CLIP).read_bytes()
     preview = show.page("preview","/?preview=1",960,540)
     assert stage.evaluate(PROBE) == "running"
-    show.spin("Shift+8", admin)
+    show.spin("Shift+7", admin)
     show.wait_mc(lambda d:d["mode"]=="video")
     stage.wait_for_timeout(650)
     assert not show.api()["videos"]["active"]["active"] and stage.evaluate("card.plays") == 0
@@ -117,12 +117,12 @@ def exercise(show):
     state = show.api()
     assert stage.evaluate("card.finished") == 1 and not stage.evaluate("card.errors")
     assert not state["videos"]["active"]["active"] and state["director"]["mode"] == "video"
-    assert state["director"]["live"] == "off" and not state["records"] and not state["round"]
+    assert not state["records"] and not state["round"]
     for p in (admin,stage,preview):
         assert p.evaluate("measurements.media") == []
     assert not show.errors
     show.measurements["practice"] = dict(sha256=sha256(data).hexdigest(), automatic=False, mutedPreview=True,
-                                          corner=["play","pause","resume","stop"], live="off")
+                                          corner=["play","pause","resume","stop"])
     show.note("Corner, pause, resume, explicit stop, no restart and no draw")
 
 
@@ -135,12 +135,12 @@ def main():
     if (not __debug__ or out.exists() or out.resolve() != out or out.parent != ROOT/"artifacts"
             or not re.fullmatch("practice-video-[a-zA-Z0-9_-]+",out.name) or dist.parent != ROOT/"artifacts"):
         parser.error("Use new artifacts/practice-video-<run> and an isolated front-end build")
-    options = SimpleNamespace(out=out,dist=dist,suite="practice",gpu="auto",mic_wav=None,normal=True)
+    options = SimpleNamespace(out=out,dist=dist,suite="practice",gpu="auto",inference="cpu",normal=True)
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as session, sync_playwright() as pw:
         show = VideoRehearsal(options,session)
         success = False
         try:
-            show.launch(pw,with_rig=False,voice=False)
+            show.launch(pw,with_rig=False)
             exercise(show)
             success = True
             show.note("ok")

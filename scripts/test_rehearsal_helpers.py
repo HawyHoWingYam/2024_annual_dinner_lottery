@@ -29,7 +29,7 @@ class RehearsalHelpers(unittest.TestCase):
             for operation in (
                 lambda: room.check_local_path(root),
                 lambda: preview.build(root, "run-whole1", self.archive.name),
-                lambda: films.stage(root, "handoff-run-1", "automatic-1"),
+                lambda: films.stage(root, "automatic-1"),
                 lambda: preview.source(root, "page.html"),
                 lambda: films.load(root, "summary.json", 512),
             ):
@@ -87,9 +87,9 @@ class RehearsalHelpers(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [self.html])
 
     def build(self):
-        names = (preview.SPEECH, preview.WHOLE, room.MATCH, room.REPORT)
+        names = (preview.SPEECH, preview.WHOLE, room.REPORT)
         html = "".join(f'<a href="{name}">試演</a>' for name in names)
-        with (patch.object(room, "render", return_value=(html, 23)),
+        with (patch.object(room, "render", return_value=(html, 20)),
               patch.object(preview, "source", return_value=b"player"),
               patch.object(preview, "take_files", return_value={})):
             return preview.build(self.root, "run-whole1", self.archive.name)
@@ -139,7 +139,7 @@ class RehearsalHelpers(unittest.TestCase):
         destination = self.root / room.FILM_DIR
         destination.mkdir()
         with self.assertRaises(FileExistsError):
-            films.stage(self.root, "handoff-run-1", "automatic-1")
+            films.stage(self.root, "automatic-1")
         self.assertEqual(list(self.root.iterdir()), [destination])
 
 

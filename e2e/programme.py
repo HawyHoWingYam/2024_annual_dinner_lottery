@@ -13,8 +13,6 @@ import shutil
 import subprocess
 import sys
 import time
-from urllib.request import urlopen
-import wave
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,20 +20,19 @@ STANDALONE = ("listening_test", "review_browser")
 BASIC = ("stage", "video", "recovery", "concurrency")
 QUICK = BASIC + STANDALONE
 FULL = QUICK + ("continuity", "resync", "races", "introduce", "shortcuts", "rig", "show", "demo",
-                "modes", "consistency", "outage", "latency", "safety", "handoffs", "lipsync",
-                "voice", "smoke", "draw", "awards", "soak", "dress")
+                "modes", "consistency", "outage", "safety", "lipsync",
+                "smoke", "draw", "awards", "soak", "dress")
 EXTRA = ("landmarks", "crew", "offline_preview", "pose_browser", "demo_listening_browser", "console_load")
 EXTENDED = FULL[:-2] + EXTRA + FULL[-2:]
-LOCAL_PAGES = ("whole_preview", "whole_handoff_browser", "room_browser")
-LOCAL = ("standing", "motion_path", "whole") + LOCAL_PAGES + ("voice_trim", "tracked_soak")
-GPU_LOCAL_CASES = ("motion_path", "voice_trim", "tracked_soak")
+LOCAL_PAGES = ("whole_preview", "room_browser")
+LOCAL = ("standing", "motion_path", "whole") + LOCAL_PAGES + ("tracked_soak",)
+GPU_LOCAL_CASES = ("motion_path", "tracked_soak")
 LOCAL_SHOW = EXTENDED[:-2] + LOCAL + EXTENDED[-2:]
 STANDING_SHA = "3a092b4b485f8da23504931633ad31fa988fa993d8013cfd21f946d4964a9012"
 CHANNELS = ("face", "pose", "leftHand", "rightHand", "leftFoot", "rightFoot")
 TARGETS = {"face": CHANNELS[:1], "upper": CHANNELS[:4], "full": CHANNELS}
 SCENES = ("countdown", "congrats", "bonus_hype")
 VOICES = ("female_lively", "male_host")
-COMPENSATION_DB = {"female_lively": 4.0, "male_host": 4.5}
 ACCENTS = {"countdown": ["number-3", "number-2", "number-1", "reveal"],
            "congrats": ["applause"], "bonus_hype": ["invite"]}
 MOTION_SIGNALS = {
@@ -43,36 +40,22 @@ MOTION_SIGNALS = {
     "upper": ("blinkL", "blinkR", "armL", "armR", "feet", "maskedL"),
     "full": ("blinkL", "blinkR", "yawPos", "yawNeg", "armL", "armR", "stepL", "stepR", "rise"),
 }
-STUDIO = set(FULL) - set(QUICK) - {"voice", "outage", "consistency"}
-VOICE = set(FULL) - set(QUICK) - {"demo", "rig", "shortcuts", "introduce"}
-STUDIO.update(("crew", "landmarks", "console_load", "standing", "motion_path", "tracked_soak", "whole", "voice_trim"))
-VOICE.update(("crew", "tracked_soak", "voice_trim"))
-MIC = {"continuity", "resync", "races", "latency", "dress"}
+STUDIO = set(FULL) - set(QUICK) - {"outage", "consistency"}
+STUDIO.update(("crew", "landmarks", "console_load", "standing", "motion_path", "tracked_soak", "whole"))
 SECONDS = {"soak": 300, "dress": 1800, "tracked_soak": 300}
-# Same six public synthetic samples as test_llvc_blocks.py. Never pick an
-# arbitrary WAV by filename or look inside event data for microphone input.
-PILOT_SHA = {
-    "fad0f3edb0d9388685b899d83cdd4738455afa54f2b8efa360f374f2faef7840",
-    "1dbd0a1e65c11d74fc8ef37eca4fafda66df8a7348b32d9c24c726f7a783160a",
-    "dde04330f9c6007c40650c978d3f83c0dff865ca2f69a5fb4bc394520985885e",
-    "2583296bc44516ee7d491e7ce9fbaa0dc741b4435e2a34b03b98efbcf583285d",
-    "a8af95929637ff6a77d8699009fea15d7c6fbde7f2a4f236a21b13442df15131",
-    "0659b6e61f4a48a02fb14dbed1f6051164134812a51b6dc5d0b1f0808abfed6c",
-}
 
 
 def arguments(argv, root):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--case", action="extend", nargs="+", choices=LOCAL_SHOW, help="One or more checks in order")
-    group.add_argument("--full", action="store_true", help="All checks including six 300 s modes and 1800 s dress")
+    group.add_argument("--full", action="store_true", help="All checks including five 300 s modes and 1800 s dress")
     group.add_argument("--extended", action="store_true", help="Full programme plus six optional media and production checks")
     group.add_argument("--local-show", action="store_true", help="Extended plus eight local checks, about two hours")
     parser.add_argument("--voice-preview", type=Path, default=root / "artifacts/onigiri-voice.html")
     parser.add_argument("--pose-clips", type=Path, default=root / "artifacts/pose-capture-admin-01/clips")
     parser.add_argument("--room-page", type=Path, default=root / "artifacts/rehearsal-room-02.html")
     parser.add_argument("--whole-page", type=Path, default=root / "artifacts/onigiri-whole.html")
-    parser.add_argument("--handoff-page", type=Path, default=root / "artifacts/whole-handoff-02/review.html")
     parser.add_argument("--standing-sha", help="SHA-256 of a replacement synthetic standing.png")
     preview = parser.add_mutually_exclusive_group()
     preview.add_argument("--dry-run", action="store_true", help="Print commands only. No file or model checks.")
@@ -80,13 +63,11 @@ def arguments(argv, root):
     parser.add_argument("--out", type=Path, help="New run directory under artifacts/")
     parser.add_argument("--dist", type=Path, default=root / "artifacts/e2e-static")
     parser.add_argument("--studio", type=Path, default=root.parent / "langcore-live2d-studio")
-    parser.add_argument("--voice-python", type=Path, default=root / "artifacts/mc-onnx/Scripts/python.exe")
-    parser.add_argument("--mic-wav", type=Path, help="Synthetic mono PCM WAV for continuity, resync, races, latency and dress")
     parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
     parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
     args = parser.parse_args(argv)
-    for path in (args.out, args.dist, args.studio, args.voice_python, args.mic_wav,
-                 args.voice_preview, args.pose_clips, args.room_page, args.whole_page, args.handoff_page):
+    for path in (args.out, args.dist, args.studio,
+                 args.voice_preview, args.pose_clips, args.room_page, args.whole_page):
         if path and path.drive.startswith("\\\\"):
             parser.error("請使用本機路徑")
     if args.standing_sha is not None and not re.fullmatch("[0-9a-f]{64}", args.standing_sha):
@@ -98,13 +79,13 @@ def arguments(argv, root):
     return args
 
 
-def command(root, args, case, mic):
+def command(root, args, case):
     script = case if case in STANDALONE + EXTRA + LOCAL else "rehearsal"
     if case == "standing":
         script = "landmarks"
     # The legacy entry points do not capture backend evidence, and landmarks
     # hardcodes CPU. Use the same exercises with a telemetry-aware Show runner.
-    if args.inference == "auto" and case in ("landmarks", "latency", "soak"):
+    if args.inference == "auto" and case in ("landmarks", "soak"):
         script = "tracked_soak"
     cmd = [sys.executable, "-B", "-X", "utf8", "-u", str(root / "e2e" / (script + ".py"))]
     if case in STANDALONE:
@@ -116,16 +97,13 @@ def command(root, args, case, mic):
         if case == "offline_preview":
             return cmd + ["--page", str(args.voice_preview.absolute())]
         if case in LOCAL_PAGES:
-            page = {"room_browser": args.room_page, "whole_preview": args.whole_page,
-                    "whole_handoff_browser": args.handoff_page}[case]
+            page = {"room_browser": args.room_page, "whole_preview": args.whole_page}[case]
             return cmd + ["--page", str(page.absolute())]
         if case == "pose_browser":
             if args.local_show:
                 cmd.append("--require-controls")
             return cmd + ["--clips", str(args.pose_clips.absolute())]
         cmd.extend(["--dist", str(args.dist.absolute()), "--studio", str(args.studio.absolute())])
-        if case in VOICE:
-            cmd.extend(["--voice-python", str(args.voice_python.absolute())])
         if case == "landmarks" and args.inference == "auto":
             cmd.extend(["--suite", case, "--gpu", args.gpu, "--inference", args.inference])
         if case in GPU_LOCAL_CASES:
@@ -145,38 +123,11 @@ def command(root, args, case, mic):
         cmd.append("--normal")
     if case in STUDIO:
         cmd += ["--studio", str(args.studio.absolute())]
-    if case in VOICE:
-        cmd += ["--voice-python", str(args.voice_python.absolute())]
-    if case in MIC:
-        cmd += ["--mic-wav", str(mic or "<auto:artifacts/voice-pilot-v1/matched>")]
     if case in SECONDS:
         cmd += ["--seconds", str(SECONDS[case])]
     if case == "safety":
         cmd += ["--samples", "20"]
     return cmd
-
-
-def mic_sample(root, explicit):
-    folder = root / "artifacts/voice-pilot-v1/matched"
-    if explicit:
-        candidates = [explicit]
-    elif folder.is_dir() and folder.resolve() == folder:
-        candidates = sorted(folder.glob("*.wav"))
-    else:
-        return None
-    for path in candidates:
-        try:
-            if not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= 16 * 1024 * 1024:
-                continue
-            if not explicit and hashlib.sha256(path.read_bytes()).hexdigest() not in PILOT_SHA:
-                continue
-            with wave.open(str(path), "rb") as clip:
-                if (clip.getnchannels() == 1 and clip.getsampwidth() == 2 and clip.getnframes() > 0
-                        and len(clip.readframes(clip.getnframes())) == 2 * clip.getnframes()):
-                    return path.absolute()
-        except (OSError, EOFError, wave.Error):
-            continue
-    return None
 
 
 def runtime_issues():
@@ -219,10 +170,10 @@ def room_issues(assets, page, template):
         showcase = "run-clip6" if "run-clip6/onigiri-rehearsal.mp4" in html else "showcase-01"
         expected = room.render_html(template.read_text(encoding="utf-8"), {**room.DEFAULTS, "showcase": showcase})
         links = set(re.findall(r'\b(?:href|src|poster)="(?!#)([^"]+)"', expected))
-        if (expected != html or len(links) != 21 or "whole-handoff-02/review.html" not in links
+        if (expected != html or len(links) != 19
                 or any(not re.fullmatch(r"[A-Za-z0-9][\w.-]*", part) or part.endswith(".")
                        for link in links for part in link.split("/"))):
-            raise ValueError("請按現行模板重建含 21 個本機檔案的綵排室")
+            raise ValueError("請按現行模板重建含 19 個本機檔案的綵排室")
         paths = [assets / link for link in sorted(links)]
         return [f"欠缺或無法核對綵排室檔案 {p}" for p in paths
                 if p.resolve() != p or not p.is_file() or not p.stat().st_size]
@@ -249,13 +200,7 @@ def local_issues(root, args, case):
             issues.append("欠缺 FFmpeg 或 imageio-ffmpeg")
     if case == "tracked_soak":
         files.extend(root / "e2e" / name for name in ("landmarks.py", "soak.py", "soak_metrics.py", "soak_gpu.py"))
-    if case == "voice_trim":
-        files.append(root / "e2e/continuity.py")
-    if case in ("tracked_soak", "voice_trim"):
         files.extend(root / "e2e" / name for name in ("soak_metrics.js", "dress.py", "demo.py"))
-        # Both tests deliberately accept only an approved public pilot WAV.
-        if not mic_sample(root, None):
-            issues.append("欠缺 artifacts/voice-pilot-v1/matched/ 內的已核對合成試音")
     if case in LOCAL_PAGES:
         files.append(root / "e2e/local_page.py")
     if case in ("whole_preview", "room_browser"):
@@ -267,32 +212,6 @@ def local_issues(root, args, case):
             files.append(page)
             if case == "room_browser":
                 issues.extend(room_issues(assets, page, root / "scripts/rehearsal_room.html"))
-    if case == "whole_handoff_browser":
-        files.extend([root / "server/scripts/whole_handoff.py", root / "server/scripts/whole_handoff.html"])
-        page = args.handoff_page.absolute()
-        folder = page.parent
-        if (folder.parent != assets or page.resolve() != page or page.name != "review.html"
-                or not re.fullmatch(r"whole-handoff-[a-zA-Z0-9_-]+", folder.name)):
-            issues.append("請指定 artifacts/whole-handoff-編號/review.html 本機試聽頁")
-        else:
-            files.append(page)
-            metadata = folder / "metrics.json"
-            try:
-                if metadata.resolve() != metadata or not metadata.is_file() or metadata.stat().st_size > 1024*1024:
-                    raise ValueError("欠缺或無法核對 metrics.json")
-                report = json.loads(metadata.read_bytes())
-                if (not isinstance(report, dict) or report.get("synthetic") is not True
-                        or report.get("format") != "whole-handoff-v1" or report.get("source") != "demo-whole-v1"
-                        or report.get("compensation") != dict(targetsDb=COMPENSATION_DB, comparisonOnly=True,
-                                                              forcedCompressor=True)):
-                    raise ValueError("請用包含固定補償對照的合成試聽頁")
-            except (OSError, ValueError) as exc:
-                issues.append(f"接咪試聽頁 {metadata} · {exc}")
-            for voice in VOICES:
-                for scene in SCENES:
-                    files.append(folder / "stage48" / f"{voice}-{scene}-whole.wav")
-                    files.extend(folder / sub / f"{voice}-{scene}-wet-{source}.wav"
-                                 for source in VOICES for sub in ("stage48", "wet16"))
     if case == "room_browser":
         files.extend([root / "scripts/rehearsal_room.py", assets / "expressive-compare-01/metrics.json"])
     if case == "whole_preview":
@@ -309,14 +228,14 @@ def local_issues(root, args, case):
     return issues + [f"欠缺檔案 {file}" for file in files if not file.is_file()]
 
 
-def prerequisites(root, args, case, mic):
+def prerequisites(root, args, case):
     if case in STANDALONE + LOCAL_PAGES + ("offline_preview", "pose_browser", "demo_listening_browser"):
         files = [root / "e2e" / (case + ".py")]
     else:
         files = [root / "e2e/rehearsal.py", root / "e2e/show-server.cjs",
                  root / "server/node_modules/express/package.json"]
-        files.extend(args.dist / f for f in ("index.html", "admin.html", "mc-voice-worklet.js"))
-    if args.inference == "auto" and case in ("landmarks", "latency", "soak"):
+        files.extend(args.dist / f for f in ("index.html", "admin.html", "lottery.js", "admin.js"))
+    if args.inference == "auto" and case in ("landmarks", "soak"):
         files.extend(root / "e2e" / name for name in ("tracked_soak.py", "landmarks.py", "soak.py"))
     if case == "races":
         files.append(root / "e2e/director_races.py")
@@ -328,7 +247,7 @@ def prerequisites(root, args, case, mic):
         files.extend([root / "e2e/offline_preview.py", root / "artifacts/demo-speech-v1/demo-listening.html"])
     if case in ("crew", "landmarks", "console_load"):
         files.append(root / "e2e" / (case + ".py"))
-    if case in ("standing", "motion_path", "tracked_soak", "whole", "voice_trim"):
+    if case in ("standing", "motion_path", "tracked_soak", "whole"):
         files.extend([root / "e2e/stage_cases.py", root / "e2e" / ("landmarks.py" if case == "standing" else case + ".py")])
     if case == "offline_preview":
         files += [args.voice_preview, args.voice_preview.parent / "demo-speech-v1/manifest.json"]
@@ -345,10 +264,6 @@ def prerequisites(root, args, case, mic):
         files += [root / "artifacts/demo-backup-v1/manifest.json"]
     if case in STUDIO:
         files.extend(args.studio / f for f in ("config/vite.config.ts", "node_modules/vite/package.json"))
-    if case in VOICE:
-        files += [args.voice_python, args.dist / "mc-voice-worker.js", root / "server/scripts/live_voice.py",
-                  root / "server/scripts/llvc_blocks.py", root / "server/scripts/llvc_state.py",
-                  root / "artifacts/llvc/KoeAI-LLVC.llvc.onnx", root / "artifacts/llvc/KoeAI-LLVC-416.llvc.onnx"]
     issues = [f"欠缺檔案 {file}" for file in files if not file.is_file()]
     if case in LOCAL:
         issues.extend(local_issues(root, args, case))
@@ -356,8 +271,6 @@ def prerequisites(root, args, case, mic):
         source = root / "artifacts/demo-speech-v1"
         if not (source / "manifest.json").is_file() or not (source / "audio").is_dir():
             issues.append("欠缺示範音庫 artifacts/demo-speech-v1/manifest.json 或 audio/")
-    if case in MIC and not mic:
-        issues.append("找不到可用的公開試音。請以 --mic-wav 指定本機單聲道 16-bit PCM 合成 WAV")
     return issues
 
 
@@ -427,7 +340,7 @@ def assess_extra(case, folder):
         return "passed", []
     data = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
     sessions = data["metrics"]["crew"]
-    modes = {"face","upper","full","live","manual","auto","audio","video","human"}
+    modes = {"face","upper","full","manual","auto","audio","video","human"}
     if (data["success"] is not True or data.get("errors") or len(sessions) != 2 or
             {(s["consoles"],s["voice"]) for s in sessions} != {(1,"female_lively"),(2,"male_host")} or
             any({r["mode"] for r in s["switches"]} != modes or (s["reads"],s["backup"],s["panic"]) != (2,2,1)
@@ -515,55 +428,6 @@ def assess_motion(folder):
     return "passed", []
 
 
-def assess_trim(folder):
-    data = local_measurement(folder, "voiceTrim")
-    female, male = VOICES
-    applied = [(r["voice"], r["db"], r["console"], r["stored"][female], r["stored"][male])
-               for r in data["applied"]]
-    if (data["synthetic"] is not True or data["sourceSha256"] not in PILOT_SHA
-            or applied != [(female, 4, 1, 4, 0), (male, 4.5, 2, 4, 4.5), (female, 0, 1, 0, 4.5),
-                           (female, 4, 1, 4, 4.5), (female, 4, 2, 4, 0), (female, 4, 1, 4, 0)]
-            or data["rejected"] != ["stale", "invalid -6.5", "invalid 6.5", "invalid 0.25",
-                                    "while-live", "previous role", "previous projection"]
-            or data["resets"] != ["input", "output", "reload"]):
-        return "failed", ["未完成雙台音量套用、拒絕及歸零驗證"]
-
-    streams = data["streams"]
-    expected = [(female, 0, "return"), (female, 4, "return"), (male, 4.5, "panic"), (female, 0, "return")]
-    if ([(r["voice"], r["trimDb"], r["stop"]) for r in streams] != expected
-            or len({r["sessionId"] for r in streams}) != 4):
-        return "failed", ["四次接咪的聲線、音量、停止操作或工作階段不符"]
-    notes = list(data["review"])
-    previous = -1
-    for i, row in enumerate(streams, 1):
-        sid, graph = row["sessionId"], row["graph"]
-        worker, worklet = graph["telemetry"], graph["worklet"]
-        label = f'第 {i} 次接咪 · {row["voice"]} {row["trimDb"]:g} dB'
-        if (type(sid) is not int or sid <= 0 or row["rate"] != 48000 or row["blockSize"] != 416
-                or not (row["samples"] >= 8 and row["peak"] > .002 and previous < row["first"]
-                        and row["last"] - row["first"] >= .15)
-                or graph["peak"] != 1 or graph["inputs"] != 1 or len(graph["playout"]) != 1
-                or not worker or graph["workerSamples"] != len(worker)
-                or any(r["sessionId"] != sid for r in worker + worklet)
-                or len(worklet) < 2 or worklet[0]["reason"] != "started" or worklet[-1]["reason"] != "final"
-                or any(r["reason"] != "gap" for r in worklet[1:-1])
-                or any(r["sampleRate"] != row["rate"] or r["final"] is not (r["reason"] == "final")
-                       for r in worklet)
-                or worklet[0]["clockFrame"] >= worklet[-1]["clockFrame"]):
-            return "failed", [label + " · 變聲處理、單一輸出或首尾紀錄不符"]
-        previous = row["last"]
-        playout = graph["playout"][0]
-        # Recheck raw observations even if the producer omitted its review flag.
-        if (graph.get("review") or len(worklet) > 2 or playout["status"] not in ("ok", "unsupported")
-                or playout.get("fallbackEvents") or playout.get("fallbackMs")
-                or any(graph.get(k) != 0 for k in ("maxReportedGlitches", "maxGapMs", "queueDrops",
-                                                     "startupLateMs", "totalGapMs"))
-                or any(r.get(k) != 0 for r in worker + worklet for k in ("glitches", "maxGapMs", "queueDrops"))
-                or any(r.get(k) != 0 for r in worklet for k in ("startupLateMs", "totalGapMs", "gapCount"))):
-            notes.append(label + " · 變聲緩衝或輸出回報需覆核")
-    return ("review" if notes else "passed"), notes
-
-
 def assess_tracked(folder, standing_sha):
     data = json.loads((folder / "tracked.json").read_bytes())
     seconds = SECONDS["tracked_soak"]
@@ -583,18 +447,16 @@ def assess_tracked(folder, standing_sha):
         if (header["run"] != mode or header["seconds"] != seconds or not samples
                 or samples[0] != 0 or samples[-1] != row["elapsed"]):
             return "failed", [mode + " 欠缺完整投影及角色取樣"]
-        v, audio, stream = row["visibility"], row["audio"], row["stream"]
+        v, audio = row["visibility"], row["audio"]
         if (not regions_ok(v, fields) or v["ticks"] < 8 or v["togetherPct"] != round(100*v["together"]/v["ticks"], 2)
-                or stream["workerSamples"] < 1 or stream["peak"] != 1 or audio["maxInputs"] != 1
-                or not (audio["started"] == audio["ended"] == audio["connections"] == 1)
+                or audio["maxInputs"] != 1
+                or not (audio["started"] == audio["ended"] == audio["connections"] > 0)
                 or any(row[s]["n"] < 1 or row[s]["fps"] <= 0 for s in ("stage", "rig"))):
-            return "failed", [mode + " 欠缺追蹤、畫面或單一變聲輸出量度"]
+            return "failed", [mode + " 欠缺追蹤、畫面或單一路徑音訊輸出量度"]
         flags = list(row["review"])
         if not flags:
             if v["rearm"] or v["maxSpacingMs"] > 1000 or v["togetherPct"] < 95:
                 flags.append("追蹤曾中斷或部位同時有效率偏低")
-            if row["glitches"] or row["queueDrops"] or row["maxGapMs"] or stream.get("review"):
-                flags.append("變聲緩衝需覆核")
             for side in ("stage", "rig"):
                 stats = row[side]
                 if stats["fps"] < 59.5 or stats["p95"] > 20 or stats["over100ms"]:
@@ -641,16 +503,8 @@ def assess_whole(folder):
 
 def assess_page(case, folder):
     data = json.loads((folder / "result.json").read_bytes())
-    if case == "whole_handoff_browser":
-        ok = (all(data[k] is True for k in ("testOnly", "synthetic", "offline", "silentSink",
-                                            "stageCompressor", "matchedGain"))
-              and data["widths"] == [1440, 960, 390] and data["pageSource"] == "demo-whole-v1"
-              and all(re.fullmatch("[a-f0-9]{64}", data[k]) for k in ("pageSha256", "manifestSha256"))
-              and data["distinctPlayed"] == 18 and data["completed"] == 46 and data["verifiedFiles"] == 30
-              and data["interruptedSequences"] == 4 and data["compensatedCompleted"] == 10
-              and data["compensationDb"] == COMPENSATION_DB)
-    elif case == "room_browser":
-        ok = (data["testOnly"] is True and data["offline"] is True and data["links"] == 21
+    if case == "room_browser":
+        ok = (data["testOnly"] is True and data["offline"] is True and data["links"] == 19
               and len(data["videoSize"]) == 2 and min(data["videoSize"]) > 0 and data["videoPause"]
               and data["widths"] == [1440, 960, 390] and re.fullmatch("[a-f0-9]{64}", data["comparisonId"])
               and data["groups"] == 6 and 18 <= data["recordings"] <= 36 and data["cancelled"] == 1
@@ -670,7 +524,6 @@ def assess_page(case, folder):
 
 CAMERA_CASES = ("tracked_soak", "soak", "landmarks")
 MODE_DETECTORS = {"face": {"face"}, "upper": {"face", "hand", "pose"}, "full": {"face", "hand", "pose"}}
-LLVC_CASES = ("voice_trim", "latency", "soak", "tracked_soak")
 
 
 def detector_history(rows):
@@ -703,18 +556,6 @@ def inspect_backend(show, case, rows=()):
     backend = dict(requestedGpu=show.args.gpu, requestedInference=show.args.inference,
                    embedUrl=embed, cpuOverrideInUrl="inference=cpu" in embed if embed else None, **gl)
     backend.update(detector_history(rows))
-    if case in LLVC_CASES:
-        try:
-            with urlopen(f"http://127.0.0.1:{show.vc_port}/health", timeout=4) as resp:
-                data = json.load(resp)
-            backend["voice"] = {key: data.get(key) for key in (
-                "engine", "provider", "protocol", "blockSize", "blockMs", "sampleRate", "reference",
-                "referenceGraphSha256")}
-            for key in ("expectedVoiceProvider", "voiceProvider"):
-                if key in data:
-                    backend[key] = data[key]
-        except (OSError, ValueError):
-            backend["voice"] = None
     return backend
 
 
@@ -722,30 +563,6 @@ def backend_gpu_issues(backend, inference, gpu, case="tracked_soak", mode=None):
     if not isinstance(backend, dict):
         return ["GPU 驗證欠缺後端與渲染器回報"] if inference == "auto" else []
     issues = []
-    voice = backend.get("voice") if isinstance(backend.get("voice"), dict) else {}
-    requested_cuda = any(source.get(key) == "CUDAExecutionProvider"
-                         for source in (backend, voice) for key in ("expectedVoiceProvider", "voiceProvider"))
-    provider = voice.get("provider")
-    engine = str(voice.get("engine", "")).upper()
-    if engine in ("MEANVC2", "RVC"):
-        if provider == "CUDAExecutionProvider":
-            voice["qualification"] = "gpu-cuda-vc"
-        else:
-            voice["qualification"] = "gpu-provider-mismatch"
-            issues.append("Expected CUDAExecutionProvider for GPU voice engine, received " + str(provider))
-    elif requested_cuda and provider != "CUDAExecutionProvider":
-        voice["qualification"] = "gpu-provider-mismatch"
-        backend["voice"] = voice
-        issues.append("Expected CUDAExecutionProvider for voice, received " + str(provider))
-    elif case in LLVC_CASES:
-        # The legacy LLVC health endpoint identifies its engine but omits provider.
-        if engine != "LLVC":
-            if inference == "auto" or requested_cuda:
-                issues.append("Missing or unexpected voice engine")
-        elif provider in (None, "CPUExecutionProvider"):
-            voice["qualification"] = "historical-cpu-llvc"
-        elif provider != "CUDAExecutionProvider" and inference == "auto":
-            issues.append("Missing or unexpected voice provider")
     if case == "motion_path":
         backend["detectorQualification"] = "synthetic-not-real-gpu"
     if inference != "auto":
@@ -781,24 +598,17 @@ def case_backends(case, folder, inference):
         for mode in TARGETS:
             metrics = json.loads((results / mode / "summary.json").read_bytes())["metrics"]
             yield mode, metrics.get("detector", {}).get("backend", metrics.get("backend"))
-    elif case in LLVC_CASES or case == "motion_path":
+    elif case in ("soak", "motion_path"):
         location = results if case in LOCAL else folder
         report = json.loads((location / "summary.json").read_bytes())
         metrics = report["metrics"]
-        key = {"motion_path": "motion", "voice_trim": "voiceTrim"}.get(case, case)
+        key = {"motion_path": "motion"}.get(case, case)
         # A failed exercise may have captured the backend before it produced
         # its normal per-case or per-mode measurements.
         measurement = metrics.get(key, {})
         for mode in TARGETS if case == "soak" else (case,):
             row = measurement.get(mode, {}) if case == "soak" else measurement
             backend = row.get("backend", measurement.get("backend", metrics.get("backend")))
-            if backend is None and inference == "cpu" and case in ("latency", "soak"):
-                # Legacy CPU-only exercises predate provider telemetry.
-                backend = {"voice": {"engine": "LLVC", "provider": None}}
-            for source in (report, metrics, measurement, row):
-                for field in ("expectedVoiceProvider", "voiceProvider"):
-                    if source.get(field) == "CUDAExecutionProvider":
-                        backend = {**(backend or {}), field: source[field]}
             yield mode, backend
 
 
@@ -827,8 +637,6 @@ def assess_measurements(case, folder, standing_sha):
         return assess_standing(folder / "results")
     if case == "motion_path":
         return assess_motion(folder / "results")
-    if case == "voice_trim":
-        return assess_trim(folder / "results")
     if case == "tracked_soak":
         return assess_tracked(folder / "results", standing_sha)
     if case == "whole":
@@ -844,10 +652,8 @@ def assess_measurements(case, folder, standing_sha):
     if summary["success"] is not True or summary.get("errors"):
         return "failed", ["summary.json 未通過"]
     metrics = summary.get("metrics", {})
-    if case == "latency":
-        groups = {v: metrics[case]["voices"][v] for v in ("female_lively", "male_host")}
-    elif case == "soak":
-        groups = {v: metrics[case][v] for v in ("face", "upper", "full", "live", "manual", "auto")}
+    if case == "soak":
+        groups = {v: metrics[case][v] for v in ("face", "upper", "full", "manual", "auto")}
     elif case == "lipsync":
         groups = {case: metrics[case]}
     elif case == "dress":
@@ -873,10 +679,8 @@ def assess_measurements(case, folder, standing_sha):
         if not notes:
             for entry in milestones:
                 graph = entry["graph"]
-                if graph.get("review") or ("live" in entry["output"] and (
-                        graph.get("maxReportedGlitches") != 0 or graph.get("queueDrops") != 0 or
-                        graph.get("maxGapMs") != 0 or graph.get("startupLateMs") or graph.get("totalGapMs"))):
-                    notes.append(f"{entry['scene']} ({entry.get('elapsed', '?')}s) · 變聲緩衝回報需覆核")
+                if graph.get("review"):
+                    notes.append(f"{entry['scene']} ({entry.get('elapsed', '?')}s) · 音訊回報需覆核")
         if dress["status"] == "review" or notes:
             return "review", notes or ["綵排需覆核"]
         return "passed", []
@@ -937,7 +741,7 @@ def run_case(case, folder, cmd, issues, root, runner, standing_sha=STANDING_SHA,
     return result
 
 
-def check_only(root, args, mic, common):
+def check_only(root, args, common):
     """List every missing input once, grouped by all affected cases."""
     blocked = []
     requirements = {}
@@ -945,7 +749,7 @@ def check_only(root, args, mic, common):
         common = [*common, "測試輸出目錄已存在，請另選新目錄"]
     for case in args.cases:
         try:
-            issues = [*common, *prerequisites(root, args, case, mic)]
+            issues = [*common, *prerequisites(root, args, case)]
         except (OSError, ValueError) as exc:
             issues = [*common, f"無法核對測試材料 {exc}"]
         if issues:
@@ -960,11 +764,7 @@ def check_only(root, args, mic, common):
 
 def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_issues):
     args = arguments(argv, root)
-    mic = args.mic_wav.absolute() if args.mic_wav else None
-    if not args.dry_run and MIC.intersection(args.cases):
-        mic = mic_sample(root, mic)
-    selected = args.mic_wav.absolute() if args.mic_wav else mic
-    plan = {case: command(root, args, case, selected) for case in args.cases}
+    plan = {case: command(root, args, case) for case in args.cases}
     if args.dry_run:
         print(json.dumps(dict(dryRun=True, out=str(args.out), gpu=args.gpu, inference=args.inference, commands=plan),
                          ensure_ascii=False, indent=2))
@@ -973,7 +773,7 @@ def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_i
         print("--out 請選用專案 artifacts/ 之下的全新目錄", file=sys.stderr)
         return 2
     if args.check_only:
-        return check_only(root, args, mic, check_runtime())
+        return check_only(root, args, check_runtime())
     try:
         args.out.mkdir(parents=True, exist_ok=False)
     except OSError as exc:
@@ -985,7 +785,7 @@ def main(argv=None, *, root=ROOT, runner=subprocess.run, check_runtime=runtime_i
     results = []
     for case, cmd in plan.items():
         print(f"[{len(results)+1}/{len(plan)}] {case}", flush=True)
-        issues = common + prerequisites(root, args, case, mic)
+        issues = common + prerequisites(root, args, case)
         row = run_case(case, args.out / case, cmd, issues, root, runner, args.standing_sha or STANDING_SHA,
                        inference=args.inference, gpu=args.gpu)
         results.append(row)

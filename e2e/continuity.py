@@ -63,7 +63,7 @@ def run_continuity(show):
 
     def picker(page, index, *, prompt=None, busy=False):
         # progress() waits for the corresponding status on both consoles first.
-        # A live handback or sound card can finish without changing that status.
+        # A sound card can finish without changing that status.
         if index is not None and not busy:
             page.locator(READ_FROM + ":enabled").wait_for(state="visible")
         actual = page.locator("#mc-position").evaluate("""(el,button) => ({
@@ -145,7 +145,7 @@ def run_continuity(show):
         body, reply = posted(b, CONTROL, route.continue_, 400)
         assert body[field] == original and reply["error"]
         after = show.api()["director"]
-        assert all(before[k] == after[k] for k in ("active", "progress", "failed", "panicRevision", "paused", "live"))
+        assert all(before[k] == after[k] for k in ("active", "progress", "failed", "panicRevision", "paused"))
         stats["rejected"].append(body["action"])
 
     def panic():
@@ -158,29 +158,21 @@ def run_continuity(show):
             page.wait_for_function("document.querySelector('#mc-callout').textContent.includes('已確認靜音')")
         return token
 
-    show.note("A03 A13 A15 display-only stays quiet through explicit live mode and takeover")
-    show.fake_mic()
+    show.note("A03 A13 A15 display-only stays quiet through manual and automatic modes")
     present("A1", True)
     assert progress(10, 0, [], display=True)["paused"]
     for page in (a, b):
         picker(page, 0)
     b.select_option("#mc-position", "3")
     # An award transition without an explicit exit must preserve this request,
-    # even across a live handback, a console reload and a failed name.
+    # even across a console reload and a failed name.
     posted(a, CONTROL, lambda: a.select_option("#aimc-voice-select", "male_host"))
     queued = show.wait_mc(lambda d:d["pendingRole"] and d["pendingRole"]["voiceId"]=="male_host")
     queued_id = queued["pendingRoleId"]
     assert queued_id and show.api()["avatar"]["voiceId"] == "female_lively"
-    for key in ("4", "M"):
+    for key in ("4", "5"):
         posted(a, CONTROL, lambda: show.spin("Shift+" + key, a))
-        show.wait_mc(lambda d: d["live"] == "on", 12, "converted input")
-        b.wait_for_function("document.querySelector('#mc-controls .mc-bus').dataset.state==='live'")
-        stage.wait_for_function("measurements.levels.at(-1)?.audible===true")
-        posted(b, CONTROL, lambda: show.spin("Shift+B", b))
-        d = show.wait_idle()
-        assert d["paused"] and d["mode"] == "auto" and not d["failed"]
-        stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
-        b.wait_for_function("document.querySelector('#mc-callout').textContent==='已停聲'")
+        assert show.wait_idle()["paused"]
         card = interject(b)
         assert not card.get("waiting")
         show.wait_idle(10)
@@ -273,7 +265,7 @@ def run_continuity(show):
     cmd, _ = posted(a, CONTROL, lambda: a.locator("#mc-restore").click())
     assert cmd["panicRevision"] == latest
     d = show.wait_mc(lambda d: d["stage"]["rigReady"] and d["panicRevision"] is None, 25, "restore to standby")
-    assert d["paused"] and not d["active"] and d["live"] == "off"
+    assert d["paused"] and not d["active"]
 
     show.note("A03 reordered synthetic list rejects the old position and requires a fresh choice")
     present("A1", True)
@@ -308,9 +300,7 @@ def run_continuity(show):
         acknowledgements = [e["event"] for e in events if e.get("event") and not e.get("retry")
                             and e.get("cueId") == cue["cueId"]]
         assert acknowledgements == (["started", "ended"] if terminal == "ended" else ["failed"]), acknowledgements
-    assert [e["event"] for e in events if e.get("event", "").startswith("live-") and not e.get("retry")
-            ] == ["live-started", "live-ended"] * 2
-    assert not show.get_log("levels")[-1]["audible"] and "DRY BYPASS" not in show.get_log("media")
+    assert not show.get_log("levels")[-1]["audible"] and not show.get_log("media")
     for page in (a, b, show.preview):
         assert not show.get_log("media", page) and not show.get_log("levels", page)
     final = show.api()

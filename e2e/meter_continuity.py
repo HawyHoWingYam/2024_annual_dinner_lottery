@@ -70,11 +70,11 @@ def main():
         p.error("Use a new folder directly under artifacts with Python checks enabled")
     args.out.mkdir(exist_ok=False)
     opts = SimpleNamespace(**vars(args), suite="meter", gpu="default", normal=True,
-                           mic_wav=None, inference="cpu")
+                           inference="cpu")
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show, done = Show(opts, temp), False
         try:
-            show.launch(pw, with_rig=False, voice=False)
+            show.launch(pw, with_rig=False)
             trial(show)
             done = True
         finally:

@@ -1,6 +1,6 @@
 """Two consoles, one projection and one view-only page on isolated loopback ports.
 
-Only synthetic data and Chromium's fake microphone/camera are used. Microsoft
+Only synthetic data and Chromium's fake camera are used. Microsoft
 Edge is used on Windows when present. No user profile or physical device opens.
 """
 import argparse
@@ -9,10 +9,8 @@ import json
 import os
 from pathlib import Path
 import queue
-import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -84,7 +82,7 @@ if (location.protocol === "about:") {
     return events.call(this,type,function(event) {
       const d=JSON.parse(event.data);
       log.events.push({ms:Date.now(),sse:true,type:d.type,seq:d.seq,stageId:d.stageId,cueId:d.cueId,
-        text:d.text,panic:d.panic,voiceId:d.voiceId,live:d.live,name:d.nameReading});
+        text:d.text,panic:d.panic,voiceId:d.voiceId,name:d.nameReading});
       if(log.events.length>15000) log.events.splice(0,3000);
       return fn.call(this,event);
     },opts);
@@ -99,10 +97,6 @@ if (location.protocol === "about:") {
   }});
   const connect = AudioNode.prototype.connect;
   AudioNode.prototype.connect = function(dest, ...more) {
-    if(this instanceof MediaStreamAudioSourceNode && !(dest instanceof AudioWorkletNode)) {
-      log.media.push("DRY BYPASS");
-      throw Error("Raw microphone connected to an unconverted output");
-    }
     if (this instanceof GainNode && dest instanceof AnalyserNode) {
       masters.add(this.gain);
       gainByAnalyser.set(dest, this.gain);
@@ -142,7 +136,6 @@ if (location.protocol === "about:") {
   navigator.mediaDevices.getUserMedia = async opts => {
     const stream=await original(opts);
     log.media.push(opts.audio ? 'audio' : 'video');
-    window.testTracks = stream.getTracks();
     return stream;
   };
 } else if (navigator.mediaDevices) {
@@ -322,9 +315,9 @@ class Show(StageCases):
         self.temp = Path(temp)
         self.out = Path(args.out).resolve()
         self.out.mkdir(parents=True, exist_ok=True)
-        self.port, self.studio_port, self.vc_port = free_ports(3)
+        self.port, self.studio_port = free_ports(2)
         self.url = "http://127.0.0.1:" + str(self.port)
-        self.studio = self.vc = self.show = None
+        self.studio = self.show = None
         self.step = "init"
         self.events = []
         self.errors = []
@@ -333,7 +326,7 @@ class Show(StageCases):
         self.measurements = {}
 
     def service(self, which, enabled):
-        stop(getattr(self, which), which != "vc")
+        stop(getattr(self, which))
         setattr(self, which, None)
         if not enabled:
             return
@@ -343,17 +336,12 @@ class Show(StageCases):
                                 self.args.studio, log, env=studio_env(self.port))
         elif which == "show":
             self.show = start(["node", "e2e/show-server.cjs", str(self.temp), str(self.args.dist.resolve()),
-                               str(self.port), str(self.studio_port), str(self.vc_port), self.args.inference,
+                               str(self.port), str(self.studio_port), self.args.inference,
                                self.args.suite], ROOT, log)
-        elif which == "vc":
-            script = "e2e/voice_timing.py" if getattr(self.args, "trace_converter", False) else "server/scripts/live_voice.py"
-            self.vc = start([str(self.args.voice_python), "-B", "-X", "utf8", script,
-                             "--port", str(self.vc_port), "--stage-port", str(self.port)], ROOT, log,
-                            ready='"ready": true')
 
     def close(self):
         first = None
-        for name in ("show", "studio", "vc"):
+        for name in ("show", "studio"):
             try:
                 self.service(name, False)
             except Exception as exc:
@@ -380,7 +368,7 @@ class Show(StageCases):
     def control(self, action, **props):
         if action == "restore" and "panicRevision" not in props:
             props["panicRevision"] = self.api()["director"]["panicRevision"]
-        if action == "return" and "expectedPlaybackRevision" not in props:
+        if action in ("set-mode", "resume", "skip", "retry", "read-from") and "expectedPlaybackRevision" not in props:
             props["expectedPlaybackRevision"] = self.api()["director"]["playbackRevision"]
         return self.api("/admin/avatar/control", {"action": action, **props})["state"]
 
@@ -428,14 +416,13 @@ class Show(StageCases):
             with (self.out / "browser.log").open("a", encoding="utf-8") as log:
                 log.write(name + " " + msg.type + " " + msg.text[:400] + "\n")
 
-    def launch(self, pw, with_rig=True, voice=True):
+    def launch(self, pw, with_rig=True):
         if not __debug__:
             raise RuntimeError("Run E2E suites without Python -O / PYTHONOPTIMIZE so assertions stay enabled")
         attempts = 1 if getattr(self.args, "suite", None) == "console-load" else 3
         for attempt in range(attempts):
             try:
                 self.service("studio", with_rig)
-                self.service("vc", voice)
                 self.service("show", True)
                 break
             except RuntimeError as exc:
@@ -443,7 +430,7 @@ class Show(StageCases):
                 if attempt + 1 == attempts or not any(msg in str(exc).lower() for msg in conflicts):
                     raise
                 self.close()
-                self.port, self.studio_port, self.vc_port = free_ports(3)
+                self.port, self.studio_port = free_ports(2)
                 self.url = "http://127.0.0.1:" + str(self.port)
         state = self.api()
         assert state["health"]["ok"] and state["avatar"]["cacheCoverage"]["allReady"], state["avatar"]["cacheCoverage"]
@@ -466,7 +453,6 @@ class Show(StageCases):
             # The window comparison needs Chromium's real window manager.
             channel="chromium" if not EDGE.exists() and self.args.suite == "console-load" else None,
             args=[*angular, "--mute-audio",
-                  *(["--use-file-for-fake-audio-capture=" + str(self.args.mic_wav.resolve())] if self.args.mic_wav else []),
                   "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", *camera,
                   *([] if visible else background), "--autoplay-policy=user-gesture-required"])
         self.ctx = self.browser.new_context(viewport={"width": 1440, "height": 900},
@@ -517,29 +503,18 @@ class Show(StageCases):
         self.admin.wait_for_timeout(900)
         self.shot("console", self.admin)
         self.shot("projection")
-        self.note("paired", browser=self.browser.version, with_rig=with_rig, voice=voice,
+        self.note("paired", browser=self.browser.version, with_rig=with_rig,
                   hidden=self.stage.evaluate("document.hidden"), fps=self.api()["director"]["stage"].get("stageFps"))
 
     def smoke(self):
-        self.note("synthetic microphone and CPU conversion")
-        self.admin.locator("#mc-setup summary").click()
-        self.admin.locator('[data-direct="refresh-devices"]').click()
-        self.wait_mc(lambda d: any(k["kind"] == "audioinput" for k in d["stage"].get("devices", [])))
-        self.admin.select_option("#mc-input", "default")
-        self.admin.locator('[data-direct="set-devices"]').click()
-        self.wait_mc(lambda d: d["stage"]["selected"]["input"] == "default")
-        self.admin.locator('[data-direct="sound-check"]').click()
-        self.wait_mc(lambda d: d["stage"]["liveReady"], 7, "check")
-        self.admin.locator('#mc-controls [data-direct="takeover"]').click()
-        self.wait_mc(lambda d: d["live"] == "on", 10, "converted audio")
-        self.stage.bring_to_front()
-        self.stage.wait_for_timeout(1850)
-        assert self.api()["director"]["live"] == "on", self.api()["director"]["stage"].get("warning")
-        assert "DRY BYPASS" not in self.get_log("media")
-        self.admin.locator('#mc-controls [data-direct="return"]').click()
-        self.wait_mc(lambda d: d["live"] == "off")
-        self.note("converted mic handback")
-
+        self.note("Verify rig and synthesized playback")
+        self.wait_mc(lambda d: d["stage"]["rigReady"], 24, "character ready")
+        self.present("B2")
+        self.wait_playing("name", next_index=0)
+        self.stage.wait_for_function("measurements.levels.at(-1)?.audible===true")
+        done = self.wait_mc(lambda d: not d["active"] and d["progress"]["completed"] == 2, 20)
+        assert not done["failed"]
+        self.clean_exit()
 
     def extra_pages(self):
         self.note("second console and silent preview")
@@ -558,7 +533,7 @@ class Show(StageCases):
         self.stage.bring_to_front()
 
     def wait_idle(self, timeout=8):
-        return self.wait_mc(lambda d: d["active"] is None and d["live"] == "off", timeout, "idle")
+        return self.wait_mc(lambda d: d["active"] is None, timeout, "idle")
 
     def wait_playing(self, kind=None, timeout=8, next_index=None):
         return self.wait_mc(lambda d: d["active"] and d["active"]["status"] == "playing"
@@ -690,7 +665,7 @@ class Show(StageCases):
         (page or self.admin).locator('#mc-controls [data-direct="' + action + '"]').click()
 
     def awards(self, voice=True):
-        self.note("A03 A04 A15 12-person award and handback")
+        self.note("A03 A04 A15 12-person award and page navigation")
         button = self.admin.locator(
             '[data-action=award-present][data-section-id=A1][data-skip-cover=true]:not([data-display-only])')
         with self.admin.expect_response(lambda r: r.request.method == "POST" and
@@ -713,20 +688,13 @@ class Show(StageCases):
         self.control("set-role", personality="warm")
         self.control("set-emotion", emotion="happy")
         self.wait_playing("name", next_index=2, timeout=10)
-        self.spin("Shift+M", self.assistant)
-        pending = self.wait_mc(lambda d: d["pendingLive"], 1.8)
-        assert pending["progress"]["next"] == 2
         self.stage.wait_for_function("document.querySelectorAll('#awardGrid .is-speaking-highlight').length === 1")
         assert self.stage.locator("#awardGrid .is-speaking-highlight .winner-name").inner_text() == "阿星"
         self.layout("#awardGrid", 10)
         self.geometry(10, label="ten names with caption")
         self.shot("award-ten")
-        live = self.wait_mc(lambda d: d["live"] == "on", 8, "third name fully acknowledged")
-        assert live["progress"]["next"] == 3
-        assert self.api()["avatar"]["activeAwardHighlightIndex"] == -1
-        self.stage.wait_for_timeout(250)
-        self.spin("Shift+B", self.assistant)
-        self.wait_playing("name", next_index=3)
+        fourth = self.wait_playing("name", next_index=3)
+        assert fourth["progress"]["completedIndexes"] == [0, 1, 2]
         self.control("pause")
         self.wait_idle()
         self.stage.wait_for_function("!document.querySelector('#awardGrid .is-speaking-highlight')")
@@ -736,10 +704,6 @@ class Show(StageCases):
         assert current["avatar"]["voiceId"] == "female_lively" and current["awards"]["active"]["page"] == 1
         assert "夏田" not in json.dumps(self.api("/state?view=stage"), ensure_ascii=False)
         self.wait_playing("name", next_index=1)
-        self.control("takeover")
-        end = self.wait_mc(lambda d: d["live"] == "on")
-        assert end["progress"]["next"] == 2
-        self.control("return")
         end = self.wait_idle()
         assert end["progress"]["next"] == 2
         self.stage.wait_for_timeout(550)
@@ -750,7 +714,7 @@ class Show(StageCases):
         assert switched["avatar"]["voiceId"] == "male_host"
         self.control("set-role", voiceId="female_lively", personality="lively")
         self.control("set-emotion", emotion="neutral")
-        self.note("A03 position verified after 3rd and last handback")
+        self.note("A03 position verified across award pages")
 
     def report(self, success):
         self.out.mkdir(parents=True, exist_ok=True)
@@ -771,17 +735,15 @@ class Show(StageCases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--studio", type=Path, default=ROOT.parent / "langcore-live2d-studio")
-    parser.add_argument("--voice-python", type=Path, default=ROOT / "artifacts/mc-onnx/Scripts/python.exe")
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts/show-check")
     parser.add_argument("--normal", action="store_true")
     parser.add_argument("--seconds", type=int, default=300, help="Duration per mode for the soak suite")
     parser.add_argument("--default-camera", action="store_true", help="Use the browser's synthetic device instead of 720p30 Y4M")
     parser.add_argument("--samples", type=int, default=20)
-    parser.add_argument("--mic-wav", type=Path, help="Optional synthetic WAV for Chromium fake input")
-    parser.add_argument("--suite", choices=["smoke", "stage", "voice", "show", "draw", "awards", "video",
-                        "safety", "outage", "modes", "recovery", "soak", "handoffs", "lipsync",
-                        "consistency", "latency", "concurrency", "demo", "dress", "rig", "shortcuts",
+    parser.add_argument("--suite", choices=["smoke", "stage", "show", "draw", "awards", "video",
+                        "safety", "outage", "modes", "recovery", "soak", "lipsync",
+                        "consistency", "concurrency", "demo", "dress", "rig", "shortcuts",
                         "continuity", "resync", "introduce", "races"], default="smoke")
     parser.add_argument("--gpu", choices=["software", "default", "d3d11"], default="default")
     parser.add_argument("--inference", choices=["cpu", "auto"], default="cpu",
@@ -791,14 +753,15 @@ def main():
         parser.error("Run rehearsal.py without Python -O / PYTHONOPTIMIZE so assertions stay enabled")
     if args.samples < 1:
         parser.error("--samples must be >= 1")
+    if not all((args.dist / name).is_file() for name in ("index.html", "lottery.js", "admin.js")):
+        parser.error("Pass a built stage and console directory with --dist")
     from playwright.sync_api import sync_playwright
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         success = False
         try:
             offline = args.suite in ("stage", "video", "recovery", "concurrency")
-            show.launch(pw, with_rig=not offline and args.suite not in ("voice", "outage", "consistency"),
-                        voice=not offline and args.suite not in ("demo", "rig", "shortcuts", "introduce"))
+            show.launch(pw, with_rig=not offline and args.suite not in ("outage", "consistency"))
             if args.suite == "demo":
                 from demo import run_demo
                 run_demo(show)
@@ -811,7 +774,7 @@ def main():
             if args.suite == "races":
                 from director_races import exercise
                 exercise(show)
-            if args.suite not in ("smoke", "voice", "demo", "dress", "shortcuts", "races"):
+            if args.suite not in ("smoke", "demo", "dress", "shortcuts", "races"):
                 show.extra_pages()
             if args.suite == "rig":
                 from rig_recovery import run_rig_recovery
@@ -834,15 +797,9 @@ def main():
             if args.suite == "soak":
                 from soak import run_soak
                 run_soak(show)
-            if args.suite == "handoffs":
-                from handoffs import run_handoffs
-                run_handoffs(show)
             if args.suite == "lipsync":
                 from lipsync import run_lipsync
                 run_lipsync(show)
-            if args.suite == "latency":
-                from vc_latency import run_latency
-                run_latency(show)
             if args.suite == "concurrency":
                 from concurrency import run_concurrency
                 run_concurrency(show)
@@ -854,14 +811,12 @@ def main():
                 show.video_case()
             if args.suite == "stage":
                 show.control("set-mode", mode="human")
-            if args.suite in ("smoke", "voice", "awards"):
+            if args.suite in ("smoke", "show"):
                 show.smoke()
             if args.suite in ("draw", "show", "stage"):
                 show.draw_case(args.suite != "stage")
             if args.suite in ("show", "draw"):
                 show.redraw()
-            if args.suite == "show":
-                show.smoke()
             if args.suite in ("show", "stage", "awards"):
                 show.awards(args.suite != "stage")
             assert not show.errors, show.errors[:4]

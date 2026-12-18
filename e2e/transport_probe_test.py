@@ -14,17 +14,16 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 import wave
 
 if __package__:
-    from . import host_capture_browser as host, transport_probe as probe
+    from . import transport_probe as probe
 else:
-    import host_capture_browser as host
     import transport_probe as probe
 
 HERE = Path(__file__).resolve().parent
-MODULES = ("transport_probe", "demo_listening_browser", "review_browser", "host_capture_browser")
+MODULES = ("transport_probe", "demo_listening_browser", "review_browser")
 
 
 def python(*args):
@@ -64,41 +63,6 @@ class HelperTests(unittest.TestCase):
                 result = python("transport_probe.py", "--iterations", count)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--iterations must be between 20 and 100", result.stderr)
-
-    def test_graceful_and_repeated_stop(self):
-        child = MagicMock()
-        child.poll.side_effect = [None, 0]
-        host.stop(child)
-        host.stop(child)
-        child.stdin.close.assert_called()
-        child.wait.assert_called_once_with(timeout=12)
-        child.terminate.assert_not_called()
-        child.kill.assert_not_called()
-
-    def test_stubborn_child(self):
-        child = MagicMock(pid=42)
-        child.poll.return_value = None
-        child.wait.side_effect = [subprocess.TimeoutExpired("desk", 12),
-                                  subprocess.TimeoutExpired("desk", 5), 0]
-        with patch.object(sys, "platform", "win32"), patch.object(subprocess, "run") as tree:
-            host.stop(child)
-        self.assertEqual(tree.call_args.args[0], ["taskkill", "/PID", "42", "/T", "/F"])
-        child.terminate.assert_called_once_with()
-        child.kill.assert_called_once_with()
-        self.assertEqual(child.wait.call_args_list, [call(timeout=12), call(timeout=5), call(timeout=5)])
-
-    def test_start_failure_stops_service(self):
-        with (
-            tempfile.TemporaryDirectory() as tmp, patch.object(host, "ART", Path(tmp)),
-            patch.object(sys, "argv", ["host_capture_browser.py", "--run", "01"]),
-            patch.dict(sys.modules, {"playwright.sync_api": MagicMock()}),
-            patch.object(host, "fixtures"), patch.object(host, "free_port", side_effect=[1234, 1235]),
-            patch.object(subprocess, "Popen") as launch, patch.object(host, "stop") as stop,
-            patch.object(host, "wait_ready", side_effect=RuntimeError("failed")),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "failed"):
-                host.main()
-            stop.assert_called_once_with(launch.return_value)
 
 
 class TransportTests(unittest.TestCase):
@@ -232,7 +196,6 @@ const createMcAudio = () => ({});
             "/cjs-shim.js": (js, probe.cjs_shim_bytes()),
             "/probe.js": (js, probe.PROBE.encode("utf-8")),
             "/mcAudio.js": (js, probe.AUDIO.read_bytes()),
-            "/voiceInput": (js, None),
             prefix + "wav?fresh": ("audio/wav", self.wav),
             prefix + "wav?warm": ("audio/wav", self.wav),
             prefix + "json?fresh": ("application/json", self.envelope),
@@ -253,8 +216,6 @@ const createMcAudio = () => ({});
                 if path == "/":
                     self.assertIn(b'<script src="/cjs-shim.js"></script>'
                                   b'<script type="module" src="/probe.js"></script>', body)
-                elif path == "/voiceInput":
-                    self.assertIn(b"export function openConvertedInput", body)
                 else:
                     self.assertEqual(body, expected)
         for path, status in (("/favicon.ico", 204), ("/missing", 404)):

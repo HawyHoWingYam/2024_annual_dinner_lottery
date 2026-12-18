@@ -29,7 +29,7 @@ NOTE = """飯糰 · 私人離線試演
 要做五人盲評，請先讓聽眾各自只開指定席位，完成前不要看影片、試音比較或版本揭曉。
 自行試演可先看影片，再試「10 句粵語 A/B 試演」。保留所有相對路徑，否則聽不到聲音。
 
-這份試演只用示範聲音和虛構人物。未含正式抽獎、現場變聲或鏡頭服務。
+這份試演只用示範聲音和虛構人物。未含正式抽獎或鏡頭服務。
 頁底的啟動指令需在已安裝完整環境的抽獎專案執行。電腦報告記錄產生報告時的測試機。
 只限內部試演，請勿公開，亦請勿把本資料夾當成正式聲庫。
 """
@@ -142,9 +142,9 @@ def build(root, showcase, destination, *, opening=None):
     delivery = room.DELIVERY in links.files
     films = room.film_hashes(root) if links.files.intersection(room.FILMS) else {}
     opening_link = room.opening_page(opening)
-    if (count != 23 + int(delivery) + len(films) + int(bool(opening_link)) or
+    if (count != 20 + int(delivery) + len(films) + int(bool(opening_link)) or
             (opening_link and opening_link not in links.files) or
-            not {SPEECH, WHOLE, room.MATCH, room.REPORT, *films} <= links.files):
+            not {SPEECH, WHOLE, room.REPORT, *films} <= links.files):
         raise ValueError("請備妥試音和電腦報告，再建立完整的十句版試演包")
     players = {name:source(root, name) for name in (SPEECH, WHOLE)}
     standard = take_files(players[SPEECH].decode("utf-8"), False)

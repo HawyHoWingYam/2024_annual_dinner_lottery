@@ -420,7 +420,7 @@ class Readings(unittest.TestCase):
             lab.verified(self.root/"opening-study-01", export=True)
 
 
-@unittest.skipUnless(os.environ.get("ONIGIRI_HOST_PAIRS_DSP") == "1", "Optional local voice-tools check")
+@unittest.skipUnless(os.environ.get("ONIGIRI_OPENING_DSP") == "1", "Optional local voice-tools check")
 class OpeningAudio(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

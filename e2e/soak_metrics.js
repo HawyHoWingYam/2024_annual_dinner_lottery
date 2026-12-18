@@ -5,7 +5,7 @@
   const topPage = window.parent === window;
   const routes = new Set();
   let running = false, request, firstMs, last, lastWall, started, data;
-  const empty = () => ({frames:[], presence:[], tracking:[], renders:[], changes:[], worker:[], routes:[], worklet:[]});
+  const empty = () => ({frames:[], presence:[], tracking:[], renders:[], changes:[], routes:[]});
   data = empty();
   function tick(t) {
     if (!running) return;
@@ -53,8 +53,7 @@
           durationMs:Math.round(e.duration), status:e.responseStatus ?? null});
       }
     }).observe({type:"resource"});
-    // The production MC graph connects both converted input and file playback
-    // to one limiter. Observe actual connections in addition to the SSE acks.
+    // Observe actual limiter connections alongside playback acknowledgements.
     const {connect, disconnect} = AudioNode.prototype;
     const contexts = new WeakMap();
     let nextContext = 0;
@@ -67,38 +66,13 @@
     }
     function route(action, source) {
       data.routes.push({ms:Date.now(), action, count:routes.size, playout:playout(source.context),
-                        kind:source instanceof AudioWorkletNode ? "live" : "clip"});
+                        kind:source instanceof AudioBufferSourceNode ? "clip" : "unexpected"});
     }
     AudioNode.prototype.connect = function(dest, ...args) {
       const result = connect.call(this, dest, ...args);
       if (dest instanceof DynamicsCompressorNode) {
         routes.add(this);
         route("connect", this);
-        if (this instanceof AudioWorkletNode) {
-          const ctx = this.context;
-          this.port.addEventListener("message", ({data:m}) => {
-            if (m?.type !== "playout") return;
-            const now = Date.now();
-            // Align worklet frames with operator and camera event stamps.
-            // Only counters reach the probe, never an audio buffer.
-            const out = {ms:now, reason:m.reason, final:m.final === true};
-            for (const key of ["sessionId","clockFrame","sampleRate","glitches","maxGapMs","queueDrops",
-                  "reserveMs","startupLateMs","totalGapMs","gapCount","sentSeq","sentFrame","receivedSeq",
-                  "receivedFrame","maxTripMs","lastGapStartFrame","lastGapEndFrame","firstPlayoutFrame",
-                  "slowestSeq","slowestSentFrame","slowestReceivedFrame"]) {
-              if (Number.isFinite(m[key])) out[key] = m[key];
-            }
-            if (m.sampleRate > 0) {
-              const origin = now - ctx.currentTime * 1000;
-              for (const key of ["clock","lastGapStart","lastGapEnd"]) {
-                const frame = out[key+"Frame"];
-                if (frame != null && frame >= 0) out[key+"Ms"] = Math.round(origin + frame*1000/m.sampleRate);
-              }
-            }
-            data.worklet.push(out);
-          });
-          this.port.start();
-        }
       }
       return result;
     };
@@ -107,21 +81,7 @@
       if (routes.delete(this)) route("disconnect", this);
       return result;
     };
-    // Each new LLVC stream starts its own underrun counter. The projection
-    // retains old values between streams, so use the actual worker reports.
-    const post = Worker.prototype.postMessage;
-    Worker.prototype.postMessage = function(msg, ...args) {
-      if (msg?.type === "open" && !msg.checkOnly && msg.voiceId) {
-        this.addEventListener("message", ({data:m}) => {
-          if (m?.type === "metrics")
-            data.worker.push({ms:Date.now(), sessionId:m.sessionId, vcMs:m.vcMs, peakMs:m.peakMs, glitches:m.glitches,
-              maxGapMs:m.maxGapMs, reserveMs:m.reserveMs, queueDrops:m.queueDrops});
-        });
-      }
-      return post.call(this, msg, ...args);
-    };
   }
-  window.closedAudioSessions = () => data.worklet.filter(x => x.final).length;
   window.soak = action => {
     if (action === "arm") {
       data = empty();
@@ -145,7 +105,6 @@
       const ctx = window.masterMonitor?.context;
       result.output = {state:ctx?.state, routes:routes.size,
         primary:document.documentElement.dataset.stagePrimary === "true",
-        mic:(window.testTracks || []).filter(t=>t.readyState==="live").length,
         cards:document.querySelectorAll("#awardGrid .winner-card").length,
         highlights:document.querySelectorAll("#awardGrid .is-speaking-highlight").length};
       // Some browser builds expose cumulative hardware playout counters.

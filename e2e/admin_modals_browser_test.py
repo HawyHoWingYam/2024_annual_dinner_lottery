@@ -56,9 +56,9 @@ def resolve_dist(cli_dist):
     for path in candidates():
         if str(path).startswith(("\\\\", "//")):
             raise ValueError("UNC paths are not allowed for --dist")
-        if (path / "mc-voice-worklet.js").is_file():
+        if all((path / name).is_file() for name in ("index.html", "lottery.js", "admin.js")):
             return path.resolve()
-    raise FileNotFoundError(f"No mc-voice-worklet.js in {cli_dist or 'dist candidates'}. "
+    raise FileNotFoundError(f"Missing index.html, lottery.js or admin.js in {cli_dist or 'dist candidates'}. "
                             "Pass --dist pointing to a local build.")
 
 
@@ -88,7 +88,10 @@ class AdminModalsUnitTest(unittest.TestCase):
             for base in (common, root):
                 for suffix in ("artifacts/e2e-static", "product/dist"):
                     path = base / suffix
-                    markers.add(path / "mc-voice-worklet.js")
+                    markers.add(path / "index.html")
+                    with self.assertRaises(FileNotFoundError):
+                        resolve_dist(path)
+                    markers.update((path / "lottery.js", path / "admin.js"))
                     self.assertEqual(resolve_dist(None), path.resolve())
             explicit = common / "product/dist"
             self.assertEqual(resolve_dist(explicit), explicit.resolve())
@@ -142,7 +145,7 @@ class DisposableShowServer:
             tempfile.TemporaryDirectory(prefix="mc-e2e-admin-modals-")))
         with contextlib.ExitStack() as sockets:
             ports = []
-            for _ in range(3):
+            for _ in range(2):
                 sock = sockets.enter_context(socket.socket())
                 sock.bind(("127.0.0.1", 0))
                 ports.append(str(sock.getsockname()[1]))

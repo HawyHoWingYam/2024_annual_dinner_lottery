@@ -410,7 +410,6 @@ test("3B installs only in the selected rehearsal, waits for manual playback and 
         assert.equal(waiting.director.mode, "video");
         assert.equal(waiting.director.rehearsal, undefined);
         assert.equal(waiting.video.active, false);
-        assert.equal(waiting.director.live, "off");
         for (const mode of ["fullscreen", "corner"]) {
           await api("admin/videos/control", { action:"load-play", mode, filename:name });
           const { video: clip } = await api("state");
@@ -474,7 +473,7 @@ test("a synthetic Cantonese rehearsal can restart, but cannot become a tone or e
         };
         assert.match(await control({action:"set-voice",voiceId:"female_warm"}), /試聽包/);
         if (!devices) {
-          for (const mode of ["live","face","upper","full"])
+          for (const mode of ["face","upper","full"])
             assert.match(await control({action:"set-mode", mode}), /EnableDevices/);
         }
       });

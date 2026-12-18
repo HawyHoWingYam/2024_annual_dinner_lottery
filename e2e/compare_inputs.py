@@ -13,9 +13,9 @@ import stat
 import sys
 
 if __package__:
-    from .programme import PILOT_SHA, STANDING_SHA
+    from .programme import STANDING_SHA
 else:
-    from programme import PILOT_SHA, STANDING_SHA
+    from programme import STANDING_SHA
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,22 +28,22 @@ server/lotteryState.js server/lotteryStore.js server/mcDirector.js server/mcPref
 server/showController.js server/speechPlan.js server/stageChannel.js server/ttsService.js server/voiceProduction.js
 server/testing/buildFixturePack.js server/testing/demoSpeech.js server/testing/demoBackup.js server/testing/demoWhole.js
 server/scripts/listening.cjs server/scripts/listeningPage.cjs server/scripts/listeningScores.cjs
-server/scripts/voice_pack.js server/localVoiceReview.js
+server/scripts/offline_audio_utils.py server/scripts/voice_pack.js server/localVoiceReview.js
 product/package.json product/package-lock.json product/webpack.config.js product/postcss.config.js
 product/src/lottery/lotteryEngine.cjs
 """.split()
 SUITE = """
 programme.py rehearsal.py stage_cases.py show-server.cjs concurrency.py continuity.py director_races.py
-resync.py introduce.py shortcuts.py rig_recovery.py console_status.py handoffs.py lipsync.py lipsync_probe.js
-vc_latency.py vc_latency_probe.js dress.py demo.py soak.py soak_metrics.py soak_metrics.js soak_gpu.py
-landmarks.py tracked_soak.py motion_path.py motion_path.js voice_trim.py crew.py console_load.py
+resync.py introduce.py shortcuts.py rig_recovery.py console_status.py lipsync.py lipsync_probe.js
+dress.py demo.py soak.py soak_metrics.py soak_metrics.js soak_gpu.py
+landmarks.py tracked_soak.py motion_path.py motion_path.js crew.py console_load.py
 console_load_server.cjs local_page.py listening_test.py review_browser.py pose_browser.py offline_preview.py
-demo_listening_browser.py room_browser.py whole.py whole_preview.py whole_handoff_browser.py handoff_video.py showcase.py
+demo_listening_browser.py room_browser.py whole.py whole_preview.py showcase.py
 """.split()
 # These runners import the local renderers and check HTML against their
 # templates. A copied preview alone does not establish which code ran.
 TEMPLATES = [f"{stem}.{suffix}" for stem in (
-    "scripts/rehearsal_room", "scripts/pose_panel", "server/scripts/whole_handoff"
+    "scripts/rehearsal_room", "scripts/pose_panel"
 ) for suffix in ("py", "html")]
 STUDIO = """
 package.json package-lock.json index.html config/vite.config.ts server/agentDriverCore.ts server/agentDriverPlugin.ts
@@ -55,16 +55,10 @@ src/engine/projectionInference.ts src/engine/stageAppearance.ts src/engine/stage
 src/engine/stageOrigin.ts src/engine/stageRegistration.ts src/engine/stageCameraPreview.ts src/engine/petEmbedGuard.ts
 src/engine/stageInference.worker.ts src/engine/stagePerformance.ts src/engine/stageSpeech.ts src/engine/webglRenderer.ts
 """.split()
-VOICE = "live_voice.py llvc_blocks.py llvc_state.py requirements-voice.txt".split()
-VOICE += ["meanvc_engine.py", "rvc_engine.py", "requirements-voice-gpu.txt"]
-DIST = """index.html admin.html lottery.js admin.js mc-voice-worker.js mc-voice-worklet.js
+DIST = """index.html admin.html lottery.js admin.js
 img/onigiri-shopfront.webp img/onigiri-rain.svg img/onigiri-shelf-empty.svg img/onigiri-plain.svg img/onigiri-winner.svg
 """.split() + [f"worker/{actor}-{motion}-{n:02d}.webp" for actor in ("male", "female")
                for motion, total in (("walk", 8), ("put", 6), ("wave", 8)) for n in range(1, total+1)]
-MODELS = {
-    "KoeAI-LLVC.llvc.onnx": "4ae5246f25828e1dd8d2f44d1af690f6273573560bf2df9199f295d27fe6f656",
-    "KoeAI-LLVC-416.llvc.onnx": "d15a5fc37023710f4aeae9548e65bf1ddcb670823d80daa8d98a4842840cac36",
-}
 FIXTURES = {
     "male_full_height_hands.jpg": "8a7fe5be8b90d6078b09913ca28f7e5d342f8d3cde856ab4e3327d2970b887f8",
     "portrait.jpg": "a6f11efaa834706db23f275b6115058fa87fc7f14362681e6abe14e82749de3e",
@@ -76,8 +70,8 @@ PACKS = {
     "whole": ("demo-whole-v1", "roles", "wav", 1580, 802),
     "backup": ("demo-backup-v1", "edge", "mp3", 84, 72),
 }
-GROUPS = ("core", "suite", "templates", "dist", "studio", "rig", "vision", "voice", "weights", "mic",
-          "auto_mic", "pictures", *PACKS, "pages", "poses", "handoff")
+GROUPS = ("core", "suite", "templates", "dist", "studio", "rig", "vision",
+          "pictures", *PACKS, "pages", "poses")
 
 
 def require(ok):
@@ -158,19 +152,6 @@ def vision(studio):
     return files(base, [*TASKS, *("wasm/" + n for n in sorted(names))])
 
 
-def mic(assets, explicit=None):
-    folder = local(assets / "voice-pilot-v1/matched")
-    # The long tracking and trim cases select the first approved pilot even
-    # when the continuity, dress and latency cases have an explicit --mic-wav.
-    choices = [explicit] if explicit else sorted(folder.glob("*.wav"))
-    for clip in choices:
-        require(clip.parent == folder and re.fullmatch(r"[a-f0-9]{64}\.wav", clip.name))
-        value = digest(clip, cap=16*MIB)
-        if value in PILOT_SHA:
-            return {"input": value}
-    raise ValueError
-
-
 def pack(assets, spec):
     version, channel, ext, entries, count = spec
     base = assets / version
@@ -202,20 +183,6 @@ def poses(assets, folder):
     return pinned(folder, {name + ".mp4": meta["clips"][name]["sha256"] for name in names})
 
 
-def handoff(assets, page):
-    folder = page.parent
-    require(folder.parent == assets and page.name == "review.html" and re.fullmatch(r"whole-handoff-[\w-]+", folder.name))
-    data = read(folder / "metrics.json", MIB)
-    require(data["synthetic"] is True and data["format"] == "whole-handoff-v1" and data["source"] == "demo-whole-v1")
-    names = ["review.html"]
-    voices = ("female_lively", "male_host")
-    for role in voices:
-        for scene in ("countdown", "congrats", "bonus_hype"):
-            names.append(f"stage48/{role}-{scene}-whole.wav")
-            names.extend(f"{rate}/{role}-{scene}-wet-{source}.wav" for source in voices for rate in ("stage48", "wet16"))
-    return files(folder, names)
-
-
 def pages(assets, options):
     result = files(assets, ["demo-speech-v1/demo-listening.html", "voice-picks-01.json"])
     for key, prefix in (("voice_preview", "onigiri-voice"), ("room_page", "rehearsal-room"), ("whole_page", "onigiri-whole")):
@@ -242,14 +209,10 @@ def inputs(root, args):
         "suite": lambda: files(root / "e2e", SUITE, True),
         "templates": lambda: files(root, TEMPLATES, True),
         "dist": frontend, "studio": projection, "rig": lambda: rig(studio), "vision": lambda: vision(studio),
-        "voice": lambda: files(root / "server/scripts", VOICE, True),
-        "weights": lambda: pinned(assets / "llvc", MODELS),
-        "mic": lambda: mic(assets, args.mic_wav), "auto_mic": lambda: mic(assets),
         "pictures": lambda: pinned(assets / "detector-fixtures", {**FIXTURES, "standing.png": args.standing_sha}),
         **{key: lambda spec=spec: pack(assets, spec) for key, spec in PACKS.items()},
         "pages": lambda: pages(assets, args),
         "poses": lambda: poses(assets, args.pose_clips),
-        "handoff": lambda: handoff(assets, args.handoff_page),
     }
 
 
@@ -274,13 +237,11 @@ def main(argv=None, root=ROOT):
     target.add_argument("--against", type=Path, help="Anonymous reference JSON under artifacts/")
     parser.add_argument("--dist", type=Path, default=Path("artifacts/e2e-static"))
     parser.add_argument("--studio", type=Path, default=root.parent / "langcore-live2d-studio")
-    parser.add_argument("--mic-wav", type=Path, help="Approved synthetic pilot under artifacts/voice-pilot-v1/matched/")
     parser.add_argument("--standing-sha", default=STANDING_SHA)
     parser.add_argument("--voice-preview", type=Path, default=Path("artifacts/onigiri-voice.html"))
     parser.add_argument("--whole-page", type=Path, default=Path("artifacts/onigiri-whole.html"))
     parser.add_argument("--room-page", type=Path, default=Path("artifacts/rehearsal-room-02.html"))
     parser.add_argument("--pose-clips", type=Path, default=Path("artifacts/pose-capture-admin-01/clips"))
-    parser.add_argument("--handoff-page", type=Path, default=Path("artifacts/whole-handoff-02/review.html"))
     args = parser.parse_args(argv)
     group = "options"
     try:

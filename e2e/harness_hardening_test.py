@@ -106,23 +106,23 @@ class HarnessTests(unittest.TestCase):
                 rehearsal.studio_env(port, base)
 
     def test_studio_env_on_retry(self):
-        ports = [(1234, 1235, 1236), (49152, 49153, 49154)]
-        launches = [None, None, RuntimeError("EADDRINUSE"), None, None, None]
+        ports = [(1234, 1235), (49152, 49153)]
+        launches = [None, RuntimeError("EADDRINUSE"), None, None]
         with tempfile.TemporaryDirectory() as tmp, patch.object(rehearsal, "free_ports", side_effect=ports), \
                 patch.object(rehearsal, "start", side_effect=launches) as start, \
                 patch.object(rehearsal.Show, "api", side_effect=LookupError("started")), \
                 patch.object(rehearsal.os, "environ", {"VITE_STAGE_ALLOWED_PORTS": "18888", "PATH": "keep"}):
-            args = SimpleNamespace(out=tmp, studio=HERE, dist=HERE, voice_python=sys.executable,
+            args = SimpleNamespace(out=tmp, studio=HERE, dist=HERE,
                                    inference="cpu", suite="smoke")
             show = rehearsal.Show(args, tmp)
             with self.assertRaisesRegex(LookupError, "started"):
                 show.launch(None)
-        self.assertEqual(start.call_count, 6)
-        for index, (port, studio_port, _) in enumerate(ports):
-            studio, vc, server = start.call_args_list[index * 3:index * 3 + 3]
+        self.assertEqual(start.call_count, 4)
+        for index, (port, studio_port) in enumerate(ports):
+            studio, server = start.call_args_list[index * 2:index * 2 + 2]
             self.assertEqual(studio.args[0][-1], str(studio_port))
             self.assertEqual(studio.kwargs["env"], rehearsal.studio_env(port, {"PATH": "keep"}))
-            self.assertNotIn("env", vc.kwargs)
+            self.assertEqual(server.args[0][-4:], [str(port), str(studio_port), "cpu", "smoke"])
             self.assertNotIn("env", server.kwargs)
 
     def test_studio_env_in_child(self):
@@ -155,8 +155,8 @@ input()
         show.service.side_effect = [RuntimeError("first"), RuntimeError("second"), None]
         with self.assertRaisesRegex(RuntimeError, "first"):
             rehearsal.Show.close(show)
-        self.assertEqual(show.service.call_args_list, [call(name, False) for name in ("show", "studio", "vc")])
-        self.assertEqual((show.show, show.studio, show.vc), (None, None, None))
+        self.assertEqual(show.service.call_args_list, [call(name, False) for name in ("show", "studio")])
+        self.assertEqual((show.show, show.studio), (None, None))
 
     def test_stop_force_kill(self):
         proc = MagicMock(pid=123)
@@ -178,15 +178,15 @@ input()
     def test_retry_launch(self):
         show = MagicMock()
         show.args.suite = "smoke"
-        show.service.side_effect = [None, None, RuntimeError("EADDRINUSE"), None, None, None]
+        show.service.side_effect = [None, RuntimeError("EADDRINUSE"), None, None]
         show.api.side_effect = LookupError("started")
-        with patch.object(rehearsal, "free_ports", return_value=[1001, 1002, 1003]) as ports:
+        with patch.object(rehearsal, "free_ports", return_value=[1001, 1002]) as ports:
             with self.assertRaisesRegex(LookupError, "started"):
                 rehearsal.Show.launch(show, None)
-        ports.assert_called_once_with(3)
+        ports.assert_called_once_with(2)
         show.close.assert_called_once()
         self.assertEqual(show.url, "http://127.0.0.1:1001")
-        self.assertEqual(show.service.call_count, 6)
+        self.assertEqual(show.service.call_count, 4)
 
     def test_shift_panic(self):
         for fail_at in (None, "held", "panic"):
@@ -213,6 +213,30 @@ input()
                 self.assertEqual(order, [("down", "Shift"), "held", ("press", "KeyX"), ("up", "Shift"), "panic"])
             page.keyboard.up.assert_called_once_with("Shift")
             self.assertIn("removeEventListener", page.evaluate.call_args.args[0])
+
+    def test_mode_shortcuts(self):
+        modes = ("face", "upper", "full", "manual", "auto", "audio", "video", "human")
+        for source in ("admin", "stage"):
+            for digit, mode in enumerate(modes, 1):
+                with self.subTest(source=source, mode=mode):
+                    show = MagicMock()
+                    show.wait_mc.return_value = {"stage": {"cameraActive": True}}
+                    page = getattr(show, source)
+                    page.evaluate.side_effect = [0, ([10], [{"ms": 12, "mode": mode}])]
+                    StageCases.change_mode(show, mode, source)
+                    args = (page,) if source == "admin" else ()
+                    show.spin.assert_called_once_with(f"Shift+{digit}", *args)
+
+    def test_control_playback_revision(self):
+        show = MagicMock()
+        show.api.side_effect = [{"director": {"playbackRevision": 7}}, {"state": {}}, {"state": {}}]
+        rehearsal.Show.control(show, "set-mode", mode="video")
+        rehearsal.Show.control(show, "set-mode", mode="auto", expectedPlaybackRevision=5)
+        self.assertEqual(show.api.call_args_list, [
+            call(),
+            call("/admin/avatar/control", {"action": "set-mode", "mode": "video", "expectedPlaybackRevision": 7}),
+            call("/admin/avatar/control", {"action": "set-mode", "mode": "auto", "expectedPlaybackRevision": 5}),
+        ])
 
     def test_award_race(self):
         show, route = MagicMock(), MagicMock()

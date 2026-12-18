@@ -152,14 +152,14 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(stats["recalibrateRequired"], recalibrate)
         self.assertEqual(stats["droppedFrames"], dropped)
         result = dict(raw="samples.jsonl", status="passed", errors=[], review=[], camera=camera,
-                      stage=dict(fps=60), rig=dict(fps=60), glitches=0, queueDrops=0)
+                      stage=dict(fps=60), rig=dict(fps=60))
         with (tempfile.TemporaryDirectory() as folder, patch.object(tracked, "Load"),
               patch.object(tracked, "run_mode", return_value=result),
               patch.object(tracked, "inspect_backend", return_value={}),
               patch.object(tracked, "backend_gpu_issues", return_value=[])):
             show = Mock(out=Path(folder), measurements={}, errors=[])
             show.api.return_value = dict(records=[], avatar=dict(voiceId=show.args.role))
-            sample = dict(t=1, live="on", stage=dict(tracking=rows))
+            sample = dict(t=1, stage=dict(tracking=rows))
             (show.out / result["raw"]).write_text(json.dumps(sample) + "\n", encoding="utf-8")
             measured = tracked.measure(show, "face")
         self.assertEqual(measured["status"], "review" if review else "passed")

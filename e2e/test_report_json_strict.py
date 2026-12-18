@@ -6,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
-import wave
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -14,7 +13,6 @@ if str(HERE) not in sys.path:
 
 import lipsync
 import soak
-import vc_latency
 
 
 NONFINITE = (float("nan"), float("inf"), float("-inf"))
@@ -35,7 +33,7 @@ class ReportTests(unittest.TestCase):
                           parse_constant=reject_constant)
 
     def test_strict_calls(self):
-        for name in ("soak.py", "lipsync.py", "vc_latency.py"):
+        for name in ("soak.py", "lipsync.py"):
             tree = ast.parse((HERE / name).read_text(encoding="utf-8"), filename=name)
             for call in ast.walk(tree):
                 if not isinstance(call, ast.Call):
@@ -105,9 +103,9 @@ class ReportTests(unittest.TestCase):
         self.show.get_log.return_value = []
         timing = dict(openVsSignalMs={}, pulseOpenMs={}, closeVsSilenceMs={},
                       correlationLagMs=lag, noOpening=0)
-        stats = dict(name=timing, live=timing, errors=[], review=[], status="ok", quiet={})
+        stats = dict(name=timing, errors=[], review=[], status="ok", quiet={})
         rows = [{"lag": lag}]
-        with patch.object(lipsync, "run_handoffs"), patch.object(
+        with patch.object(lipsync, "exercise_names"), patch.object(
                 lipsync, "analyze", return_value=(rows, stats)):
             lipsync.run_lipsync(self.show)
         return {"summary": stats, "cues": rows}
@@ -132,55 +130,3 @@ class ReportTests(unittest.TestCase):
         expected = self.run_lipsync(0.5, 12)
         self.assertEqual(self.read_report("lipsync-trace.json")["audio"]["levels"], [[1, 0.5]])
         self.assertEqual(self.read_report("lipsync.json"), expected)
-
-    @patch.object(vc_latency, "analyze")
-    def test_latency_trace(self, analyze):
-        show = self.show
-        voice = vc_latency.VOICES[0]
-        name = f"latency-{voice}.json"
-        show.control.return_value = {"avatar": {"voiceId": voice}}
-        show.api.return_value = {"director": {"live": "on", "stage": {
-            "connected": True, "audioReady": True}}}
-        events = [dict(type="live-start", voiceId=voice, cueId=1, ms=10),
-                  dict(event="live-started", cueId=1, ms=15)]
-
-        def trial(value):
-            show.get_log.side_effect = [[], events]
-            responses = {"installed": True, "routes().length": 0, "start": 100,
-                         "ended": True, "finish": {"rms": value}, "routes": []}
-            show.stage.evaluate.side_effect = lambda js: responses[
-                js.removeprefix("window.virtualMic.").removesuffix("()")]
-            return vc_latency.trial(show, voice)
-
-        for value in NONFINITE:
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    trial(value)
-                self.assertFalse((self.out / name).exists())
-        analyze.assert_not_called()
-        self.assertIs(trial(0.25), analyze.return_value)
-        trace = self.read_report(name)
-        self.assertEqual(trace["rms"], 0.25)
-        analyze.assert_called_once_with(trace)
-
-    @patch.object(vc_latency, "trial")
-    def test_latency_summary(self, trial):
-        show = self.show
-        show.args.mic_wav = self.out / "mic.wav"
-        with wave.open(str(show.args.mic_wav), "wb") as wav:
-            wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
-            wav.writeframes(b"\x00\x00")
-        show.stage.evaluate.return_value = {"rate": 48000}
-        show.get_log.return_value = []
-        for value in NONFINITE:
-            with self.subTest(value=value):
-                trial.return_value = dict(status="ok", errors=[], steadyMs=value)
-                with self.assertRaises(ValueError):
-                    vc_latency.run_latency(show)
-                self.assertFalse((self.out / "latency.json").exists())
-        show.get_log.side_effect = [[], ["virtual-mic"] * 3, [], []]
-        trial.return_value = dict(status="ok", errors=[], steadyMs=42.5)
-        vc_latency.run_latency(show)
-        report = self.read_report("latency.json")
-        self.assertEqual(report, show.measurements["latency"])
-        self.assertEqual(report["voices"], dict.fromkeys(vc_latency.VOICES, trial.return_value))

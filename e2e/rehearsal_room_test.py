@@ -30,11 +30,11 @@ class RehearsalRoomTest(unittest.TestCase):
         whole = "onigiri-whole-v2.html" if extra else "onigiri-whole.html"
         files = [whole, "onigiri-voice-v2.html" if extra else "onigiri-voice.html", "onigiri-poses.html", "demo-speech-v1/demo-listening.html",
                  showcase+"/onigiri-rehearsal.mp4", showcase+"/frames/00093.jpg", listening+"/index.html"]
-        files.extend(d+"/review.html" for d in (folders["comparison"], "voice-pilot-v1", "vc-audition-02", "whole-handoff-02"))
+        files.extend(d+"/review.html" for d in (folders["comparison"], "voice-pilot-v1"))
         for i in range(1, 6):
             files.extend([folders["gestures"]+f"/seat-{i}.html", listening+f"/listen-{i}.html"])
         if report:
-            files.append("report-live-03/index.html")
+            files.append("machine-report-03/index.html")
         for name in files:
             f = self.root / name
             f.parent.mkdir(exist_ok=True, parents=True)
@@ -45,11 +45,10 @@ class RehearsalRoomTest(unittest.TestCase):
         n = self.fixtures()
         text, count = room.render(room.DEFAULTS, self.root)
         self.assertEqual(n, count)
-        self.assertEqual(count, 21)
+        self.assertEqual(count, 19)
         self.assertIn('href="onigiri-whole.html"', text)
         self.assertNotIn("DemoExtra", text)
         self.assertNotIn("{%", text)
-        self.assertIn('href="whole-handoff-02/review.html"', text)
         self.assertNotIn("{{", text)
         room.main(["--check"])
         self.assertFalse(self.out.exists())
@@ -73,15 +72,15 @@ class RehearsalRoomTest(unittest.TestCase):
         room.main(["--extra"])
         text = dest.read_text(encoding="utf-8")
         expected, count = room.render(room.EXTRA, extra=True)
-        self.assertEqual(count, 21)
+        self.assertEqual(count, 19)
         self.assertEqual(text, expected)
         for item in ('href="onigiri-voice-v2.html"', 'href="onigiri-whole-v2.html"', 'href="expressive-compare-02/review.html"',
-                     'href="listening-whole/index.html"', 'id="standard" checked', '-DemoWhole -DemoExtra',
-                     '-NoStudio -NoVoice', '3A', '3B', '3C'):
+                     'href="listening-panel/index.html"', 'id="standard" checked', '-DemoWhole -DemoExtra',
+                     '-NoStudio', '3A', '3B', '3C'):
             self.assertIn(item, text)
         for number in range(1,6):
-            self.assertIn(f'href="listening-whole/listen-{number}.html"', text)
-        for item in ("onigiri-whole.html", "expressive-compare-01", "listening-panel", "report-live-03",
+            self.assertIn(f'href="listening-panel/listen-{number}.html"', text)
+        for item in ("onigiri-whole.html", "expressive-compare-01", "machine-report-03",
                      'id="devices" checked', 'id="extra" checked', "{{", "{%"):
             self.assertNotIn(item, text)
         with self.assertRaises(SystemExit):
@@ -98,33 +97,20 @@ class RehearsalRoomTest(unittest.TestCase):
         room.main(args)
         text = (self.root / "rehearsal-room-custom.html").read_text(encoding="utf-8")
         expected, count = room.render(paths, extra=True)
-        self.assertEqual((text, count), (expected, 22))
-        self.assertIn('href="report-live-03/index.html"', text)
+        self.assertEqual((text, count), (expected, 20))
+        self.assertIn('href="machine-report-03/index.html"', text)
         for folder in paths.values():
             self.assertIn(folder+"/", text)
         no_report, count = room.render(paths, extra=True, hardware=False)
-        self.assertEqual(count, 21)
-        self.assertNotIn("report-live-03", no_report)
-        match_file = self.root / room.MATCH
-        match_file.parent.mkdir()
-        match_file.write_bytes(b"test comparison")
-        with_both, count = room.render(paths, extra=True)
-        self.assertEqual(count, 23)
-        self.assertIn('href="voice-match-01/index.html"', with_both)
-        self.assertIn('href="report-live-03/index.html"', with_both)
-        persisted, count = room.render(paths, extra=True, audition=False)
-        self.assertEqual((persisted, count), (text, 22))
-        match_file.write_bytes(b"")
-        with self.assertRaisesRegex(ValueError, "voice-match-01/index.html"):
-            room.render(paths, extra=True)
-        match_file.write_bytes(b"ok")
+        self.assertEqual(count, 19)
+        self.assertNotIn("machine-report-03", no_report)
         (self.root / room.REPORT).write_bytes(b"")
-        with self.assertRaisesRegex(ValueError, "report-live-03/index.html"):
+        with self.assertRaisesRegex(ValueError, "machine-report-03/index.html"):
             room.render(paths, extra=True)
         self.fixtures()
         legacy, count = room.render(room.DEFAULTS)
-        self.assertEqual(count, 21)
-        self.assertNotIn("report-live-03", legacy)
+        self.assertEqual(count, 19)
+        self.assertNotIn("machine-report-03", legacy)
 
     def test_opening_requires_explicit_request_in_extended_menu(self):
         self.fixtures()
@@ -159,30 +145,30 @@ class RehearsalRoomTest(unittest.TestCase):
     def test_lab_is_optional_only_for_ten_lines_and_persisted_menus_keep_their_links(self):
         self.fixtures()
         self.fixtures(extra=True, report=True)
-        for name in (room.MATCH, room.DELIVERY):
+        for name in (room.DELIVERY,):
             page = self.root / name
             page.parent.mkdir()
             page.write_bytes(b"fixture")
         latest, size = room.render(room.EXTRA, extra=True)
-        self.assertEqual(size, 24)
+        self.assertEqual(size, 21)
         self.assertEqual(latest.count('href="delivery-lab-02/index.html"'), 1)
-        for item in ("22 組", "唔計入五席投票", "id=\"auto\"", " -DemoAuto", "Shift + 6", "直接要求接咪", "要求開鏡", "手動選播 3B-practice.webm"):
+        for item in ("22 組", "唔計入五席投票", "id=\"auto\"", " -DemoAuto", "Shift + 5", "Shift + 6", "要求開鏡", "手動選播 3B-practice.webm"):
             self.assertIn(item, latest)
-        self.assertIn("bare?' -NoStudio -NoVoice -DemoVideo':voices+", latest)
+        self.assertIn("bare?' -NoStudio -DemoVideo':voices+", latest)
         self.assertEqual(latest.count("-DemoVideo"), 1)
         before, size = room.render(room.EXTRA, extra=True, delivery=False)
-        self.assertEqual(size, 23)
+        self.assertEqual(size, 20)
         self.assertNotIn("delivery-lab", before)
         self.assertNotIn("-DemoAuto", before)
         legacy, size = room.render(room.DEFAULTS, delivery=True)
-        self.assertEqual(size, 21)
+        self.assertEqual(size, 19)
         self.assertNotIn("delivery-lab", legacy)
         self.assertNotIn("practice-note", legacy)
         self.assertNotIn("-DemoVideo", legacy)
         (self.root / room.DELIVERY).write_bytes(b"")
         with self.assertRaisesRegex(ValueError, room.DELIVERY):
             room.render(room.EXTRA, extra=True)
-        self.assertEqual(room.render(room.EXTRA, extra=True, delivery=False), (before, 23))
+        self.assertEqual(room.render(room.EXTRA, extra=True, delivery=False), (before, 20))
 
     def test_check_detects_a_stale_named_page_without_touching_it(self):
         self.fixtures(extra=True, showcase="run-whole3")
@@ -193,7 +179,7 @@ class RehearsalRoomTest(unittest.TestCase):
         room.main(args)
         original = path.read_bytes()
         room.main(args + ["--check"])
-        for name in (room.REPORT, room.MATCH):
+        for name in (room.REPORT,):
             page = self.root / name
             page.parent.mkdir()
             page.write_bytes(b"fixture")
@@ -203,16 +189,13 @@ class RehearsalRoomTest(unittest.TestCase):
         new = args + ["--name", "rehearsal-room-current.html"]
         room.main(new)
         room.main(new + ["--check"])
-        self.assertIn(room.MATCH, (self.root / new[-1]).read_text("utf-8"))
+        self.assertIn(room.REPORT, (self.root / new[-1]).read_text("utf-8"))
         self.assertEqual(path.read_bytes(), original)
 
     def test_original_ten_line_menu_remains_valid_without_the_new_note(self):
         self.fixtures(extra=True, report=True)
-        match_file = self.root / room.MATCH
-        match_file.parent.mkdir()
-        match_file.write_bytes(b"fixture")
         old, count = room.render(room.EXTRA, extra=True, guide=False)
-        self.assertEqual(count, 23)
+        self.assertEqual(count, 20)
         self.assertNotIn("practice-note", old)
         self.assertNotIn("-DemoVideo", old)
         target = self.root / room.EXTRA_NAME

@@ -120,7 +120,7 @@ def exercise(show):
         show.until(lambda s: not s["avatar"]["enabled"] and s["director"]["mute"] == "confirmed")
         assert actions == ["panic-hide"], actions
         posted(a, CONTROL, lambda: show.click("restore", a))
-        show.until(lambda s: s["avatar"]["enabled"] and s["director"]["live"] == "off")
+        show.until(lambda s: s["avatar"]["enabled"])
         a.wait_for_function("!document.querySelector('#mc-emotion').disabled")
         actions.clear()
 
@@ -134,7 +134,7 @@ def exercise(show):
     assert actions == ["set-preset"]
     actions.clear()
     assert a.evaluate("document.activeElement.id") == "mc-emotion"
-    for key in ("Shift+M", "Shift+B", "Shift+X", "Shift+D"):
+    for key in ("Shift+X", "Shift+D"):
         a.keyboard.press(key)
     assert a.is_visible(NOTE)
     show.shot("selector-guard", a)
@@ -153,21 +153,17 @@ def exercise(show):
     record["panic"].append("keyboard after Tab")
     assert not show.api()["records"]
 
-    for selector, kind in (("#mc-sfx-volume", "range"), ("#mc-aec-ns", "checkbox")):
-        if kind == "checkbox":
-            a.click("#mc-setup summary")
-        enter(a, "#aimc-adhoc-input")
-        control = a.locator(selector)
-        a.wait_for_function("s=>document.querySelector(s)?.disabled === false", arg=selector)
-        control.scroll_into_view_if_needed()
-        control.focus()
-        assert control.evaluate("(el,type)=>document.activeElement===el && el.type===type", kind)
-        a.locator(NOTE).wait_for(state="hidden")
-        assert a.get_attribute(NOTE, "aria-hidden") == "true"
-        confirm_panic(lambda: a.keyboard.press("Shift+X"))
-        record["panic"].append("keyboard on " + kind)
-    a.click("#mc-setup summary")
-    assert not a.locator("#mc-setup").evaluate("d=>d.open")
+    selector, kind = "#mc-sfx-volume", "range"
+    enter(a, "#aimc-adhoc-input")
+    control = a.locator(selector)
+    a.wait_for_function("s=>document.querySelector(s)?.disabled === false", arg=selector)
+    control.scroll_into_view_if_needed()
+    control.focus()
+    assert control.evaluate("(el,type)=>document.activeElement===el && el.type===type", kind)
+    a.locator(NOTE).wait_for(state="hidden")
+    assert a.get_attribute(NOTE, "aria-hidden") == "true"
+    confirm_panic(lambda: a.keyboard.press("Shift+X"))
+    record["panic"].append("keyboard on " + kind)
     assert not show.api()["records"]
 
     show.note("A remote role change reaches a focused field without echo")
@@ -237,17 +233,10 @@ def exercise(show):
     settled(b, VOICE, "female_lively")
     record["lateAcknowledgement"] = True
 
-    show.note("Keep local input, trim and name position drafts through remote emotion changes")
+    show.note("Keep local name position drafts through remote emotion changes")
     show.control("set-mode", mode="auto")
     show.present("A1", displayOnly=True)
     show.wait_mc(lambda d: d["progress"] and d["progress"]["displayOnly"])
-    a.locator("#mc-setup summary").click()
-    a.select_option("#mc-input", "default")
-    posted(a, CONTROL, lambda: show.click("set-devices", a))
-    show.wait_mc(lambda d: d["stage"]["selected"]["input"] == "default")
-    a.wait_for_function("!document.querySelector('#mc-trim').disabled")
-    a.select_option("#mc-trim", "4")
-    a.select_option("#mc-input", "")
     a.select_option("#mc-position", "2")
     next_emotion = "neutral" if b.input_value(EMOTION) != "neutral" else "happy"
     select(b, EMOTION, next_emotion, "emotion")
@@ -263,11 +252,9 @@ def exercise(show):
     settled(a, VOICE, current)
     assert a.evaluate("document.activeElement.id") == VOICE[1:]
     record["pendingRole"] = True
-    assert a.input_value("#mc-trim") == "4" and b.input_value("#mc-trim") == "0"
-    assert a.input_value("#mc-input") == "" and b.input_value("#mc-input") == "default"
     assert a.input_value("#mc-position") == "2" and b.input_value("#mc-position") != "2"
     last = show.api()
-    assert last["director"]["progress"]["next"] == 0 and last["director"]["live"] == "off"
+    assert last["director"]["progress"]["next"] == 0
     assert not last["records"] and last["nextRoundId"] == before["nextRoundId"]
     assert not show.errors, show.errors
     record["independentDrafts"] = True
@@ -360,17 +347,17 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if (not __debug__ or args.dist.drive.startswith("\\\\") or args.out.drive.startswith("\\\\")
-            or args.dist.resolve() != args.dist.absolute() or not (args.dist/"mc-voice-worklet.js").is_file()
+            or args.dist.resolve() != args.dist.absolute() or not all((args.dist / name).is_file() for name in ("index.html", "lottery.js", "admin.js"))
             or ROOT/"artifacts" not in args.out.absolute().parents or args.out.resolve() != args.out.absolute()
             or args.out.exists()):
         parser.error("Use a local built --dist and a new directory under artifacts for --out")
     args.out.mkdir(exist_ok=False)
-    args.suite, args.gpu, args.normal, args.inference, args.mic_wav = "stage", "default", True, "cpu", None
+    args.suite, args.gpu, args.normal, args.inference = "stage", "default", True, "cpu"
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as tmp, sync_playwright() as pw:
         show = Show(args, tmp)
         ok = False
         try:
-            show.launch(pw, with_rig=False, voice=False)
+            show.launch(pw, with_rig=False)
             exercise(show)
             ok = True
         finally:

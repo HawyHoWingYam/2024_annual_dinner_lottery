@@ -226,7 +226,6 @@ def handler(wav, envelope, hits):
         "/cjs-shim.js": (js, cjs_shim_bytes()),
         "/probe.js": (js, PROBE.encode("utf-8")),
         "/mcAudio.js": (js, AUDIO.read_bytes()),
-        "/voiceInput": (js, b'export function openConvertedInput(){throw Error("No live input");}'),
         "/api/avatar/audio/tone.wav": ("audio/wav", wav),
         "/api/avatar/audio/tone.json": ("application/json", envelope)
     }

@@ -20,7 +20,7 @@ def check(browser, page_file, out=None, synthetic=False):
     page.on("request",lambda req: opened.append(req.url))
     try:
         page.goto(page_file.resolve().as_uri(),wait_until="load")
-        assert page.locator("#soak tbody tr").count()==6
+        assert page.locator("#soak tbody tr").count()==5
         assert page.locator("#tracked tbody tr").count()==3
         assert page.locator("#cases li").count()==len(reports.LOCAL_SHOW)
         assert "undefined" not in page.locator("body").inner_text()
@@ -35,20 +35,13 @@ def check(browser, page_file, out=None, synthetic=False):
 
         # Try a complete reference, then a mismatched JSON. Only fixed data fields may render.
         old=blank()
-        old["soak"]["upper"].update(stageFps=46.48,status="review",glitches=21,drops=13,gapMs=145.98)
-        old["tracked"]["full"].update(status="review",glitches=3,drops=7)
-        old["tracked"]["upper"].update(status="review",glitches=2,drops=None)
+        old["soak"]["upper"].update(stageFps=46.48,status="review")
         old["cases"]["stage"]="review"
         upload(old)
         page.locator("#clear").wait_for()
         assert "46.48" in page.locator("#soak tr[data-mode=upper]").inner_text()
         upper=page.locator("#soak tr[data-mode=upper]")
-        assert upper.locator("[data-field=gaps] .compare").inner_text()=="8"
-        assert upper.locator("[data-field=drops] .compare").inner_text()=="13"
-        assert upper.locator("[data-field=gapMs] .compare").inner_text()=="146"
-        for name in ("upper","full"):
-            bad_count=page.locator(f"#tracked tr[data-mode={name}] [data-field=gaps] .compare")
-            assert bad_count.inner_text()=="—"
+        assert "46.48" in upper.locator("[data-field=stageFps] .compare").inner_text()
         for bad in ({"x":"forbidden text"}, {**old,"schema":8}, {**old,"motion":{"p95":"<article>bad</article>","missed":0}}):
             page.evaluate("document.getElementById('notice').textContent=''")
             upload(bad)
@@ -89,7 +82,7 @@ def main():
         try:
             data=blank()
             data["cases"].update(stage="passed",video="blocked",draw="failed",soak="review")
-            data["soak"]["full"].update(status="review",p95=26.1,stageFps=58.4,glitches=0)
+            data["soak"]["full"].update(status="review",p95=26.1,stageFps=58.4)
             check(browser,reports.write_report(Path(folder)/"test",data),synthetic=True)
             if args.metrics:
                 report=reports.write_report(Path(folder)/"actual",reports.read_run(args.metrics))

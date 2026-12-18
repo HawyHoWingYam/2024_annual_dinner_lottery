@@ -14,22 +14,20 @@ else:
 
 
 __all__ = ("build_metrics",)
-MODES = ("face", "upper", "full", "live", "manual", "auto")
+MODES = ("face", "upper", "full", "manual", "auto")
 ROW = ("seconds", "stageFps", "rigFps", "p95", "p99", "max", "cpu95", "rss95",
-       "glitches", "drops", "togetherPct", "maxSpacingMs", "gpu95", "gapMs")
+       "togetherPct", "maxSpacingMs", "gpu95")
 STATES = ("passed", "review", "missing", "blocked", "failed")
 INVALID = (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError,
            RecursionError, RuntimeError)
 
 
 def _blank():
-    return dict(schema=2, cases=dict.fromkeys(programme.LOCAL_SHOW, "missing"),
+    return dict(schema=3, cases=dict.fromkeys(programme.LOCAL_SHOW, "missing"),
                 soak={k: dict(status="missing", **dict.fromkeys(ROW)) for k in MODES},
                 tracked={k: dict(status="missing", **dict.fromkeys(ROW)) for k in programme.TARGETS},
-                latency={k: dict.fromkeys(("p95", "glitches", "missing", "browserOutput"))
-                         for k in programme.VOICES},
-                motion=dict.fromkeys(("p95", "missed")), lipsync=dict.fromkeys(("name", "live")),
-                dress=dict.fromkeys(("seconds", "loops", "gaps")))
+                motion=dict.fromkeys(("p95", "missed")), lipsync=dict.fromkeys(("name",)),
+                dress=dict.fromkeys(("seconds", "loops")))
 
 
 def _worst(*states):
@@ -119,9 +117,6 @@ def _mode(row, mode, out, tracked):
     for key in ("p95", "p99", "max"):
         pair = [_num(side, key) for side in (stage, rig)]
         out[key] = None if None in pair else max(pair)
-    live = mode not in ("manual", "auto")
-    if live:
-        out.update(glitches=_num(row, "glitches"), drops=_num(row, "queueDrops"), gapMs=_num(row, "maxGapMs"))
     if tracked:
         v = _mapping(row.get("visibility"))
         out.update(togetherPct=_num(v, "togetherPct"), maxSpacingMs=_num(v, "maxSpacingMs"))
@@ -136,8 +131,6 @@ def _mode(row, mode, out, tracked):
             or any(side.get("over100ms") or any((_num(side, k) or 0) > 100 for k in ("firstMs", "tailMs"))
                    for side in (stage, rig))
             or out["cpu95"] is None or out["rss95"] is None
-            or live and (out["glitches"] != 0 or out["drops"] != 0 or out["gapMs"] != 0
-                         or _mapping(row.get("stream")).get("review"))
             or tracked and (v.get("rearm") or out["togetherPct"] < 95 or out["maxSpacingMs"] > 1000)):
         return "review"
     return "passed"
@@ -169,34 +162,11 @@ def _modes(path, results, tracked):
     return _worst(*(row["status"] for row in results.values()))
 
 
-def _latency(data, out):
-    status = "passed"
-    for voice, values in out.items():
-        row = _mapping(_mapping(data.get("voices")).get(voice))
-        values.update(p95=_p95(row.get("steadyMs")), glitches=_num(row, "glitches"),
-                      missing=_num(row, "missing"), browserOutput=_p95(row.get("browserEstimatedOutputMs")))
-        if (values["p95"] is None or values["missing"] is None
-                or (_num(row, "steadyMs", "n") or 0) < 20):
-            status = "failed"
-        elif (values["p95"] > 150 or values["glitches"] != 0 or values["missing"]
-              or row.get("missingIncludingWarmup") or values["browserOutput"] is None
-              or (_num(row, "includingWarmupMs", "p95") or 0) > 150
-              or (_num(row, "onsetSamplingGapMs", "max") or 0) > 30):
-            status = _worst(status, "review")
-    return status
-
-
 def _dress(data, out):
     out.update(seconds=_num(data, "elapsedSeconds"), loops=_num(data, "loops"))
-    # Each live milestone covers an independent session. A new counter starts
-    # at each handoff. Do not count the clips or sum cumulative worker samples.
-    counts = [_num(entry, "graph", "maxReportedGlitches") for entry in data["milestones"]
-              if "live" in entry["output"]]
-    if counts and None not in counts:
-        out["gaps"] = sum(counts)
-    if (out["seconds"] or 0) < programme.SECONDS["dress"] or out["loops"] is None or not counts:
+    if (out["seconds"] or 0) < programme.SECONDS["dress"] or out["loops"] is None:
         return "failed"
-    return "passed" if out["gaps"] == 0 else "review"
+    return "passed"
 
 
 def _details(case, path, result):
@@ -209,11 +179,9 @@ def _details(case, path, result):
         out.update(p95=_num(motion, "times", "signalMs", "p95"), missed=_num(motion, "missed"))
         if out["p95"] is None or out["p95"] > 200 or out["missed"] != 0:
             return "failed"
-    if case in ("latency", "lipsync", "dress"):
+    if case in ("lipsync", "dress"):
         data = _read(path / "summary.json")["metrics"][case]
         out = result[case]
-        if case == "latency":
-            return _latency(data, out)
         if case == "dress":
             return _dress(data, out)
         for key in out:

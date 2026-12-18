@@ -74,7 +74,7 @@ def inputs(page, out, extended=False):
     # Validate the version that was built. New optional materials should
     # never change the expected contents of an already self-contained menu.
     expected, count = room.render({**folders, "showcase":showcase}, extra=extended,
-                                  hardware=room.REPORT in links.files, audition=room.MATCH in links.files,
+                                  hardware=room.REPORT in links.files,
                                   opening=opening_folder(links.files),
                                   delivery=room.DELIVERY in links.files, films=bool(links.files.intersection(room.FILMS)),
                                   guide=room.DELIVERY in links.files or 'id="practice-note"' in html)
@@ -236,7 +236,7 @@ def launch_text(page, extended=False):
     devices.check()
     check(" -EnableDevices")
     if practice_video:
-        assert all(s in page.locator("#hint").inner_text() for s in ("要求開鏡", "直接要求接咪"))
+        assert all(s in page.locator("#hint").inner_text() for s in ("要求開鏡", "預載追蹤模型"))
     whole.check()
     check(" -DemoWhole -EnableDevices")
     devices.uncheck()
@@ -251,7 +251,7 @@ def launch_text(page, extended=False):
         if auto.count():
             auto.check()
             check(" -DemoAuto")
-            assert "Shift + 6" in page.locator("#hint").inner_text() and not ten.is_checked()
+            assert "Shift + 5" in page.locator("#hint").inner_text() and not ten.is_checked()
             devices.check()
             check(" -DemoAuto -EnableDevices")
             devices.uncheck()
@@ -270,7 +270,7 @@ def launch_text(page, extended=False):
         assert auto.is_disabled() and not auto.is_checked()
     assert whole.is_disabled() and not whole.is_checked()
     assert devices.is_disabled() and not devices.is_checked()
-    check(" -NoStudio -NoVoice" + (" -DemoVideo" if practice_video else ""))
+    check(" -NoStudio" + (" -DemoVideo" if practice_video else ""))
     if extended:
         assert standard.is_disabled() and standard.is_checked()
         assert ten.is_disabled() and not ten.is_checked()
@@ -302,17 +302,16 @@ def check_room(page, root, out, files, extended=False):
     }""")
     whole = "onigiri-whole-v2.html" if extended else "onigiri-whole.html"
     folders = room.EXTRA if extended else room.DEFAULTS
-    assert set(elements)==files and {whole, "whole-handoff-02/review.html", folders["listening"]+"/index.html"} <= files
+    assert set(elements)==files and {whole, folders["listening"]+"/index.html"} <= files
     films = files.intersection(room.FILMS)
     opening = room.opening_page(opening_folder(files))
-    assert len(files)==21+len(films)+sum(int(extended and item in files) for item in (
-        room.REPORT, room.MATCH, room.DELIVERY, opening))
+    assert len(files)==19+len(films)+sum(int(extended and item in files) for item in (
+        room.REPORT, room.DELIVERY, opening))
     if opening:
         button = page.locator(f'a[href="{opening}"]')
         assert extended and button.count()==1 and "70 種開獎演繹" in button.inner_text()
     assert page.locator("#auto").count()==int(room.DELIVERY in files)
     assert page.locator(".films").count()==int(bool(films))
-    assert page.locator(f'a[href="{room.MATCH}"]').count()==int(room.MATCH in files)
     assert page.locator("a.report").count()==int(room.REPORT in files)
     lab = page.locator(f'a[href="{room.DELIVERY}"]')
     assert lab.count()==int(room.DELIVERY in files)
@@ -358,8 +357,8 @@ def check_room(page, root, out, files, extended=False):
         assert extended and films==set(room.FILMS)
         first=video.get_attribute("src")
         switches=page.locator(".films a")
-        assert switches.count()==4
-        for i,wanted in zip((1,2,3,0),(*room.FILMS,first)):
+        assert switches.count()==3
+        for i,wanted in zip((1,2,0),(*room.FILMS,first)):
             item=switches.nth(i)
             assert item.get_attribute("href")==wanted
             item.click()
@@ -374,7 +373,7 @@ def check_room(page, root, out, files, extended=False):
             assert video.evaluate("v=>[v.videoWidth,v.videoHeight]")==[1440,810]
             assert video.evaluate("v=>v.duration>10 && v.duration<86 && !v.error")
             if i==1:
-                page.screenshot(path=out/"handoff.png")
+                page.screenshot(path=out/"automatic.png")
     # Keep the first click on-page so the real listener can be observed
     # before navigation destroys the existing player. Do not call pause().
     link.evaluate("a=>a.addEventListener('click',e=>e.preventDefault(),{once:true})")

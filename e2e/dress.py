@@ -94,41 +94,30 @@ def check_output(events, levels, expected, voice):
         action = event.get("event")
         kind = event.get("type")
         cue = event.get("cueId")
-        assert action not in ("failed", "live-error", "mute-failed"), event
-        if kind in ("play", "live-start"):
+        assert action not in ("failed", "mute-failed"), event
+        if kind == "play":
             assert not active and cue and cue not in seen_ids, (active, event)
             assert event["voiceId"] == voice
-            active = "live" if kind == "live-start" else ("name" if event["name"] else "clip")
+            active = "name" if event["name"] else "clip"
             current = cue
             seen_ids.add(cue)
-        elif action in ("started", "live-started"):
-            assert active and cue == current and (active == "live") == (action == "live-started"), event
+        elif action == "started":
+            assert active and cue == current, event
             if started is not None:
                 assert event.get("retry") is True
             else:
                 started = event["ms"]
-        elif action in ("ended", "live-ended", "muted"):
+        elif action in ("ended", "muted"):
             assert active and started is not None, event
             if action == "muted":
                 assert active == "clip"
                 active = "panic"
             else:
-                assert cue == current and (active == "live") == (action == "live-ended"), event
+                assert cue == current, event
             assert any(p["audible"] and started - 120 <= p["ms"] <= event["ms"] for p in levels), event
             seen.append(active)
             active = started = None
     assert not active and seen == expected, (active, seen, expected)
-
-
-def read_audio(stage, expected):
-    """Only the test waits for trailing counters. The output is already muted."""
-    return stage.evaluate("""async n => {
-      const until = performance.now() + 300;
-      while (window.closedAudioSessions() < n && performance.now() < until) {
-        await new Promise(resolve => setTimeout(resolve, 12));
-      }
-      return window.soak('read');
-    }""", expected.count("live"))
 
 
 def route_fallback(start, end):
@@ -152,49 +141,21 @@ def check_routes(sample, expected):
     """Cross-check the actual limiter inputs, including edges between acknowledgements."""
     output = sample["output"]
     assert output["primary"] and output["state"] == "running"
-    assert output["mic"] == output["routes"] == 0
+    assert output["routes"] == 0
     routes = sample["routes"]
     assert len(routes) == 2 * len(expected), routes
     for i, kind in enumerate(expected):
         start, end = routes[2 * i:2 * i + 2]
-        assert start["kind"] == end["kind"] == ("live" if kind == "live" else "clip")
+        assert start["kind"] == end["kind"] == "clip"
         assert start["action"] == "connect" and start["count"] == 1, start
         assert end["action"] == "disconnect" and end["count"] == 0, end
-    worker, worklet = sample["worker"], sample.get("worklet", [])
-    def maximum(field, sources=None):
-        return max((w[field] for w in (worker + worklet if sources is None else sources)
-                    if w.get(field) is not None), default=None)
     result = dict(inputs=len(expected), peak=max((r["count"] for r in routes), default=0),
-                  workerSamples=len(worker), maxReportedGlitches=maximum("glitches"),
-                  maxGapMs=maximum("maxGapMs"), queueDrops=maximum("queueDrops"),
-                  peakMs=maximum("peakMs"), playout=[route_fallback(a,b)
+                  playout=[route_fallback(a,b)
                       for a,b in zip(routes[0::2],routes[1::2])])
     issues = []
     if any(r["status"] not in ("unsupported", "ok") or r.get("fallbackEvents") or r.get("fallbackMs")
            for r in result["playout"]):
         issues.append("瀏覽器輸出補幀或計數中斷")
-    if "live" in expected:
-        result.update(telemetry=worker, worklet=worklet, maxTripMs=maximum("maxTripMs",worklet),
-                      startupLateMs=maximum("startupLateMs",worklet), totalGapMs=maximum("totalGapMs",worklet),
-                      cameraEvents=[e for e in sample.get("changes", []) if "camera" in e],
-                      firstTrackingMs=next((x["ms"] for x in sample.get("tracking", [])
-                                            if x.get("frameAgeMs") is not None), None))
-        fields = ("glitches", "queueDrops", "maxGapMs")
-        if not worker or any(any(w.get(f) is None for f in fields) for w in worker):
-            issues.append("缺少變聲緩衝回報")
-        # Compare one complete pair of worklet messages per actual stream.
-        ids = [w.get("sessionId") for w in worklet if w.get("reason") == "started"]
-        ends = [w for w in worklet if w.get("final")]
-        required = (*fields,"startupLateMs","totalGapMs","gapCount","maxTripMs","clockFrame","sampleRate")
-        if (None in ids or len(ids) != expected.count("live") or len(set(ids)) != len(ids)
-                or set(w.get("sessionId") for w in worker) != set(ids)
-                or ids != [w.get("sessionId") for w in ends]
-                or any(any(w.get(f) is None for f in required) for w in ends)):
-            issues.append("變聲首尾回報不完整")
-        if result["maxReportedGlitches"] or result["queueDrops"] or result["maxGapMs"] or result["totalGapMs"]:
-            issues.append("變聲緩衝中斷或丟失輸出")
-        if result["startupLateMs"]:
-            issues.append("首段變聲超出緩衝時限")
     if issues:
         result["review"] = "、".join(issues)
     return result
@@ -207,9 +168,9 @@ class Dress:
         self.current = "fixture"
         self.summary = show.measurements["dress"] = dict(
             status="running", requestedSeconds=show.args.seconds, full30Minutes=False,
-            normalMotion=show.args.normal, input="synthetic WAV" if show.args.mic_wav else "browser tone",
+            normalMotion=show.args.normal, input="demo speech",
             milestones=[], modes=[], rounds=[], errors=[], review=[], loops=0,
-            pending=["physical microphone and speakers", "venue projection", "human tracking", "operator sign-off"])
+            pending=["physical speakers", "venue projection", "human tracking", "operator sign-off"])
         self.origins = {}
         self.audio = []
         self.frozen = None
@@ -239,7 +200,7 @@ class Dress:
         d = state["director"]
         assert not show.errors, show.errors[:4]
         assert d["stage"]["connected"] and d["stage"]["audioReady"] and not d["failed"]
-        assert not d["active"] and d["live"] == "off" and not d["pendingMode"] and not d["pendingLive"]
+        assert not d["active"] and not d["pendingMode"]
         assert not state["videos"]["active"]["active"] and state["health"]["ok"]
         if self.frozen is not None:
             assert (state["records"], state["round"], state["nextRoundId"]) == self.frozen
@@ -250,16 +211,16 @@ class Dress:
                 assert page.evaluate("""!measurements.media.length && !measurements.levels.length &&
                     !measurements.events.some(e=>e.event)"""), name + " took output"
         assert show.stage.evaluate("""document.documentElement.dataset.stagePrimary==='true' &&
-            !measurements.media.includes('DRY BYPASS')""")
+            !measurements.media.length""")
         events = show.stage.evaluate("n=>measurements.events.slice(n)", self.offset)
         self.offset += len(events)
         levels = show.stage.evaluate("ms=>measurements.levels.filter(e=>e.ms>=ms)",
                                      (events[0]["ms"] - 120) if events else time.time() * 1000)
         check_output(events, levels, expected, self.role[0])
-        graph = check_routes(read_audio(show.stage, expected), expected)
+        graph = check_routes(show.stage.evaluate("window.soak('read')"), expected)
         files = [path for path, code in self.audio if code == 200]
-        assert len(files) == len(self.audio) == len(expected) - expected.count("live"), self.audio
-        for kind, path in zip((k for k in expected if k != "live"), files):
+        assert len(files) == len(self.audio) == len(expected), self.audio
+        for kind, path in zip(expected, files):
             if d["mode"] == "audio":
                 assert path.startswith(AUDIO + "packs/edge-synthetic-1/audio/") and path.endswith(".mp3"), path
             else:
@@ -273,7 +234,7 @@ class Dress:
         if "review" in graph:
             self.summary["review"].append(f"{self.current} ({entry['elapsed']}s) · {graph['review']}")
             show.note("A18 audio review", scene=self.current, elapsed=entry["elapsed"],
-                      gaps=graph["maxReportedGlitches"], gapMs=graph["maxGapMs"], drops=graph["queueDrops"])
+                      review=graph["review"])
         self.summary["milestones"].append(entry)
         self.save()
         return events
@@ -347,22 +308,7 @@ class Dress:
         assert next(r for r in state["records"] if r["status"] == "VOIDED")["recordId"] == record
         self.mark(["clip"])
 
-    def handoff(self):
-        show = self.show
-        show.spin("Shift+M", show.assistant)
-        pending = show.wait_mc(lambda d: d["pendingLive"], 2, "requested during third name")
-        assert pending["progress"]["next"] == 2
-        d = show.wait_mc(lambda d: d["live"] == "on", 13, "third name finished before handoff")
-        assert d["progress"]["next"] == 3 and not d["active"]
-        assert show.api()["avatar"]["activeAwardHighlightIndex"] == -1
-        show.stage.wait_for_function("!document.querySelector('#awardGrid .is-speaking-highlight')")
-        show.stage.wait_for_function("measurements.levels.at(-1)?.audible===true")
-        show.stage.wait_for_timeout(2900)
-        d = show.api()["director"]
-        assert d["live"] == "on" and d["progress"]["next"] == 3 and not d["active"]
-        show.spin("Shift+B", show.admin)
-
-    def award(self, section, handoff=False, edge=False):
+    def award(self, section, edge=False):
         show = self.show
         pages = (10, 2) if section == "A1" else (int(section[1:]),)
         self.begin(("audio-only " if edge else "") + "award " + section)
@@ -383,16 +329,12 @@ class Dress:
                 assert show.api()["avatar"]["activeAwardHighlightIndex"] == i
                 if edge:
                     show.stage.wait_for_function("document.querySelector('#avatarStageSlot').classList.contains('is-hidden')")
-                if handoff and not page and i == 2:
-                    self.handoff()
             show.wait_mc(lambda d: d["progress"]["next"] == count and not d["active"], 16, "page read in full")
             show.stage.wait_for_function("!document.querySelector('#awardGrid .is-speaking-highlight')")
             show.layout("#awardGrid", count)
-            if handoff or edge:
+            if section == "A1" or edge:
                 show.shot(f"dress-{section}-{page}")
             expected = ["name"] * count
-            if handoff and not page:
-                expected.insert(3, "live")
             self.mark(expected, page=page + 1, names=count)
         show.clean_exit()
         show.until(lambda s: s["stageMode"] == "lottery")
@@ -419,26 +361,20 @@ class Dress:
             self.mark(["clip"], preset=preset)
         self.mode("auto")
 
-    def interact(self, camera):
+    def interact(self):
         show = self.show
-        self.begin("live plus camera" if camera else "live without camera")
-        self.mode("live")
-        show.stage.wait_for_function("measurements.levels.at(-1)?.audible===true")
-        show.stage.wait_for_timeout(3200)
-        assert show.api()["director"]["live"] == "on"
-        if camera:
-            opens = show.rig().evaluate("captureLog.length")
-            for mode in ("face", "upper", "full"):
-                self.mode(mode, "second")
-                show.stage.wait_for_timeout(1800)
-                d = show.api()["director"]
-                assert d["mode"] == mode and d["live"] == "on" and d["stage"]["cameraActive"]
-                assert show.rig().evaluate("cameraTracks.filter(t=>t.readyState==='live').length") == 1
-            assert show.rig().evaluate("captureLog.length") == opens + 1
+        self.begin("camera modes")
+        opens = show.rig().evaluate("captureLog.length")
+        for mode in ("face", "upper", "full"):
+            self.mode(mode, "second")
+            show.stage.wait_for_timeout(1800)
+            d = show.api()["director"]
+            assert d["mode"] == mode and d["stage"]["cameraActive"]
+            assert show.rig().evaluate("cameraTracks.filter(t=>t.readyState==='live').length") == 1
+        assert show.rig().evaluate("captureLog.length") == opens + 1
         self.mode("manual")
-        show.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
         show.rig().wait_for_function("cameraTracks.every(t=>t.readyState==='ended')")
-        self.mark(["live"], camera=camera)
+        self.mark([], camera=True)
         self.mode("auto")
 
     def interlude(self):
@@ -453,7 +389,7 @@ class Dress:
         show.stage.wait_for_timeout(2400)
         show.wait_video()
         d = show.api()["director"]
-        assert d["mode"] == "video" and not d["active"] and d["live"] == "off"
+        assert d["mode"] == "video" and not d["active"]
         show.video("stop")
         show.until(lambda s: not s["videos"]["active"]["active"])
         self.mark([])
@@ -467,7 +403,6 @@ class Dress:
         self.begin("human presenter")
         self.mode("human", "second")
         show.awards_still("B1", 1)
-        show.api("/admin/avatar/control", {"action": "takeover"}, 400)
         assert not show.get_log("levels")[-1]["audible"]
         show.clean_exit()
         self.mark([])
@@ -493,10 +428,9 @@ class Dress:
         self.select("male_host", "formal", "happy")
         self.draw("P2", 1)
         self.summary["preloadMs"] = show.preload_tracking()
-        show.fake_mic()
-        self.award("A1", handoff=True)
+        self.award("A1")
         self.insert("claim_remind")
-        self.interact(camera=True)
+        self.interact()
         self.interlude()
         self.fallback()
         self.insert("welcome", panic=True)
@@ -510,12 +444,11 @@ class Dress:
             self.select(("male_host", "female_lively")[(i + 1 + i // 4) % 2],
                         ("warm", "calm", "lively", "playful", "formal")[i % 5],
                         ("touched", "happy", "excited", "surprised", "playful", "neutral", "tense")[i % 7])
-            show.fake_mic()
-            self.award(("B5", "B2", "A1")[i % 3], handoff=i % 3 == 2)
+            self.award(("B5", "B2", "A1")[i % 3])
             if self.elapsed() < show.args.seconds:
                 self.insert(("congrats", "bonus_hype", "claim_remind")[i % 3])
-            if self.elapsed() < show.args.seconds:
-                self.interact(camera=i % 4 == 0)
+            if self.elapsed() < show.args.seconds and i % 4 == 0:
+                self.interact()
             if self.elapsed() < show.args.seconds and i % 2 == 1:
                 self.interlude()
             self.summary["loops"] += 1

@@ -199,7 +199,7 @@ def analyse(trace):
                                any(s.get("legL") is not None or s.get("legR") is not None for s in model)):
             errors.append([ident, "non-shoulder input moved the feet outside full-body mode"])
         if mode == "face" and any(abs(f["armL"]) > .16 or abs(f["armR"]) > .16 for f in draws):
-            errors.append([ident, "face-only arm takeover"])
+            errors.append([ident, "unexpected arm movement in face mode"])
         if name in GUARDS:
             if name == "maskedL":
                 inhibited = (any((s.get("armL") or 0) > .65 for s in model) and
@@ -248,7 +248,7 @@ def dropout(show, rig):
     assert rig.evaluate("""()=>{const f=motionPath.frames.at(-1);
         return f.armL<.1 && f.legL<.1 && f.eyeL>.8 && f.mouth<.02}""")
     d = show.api()["director"]
-    assert d["mode"] == "full" and d["live"] == "off" and d["stage"]["cameraActive"] and not d["pendingMode"]
+    assert d["mode"] == "full" and d["stage"]["cameraActive"] and not d["pendingMode"]
     setup = show.admin.locator("#mc-setup")
     if not setup.evaluate("e=>e.open"):
         setup.locator("summary").click()
@@ -303,7 +303,7 @@ def exercise(show):
             if mode == "upper":
                 shoulder_steps(rig)
             d = show.api()["director"]
-            assert d["mode"] == mode and d["live"] == "off" and not d["pendingMode"]
+            assert d["mode"] == mode and not d["pendingMode"]
             assert show.stage.evaluate("!trackSeries.some(s=>s.rearm.length)")
         dropout(show, rig)
     finally:
@@ -346,12 +346,12 @@ def main():
         parser.error("Use a new folder under artifacts with checks enabled")
     args.out.mkdir(exist_ok=False)
     args.suite, args.normal = "modes", True
-    args.default_camera, args.mic_wav = False, None
+    args.default_camera = False
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         ok = False
         try:
-            show.launch(pw, with_rig=True, voice=False)
+            show.launch(pw, with_rig=True)
             exercise(show)
             assert not show.errors, show.errors[:3]
             ok = True

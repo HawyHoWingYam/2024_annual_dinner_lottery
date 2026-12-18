@@ -93,7 +93,7 @@ def run_rig_recovery(show):
 
     def manual(ready=True):
         state = show.api()["director"]
-        assert state["mode"] == "manual" and not state["pendingMode"] and state["live"] == "off"
+        assert state["mode"] == "manual" and not state["pendingMode"]
         assert state["stage"]["connected"] and state["stage"]["audioReady"]
         assert state["stage"]["rigReady"] is ready and not state["stage"]["cameraActive"]
 
@@ -287,13 +287,13 @@ def run_rig_recovery(show):
     position = cues.index(cue)
     assert starts in (cues, cues[:position] + [cue] + cues[position:]), starts
     metrics["rejoinedVisual"] = starts.count(cue) == 2
-    assert not [e for e in events if e.get("event") in ("failed", "live-started")]
+    assert not [e for e in events if e.get("event") == "failed"]
     assert not show.get_log("media")
     outputs, starts = stage.evaluate("[rigCheck.outputs,rigCheck.starts]")
     assert (outputs, starts) == (1, len(cues)), (outputs, starts, len(cues))
     for page in (show.admin, show.assistant, show.preview):
         assert not show.get_log("media", page) and not show.get_log("levels", page)
-        assert not [e for e in show.get_log(page=page) if e.get("event") in ("started", "live-started")]
+        assert not [e for e in show.get_log(page=page) if e.get("event") == "started"]
         assert page.evaluate("!window.masterMonitor")
     metrics.update(outputs=outputs, sourceStarts=starts, distinctCues=len(cues), completed=1)
     show.note("A25 one MC output, no duplicate starts or automatic recovery of interrupted audio", **metrics)

@@ -416,12 +416,12 @@ def main():
         raise ValueError("Use a new folder under artifacts with checks enabled")
     args.out.mkdir(exist_ok=False)
     args.suite = "whole-extra" if args.extra else "whole"
-    args.gpu, args.normal, args.mic_wav, args.inference = "default", True, None, "cpu"
+    args.gpu, args.normal, args.inference = "default", True, "cpu"
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         ok = False
         try:
-            show.launch(pw, with_rig=True, voice=False)
+            show.launch(pw, with_rig=True)
             run_whole(show)
             assert not show.errors, show.errors[:3]
             ok = True

@@ -5,10 +5,7 @@ import math
 from pathlib import Path
 import statistics
 
-from handoffs import run_handoffs
-
 PROBE = Path(__file__).with_name("lipsync_probe.js").read_text(encoding="utf-8")
-HOLD_MS = 1800
 LEVEL = .025  # stageSpeech.ts rest threshold, after RMS gain
 LIMIT_MS = 80
 
@@ -100,7 +97,7 @@ def measure(cue, voice, start, end, levels, draws):
         previous = alpha
     received = next((t for t,v in cue["frames"] if v >= LEVEL), None)
     groups = pulses(samples)
-    result = dict(id=cue["id"], kind="live" if cue["live"] else "name", voice=voice,
+    result = dict(id=cue["id"], kind="name", voice=voice,
                   samples=len(samples), draws=len(frames), received=len(cue["frames"]),
                   carryIn=before>=.5, pulses=[])
     if not groups:
@@ -173,37 +170,46 @@ def analyze(audio, rig, voices):
     rows, errors, review = [], [], []
     for cue in rig["cues"]:
         marks = [e for e in audio["markers"] if e.get("id") == cue["id"]]
-        expected = ["live-started","live-ended"] if cue["live"] else ["started","ended"]
-        terminal = ("ended","interrupted") if cue["live"] else ("ended",)
-        if [m["event"] for m in marks] != expected or cue.get("status") not in terminal:
+        expected = ["started", "ended"]
+        if [m["event"] for m in marks] != expected or cue.get("status") != "ended":
             errors.append("incomplete cue "+cue["id"])
             continue
         rows.append(measure(cue, voices.get(cue["id"]), marks[0]["ms"], marks[1]["ms"], levels, draws))
     stats = {"quiet":quiet_openings(levels,draws), "byVoice":{}, "errors":errors, "review":review,
-             "openAbsP95LimitMs":LIMIT_MS, "holdMs":HOLD_MS, "clock":"Web Audio post-gain vs WebGL submission",
+             "openAbsP95LimitMs":LIMIT_MS, "clock":"Web Audio post-gain vs WebGL submission",
              "baseLatencyMs":audio["baseLatencyMs"], "outputLatencyMs":audio["outputLatencyMs"]}
     for name, samples in (("analyserIntervalMs",levels),("renderIntervalMs",draws)):
         stats[name] = timing(delta(b[0],a[0]) for a,b in zip(samples,samples[1:]))
     if not stats["quiet"]["sampledDraws"] or stats["quiet"]["openDraws"]:
         review.append("check sustained silence")
-    for kind in ("name","live"):
-        group = [r for r in rows if r["kind"]==kind]
-        data = stats[kind] = group_stats(group)
-        for voice in ("female_lively","male_host"):
-            subset = [r for r in group if r["voice"]==voice]
-            result = stats["byVoice"].setdefault(voice,{})[kind] = group_stats(subset)
-            if result["cues"] != 10:
-                errors.append(kind+" incomplete "+voice+" coverage")
-        if len(group) != 20 or any(not r["samples"] or not r["draws"] or not r["received"] for r in group):
-            errors.append(kind+" missing trace data")
-        if data["noOpening"] or data["noClose"]:
-            review.append(kind+" missing opening or closing")
-        if data["openVsSignalMs"].get("absP95",0) > LIMIT_MS:
-            review.append(kind+" first opening p95 above 80 ms")
-        if data["pulseOpenMs"].get("absP95",0) > LIMIT_MS:
-            review.append(kind+" pulse opening p95 above 80 ms")
+    kind, group = "name", rows
+    data = stats[kind] = group_stats(group)
+    for voice in ("female_lively","male_host"):
+        subset = [r for r in group if r["voice"]==voice]
+        result = stats["byVoice"].setdefault(voice,{})[kind] = group_stats(subset)
+        if result["cues"] != 10:
+            errors.append(kind+" incomplete "+voice+" coverage")
+    if len(group) != 20 or any(not r["samples"] or not r["draws"] or not r["received"] for r in group):
+        errors.append(kind+" missing trace data")
+    if data["noOpening"] or data["noClose"]:
+        review.append(kind+" missing opening or closing")
+    if data["openVsSignalMs"].get("absP95",0) > LIMIT_MS:
+        review.append(kind+" first opening p95 above 80 ms")
+    if data["pulseOpenMs"].get("absP95",0) > LIMIT_MS:
+        review.append(kind+" pulse opening p95 above 80 ms")
     stats["status"] = "failed" if errors else "review" if review else "ok"
     return rows, stats
+
+
+def exercise_names(show):
+    for voice in ("female_lively", "male_host"):
+        show.control("set-voice", voiceId=voice)
+        show.present("A1")
+        show.wait_playing("name", next_index=0)
+        done = show.wait_mc(lambda d: not d["active"] and d["progress"]["completed"] == 10,
+                            90, "ten complete names")
+        assert not done["failed"] and done["progress"]["completedIndexes"] == list(range(10))
+        show.clean_exit()
 
 
 def run_lipsync(show):
@@ -214,13 +220,13 @@ def run_lipsync(show):
     show.stage.evaluate(PROBE)
     try:
         show.stage.wait_for_timeout(500)
-        run_handoffs(show, hold_ms=HOLD_MS)
+        exercise_names(show)
         show.stage.wait_for_timeout(350)
     finally:
         audio = show.stage.evaluate("window.endLipProbe()")
         image = rig.evaluate("window.endLipProbe()")
         voices = {e["cueId"]:e["voiceId"] for e in show.get_log()
-                  if e.get("sse") and e.get("type") in ("play","live-start")}
+                  if e.get("sse") and e.get("type") == "play"}
         trace = {"audio":audio, "studio":image, "voices":voices,
                  "columns":{"audio.levels":["epochMs","level"], "studio.cues.frames":["epochMs","level"],
                             "studio.draws":["epochMs","ParamMouthOpenY","openAlpha"]}}
@@ -230,10 +236,10 @@ def run_lipsync(show):
         show.measurements["lipsync"] = stats
         (show.out / "lipsync.json").write_text(
             json.dumps({"summary": stats, "cues": rows}, indent=2, allow_nan=False), encoding="utf-8")
-        for kind in ("name","live"):
-            data = stats[kind]
-            show.note("A11 WebGL timing", kind=kind, first=data["openVsSignalMs"], pulse=data["pulseOpenMs"],
-                      tail=data["closeVsSilenceMs"], corr=data["correlationLagMs"], missing=data["noOpening"])
+        kind = "name"
+        data = stats[kind]
+        show.note("A11 WebGL timing", kind=kind, first=data["openVsSignalMs"], pulse=data["pulseOpenMs"],
+                  tail=data["closeVsSilenceMs"], corr=data["correlationLagMs"], missing=data["noOpening"])
         show.note("A11 software timing", status=stats["status"], quiet=stats["quiet"],
                   review=stats["review"], errors=stats["errors"])
     assert not stats["errors"], stats["errors"]
