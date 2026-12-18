@@ -4,7 +4,7 @@
 
 ## 在本機開始
 
-在專案根目錄使用 Python 3.11。先檢查示範標記、固定計劃、角色、實際發聲稿和所選檔案的 SHA-256。此步只需標準庫。
+在專案根目錄使用 Python 3.12。先檢查示範標記、固定計劃、角色、實際發聲稿和所選檔案的 SHA-256。此步只需標準庫。
 
 ```powershell
 python -B -X utf8 server/scripts/demo_listening.py check
@@ -16,7 +16,7 @@ python -B -X utf8 server/scripts/demo_listening.py check
 python -B -X utf8 server/scripts/demo_listening.py build
 ```
 
-用 Edge 或 Chrome 直接開啟 `artifacts/demo-speech-v1/demo-listening.html`。頁面已內嵌音訊，可離線播放。若檔案已存在，原頁會保留。再次製作請用新名稱。
+用 Edge 或 Chrome 直接開啟 `artifacts/demo-speech-v1/demo-listening.html`。頁面已內嵌音訊，可離線播放。若檔案已存在，程式會拒絕覆寫。再次製作請用 `demo-listening-` 加 1 至 40 個英文字母、數字、底線或連字號，毋須填副檔名。
 
 ```powershell
 python -B -X utf8 server/scripts/demo_listening.py build --name demo-listening-02
@@ -65,4 +65,10 @@ python -B -X utf8 server/scripts/demo_listening.py build --name demo-listening-0
 python -B -X utf8 e2e/demo_listening_test.py
 ```
 
-只用暫存的測試標記和模擬量度，檢查選稿、拒絕錯誤來源、共用原音、整組配平規則、單檔頁面和防覆蓋。測試不使用真實音訊或生成試聽者決定。實際解碼、播放和人工辨識需另驗。
+只用暫存的測試標記和模擬量度，檢查選稿、拒絕錯誤來源、共用原音、整組配平規則、單檔頁面和防覆蓋。測試不使用真實音訊或生成試聽者決定。實際解碼及播放可用已安裝 Playwright 和 Edge 或 Chromium 的環境另驗。`--page` 預設為下列頁面，`--out` 須指定 `artifacts` 內未存在的目錄。
+
+```powershell
+python -B -X utf8 e2e/demo_listening_browser.py --page artifacts/demo-speech-v1/demo-listening.html --out artifacts/demo-listening-check-01
+```
+
+查看 `result.json`，核對 18 段解碼、尾段重播、揭稿前隱藏來源及筆記匯出。自動填寫的筆記只供測試，粵語讀音仍須人工辨識。

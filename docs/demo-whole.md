@@ -6,7 +6,7 @@
 
 ## 十句版快速開始
 
-用 Edge 或 Chromium 開啟 `artifacts/onigiri-whole-v2.html`，按「連續比較」逐句聽節奏版及全句版。可先看[新版示範影片](showcase.md)。要試實際後台及投影，在專案根目錄執行以下指令。預設鎖定咪及鏡頭，示範不使用變聲服務。
+以下啟動指令需要 `demo-whole-v2` 和 `demo-backup-v1`。用 Edge 或 Chromium 開啟 `artifacts/onigiri-whole-v2.html`，按「連續比較」逐句聽節奏版及全句版。可先看[新版示範影片](showcase.md)。要試實際後台及投影，在專案根目錄執行以下指令。預設鎖定咪及鏡頭，示範不使用變聲服務。
 
 ```powershell
 node server/scripts/demo_whole.cjs --check --extra
@@ -14,7 +14,7 @@ node server/scripts/demo_whole.cjs --check --extra
 .\start-show.ps1 -Rehearsal -DemoVoices -DemoWhole -DemoExtra -DemoBackup -NoVoice
 ```
 
-後台應顯示「全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼／合照／補抽」及 `demo-whole-v2`。只有控制台顯示測試標記。選「元氣」及「興奮」，再試以下兩張聲卡和下文的三張。要單獨比較語氣，可以到 `artifacts/expressive-compare-02/review.html` 聽同一把聲的自然節奏版、興奮節奏版及全句版。只有原來的三種場景另有舊版基準。
+後台應顯示「全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼／合照／補抽」及 `demo-whole-v2`。只有控制台顯示測試標記。在主投影按一下解鎖音訊，按 `Shift+5` 選手動聲卡，選「元氣」及「興奮」，再試以下兩張聲卡和下文的三張。要單獨比較語氣，可以到 `artifacts/expressive-compare-02/review.html` 聽同一把聲的自然節奏版、興奮節奏版及全句版。只有原來的三種場景另有舊版基準。
 
 | 聲卡 | 按鍵 | 建議留心 |
 | --- | --- | --- |
@@ -71,17 +71,17 @@ node server/scripts/demo_whole.cjs --check
 
 這三張聲卡只播提示，不觸發抽獎。其他性格或情緒、獎品專屬開場及祝賀、補抽、頒獎讀名和 3A 備播均保留原有錄音。六段全句的口型時間軸為估算，請留意第一個字及句尾。
 
-**要立即停聲時按 `Shift+X` 或後台「急停」。** 等候「投影已確認靜音」。若未能確認，先核對實際輸出。按「恢復至待命」後仍會停聲，核對設定後才再按聲卡。離線試聽頁的 `Esc` 只控制該頁。綵排完畢，在啟動視窗輸入 `stop` 後按 Enter，等候 `stopped`。
+**要立即停聲時在主投影按 `Shift+X` 或用後台「急停」。** 投影本機立即切斷語音、變聲和音效，並靜音及暫停 `<video>`。後台指令須經伺服器送達。等候「投影已確認靜音」，並確認現場擴音無聲。按「恢復至待命」後仍會停聲，核對設定後才再按聲卡。離線試聽頁的 `Esc` 只控制該頁。綵排完畢，在啟動視窗輸入 `stop` 後按 Enter，等候 `stopped`。
 
 ## 啟動失敗或要重開
 
-- `-DemoWhole` 必須同時有 `-Rehearsal` 和 `-DemoVoices`。正式場次拒絕此選項。隔離綵排不接受 `-DataDir` 或 `-CacheDir`，也不會上網補音。
+- `-DemoWhole` 必須同時有 `-Rehearsal` 和 `-DemoVoices`。正式場次拒絕此選項。隔離綵排不接受 `-DataDir`、`-CacheDir` 或 `-MirrorDir`，也不會上網補音。
 - 要接續上次綵排，沿用相同的示範及備播旗標，另加 `-RehearsalDir` 和上次 `ready` 列出的 `rehearsalDir`。啟動器會核對場次的 `demo-voices` 標記、角色庫版本及索引摘要。切換原節奏版、全句版或 3A 來源時，省略 `-RehearsalDir` 開新場。不要改寫標記或把兩套角色庫混在同一場。
-- 缺檔、版本不符或後台沒顯示全句標記時，先停止試演。核對 `--check` 和[啟動器設定](start-show.md)。若指定了舊 `-DistDir`，請用支援全句標記的前端版本。要單獨聽原節奏版，可另開 `.\start-show.ps1 -Rehearsal -DemoVoices -NoVoice`。
+- 缺檔、版本不符或後台沒顯示全句標記時，先停止試演。核對 `--check` 和[啟動器設定](start-show.md)。啟動器會解析 `-DistDir`、`-RehearsalDir` 等本機路徑，拒絕空值及內嵌雙引號，去掉末端的 `\` 或 `/`，保留磁碟機根目錄的反斜線。若指定了舊 `-DistDir`，請用支援全句標記的前端版本。要單獨聽原節奏版，可另開 `.\start-show.ps1 -Rehearsal -DemoVoices -NoVoice`。
 
 ## 製作六句版
 
-如已有 `artifacts/demo-whole-v1/`，直接用 `--check`。建包指令會拒絕覆蓋現有版本。製作時需要[原節奏示範庫](demo-speech.md) `artifacts/demo-speech-v1/`、[全句比較頁](expressive-comparison.md) `artifacts/expressive-compare-01/` 以及本機混音 Python 環境。只接受同一批次有製作紀錄的 `kind=whole`。按比較頁實際試聽選擇，保留 `review.html` 和 `metrics.json`。
+如已有 `artifacts/demo-whole-v1/`，直接用 `--check`。建包指令會拒絕覆蓋現有版本。製作時需要[原節奏示範庫](demo-speech.md) `artifacts/demo-speech-v1/`、[全句比較頁](expressive-comparison.md) `artifacts/expressive-compare-01/` 以及本機 Python 3.12 混音環境。只接受同一批次有製作紀錄的 `kind=whole`。按比較頁實際試聽選擇，保留 `review.html` 和 `metrics.json`。
 
 選擇檔固定為 `artifacts/voice-picks-01.json`，最小格式如下。每段用配平後的 `sha256`，不要填試聽字母、種子、`sourceSha256` 或 `jobSha256`。
 
@@ -144,13 +144,13 @@ python -B -X utf8 e2e/whole_preview.py --extra --page artifacts/onigiri-whole-v2
 python -B -X utf8 e2e/whole.py --extra --dist artifacts/e2e-static --out artifacts/whole-extended-01
 ```
 
-十句版仍有 70 組配搭、802 個 WAV 和 1,580 個用途，當中只有 10 個用途換成入選的全句。測試目標是 A/B 合共 20 次正常播放，主投影 10 句加 3 個對照，16 次動作重拍偏差各在 150 毫秒內。另在元氣及興奮設定下驗證讀名時沒有星星眼和誇張眉部動作。
+十句版仍有 70 組配搭、802 個 WAV 和 1,580 個用途，當中只有 10 個用途換成入選的全句。測試目標是 A/B 合共 20 次正常播放，主投影 10 句加 3 個對照，16 次動作重拍偏差各在 150 毫秒內。投影覆測須保留 `artifacts/voice-picks-02.json` 和 `demo-backup-v1`。另在元氣及興奮設定下驗證讀名時沒有星星眼和誇張眉部動作。
 
 補抽先問得獎同事是否在場，再把機會交給下一位。程式按該段音訊的主要停頓，在前段收斂笑意和眉眼，保留一滴汗，第二句開始收起汗珠並還原所選情緒。偵測不到分句就沿用原動作。只在已識別的補抽聲卡生效，途中手動指定的表情或道具優先，讀名和接咪不受影響。十句版實投覆測從 WebGL 取得每幀，對照實播 WAV 量度前後表情和汗珠。這些動作不會觸發真正補抽。
 
 ## 六句版私人頁及軟件覆測
 
-使用支援 `whole` 的配套 Studio，備齊原節奏及全句示範庫。以下指令在抽獎專案根目錄執行。已有私人頁可跳過重建。瀏覽器覆測需要本機 Playwright、相配的瀏覽器及未使用的輸出目錄。投影覆測另需已建置的 `artifacts/e2e-static/`、原選擇檔及 `demo-backup-v1`。
+六句版和十句版的 `e2e/whole.py` 都用 Playwright，啟動 Studio 及隔離場次，不啟動變聲。接咪聲線另用[六句版 LLVC 對照](whole-handoff.md)，同一段逐塊延續狀態。使用支援 `whole` 的配套 Studio，備齊原節奏及全句示範庫。以下指令在抽獎專案根目錄執行。已有私人頁可跳過重建。瀏覽器覆測需要本機 Playwright、相配的瀏覽器及未使用的輸出目錄。投影覆測另需已建置的 `artifacts/e2e-static/`、原選擇檔及 `demo-backup-v1`。
 
 ```powershell
 node --test server/demoWhole.test.js
