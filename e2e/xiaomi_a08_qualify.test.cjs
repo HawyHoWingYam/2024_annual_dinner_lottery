@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+const windowsOnly = { skip: process.platform !== 'win32' };
 const script = path.resolve(__dirname, '../scripts/qualify-xiaomi-a08.ps1');
 const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^XIAOMI_BRIDGE_/i.test(k)));
 const serial = 'MOCKSERIAL01';
@@ -34,10 +35,13 @@ function check(r, id, status) {
   return c;
 }
 
-test('Windows PowerShell 5.1 AST, ASCII and parameter contract', () => {
+test('Windows PowerShell 5.1 ASCII and syntax guards', () => {
   const bytes = fs.readFileSync(script);
   assert.ok(bytes.every(b => b < 128));
   assert.doesNotMatch(bytes.toString(), /&&|\|\||\?\?|\s\?\s|ConvertFrom-Json.*-AsHashtable|ForEach-Object.*-Parallel/i);
+});
+
+test('Windows PowerShell 5.1 AST and parameter contract', windowsOnly, () => {
   const p = powershell(['-Command', [
     '$e=$t=$null',
     '$ast=[System.Management.Automation.Language.Parser]::ParseFile($env:A08_SCRIPT,[ref]$t,[ref]$e)',
@@ -100,7 +104,7 @@ function fixture(t, options = {}) {
   return { env, file, log:() => fs.readFileSync(env.LOG,'utf8') };
 }
 
-test('full qualification and output formats', t => {
+test('full qualification and output formats', windowsOnly, t => {
   const {env} = fixture(t);
   const r = parse(run(['-CheckOnly'],env),0);
   assert.equal(r.checks.length,6);
@@ -139,7 +143,7 @@ test('full qualification and output formats', t => {
   }
 });
 
-test('invalid options and CheckOnly conflicts stop before discovery or writes', t => {
+test('invalid options and CheckOnly conflicts stop before discovery or writes', windowsOnly, t => {
   const {env,file} = fixture(t);
   const out = file('never');
   for (const args of [
@@ -171,7 +175,7 @@ for (const [name,options,id,status='FAIL',args=[]] of [
   ['thermal spike',{temps:[280,450,310]},'soak_stability','FAIL',soak],
   ['disconnect',{offline:1},'soak_stability','FAIL',soak],
   ['USB drop',{drop:1},'soak_stability','FAIL',soak]
-]) test(name,t => {
+]) test(name, windowsOnly, t => {
   const {env} = fixture(t,options);
   const r = parse(run(args,env),status === 'FAIL' ? 1 : 0);
   check(r,id,status);
@@ -186,7 +190,7 @@ for (const [name,options,id,status='FAIL',args=[]] of [
   }
 });
 
-test('audio mismatch, unknown formats and missing COM registration', t => {
+test('audio mismatch, unknown formats and missing COM registration', windowsOnly, t => {
   const {env} = fixture(t);
   env.XIAOMI_BRIDGE_AUDIO_FORMATS_JSON = JSON.stringify({cableInput:{sampleRateHz:48000},cableOutput:{sampleRateHz:44100}});
   const c = check(parse(run([],env),1),'vb_cable_48khz','FAIL');
@@ -201,7 +205,7 @@ test('audio mismatch, unknown formats and missing COM registration', t => {
   assert.match(check(r,'obs_virtualcam','FAIL').remediation,/virtualcam-install\.bat/);
 });
 
-test('authorization and explicit serial selection', t => {
+test('authorization and explicit serial selection', windowsOnly, t => {
   const {env,log} = fixture(t,{devices:serial+' unauthorized'});
   check(parse(run([],env),1),'adb_connection','FAIL');
   env.CASE = JSON.stringify({devices:serial+' device\nother device'});
@@ -214,7 +218,7 @@ test('authorization and explicit serial selection', t => {
   assert.equal(selected.device.selectionStatus,'explicit');
 });
 
-test('stable soak writes both reports without BOM', t => {
+test('stable soak writes both reports without BOM', windowsOnly, t => {
   const {env,file} = fixture(t,{temps:[280,305,310]});
   const json = file('out/report.json'), md = file('out/report.md');
   const r = parse(run([...soak,'-JsonOut',json,'-MarkdownOut',md],env),0);
@@ -228,7 +232,7 @@ test('stable soak writes both reports without BOM', t => {
   assert.equal(fs.readFileSync(md,'utf8'),r.markdownReport);
 });
 
-test('live workstation read-only diagnostic terminates with consistent JSON', () => {
+test('live workstation read-only diagnostic terminates with consistent JSON', windowsOnly, () => {
   const r = parse(run(['-CheckOnly'],clean));
   assert.equal(r.readOnly,true);
   assert.equal(r.event,'a08-qualification');
