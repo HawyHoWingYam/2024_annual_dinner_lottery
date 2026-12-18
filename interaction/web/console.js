@@ -1,5 +1,6 @@
 const $ = id => document.getElementById(id);
 const base = '/api/interaction';
+const HKT = { timeZone: 'Asia/Hong_Kong' };
 const teams = {
   red: ['紅隊', '#cf4545'], orange: ['橙隊', '#ef8c32'], yellow: ['黃隊', '#f1c538'],
   green: ['綠隊', '#309c72'], blue: ['藍隊', '#418ad4'], purple: ['紫隊', '#905eca'],
@@ -223,7 +224,7 @@ async function search() {
     identity.append(element('b', p.name), element('span', p.department),
       element('div', (p.tableNo || '—') + ' 枱 · ' + (teams[p.teamId]?.[0] || '未分隊') + ' · ' + grouped(p.gameCode)));
     row.append(identity);
-    if (p.checkedInAt) row.append(element('span', '已報到 ' + new Date(p.checkedInAt).toLocaleTimeString('zh-HK'), 'pill'));
+    if (p.checkedInAt) row.append(element('span', '已報到 ' + new Date(p.checkedInAt).toLocaleTimeString('zh-HK', HKT), 'pill'));
     else row.append(control('確認報到', async () => { await api('/checkin', { gameCode: p.gameCode }); await search(); }, ''));
     if (!p.pendingReissue && (p.walkIn || p.tokenVersion > 1)) row.append(printLink(p.gameCode));
     row.append(control(p.pendingReissue ? '待確認 · 重試補發' : '遺失補發', () => reissue(p, p.pendingReissue?.opId)));
@@ -298,7 +299,7 @@ async function refreshQuiz() {
   previewRules();
   showWatcher(state.watcherStatus);
   $('receipt').textContent = lastImport ?
-    lastImport.fileName + ' · ' + new Date(lastImport.importedAt).toLocaleString('zh-HK') +
+    lastImport.fileName + ' · ' + new Date(lastImport.importedAt).toLocaleString('zh-HK', HKT) +
     '\n解析 ' + lastImport.parseMs.toFixed(1) + ' ms · SHA-256\n' + lastImport.sha256 +
     (lastImport.warnings.length ? '\n' + lastImport.warnings.join('、') : '') : '尚未匯入成績';
   $('rankStatus').textContent = rankingLocked ? '已鎖榜' : '尚未鎖榜';
@@ -562,7 +563,7 @@ function displayRace(state) {
     sqliteWrites: 'SQLite 寫入', clampedBatches: '截頂批次', conflictBatches: '衝突批次' })
     .flatMap(([key, label]) => [element('dt', label), element('dd', telemetry[key].toLocaleString())]));
   $('raceHistory').replaceChildren(...history.slice(-5).reverse().map(row => element('li',
-    new Date(row.at).toLocaleTimeString('zh-HK') + ' · ' + (row.sourceMode === 'cloud' ? '正式' : '綵排') +
+    new Date(row.at).toLocaleTimeString('zh-HK', HKT) + ' · ' + (row.sourceMode === 'cloud' ? '正式' : '綵排') +
     ' · ' + modes[row.mode] + ' · ' + phases[row.state] + '　' + row.coopTotal.toLocaleString() + ' 次 ' +
     row.winners.map(id => teams[id][0]).join('、'))));
 }

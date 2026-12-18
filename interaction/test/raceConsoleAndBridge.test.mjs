@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -888,7 +889,7 @@ test('untrusted snapshot fields stay private and confirmed leader changes thrott
   assert.equal(race.getPublicRaceView().sealedResult.ranking[0].teamId, 'green');
 });
 
-async function consoleFixture() {
+async function consoleFixture(sourceUrl = new URL('../web/console.js', import.meta.url)) {
   const elements = new Map();
   const make = () => ({
     children: [], dataset: {}, style: { setProperty() {} },
@@ -909,9 +910,59 @@ async function consoleFixture() {
     EventSource: class { addEventListener() {} }, setInterval() {},
     fetch: () => new Promise(() => {}),
   };
-  runInNewContext(await readFile(new URL('../web/console.js', import.meta.url), 'utf8'), context);
+  runInNewContext(await readFile(sourceUrl, 'utf8'), context);
   return { context, get, fallback };
 }
+
+async function renderTimestamps(sourceUrl, iso) {
+  const { context, get } = await consoleFixture(sourceUrl);
+  context.refresh = context.previewRules = context.showWatcher = () => {};
+  context.api = async () => ({ participants: [{ gameCode: '123456', checkedInAt: iso }] });
+  await context.search();
+  context.api = async () => ({
+    settings: {}, winners: [], ranked: [], quarantined: [], qualifiedTopN: [],
+    lastImport: { fileName: 'quiz.xlsx', importedAt: iso, parseMs: 1, sha256: 'abc', warnings: [] },
+  });
+  await context.refreshQuiz();
+  context.displayRace({
+    state: 'IDLE', teams: [], coopTotal: 0, coopTarget: 1,
+    telemetry: { connectedSockets: 0, wsMessagesIn: 0, sqliteWrites: 0, clampedBatches: 0, conflictBatches: 0 },
+    history: [{ at: Date.parse(iso), mode: 'race', state: 'PUBLISHED', coopTotal: 0, winners: [] }],
+  });
+  return {
+    badge: get('results').children[1].children[1].textContent,
+    receipt: get('receipt').textContent,
+    history: get('raceHistory').children[0].textContent,
+  };
+}
+
+test('operator timestamps stay in Hong Kong time across host time zones and midnight', () => {
+  const iso = '2026-12-18T18:00:00.000Z';
+  const hkt = { timeZone: 'Asia/Hong_Kong' };
+  const time = new Date(iso).toLocaleTimeString('zh-HK', hkt);
+  const dateTime = new Date(iso).toLocaleString('zh-HK', hkt);
+  const url = new URL('../web/console.js', import.meta.url);
+  const probe = `
+    import { readFile } from 'node:fs/promises';
+    import { runInNewContext } from 'node:vm';
+    ${consoleFixture}
+    ${renderTimestamps}
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const rendered = await renderTimestamps(new URL(process.argv[1]), process.argv[2]);
+    console.log(JSON.stringify({ zone, rendered }));
+  `;
+  let baseline;
+  for (const TZ of ['UTC', 'America/New_York', 'Asia/Hong_Kong']) {
+    const { zone, rendered } = JSON.parse(execFileSync(process.execPath,
+      ['--input-type=module', '-e', probe, url.href, iso], { encoding: 'utf8', env: { ...process.env, TZ } }));
+    assert.equal(zone, TZ);
+    baseline ??= rendered;
+    assert.deepEqual(rendered, baseline);
+    assert.equal(rendered.badge, '已報到 ' + time);
+    assert.equal(rendered.receipt.split('\n')[0], 'quiz.xlsx · ' + dateTime);
+    assert.equal(rendered.history.split(' · ')[0], time);
+  }
+});
 
 test('A3 serializes slow race polls and discards a response superseded by a mutation', async t => {
   const { service } = await fixture(t);
