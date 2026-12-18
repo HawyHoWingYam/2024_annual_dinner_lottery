@@ -17,6 +17,8 @@ jobs:
     name: Tests and build on Node ${{ matrix.node }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +41,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            product/package-lock.json
       - name: Prepare synthetic participants and awards
         run: node server/testing/prepareCiData.cjs
       - name: Install locked dependencies
@@ -54,6 +59,8 @@ jobs:
     name: Stage and Admin in Chromium
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -137,10 +144,15 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            product/package-lock.json
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: server/scripts/requirements-audition.txt
       - name: Install locked dependencies and Chromium
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
@@ -153,7 +165,7 @@ jobs:
         run: |
           node --test e2e/host_*.test.cjs
           node --test e2e/launcher.test.cjs
-          ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
+          ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*test*.py"
           python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
           python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
           python -B server/scripts/test_timbre_probe.py
@@ -184,6 +196,8 @@ jobs:
     name: Interaction tests on Node 24
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -197,9 +211,31 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: interaction/package-lock.json
       - name: Prepare synthetic participants and awards
         run: node server/testing/prepareCiData.cjs
       - name: Install locked dependencies
         run: npm --prefix interaction ci --ignore-scripts --no-audit --no-fund
       - run: npm --prefix interaction test
+      - run: npm --prefix interaction/cloud test
+
+  xiaomi:
+    name: Xiaomi bridge on Windows PowerShell 5.1
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /e2e/xiaomi_bridge.test.cjs
+            /scripts/start-xiaomi-bridge.ps1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node --test e2e/xiaomi_bridge.test.cjs

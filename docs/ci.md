@@ -1,16 +1,19 @@
 # 抽獎自動檢查
 
-[Lottery checks 工作流程](../.github/workflows/lottery-ci.yml) 在推送到 `master`，或開立、更新及重開拉取請求時執行。同一拉取請求或分支的新執行會取消正在跑的舊一輪。工作只要求 `contents: read`，取出程式碼後不保留 Git 登入資料，亦不發表留言或上傳截圖、報告和建置檔。
+[Lottery checks 工作流程](../.github/workflows/lottery-ci.yml) 在推送到 `master`，或開立、更新及重開拉取請求時執行。同一拉取請求或分支的新執行會取消正在跑的舊一輪。工作流程及每項工作均明確只要求 `contents: read`，取出程式碼後不保留 Git 登入資料，亦不發表留言或上傳截圖、報告和建置檔。
 
 ## 工作與資料範圍
 
-三項工作均在 Ubuntu 24.04 上執行。Tests and build 和 Stage and Admin in Chromium 各限時 15 分鐘，Interaction tests 限時 10 分鐘。工作流程指定了各自的稀疏取出清單，略過實際參加者、頒獎名單、錄音、影片及活動結果。
+工作流程共有四項工作。Tests and build 在 Node.js 22 和 24 各跑一次，合計執行五次。Tests and build、Stage and Admin in Chromium 和 Interaction tests 均在 Ubuntu 24.04 上執行，前兩項各限時 15 分鐘，第三項限時 10 分鐘。Xiaomi bridge on Windows PowerShell 5.1 在 Windows Server 2025 上執行，限時 10 分鐘。
+
+前三項工作依各自取出的 `package-lock.json` 快取 npm 套件。Chromium 工作另依 `server/scripts/requirements-audition.txt` 快取 pip 套件。Xiaomi 工作毋須安裝套件，亦不啟用快取。四項工作均按各自的清單稀疏取出檔案，略過實際參加者、頒獎名單、錄音、影片及活動結果。
 
 | 工作 | 環境 | 核對內容 |
 | --- | --- | --- |
 | Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
 | Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，核對啟動器及場次備份、GPU 即時變聲及修訂、GPU 語音渲染及嘴形對齊、飯糰主持骨架（rig）。另執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)、[同稿語音比較](delivery-lab.md)、[試咪台、響度配平和私人盲聽](host-audition.md)、離線綵排包和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列八組 Chromium 綵排 |
-| Interaction tests | Node.js 24 | 建立測試資料，依鎖檔安裝套件，核對參加者名冊、圖卡、問答、抽獎、競賽及計分 |
+| Interaction tests | Node.js 24 | 建立測試資料，依鎖檔安裝套件，核對參加者名冊、圖卡、問答、抽獎、競賽及計分，另執行 `npm --prefix interaction/cloud test` 核對雲端競賽邏輯 |
+| Xiaomi bridge on Windows PowerShell 5.1 | Windows Server 2025、Node.js 24、Windows PowerShell 5.1 | 透過 `e2e/xiaomi_bridge.test.cjs` 核對 `scripts/start-xiaomi-bridge.ps1` |
 
 Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含個人資料的樣本，分別為獎項 `prizes.csv` 及配額 `pool_quotas.csv`。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
 
@@ -29,7 +32,7 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
 
 ## 從乾淨副本重現
 
-以下是 Linux Bash 指令。請在包含本次改動的 Git 專案根目錄執行。每組都只取出 `HEAD` 已提交的內容，在獨立臨時目錄安裝套件和執行測試。先核對 `node --version`。未提交或未列入工作流程的檔案不會出現在副本。
+前三組指令使用 Linux Bash，第四組使用 Windows 上的 Git Bash。請在包含本次改動的 Git 專案根目錄執行。每組都只取出 `HEAD` 已提交的內容，在獨立臨時目錄按需要安裝套件並執行測試。先核對 `node --version`。未提交或未列入工作流程的檔案不會出現在副本。
 
 ### 伺服器、前端及建置
 
@@ -103,7 +106,7 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
   npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
   node --test e2e/host_*.test.cjs
   node --test e2e/launcher.test.cjs
-  ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*_test.py"
+  ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*test*.py"
   python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
   python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
   python -B server/scripts/test_timbre_probe.py
@@ -145,10 +148,29 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
   node server/testing/prepareCiData.cjs
   npm --prefix interaction ci --ignore-scripts --no-audit --no-fund
   npm --prefix interaction test
+  npm --prefix interaction/cloud test
+)
+```
+
+### Xiaomi 橋接腳本（Windows）
+
+請在備有 Windows PowerShell 5.1 和 Node.js 24 的 Windows 電腦上開啟 Git Bash，執行以下指令。
+
+```bash
+(
+  set -euo pipefail
+  work="$(mktemp -d)"
+  echo "$work"
+  git archive --format=tar HEAD e2e/xiaomi_bridge.test.cjs \
+    scripts/start-xiaomi-bridge.ps1 | tar -x -C "$work"
+  cd "$work"
+  node --test e2e/xiaomi_bridge.test.cjs
 )
 ```
 
 ## 查看結果與限制
+
+Linux 工作會自動略過只適用於 Windows 的測試。CI 亦會略過需要本機模型或私人骨架（rig）的測試。`xiaomi` 工作以模擬方式核對預定執行的指令，並確認啟動前檢查能在全新執行器上指出哪些條件尚未就緒。測試毋須以 USB 接駁實體手機，亦毋須安裝 OBS 或 VB-Cable。
 
 在終端輸出的臨時目錄內，先看對應套件的 `summary.json`，再按最後一個步驟查 `browser.log` 和失敗截圖。若出現找不到模組或圖片，核對該檔案已提交並列入相應工作的取出清單。若安裝失敗，核對鎖檔及套件來源能否連線。
 
