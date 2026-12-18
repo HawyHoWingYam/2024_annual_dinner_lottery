@@ -42,3 +42,27 @@ product/src/*
 !product/src/lottery/
 product/src/lottery/*
 !product/src/lottery/lotteryEngine.cjs
+
+# Keep sensitive and local files out even if the allowlist expands.
+.git
+.git/**
+artifacts
+artifacts/**
+.codex-tasks
+.codex-tasks/**
+**/node_modules
+**/node_modules/**
+*.onnx
+*.pth
+*.safetensors
+*.tmp
+.env
+.env.*
+server/cache
+server/cache/**
+server/cache/state.json
+server/data
+server/data/**
+**/*.test.js
+**/*.test.cjs
+**/*.test.mjs
