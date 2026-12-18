@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 import contextlib
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -9,10 +10,10 @@ import tempfile
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright
 from continuity import CONTROL, posted
-from rehearsal import ROOT, Show, start
 from soak_metrics import dist, frames
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 WATCH = """stage => {
@@ -53,65 +54,77 @@ WATCH = """stage => {
 }"""
 
 
-class ConsoleShow(Show):
-    def open_stage(self):
-        self.displays, self.window_ids = {}, {}
-        if self.args.tabs:
-            return super().open_stage()
-        admin = self.page("admin", "/admin.html#aimc")
-        admin.locator("#mc-controls").wait_for(state="visible")
-        link = admin.locator("a.stage-link")
-        assert link.get_attribute("href") == "/" and link.get_attribute("target") == "_blank"
-        with self.ctx.expect_page(timeout=8000) as popup:
-            link.click()
-        stage = self.page("stage", "/", 1440, 810, opened=popup.value)
-        assert stage.evaluate("window.opener === null && document.referrer === ''")
-        assert len(self.ctx.pages) == 2
-        return stage
+@lru_cache(maxsize=1)
+def _console_show_class():
+    from rehearsal import Show, start
 
-    def page(self, name, path, width=1440, height=940, *, opened=None):
-        # One test context preserves local routing, storage and startup probes.
-        # Exercise the real projection link. Use a separate third window only
-        # when adding the second operator, still in the same browser context.
-        if name == "second" and not self.args.tabs:
-            stage_session, ctx_id, _ = self.displays["stage"]
-            with self.ctx.expect_page(timeout=8000) as created:
-                stage_session.send("Target.createTarget", dict(
-                    url=self.url + path, browserContextId=ctx_id, newWindow=True, background=False))
-            opened = created.value
-        page = super().page(name, path, width, height, opened=opened)
-        session = self.ctx.new_cdp_session(page)
-        session.send("Emulation.setFocusEmulationEnabled", dict(enabled=False))
-        info = session.send("Target.getTargetInfo")["targetInfo"]
-        wid = session.send("Browser.getWindowForTarget", {"targetId": info["targetId"]})["windowId"]
-        if self.args.tabs and self.window_ids:
-            assert wid == self.window_ids["stage"]
-        elif not self.args.tabs:
-            assert wid not in self.window_ids.values(), "Projection and consoles must have independent windows"
-        self.displays[name] = (session, info["browserContextId"], wid)
-        self.window_ids[name] = wid
-        return page
+    class ConsoleShow(Show):
+        def open_stage(self):
+            self.displays, self.window_ids = {}, {}
+            if self.args.tabs:
+                return super().open_stage()
+            admin = self.page("admin", "/admin.html#aimc")
+            admin.locator("#mc-controls").wait_for(state="visible")
+            link = admin.locator("a.stage-link")
+            assert link.get_attribute("href") == "/" and link.get_attribute("target") == "_blank"
+            with self.ctx.expect_page(timeout=8000) as popup:
+                link.click()
+            stage = self.page("stage", "/", 1440, 810, opened=popup.value)
+            assert stage.evaluate("window.opener === null && document.referrer === ''")
+            assert len(self.ctx.pages) == 2
+            return stage
 
-    def window_state(self, state):
-        assert not self.args.tabs
-        result = {}
-        for name, (session, _, wid) in self.displays.items():
-            if name == "stage":
-                continue
-            session.send("Browser.setWindowBounds", dict(windowId=wid, bounds=dict(windowState=state)))
-            result[name] = session.send("Browser.getWindowBounds", {"windowId": wid})["bounds"]["windowState"]
-            assert result[name] == state
-        return result
+        def page(self, name, path, width=1440, height=940, *, opened=None):
+            # One test context preserves local routing, storage and startup probes.
+            # Exercise the real projection link. Use a separate third window only
+            # when adding the second operator, still in the same browser context.
+            if name == "second" and not self.args.tabs:
+                stage_session, ctx_id, _ = self.displays["stage"]
+                with self.ctx.expect_page(timeout=8000) as created:
+                    stage_session.send("Target.createTarget", dict(
+                        url=self.url + path, browserContextId=ctx_id, newWindow=True, background=False))
+                opened = created.value
+            page = super().page(name, path, width, height, opened=opened)
+            session = self.ctx.new_cdp_session(page)
+            session.send("Emulation.setFocusEmulationEnabled", dict(enabled=False))
+            info = session.send("Target.getTargetInfo")["targetInfo"]
+            wid = session.send("Browser.getWindowForTarget", {"targetId": info["targetId"]})["windowId"]
+            if self.args.tabs and self.window_ids:
+                assert wid == self.window_ids["stage"]
+            elif not self.args.tabs:
+                assert wid not in self.window_ids.values(), "Projection and consoles must have independent windows"
+            self.displays[name] = (session, info["browserContextId"], wid)
+            self.window_ids[name] = wid
+            return page
 
-    def service(self, which, enabled):
-        if which == "show" and enabled:
-            assert self.show is None
-            self.show = start(["node", "e2e/console_load_server.cjs", str(self.temp),
-                               str(self.args.dist.resolve()), str(self.port), str(self.studio_port),
-                               "stage" if self.args.stage_only else "studio"], ROOT, self.out / "show.log")
-        else:
-            assert which != "vc" or not enabled
-            super().service(which, enabled)
+        def window_state(self, state):
+            assert not self.args.tabs
+            result = {}
+            for name, (session, _, wid) in self.displays.items():
+                if name == "stage":
+                    continue
+                session.send("Browser.setWindowBounds", dict(windowId=wid, bounds=dict(windowState=state)))
+                result[name] = session.send("Browser.getWindowBounds", {"windowId": wid})["bounds"]["windowState"]
+                assert result[name] == state
+            return result
+
+        def service(self, which, enabled):
+            if which == "show" and enabled:
+                assert self.show is None
+                self.show = start(["node", "e2e/console_load_server.cjs", str(self.temp),
+                                   str(self.args.dist.resolve()), str(self.port), str(self.studio_port),
+                                   "stage" if self.args.stage_only else "studio"], ROOT, self.out / "show.log")
+            else:
+                assert which != "vc" or not enabled
+                super().service(which, enabled)
+
+    return ConsoleShow
+
+
+def __getattr__(name):
+    if name == "ConsoleShow":
+        return _console_show_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def fixture(show):
@@ -187,9 +200,19 @@ def panic(show, operator):
     }""", press)
     assert result["observed"] >= result["gain"] >= 0 and result["receive"] >= 0
     result["asset"] = urlsplit(response.url).path.removeprefix("/api/avatar/audio/")
+
+    def restored_poll(response):
+        if response.status != 200 or urlsplit(response.url).path != "/api/state":
+            return False
+        snapshot = response.json()
+        return snapshot["avatar"]["enabled"] is True and snapshot["director"].get("panicked") is not True
+
     show.clean_exit()
-    restored = show.control("restore")["director"]
+    with show.stage.expect_response(restored_poll):
+        restored = show.control("restore")["director"]
     assert restored["paused"] and not restored["active"] and restored["mode"] == "audio"
+    # Give projection.sync() time to clear local panic even when Stage is backgrounded.
+    show.stage.evaluate("() => new Promise(r => setTimeout(r, 25))")
     return result
 
 
@@ -330,8 +353,11 @@ def compare(show, windows, cache, files):
                                                        after=snapshot_focus(show, target)))
                     emotion = "neutral" if i % 2 else "happy"
                     body, reply = posted(operator, CONTROL, lambda: operator.select_option("#mc-emotion", emotion))
-                    assert body["action"] == "set-emotion" and reply["state"]["director"]["emotion"] == emotion
-                    assert reply["state"]["director"]["progress"]["displayOnly"]
+                    d = reply["state"]["director"]
+                    selected_emotion = (d["pendingRole"] or d).get("emotion", d["emotion"])
+                    assert body["action"] in ("set-emotion", "set-preset") and body["emotion"] == emotion
+                    assert selected_emotion == emotion
+                    assert d["progress"]["displayOnly"]
                     stage.wait_for_timeout(390 if switch else 550)
         show.clean_exit()
         show.control("set-mode", mode="audio")
@@ -461,6 +487,8 @@ def collect(show, windows, files):
 
 
 def main():
+    from playwright.sync_api import sync_playwright
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
@@ -478,7 +506,7 @@ def main():
     args.out.mkdir(exist_ok=False)
     options = SimpleNamespace(**vars(args), suite="console-load", normal=True, mic_wav=None, inference="cpu")
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
-        show = ConsoleShow(options, temp)
+        show = _console_show_class()(options, temp)
         ok, windows, files = False, [], []
         try:
             show.launch(pw, with_rig=not args.stage_only, voice=False)

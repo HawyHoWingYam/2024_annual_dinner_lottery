@@ -1,8 +1,14 @@
 """Check that focus recording cannot overstate a switch in a headless rehearsal."""
 import copy
+from pathlib import Path
+import sys
 import unittest
 
-from console_load import focus_checks
+E2E = str(Path(__file__).resolve().parent)
+if E2E not in sys.path:
+    sys.path.insert(0, E2E)
+
+from console_load import ROOT, focus_checks
 
 
 def samples(operator=1):
@@ -16,6 +22,9 @@ def samples(operator=1):
 
 
 class ConsoleFocusTests(unittest.TestCase):
+    def test_project_root(self):
+        self.assertEqual(ROOT, Path(__file__).resolve().parents[1])
+
     def test_each_switch_needs_its_own_two_events_and_visible_target(self):
         attempts = [samples(1+i%2) for i in range(12)]
         self.assertEqual(focus_checks(attempts,2), dict(focusAttempts=12, focusVerified=12, unconfirmed=[]))

@@ -1,11 +1,20 @@
 """The masked and body-only fixtures must not certify a face or a locked body."""
 
+from pathlib import Path
+import sys
 import unittest
 
-from landmarks import CASES, STANDING_TARGETS, region_sample
+E2E = str(Path(__file__).resolve().parent)
+if E2E not in sys.path:
+    sys.path.insert(0, E2E)
+
+from landmarks import ROOT, CASES, STANDING_TARGETS, region_sample
 
 
 class RegionSample(unittest.TestCase):
+    def test_project_root(self):
+        self.assertEqual(ROOT, Path(__file__).resolve().parents[1])
+
     def test_independent_face_warning_does_not_erase_observed_hands_or_feet(self):
         row = dict(face=False, pose=True, leftHand=True, rightHand=True, leftFoot=True, rightFoot=True,
                    warning="face,low-fps,rearm:face", rearm=["face"])

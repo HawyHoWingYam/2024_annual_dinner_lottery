@@ -283,9 +283,26 @@ class StageCases:
         # Hold the local POST while a fresh poll returns the still-playing deck.
         held = []
         self.stage.route("**/api/admin/avatar/control", lambda route: held.append(route), times=1)
+        hidden = """() => {
+            const slot = document.querySelector('#avatarStageSlot');
+            const pill = document.querySelector('#avatarSpeechPill');
+            return slot.classList.contains('is-hidden') && slot.dataset.slot === 'hidden' &&
+                slot.getAttribute('aria-hidden') === 'true' && pill.hidden && pill.textContent === '';
+        }"""
+        # Offline Stage starts without Studio, so give panic an active layer to clear.
+        self.stage.evaluate("""() => {
+            const slot = document.querySelector('#avatarStageSlot');
+            const pill = document.querySelector('#avatarSpeechPill');
+            slot.classList.remove('is-hidden');
+            slot.dataset.slot = 'standby';
+            slot.setAttribute('aria-hidden', 'false');
+            pill.hidden = false;
+            pill.textContent = '離線測試字幕';
+        }""")
         self.spin("Shift+X")
         self.until(lambda _: held, what="local panic POST")
         self.wait_video(False)
+        assert self.stage.evaluate(hidden)
         for failed in (False, True):
             if failed:
                 held[0].fulfill(status=503, json={"ok": False})
@@ -295,6 +312,7 @@ class StageCases:
             assert stale["avatar"]["enabled"] and stale["video"]["status"] == "playing"
             self.stage.wait_for_timeout(200)
             assert self.stage.locator("#stageVideo").evaluate("v => v.paused && v.muted")
+            assert self.stage.evaluate(hidden)
         self.note("Enabled polls during and after a failed local panic stayed silent")
 
     def video_unlock_case(self):
@@ -905,8 +923,15 @@ class StageCases:
         assert self.api()["director"]["studioDisabled"]
         assert self.admin.locator('[data-mode="face"][data-direct]').is_disabled()
         for key, mode in (("7","audio"), ("8","video"), ("9","human"), ("6","auto")):
-            self.spin("Shift+"+key, self.admin)
-            self.wait_mc(lambda d:d["mode"]==mode)
+            with self.admin.expect_response(lambda r: r.request.method == "POST" and
+                                            r.url.endswith("/api/admin/avatar/control")) as res:
+                self.spin("Shift+" + key, self.admin)
+            assert res.value.status == 200 and res.value.json()["ok"]
+            self.wait_mc(lambda d: d["mode"] == mode)
+            # The next shortcut uses the live revision from Admin's applied state.
+            self.admin.wait_for_function("""m => document.querySelector(
+                '[data-direct="set-mode"][data-mode="'+m+'"]')?.getAttribute('aria-pressed') === 'true'
+            """, arg=mode)
         self.fake_mic()
         self.control("set-role",voiceId="male_host")
         self.wait_mc(lambda d:not d["stage"]["liveReady"])
