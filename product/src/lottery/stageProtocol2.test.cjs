@@ -219,10 +219,44 @@ async function checkNotReady(status, detail, warning) {
   assert.equal(stats.warning, warning, status + " / " + String(detail));
 }
 
-test("presence distinguishes renderer interruption, reload and registration reconnect", async () => {
+test("NOT_READY distinguishes renderer interruption and reload from generic failure", async () => {
   await checkNotReady("context-lost", undefined, "角色畫面中斷，等候首幀");
   await checkNotReady("unloading", undefined, "角色重新載入，等候首幀");
-  await checkNotReady("registration-reconnecting", undefined, "角色連線中斷，正在自動重連");
+  await checkNotReady("registration-reconnecting", undefined, "角色載入失敗");
+});
+
+test("registration reconnect and recovery keep the renderer running", async () => {
+  const stage = await mountedProjection();
+  for (const status of ["ready", "registration-restored"]) {
+    stage.studioMessage("AVATAR_STAGE_STATUS", "registration-reconnecting", { detail: "attempt-1" });
+    const reconnecting = await stage.drainPresence();
+    assert.equal(reconnecting.warning, "角色連線中斷，正在自動重連");
+    assert.equal(reconnecting.rigReady, true);
+    stage.studioMessage("AVATAR_STAGE_STATUS", status);
+    const recovered = await stage.drainPresence();
+    assert.equal(recovered.warning, "");
+    assert.equal(recovered.rigReady, true);
+    assert.equal(stage.events.some(event => event.type === "AVATAR_STAGE_STOP"), false);
+  }
+});
+
+test("ready status preserves unrelated renderer failures", async () => {
+  const stage = await mountedProjection();
+  stage.studioMessage("AVATAR_STAGE_NOT_READY", "error", { detail: "duplicate-primary" });
+  stage.studioMessage("AVATAR_STAGE_STATUS", "ready");
+  const stats = await stage.drainPresence();
+  assert.equal(stats.warning, "角色載入失敗（duplicate-primary）");
+  assert.equal(stats.rigReady, false);
+});
+
+test("registration loss escalates a reconnect warning to renderer failure", async () => {
+  const stage = await mountedProjection();
+  stage.studioMessage("AVATAR_STAGE_STATUS", "registration-reconnecting");
+  assert.equal((await stage.drainPresence()).rigReady, true);
+  stage.studioMessage("AVATAR_STAGE_NOT_READY", "error", { detail: "registration-lost" });
+  const stats = await stage.drainPresence();
+  assert.equal(stats.rigReady, false);
+  assert.equal(stats.warning, "角色載入失敗（registration-lost）");
 });
 
 test("presence preserves Studio error codes through the 40-character limit", async () => {

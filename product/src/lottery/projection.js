@@ -17,6 +17,7 @@ function formatPaRouteError(err) {
   return "切換播音輸出裝置失敗，請核對裝置及權限";
 }
 
+const RECONNECTING_WARNING = "角色連線中斷，正在自動重連";
 const CAMERA_MODES = new Set(["face", "upper", "full"]);
 const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
 const hidden = new Set(["audio", "video", "human"]);
@@ -441,12 +442,21 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (m.type === "AVATAR_STAGE_NOT_READY") {
       loseRenderer(m.status === "context-lost" ? "角色畫面中斷，等候首幀" :
         m.status === "unloading" ? "角色重新載入，等候首幀" :
-        m.status === "registration-reconnecting" ? "角色連線中斷，正在自動重連" :
         m.status === "error" && typeof m.detail === "string" && /^[a-z-]{1,40}$/.test(m.detail)
           ? "角色載入失敗（" + m.detail + "）" : "角色載入失敗");
     }
     if (m.type !== "AVATAR_STAGE_STATUS") return;
-    if (m.status === "tracker-preload" && preloadRequest && m.request === preloadRequest) {
+    if (m.status === "registration-reconnecting") {
+      if (rigWarning !== RECONNECTING_WARNING) {
+        rigWarning = RECONNECTING_WARNING;
+        announce();
+      }
+    } else if (m.status === "ready" || m.status === "registration-restored") {
+      if (rigWarning === RECONNECTING_WARNING) {
+        rigWarning = "";
+        announce();
+      }
+    } else if (m.status === "tracker-preload" && preloadRequest && m.request === preloadRequest) {
       finishPreload(["ready", "cancelled"].includes(m.result) ? m.result : "unavailable");
       announce();
     } else if (m.status === "error" && m.detail === "audio-frame-timeout" && activeVisual &&
