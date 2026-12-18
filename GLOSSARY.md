@@ -17,7 +17,7 @@ _Avoid_: 號碼牌、抽籤序號、ID
 _Avoid_: 組別、Pool
 
 **參加者組別（Participant Pool）**：
-由「所屬群組（Factory / Shop / Office / Guest）」與「僱用或受邀身分（FT / PT / Guest）」組合而成的內部資格與配額分組（例如 `Factory FT`、`Shop PT`、`Guest`），不對現場大螢幕曝光。
+由「所屬群組（Factory / Shop / Office / Guest）」與「僱用或受邀身分（FT / PT / Guest）」組合而成的分組（例如 `Factory FT`、`Shop PT`、`Guest`），僅供內部判定資格與管理配額。舞台介面不得顯示，AI MC 不得讀出。
 _Avoid_: 部門、群組、身分等級
 
 **組別配額（Winner Quota）**：
@@ -35,16 +35,24 @@ _Avoid_: 獎項等級、獎池、禮物清單
 _Avoid_: 獎等、一二三等獎、ABCDE 等級
 
 **內部資格層級（Prize Tier）**：
-用於界定各參加者組別是否具備中獎資格以及保留名額計算的內部分類（`Small`、`Medium`、`Large`、`Grand`），僅供規則判定與控台管理使用，不對舞台曝光。
+用於界定各參加者組別的中獎資格及計算保留名額的分類（`Small`、`Medium`、`Large`、`Grand`），僅供內部規則判定與控台管理。舞台介面不得顯示，AI MC 不得讀出。
 _Avoid_: 獎項等級、舞台標題
 
 **正職大獎保留機制（FT Safeguard）**：
 在抽取 `Small` 與 `Medium` 獎項時，動態保留足夠正職（FT）組別剩餘配額，確保所有尚未抽出的 `Large` 與 `Grand` 獎項名額皆可由正職參加者承接的防線規則。
 _Avoid_: VIP 保護、大獎鎖定
 
+**`Hall's Marriage FT Safeguard`（霍爾婚配定理正職保留機制）**：
+當正職組別的資格不對稱時，以霍爾婚配定理延伸 FT Safeguard。就 `Large` 與 `Grand` 而言，L、G、B 分別代表只可抽前者、只可抽後者及兩者皆可抽的正職有效剩餘配額。只可抽 `Small`／`Medium` 的組別不計入。`product/src/lottery/lotteryEngine.cjs` 確保每次抽出 `Small`／`Medium` 後仍同時滿足 `L + B >= largeSlots`、`G + B >= grandSlots` 及 `L + G + B >= largeSlots + grandSlots`，為兩類剩餘名額保留足夠的合資格人選。參見 [ADR-0002](docs/adr/0002-uniform-ticket-draw-with-quota-caps-and-void-redraw.md)。
+_Avoid_: 只核對正職總數、重複計算共用配額
+
 **作廢回補（Void & Redraw）**：
 將已中獎但現場缺席或失格的得獎紀錄標記為永久作廢、退回其所屬組別已耗用配額，並保留原細項獎品（B）槽位重新開放對應缺額以供後續補抽的流程。
 _Avoid_: 刪除得獎者、跳過、取消重來
+
+**`MIRROR_DIVERGENT`（USB 即時鏡像分歧保護）**：
+以 `-MirrorDir`／`--mirror-dir` 啟用非同步 USB 即時鏡像後，啟動或重新插入備用 USB 手指時，`server/lotteryStore.js` 會核對 `<MirrorDir>\state.json`。若鏡像的 `version` 較新、得獎紀錄較多、有紀錄且雙方的 `datasetDigest` 不同，或鏡像含本機缺少的 `recordId`，系統會報錯並拒絕覆寫，須由操作員核對及處理分歧。參見 [event-backup.md](docs/event-backup.md)。
+_Avoid_: 自動合併、強制以本機覆蓋
 
 ## 現場畫面與角色
 
@@ -76,9 +84,21 @@ _Avoid_: 縮圖、浮動廣告框
 以獨立相鄰倉庫 `langcore-live2d-studio` 透明副屏疊加於投影舞台（`z-index: 35`）的無頸 3D 飯糰吉祥物角色，負責待機迎賓視線跟隨、抽獎無分級氣氛串場、以及頒獎環節逐一唸出得獎者「部門＋姓名」並同步高亮得獎飯糰；當備援影片播放或觸發緊急逃生掣（`PANIC MUTE & HIDE`）時自動靜音並隱藏避讓。
 _Avoid_: 少女店長、內嵌單體 Live2D
 
+**`Protocol 2 StageApp`（第 2 版舞台角色整合協議）**：
+`product/src/lottery/projection.js` 與獨立倉庫 `langcore-live2d-studio` 的 `StageApp` 透過 iframe 及 `postMessage` 通訊，維持 AGPL 原始碼隔離。嵌入參數為 `?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary`，握手須符合 `protocol: 2`、`role: "stage_primary"`、`characterId: "onigiri_mc"`、`externalAudio: true`。舞台以外部 Web Audio 同步口型與表情，失去臉部追蹤 1.5 秒後鎖定，須手動重連。操作員主動開啟預覽後，舞台才按當次工作階段的權杖轉送 320×180 鏡頭畫格，僅供控台查看。參見 [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md)。
+_Avoid_: 複製角色程式碼、公開投放鏡頭畫面
+
 **預烘焙語音快取（Pre-baked TTS Cache）**：
 彩排前依 `awards.csv` 與 `prizes.csv` 預先合成並儲存於 `server/data/audio_cache/` 的本地男女雙聲道（粵英混讀＋日文分段路由，並支援高階同音色覆蓋檔）音訊集合，確保晚宴現場在零網路連線下仍可以 0ms 延遲播報並驅動 30fps AIUEO 口型同步。
 _Avoid_: 即時綁定付費金鑰語音
+
+**`CC0 hk-qwen3-tts`（CC0 香港粵語離線語音後端）**：
+以 `render_voice_gpu.py --backend hk-qwen3-tts` 製作香港粵語語音。此配置將 CC0 授權的 LoRA 權重合併至 `Qwen3-TTS-12Hz-1.7B`，內置 `hk_voice_343`、`hk_voice_777` 兩把聲線，使用前須核對模型及授權。文字按子句自動切分，每段最多 45 字。在 `HF_HUB_OFFLINE=1` 及 `local_files_only=True` 下以 CUDA BF16 與 SDPA 離線推理，輸出單聲道 24 kHz PCM16，響度及真峰值目標為 `-16.0 LUFS / -1.0 dBTP`。參見 [voice-production.md](docs/voice-production.md)。
+_Avoid_: 整個基礎模型均屬 CC0、即場變聲
+
+**`CTC Jyutping OOV Fallback`（CTC 粵拼同音缺字回退）**：
+`server/scripts/align_visemes.py --backend ctc` 呼叫 `build_jyutping_homophone_index`，以 `pycantonese` 為粵語 wav2vec2 CTC 詞表建立粵拼同音字索引。遇上詞表以外的香港粵語口語字，先找同音同調字，再找聲韻相同的字。只替換送入 Viterbi 強制對齊的代碼，保留原文與 `timingSource: "aligned"` 的口型時序，避免漏字或退回音量包絡估時。參見 [voice-production.md](docs/voice-production.md)。
+_Avoid_: 改寫台詞、略過缺字
 
 ## 年會互動與舞台操作
 
@@ -98,16 +118,28 @@ _Avoid_: 抽獎票號、登入密碼
 六隊共用的 Cloudflare 競賽實例，統一倒數、凍結各隊分母、封盤及發布，並以 SQLite 保存檢查點、撤銷版本與管理回執。
 _Avoid_: 每隊一房、抽獎資料庫
 
+**`RECOVERY_SCORE_SWING_UNSAFE`（DO 冷重啟分數波動不安全中止碼）**：
+Cloudflare `RaceRoom` SQLite DO 冷重啟並載入檢查點後，`RaceCore` 以 `BigInt` 按各隊鎖定分母、`maxTapsPerBatch`、`maxTapsPerRound` 及未撤銷席位，精確計算尚未寫入檢查點且未回補的批次最多可令分數變動多少。只要可能改變名次、平手結果或 `coop` 解鎖狀態，便中止該局。快照及 `RACE_ABORTED` 稽核紀錄保留原因，`POST /api/admin/publish` 回傳 HTTP `409`，禁止公布未能確定的賽果。參見 [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) 及 [p0b-runbook.md](interaction/docs/p0b-runbook.md)。
+_Avoid_: 一律採用檢查點排名、強行發布
+
 **`Draw Key Lock`（正式抽獎舞台鍵盤鎖）**：
-切窗前由控台「鎖定舞台鍵盤」，攔截 `Shift+D`、空白鍵、Enter、Esc 及方向鍵，保留 B1 的 `Shift+X` 急停。返回主舞台核對後才按「解除舞台鍵盤鎖」。
+切窗前在控台按「鎖定舞台鍵盤」，確認控台顯示「鍵盤已鎖 · 防誤抽」、主舞台顯示「舞台鍵盤已鎖」。鎖定期間攔截舞台的 `Shift+D`、空白鍵（`Space`）、`Enter`、`Esc`、方向鍵及點擊獎品牌的操作，並停用控台開抽與選獎（`select-prize`）。B1 的 `Shift+X` 急停及帶 `Ctrl`、`Alt` 或 `Meta` 的瀏覽器與系統快捷鍵仍有效。返回主舞台核對狀態後，才手動按「解除舞台鍵盤鎖」。參見 [operator-card.md](docs/operator-card.md)。
 _Avoid_: 自動失焦鎖、全機靜音
+
+**`PDPO 3-Place Purge`（私隱條例三處資料清理）**：
+按收集個人資料聲明（PICS）指定的日期，在會後 14–30 日內完成三處清理，逐處由兩人核對及簽署。（一）停機後執行 `node interaction/scripts/interactionBackup.mjs purge --confirm-owner <負責人> --out-receipt <收據檔>` 清除本機互動資料，另清下載、匯出、列印佇列、印件及備份與復原副本。（二）刪除 Mentimeter 簡報、回應及匯出檔。（三）撤銷 Cloudflare 的 `PLAYER_HMAC_SECRET` 與 `ADMIN_BEARER_SECRET`，清理 Worker 及 `RaceRoom` SQLite DO 儲存資料，核查請求日誌並清除可識別資料。`POST /api/admin/reset` 會保留撤銷紀錄。參見 [operator-interaction-runbook.md](interaction/docs/operator-interaction-runbook.md#停機復原與-pdpo-三處清理)。
+_Avoid_: 以重設回合代替清理、以本機收據證明三處已清
 
 ## 即場變聲與製作硬件
 
-**`MeanVC2`（MeanVC2 CUDA 即時變聲引擎）**：
-以 `meanvc2-cuda` 啟動的雙路 ONNX 變聲引擎，每塊 640 個樣本（40 毫秒），配合合成音色向量轉換咪高峰訊號。現場擴音延遲須另行量度。
+**`MeanVC2 Hybrid`（MeanVC2 混合推理即時變聲引擎）**：
+以 `-VoiceEngine meanvc2-cuda` 啟動的雙路 ONNX 變聲引擎，每塊 640 個樣本（40 ms）。預設由 CPU 編碼語音內容，CUDA 執行流模型及聲碼器，配合合成音色向量轉換咪高峰訊號，並以靜音閘抑制無人說話時的底噪。現場擴音（PA）延遲估計約 230 ms，須另行實測。限後台無返聽模式，勿開耳機返聽。參見 [start-show.md](docs/start-show.md)。
 _Avoid_: 離線文字轉語音、40 毫秒端到端延遲
 
 **`Blackwell sm_120`（NVIDIA Blackwell GPU 架構 `sm_120`）**：
-RTX 5060 Ti 等顯示卡的 CUDA 編譯目標。製作機用獨立 Python 3.12、PyTorch 2.7+ 及 `cu128` 環境，首次 CUDA 探測須預留 PTX 即時編譯時間。
+RTX 5060 Ti 16 GB 等顯示卡的 CUDA 運算能力 12.0 編譯目標。各用途使用獨立的 Python 3.12 虛擬環境。即場變聲用 `artifacts\mc-onnx`，安裝 `onnxruntime-gpu==1.23.2` 及 CUDA 12／cuDNN 9 DLL，不裝 PyTorch。離線語音合成與 CTC 對齊用 `artifacts\voice-gpu-py312`（PyTorch 2.7+、`cu128`，原生支援 `sm_120`），亦可為 Qwen 另設 `artifacts\qwen-tts-py312`。切勿複製手提電腦的 CUDA 12.4 環境。首次 ONNX CUDA 探測需約 30 秒進行 PTX 即時編譯，結果存於 `%APPDATA%\NVIDIA\ComputeCache`。啟動器保留 NVIDIA PTX 快取，探測逾時設為 90 秒，快取命中後通常不到 1 秒。參見 [start-show.md](docs/start-show.md)。
 _Avoid_: CUDA 版本號、沿用舊機 CUDA 12.4 環境
+
+**`A08 Xiaomi 13 Ultra Bridge`（A08 手機鏡頭與桌測橋接）**：
+在 Windows PowerShell 5.1 執行 [start-xiaomi-bridge.ps1](scripts/start-xiaomi-bridge.ps1)，以 USB 連接手機。由 `scrcpy` 輸出 720p30 的 `Xiaomi-13U-Cam` 視窗，經 OBS Window Capture 及 `OBS Virtual Camera` 送入 Studio，控台可選開「鏡頭監察 · 只限後台」。僅限桌測時加上 `-WithMic`，經 `VB-Audio Virtual Cable` 傳送手機咪聲。`CABLE Input` 與 `CABLE Output` 均設為 48000 Hz、24-bit。因 `scrcpy 5.x` 的 `SDL3.dll` 會忽略 `SDL_AUDIODEVICE`，須在 Windows 音量混音器將 `scrcpy.exe` 的輸出指定為 `CABLE Input`。正式演出必須使用近嘴式有線 USB 或 3.5 mm 耳麥。參見 [audio-recovery.md](docs/audio-recovery.md)。
+_Avoid_: 正式演出用手機收音、依賴預設喇叭路由
