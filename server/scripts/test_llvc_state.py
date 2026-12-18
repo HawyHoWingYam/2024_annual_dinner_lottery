@@ -1,6 +1,7 @@
 """Pure LLVC state-rewrite tests. Real graphs are only run by llvc_state.py --check."""
 import struct
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -187,8 +188,23 @@ class StateRewriteTest(unittest.TestCase):
         fake_ort = SimpleNamespace(__version__="1.23.2-test")
         live_key = f"{state.__package__}.live_voice" if state.__package__ else "live_voice"
         modules = {"numpy": fake_np, "onnxruntime": fake_ort, live_key: fake_live_voice}
-        with patch.object(state, "_verified", return_value=b""), patch.dict(sys.modules, modules):
+        package = sys.modules.get(state.__package__) if state.__package__ else None
+        live_patch = (
+            patch.object(package, "live_voice", fake_live_voice, create=True)
+            if package is not None else nullcontext()
+        )
+        # Simulate an earlier test importing live_voice on the parent package.
+        if package is not None:
+            cached_live_voice = object()
+            self.enterContext(patch.object(package, "live_voice", cached_live_voice, create=True))
+        with (
+            patch.object(state, "_verified", return_value=b""),
+            patch.dict(sys.modules, modules),
+            live_patch,
+        ):
             report = state.compare(Path("candidate.onnx"), 2, False)
+        if package is not None:
+            self.assertIs(package.live_voice, cached_live_voice)
         self.assertEqual(report["runtime"], "1.23.2-test")
         self.assertEqual(report["numpy"], "0.0-fake")
         self.assertTrue(report["bitwiseEqual"])
