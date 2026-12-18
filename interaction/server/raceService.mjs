@@ -12,6 +12,7 @@ const modes = ['race', 'charge', 'coop'];
 const fallbacks = ['none', 'menti-100-points', 'offline-easter-egg'];
 const defaults = new RaceCore();
 const count = (v, fallback = 0) => Number.isSafeInteger(v) && v >= 0 ? v : fallback;
+const positive = v => Number.isSafeInteger(v) && v > 0;
 const validRound = id => typeof id === 'string' && /^[\w.:-]{1,96}$/.test(id) &&
   !/seatNonce|participantId|name|secret|token|ticket_?no|(?:FFT|SPT|GST)-/i.test(id);
 
@@ -156,7 +157,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   function getAdminState() {
     return structuredClone({ ...view, abortReason, telemetry, history: data.history, hasCloudConfig: configured(),
       cloudBaseUrl: credentials.url, allowEmptyTeams: config.allowEmptyTeams === true,
-      minTeamDenom: count(config.minTeamDenom, 1),
+      minTeamDenom: positive(config.minTeamDenom) ? config.minTeamDenom : defaults.minTeamDenom,
       pendingCloudAbortUrl: data.pendingCloudAbortUrl ?? null,
       pendingCloudRoundId: data.pendingCloudRound?.roundId ?? null,
       pendingCloudRoundUrl: data.pendingCloudRound?.cloudBaseUrl ?? null,
@@ -255,6 +256,16 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     timer = current;
     timer.unref();
   }
+  function scheduleImmediateRefresh() {
+    clearTimeout(immediate);
+    immediate = null;
+    if (closed) return;
+    const current = setTimeout(() => {
+      if (immediate === current) immediate = null;
+      backgroundRefresh();
+    }, 0);
+    immediate = current;
+  }
   function backgroundRefresh() {
     if (bgAbort || closed) return;
     const controller = bgAbort = new AbortController();
@@ -264,6 +275,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   function cancel() {
     bgAbort?.abort();
     clearTimeout(immediate);
+    immediate = null;
     clearInterval(timer);
     timer = null;
   }
@@ -273,11 +285,22 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     nextConfig = config, nextCore = core, nextTap = autoTap } = {}) {
     if (closed) return;
     const previous = view;
-    const roundConfig = raw?.roundId === nextConfig.roundId ? nextConfig : {};
-    const snapshot = sanitize(raw, roundConfig);
+    const baseConfig = raw?.roundId === nextConfig.roundId ? nextConfig : {};
+    const snapshot = sanitize(raw, baseConfig);
+    const roundConfig = {
+      ...baseConfig,
+      roundId: snapshot.roundId,
+      allowEmptyTeams: typeof raw.allowEmptyTeams === 'boolean'
+        ? raw.allowEmptyTeams : baseConfig.allowEmptyTeams === true,
+      minTeamDenom: positive(raw.minTeamDenom)
+        ? raw.minTeamDenom : positive(baseConfig.minTeamDenom) ? baseConfig.minTeamDenom : defaults.minTeamDenom,
+    };
     const { abortReason: nextAbortReason, ...publicSnapshot } = snapshot;
     const changed = previous?.roundId !== snapshot.roundId || previous?.state !== snapshot.state ||
       abortReason !== nextAbortReason;
+    const prevAllowEmpty = config.allowEmptyTeams === true;
+    const prevMinDenom = positive(config.minTeamDenom) ? config.minTeamDenom : defaults.minTeamDenom;
+    const configChanged = prevAllowEmpty !== roundConfig.allowEmptyTeams || prevMinDenom !== roundConfig.minTeamDenom;
     const matchedPendingCreate = nextData.sourceMode === 'cloud' &&
       Boolean(nextData.pendingCloudRound && snapshot.roundId === nextData.pendingCloudRound.roundId);
     const fallbackMode = matchedPendingCreate ? 'none' : nextData.fallbackMode;
@@ -289,11 +312,11 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       const alreadyPublished = next.state === 'PUBLISHED' && recorded;
       const record = terminal(next.state) && !recorded ? summary({ ...next, abortReason: nextAbortReason }) : null;
       const switching = nextData.sourceMode !== data.sourceMode;
-      if (persist || changed || nextData.pendingCloudRound || nextData !== data || next.fallbackMode !== data.fallbackMode) {
+      if (persist || changed || configChanged || nextData.pendingCloudRound || nextData !== data || next.fallbackMode !== data.fallbackMode) {
         // Persist only a whitelist, with team keys in the engine's format.
         const lastSnapshot = { ...snapshot, countdownStartAt: count(raw.countdownStartAt, null),
           teams: Object.fromEntries(snapshot.teams.map(t => [t.teamId, t])),
-          allowEmptyTeams: roundConfig.allowEmptyTeams === true, minTeamDenom: count(roundConfig.minTeamDenom, 1) };
+          allowEmptyTeams: roundConfig.allowEmptyTeams === true, minTeamDenom: roundConfig.minTeamDenom };
         const saved = { ...nextData, fallbackMode, lastSnapshot, history: record ? [...data.history, record] : data.history };
         if (next.sourceMode === 'cloud') delete saved.pendingCloudRound;
         await store.write('race', saved);
@@ -641,10 +664,9 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       });
       await onProjection(getPublicRaceView());
     });
-    if (pending) {
+    if (pending && !closed) {
       schedule(true);
-      clearTimeout(immediate);
-      immediate = setTimeout(backgroundRefresh, 0).unref();
+      scheduleImmediateRefresh();
     }
     return getAdminState();
   }
@@ -680,7 +702,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       closed = true;
       cancel();
       stop.abort();
-      return tail;
+      return tail.finally(() => cancel());
     },
   };
 }

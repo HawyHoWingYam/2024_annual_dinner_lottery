@@ -76,6 +76,127 @@ async function fixture(t, lobby = true, cloudTimeoutMs = 10000) {
   return f;
 }
 
+async function withFallbackTimers(t, exercise) {
+  const f = await fixture(t);
+  await f.race.close();
+  f.respond = () => failure(503);
+  const { setTimeout, clearTimeout, setInterval, clearInterval } = globalThis;
+  const pendingTimeouts = new Set(), pendingIntervals = new Set();
+  const spies = [];
+  try {
+    spies.push(t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+      const handle = setTimeout(function (...values) {
+        pendingTimeouts.delete(handle);
+        callback.apply(this, values);
+      }, delay, ...args);
+      pendingTimeouts.add(handle);
+      return handle;
+    }));
+    spies.push(t.mock.method(globalThis, 'clearTimeout', handle => {
+      pendingTimeouts.delete(handle);
+      clearTimeout(handle);
+    }));
+    spies.push(t.mock.method(globalThis, 'setInterval', (...args) => {
+      const handle = setInterval(...args);
+      pendingIntervals.add(handle);
+      return handle;
+    }));
+    spies.push(t.mock.method(globalThis, 'clearInterval', handle => {
+      pendingIntervals.delete(handle);
+      clearInterval(handle);
+    }));
+    await f.restart();
+    assert.equal(pendingIntervals.size, 1);
+    await exercise(f, pendingTimeouts, pendingIntervals);
+    assert.equal(pendingTimeouts.size, 0);
+    assert.equal(pendingIntervals.size, 0);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(f.calls.filter(call => call.path === 'abort').length, 0);
+  } finally {
+    for (const spy of spies) spy.mock.restore();
+  }
+}
+
+test('N22-11: immediate fallback refresh stays refd while open and close() clears all pending timers', t =>
+  withFallbackTimers(t, async (f, pendingTimeouts, pendingIntervals) => {
+    await f.race.setFallbackMode(egg, 'A3', true);
+    assert.equal(pendingIntervals.size, 1);
+    assert.equal(pendingTimeouts.size, 1);
+    assert.equal([...pendingTimeouts][0].hasRef(), true);
+    await f.race.close();
+  }));
+
+test('N22-11: close() racing with in-flight fallback leaves zero pending timers', t =>
+  withFallbackTimers(t, async f => {
+    const writeEntered = Promise.withResolvers(), allowWrite = Promise.withResolvers();
+    const write = f.store.write.bind(f.store);
+    t.mock.method(f.store, 'write', async (key, value) => {
+      if (key === 'race') {
+        writeEntered.resolve();
+        await allowWrite.promise;
+      }
+      return write(key, value);
+    });
+    const fallingBack = f.race.setFallbackMode(egg, 'A3', true);
+    await writeEntered.promise;
+    const closing = f.race.close();
+    allowWrite.resolve();
+    await Promise.all([fallingBack, closing]);
+  }));
+
+test('C-16/W-03: attaching to a cloud lobby adopts allowEmptyTeams and minTeamDenom with fallback and no public leak', async t => {
+  const f = await fixture(t, false);
+  await f.race.setSourceMode('local-sim');
+  f.core.createRound(round);
+  const raw = { ...f.core.getAdminSnapshot(1000), allowEmptyTeams: true, minTeamDenom: 10 };
+  const respond = () => ({ ok: true, status: 200, json: async () => raw }); // preserve NaN
+  function checkConfig(state, allowEmptyTeams, minTeamDenom) {
+    assert.equal(state.allowEmptyTeams, allowEmptyTeams);
+    assert.equal(state.minTeamDenom, minTeamDenom);
+  }
+  f.respond = respond;
+  await f.race.setSourceMode('cloud');
+  assert.equal(f.state().state, 'LOBBY');
+  checkConfig(f.state(), true, 10);
+  checkConfig((await f.disk()).lastSnapshot, true, 10);
+
+  f.respond = () => failure(503);
+  await f.restart();
+  assert.equal(f.state().connected, false);
+  checkConfig(f.state(), true, 10);
+  delete raw.allowEmptyTeams;
+  delete raw.minTeamDenom;
+  f.respond = respond;
+  await f.race.refresh();
+  assert.equal(f.state().connected, true);
+  checkConfig(f.state(), true, 10);
+  raw.roundId = 'r2';
+  await f.race.refresh();
+  assert.equal(f.state().roundId, 'r2');
+  checkConfig(f.state(), false, 1);
+  raw.allowEmptyTeams = 'yes';
+  for (const value of [0, -2, 1.5, '10', NaN]) {
+    raw.minTeamDenom = value;
+    await f.race.refresh();
+    assert.equal(f.state().connected, true);
+    checkConfig(f.state(), false, 1);
+  }
+  raw.allowEmptyTeams = true;
+  await f.race.refresh();
+  checkConfig((await f.disk()).lastSnapshot, true, 1);
+  raw.minTeamDenom = 7;
+  await f.race.refresh();
+  checkConfig((await f.disk()).lastSnapshot, true, 7);
+});
+
+test('C-16/W-03: unchanged IDLE defaults do not trigger writes', async t => {
+  const f = await fixture(t, false);
+  const write = t.mock.method(f.store, 'write');
+  await f.race.refresh();
+  assert.equal(f.state().state, 'IDLE');
+  assert.equal(write.mock.callCount(), 0);
+});
+
 test('C-13: charge interval survives projection, persistence and offline restart', async t => {
   const f = await fixture(t, false);
   const created = await f.race.createRound({ ...round, mode: 'charge', durationMs: 12000 });
