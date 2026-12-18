@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$CheckOnly,
+    [switch]$CheckVoicePacks,
     [ValidateSet('both', 'json', 'markdown')][string]$Format = 'both',
     [ValidateSet('auto', 'cpu')][string]$Inference = 'auto',
     [string]$DistDir = '',
@@ -179,6 +180,79 @@ $checks.recovery = Invoke-Check 'Lottery state consistent' {
     if ($j.audit -eq 'mismatch') { $c.warnings += 'Audit mismatch' }
 }
 
+$checks.voicePacks = Invoke-Check 'Voice packs ready' {
+    param($c)
+    $audioCacheDir = Join-Path $DataDir 'audio_cache'
+    $packsDir = Join-Path $audioCacheDir 'packs'
+    $packsDirExists = [IO.Directory]::Exists($packsDir)
+    $voicePackScript = Join-Path $RepoRoot 'server\scripts\voice_pack.js'
+    try {
+        $statusJson = Invoke-Status $voicePackScript @('status', '--cache', $audioCacheDir) 30000
+    } catch {
+        # Keep localized CLI errors and paths out of operator messages.
+        if (![IO.File]::Exists($voicePackScript)) { throw 'Missing script: voice_pack.js' }
+        if (!$node) { throw 'Node executable missing' }
+        throw 'Voice pack status failed (check voice_pack.js status and JSON output)'
+    }
+    $details = [ordered]@{
+        audioCacheDir = $audioCacheDir
+        packsDirExists = $packsDirExists
+        deepVerify = [bool]$CheckVoicePacks
+        status = $statusJson
+        primary = [ordered]@{
+            activeVersion = $statusJson.activeVersion
+            previousVersion = $statusJson.previousVersion
+            rolesCount = @($statusJson.roles).Count
+            hasError = [bool]$statusJson.rolesError
+            verified = $null; verify = $null
+        }
+        edge = [ordered]@{
+            activeVersion = $statusJson.edgeVersion
+            previousVersion = $statusJson.previousEdgeVersion
+            rolesCount = @($statusJson.edgeRoles).Count
+            hasError = [bool]$statusJson.edgeError
+            verified = $null; verify = $null
+        }
+    }
+    $c.details = $details
+    if ($details.primary.hasError) {
+        $c.errors += 'Primary roles voice pack index error (verify or rollback active pack)'
+    }
+    if ($details.edge.hasError) {
+        $c.errors += 'Plan 3A edge voice pack index error (verify or rollback --edge pack)'
+    }
+    if (!$packsDirExists) {
+        $c.warnings += 'Missing voice packs directory (audio_cache/packs); Plan 3A Shift+7 edge fallback unavailable'
+    } elseif (!$details.edge.hasError -and [string]::IsNullOrWhiteSpace([string]$statusJson.edgeVersion)) {
+        $c.warnings += 'Missing active Plan 3A --edge voice pack; Shift+7 audio fallback unavailable'
+    }
+    if (!$details.primary.hasError -and [string]::IsNullOrWhiteSpace([string]$statusJson.activeVersion)) {
+        $c.warnings += 'No active primary roles voice pack installed'
+    }
+
+    $c.summary = "Voice packs ready (primary: $($statusJson.activeVersion), edge: $($statusJson.edgeVersion))"
+    if ($CheckVoicePacks) {
+        foreach ($channel in 'primary','edge') {
+            $pack = $details[$channel]
+            if ($pack.hasError -or [string]::IsNullOrWhiteSpace([string]$pack.activeVersion)) { continue }
+            $flags = @('verify', '--cache', $audioCacheDir, '--data', $DataDir)
+            $label = 'Primary'
+            if ($channel -eq 'edge') {
+                $flags += '--edge'
+                $label = 'Plan 3A edge'
+            }
+            try {
+                $pack.verify = Invoke-Status $voicePackScript $flags 60000
+                $pack.verified = $true
+            } catch {
+                $pack.verified = $false
+                $c.errors += "$label voice pack verification failed (check manifest and audio SHA-256)"
+            }
+        }
+        if ($details.primary.verified -and $details.edge.verified) { $c.summary += ' (verified)' }
+    }
+}
+
 function Find-Clip($Folder, $Basename) {
     foreach ($ext in '.wav','.mp3') {
         $file = [IO.FileInfo]::new([IO.Path]::Combine($Folder, $Basename + $ext))
@@ -311,10 +385,11 @@ foreach ($name in $checks.Keys) {
 }
 $verdict = if ($counts.fail) { 'NO-GO' } elseif ($counts.warn) { 'GO-WITH-WARNINGS' } else { 'GO' }
 $timestamp = [DateTime]::UtcNow.ToString('o')
+$hostName = [Uri]::EscapeDataString([string]$env:COMPUTERNAME)
 $lines = @(
     "# Show-Day Preflight: $verdict"
     ''
-    "Timestamp: $timestamp | ReadOnly: true | Inference: $Inference | IncludeXiaomi: $([bool]$IncludeXiaomi) | Host: $env:COMPUTERNAME"
+    "Timestamp: $timestamp | ReadOnly: true | Inference: $Inference | IncludeXiaomi: $([bool]$IncludeXiaomi) | CheckVoicePacks: $([bool]$CheckVoicePacks) | Host: $hostName"
     ''
     '| Check | Status | Summary |'
     '| --- | --- | --- |'
@@ -335,6 +410,7 @@ $report = [ordered]@{
         repoRoot = $RepoRoot; distDir = $DistDir; dataDir = $DataDir; cacheDir = $CacheDir
         interactionDataDir = $InteractionDataDir; inference = $Inference
         includeXiaomi = [bool]$IncludeXiaomi; minFreeDiskGb = $MinFreeDiskGb
+        checkVoicePacks = [bool]$CheckVoicePacks
     }
     counts = $counts; blockers = $blockers; warnings = $warnings; checks = $checks
 }

@@ -51,13 +51,24 @@ function snapshot(dir) {
   return [stat.mtimeNs, content];
 }
 
+const readyPacks = {
+  activeVersion: "roles-v1", previousVersion: "roles-v0", roles: ["mc", "host"],
+  edgeVersion: "edge-v1", previousEdgeVersion: "edge-v0", edgeRoles: ["mc"],
+  rolesError: null, edgeError: null, error: null,
+};
+
 function fixture(t, count = 13) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "show day & test "));
-  t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 3 }));
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "show day & test "));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 }));
+  // Keep the stub's argv log outside the entire tree under observation.
+  const base = path.join(temp, "base");
+  const log = path.join(temp, "calls.jsonl");
   const root = path.join(base, "repo");
+  const serverData = path.join(root, "server/data");
+  const audioCache = path.join(serverData, "audio_cache");
   const data = path.join(base, "repo interaction");
   const write = (name, text) => fs.writeFileSync(path.resolve(root, name), text);
-  for (const name of ["server/scripts", "server/data", "server/cache", "product/dist",
+  for (const name of ["server/scripts", "server/data/audio_cache/packs", "server/cache", "product/dist",
     "scripts", "interaction/audio", "../repo interaction/audio"]) {
     fs.mkdirSync(path.join(root, name), { recursive: true });
   }
@@ -69,6 +80,7 @@ function fixture(t, count = 13) {
   const gpu = path.join(base, "nvidia-smi.cmd");
   write(gpu, "@echo off\r\necho NVIDIA GeForce RTX 5060 Ti, 576.02, 16303, 15200\r\n");
   const env = {
+    PACK_LOG: log, PACK_STATUS: JSON.stringify(readyPacks), PACK_FAIL: "",
     SHOW_PREFLIGHT_REPO_ROOT: root, SHOW_PREFLIGHT_NODE: process.execPath,
     SHOW_PREFLIGHT_FREE_GB: "20", SHOW_PREFLIGHT_NVIDIA_SMI: gpu,
     INTERACTION_DATA_DIR: data, EXPECT_DIST: path.join(root, "product/dist"),
@@ -105,7 +117,23 @@ function fixture(t, count = 13) {
       "console.log(process.env." + key + ");",
     ].join("\n"));
   }
+  write("server/scripts/voice_pack.js", [
+    "const args = process.argv.slice(2);",
+    "require('node:fs').appendFileSync(process.env.PACK_LOG, JSON.stringify(args) + '\\n');",
+    "const channel = args.includes('--edge') ? 'edge' : 'roles';",
+    "const action = args[0] === 'status' ? 'status' : channel;",
+    "if (action === process.env.PACK_FAIL) { console.log(JSON.stringify({reason:'音庫無效'})); process.exit(1); }",
+    "console.log(action === 'status' ? process.env.PACK_STATUS : JSON.stringify({channel}));",
+  ].join("\n"));
+  function assertCalls(...channels) {
+    const verify = ["verify", "--cache", audioCache, "--data", serverData];
+    assert.deepEqual(fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)), [
+      ["status", "--cache", audioCache],
+      ...channels.map(channel => channel === "edge" ? [...verify, "--edge"] : verify),
+    ]);
+  }
   function run(args, code = 0) {
+    fs.writeFileSync(log, "");
     const before = snapshot(base);
     const output = powershell(["-File", script, ...args], env, code);
     assert.deepEqual(snapshot(base), before);
@@ -117,7 +145,10 @@ function fixture(t, count = 13) {
     assert.equal(report.event, "show-day-preflight");
     assert.equal(report.readOnly, true);
     assert.equal(report.ready, code === 0);
-    assert.equal(Object.keys(report.checks).length, 6);
+    assert.equal(Object.keys(report.checks).length, 7);
+    const deep = args.includes("-CheckVoicePacks");
+    assert.equal(report.config.checkVoicePacks, deep);
+    assert.ok(report.markdown.includes("CheckVoicePacks: " + (deep ? "True" : "False")));
     assert.match(report.markdown, /^[\x00-\x7f]+$/);
     if (code) {
       assert.equal(report.verdict, "NO-GO");
@@ -126,14 +157,27 @@ function fixture(t, count = 13) {
     }
     return report;
   }
-  return { root, data, write, env, run, json };
+  return { root, data, write, env, run, json, audioCache, assertCalls };
 }
 
-test("GO in all formats, six checks and no filesystem mutations", windows, t => {
+test("GO in all formats, seven checks and no filesystem mutations", windows, t => {
   const f = fixture(t);
   const r = f.json(["-CheckOnly", "-IncludeXiaomi"]);
   assert.equal(r.verdict, "GO");
-  assert.deepEqual(r.counts, { pass: 6, warn: 0, fail: 0, skip: 0 });
+  assert.deepEqual(r.counts, { pass: 7, warn: 0, fail: 0, skip: 0 });
+  f.assertCalls();
+  const packs = r.checks.voicePacks.details;
+  assert.equal(packs.audioCacheDir, f.audioCache);
+  assert.equal(packs.packsDirExists, true);
+  assert.equal(packs.deepVerify, false);
+  assert.deepEqual(packs.status, readyPacks);
+  for (const [channel, count] of [["primary", 2], ["edge", 1]]) {
+    const prefix = channel === "primary" ? "roles" : "edge";
+    assert.deepEqual(packs[channel], {
+      activeVersion: prefix + "-v1", previousVersion: prefix + "-v0", rolesCount: count,
+      hasError: false, verified: null, verify: null,
+    });
+  }
   for (const c of Object.values(r.checks)) {
     assert.equal(c.status, "PASS");
     assert.equal(c.ok, true);
@@ -151,11 +195,97 @@ test("GO in all formats, six checks and no filesystem mutations", windows, t => 
   assert.ok(md.includes("| Check | Status | Summary |"));
   assert.ok(!md.includes("```"));
   const both = f.run(["-IncludeXiaomi"]);
+  f.assertCalls();
   assert.ok(both.includes("| Check | Status | Summary |"));
   const fenced = JSON.parse(both.match(/```json\s+([\s\S]+?)\s+```$/)[1]);
   assert.equal(fenced.verdict, "GO");
   assert.ok(!("markdown" in fenced));
 });
+
+test("deep voice pack verification checks both channels without mutations", windows, t => {
+  const f = fixture(t);
+  const r = f.json(["-CheckOnly", "-CheckVoicePacks", "-IncludeXiaomi"]);
+  f.assertCalls("roles", "edge");
+  assert.equal(r.verdict, "GO");
+  assert.equal(r.counts.pass, 7);
+  const c = r.checks.voicePacks;
+  assert.equal(c.status, "PASS");
+  assert.match(c.summary, /roles-v1.*edge-v1.*verified/);
+  assert.equal(c.details.deepVerify, true);
+  assert.equal(c.details.primary.verified, true);
+  assert.equal(c.details.primary.verify.channel, "roles");
+  assert.equal(c.details.edge.verified, true);
+  assert.equal(c.details.edge.verify.channel, "edge");
+});
+
+test("missing packs directory warns about Shift+7 without creating it", windows, t => {
+  const f = fixture(t);
+  fs.rmdirSync(path.join(f.audioCache, "packs"));
+  f.env.PACK_STATUS = JSON.stringify({ activeVersion: null, edgeVersion: null,
+    roles: [], edgeRoles: [], rolesError: null, edgeError: null, error: null });
+  const r = f.json(["-CheckVoicePacks"]);
+  f.assertCalls();
+  const c = r.checks.voicePacks;
+  assert.equal(r.verdict, "GO-WITH-WARNINGS");
+  assert.equal(c.status, "WARN");
+  assert.equal(c.details.packsDirExists, false);
+  assert.equal(c.warnings.length, 2);
+  assert.match(c.warnings[0], /packs directory.*Plan 3A.*Shift\+7/);
+  assert.match(c.warnings[1], /No active primary roles/);
+});
+
+for (const deep of [false, true]) {
+  test("missing Plan 3A warns without verifying edge, deep=" + deep, windows, t => {
+    const f = fixture(t);
+    f.env.PACK_STATUS = JSON.stringify({ ...readyPacks, edgeVersion: null, edgeRoles: [] });
+    const r = f.json(deep ? ["-CheckVoicePacks"] : []);
+    f.assertCalls(...(deep ? ["roles"] : []));
+    const c = r.checks.voicePacks;
+    assert.equal(r.verdict, "GO-WITH-WARNINGS");
+    assert.equal(c.status, "WARN");
+    assert.match(c.warnings[0], /Plan 3A --edge.*Shift\+7/);
+    assert.equal(c.details.primary.verified, deep ? true : null);
+    assert.equal(c.details.edge.verified, null);
+  });
+}
+
+for (const [channel, key, label] of [
+  ["edge", "edge", "Plan 3A edge"], ["primary", "roles", "Primary"],
+]) {
+  const other = channel === "edge" ? "primary" : "edge";
+  test("corrupt " + channel + " index keeps localized errors out of Markdown", windows, t => {
+    const f = fixture(t);
+    const error = "音庫索引無效。請核對版本後恢復。";
+    f.env.COMPUTERNAME = "演出控制台";
+    f.env.PACK_STATUS = JSON.stringify({ ...readyPacks, [key + "Error"]: error, error });
+    const r = f.json(["-CheckVoicePacks"], 1);
+    f.assertCalls(other === "primary" ? "roles" : "edge");
+    const c = r.checks.voicePacks;
+    assert.equal(c.status, "FAIL");
+    assert.equal(c.details[channel].hasError, true);
+    assert.equal(c.details[channel].verified, null);
+    assert.equal(c.details[other].verified, true);
+    assert.equal(c.details.status.error, error);
+    assert.ok(r.markdown.includes("Host: " + encodeURIComponent(f.env.COMPUTERNAME)));
+    assert.ok(r.blockers[0].includes(label + (key === "roles" ? " roles" : "") + " voice pack index error"));
+    assert.match(r.blockers.join(""), /^[\x20-\x7e]+$/);
+    assert.doesNotMatch(r.markdown, /\?\?\?\?/);
+  });
+
+  test(channel + " verification failure preserves the other channel result", windows, t => {
+    const f = fixture(t);
+    f.env.PACK_FAIL = key;
+    const r = f.json(["-CheckVoicePacks"], 1);
+    f.assertCalls("roles", "edge");
+    const c = r.checks.voicePacks;
+    assert.equal(c.status, "FAIL");
+    assert.equal(c.details[channel].verified, false);
+    assert.equal(c.details[channel].verify, null);
+    assert.equal(c.details[other].verified, true);
+    assert.ok(c.errors[0].includes(label + " voice pack verification failed"));
+    assert.doesNotMatch(r.markdown, /\?\?\?\?/);
+  });
+}
 
 test("warnings accumulate and skipped Xiaomi never runs", windows, t => {
   const f = fixture(t, 2);
@@ -165,7 +295,7 @@ test("warnings accumulate and skipped Xiaomi never runs", windows, t => {
   f.env.LAUNCH = '{"event":"check","eventData":{"auditMatches":false,"missingAwardVideoCount":1}}';
   const r = f.json();
   assert.equal(r.verdict, "GO-WITH-WARNINGS");
-  assert.deepEqual(r.counts, { pass: 1, warn: 4, fail: 0, skip: 1 });
+  assert.deepEqual(r.counts, { pass: 2, warn: 4, fail: 0, skip: 1 });
   assert.equal(r.checks.xiaomi.status, "SKIP");
   assert.equal(r.checks.interaction.details.missingClips.length, 11);
   for (const re of [/audit mismatch/i, /missing award videos/i, /backup recovery/i, /missing interaction clips/i, /nvidia-smi/i]) {
@@ -190,6 +320,9 @@ test("Xiaomi mic warning and launcher options survive Win32 quoting", windows, t
 });
 
 for (const [name, check, setup] of [
+  ["missing voice script", "voicePacks", f => { fs.unlinkSync(path.join(f.root, "server/scripts/voice_pack.js")); }],
+  ["invalid voice status", "voicePacks", f => { f.env.PACK_STATUS = "bad"; }],
+  ["failed voice status", "voicePacks", f => { f.env.PACK_FAIL = "status"; }],
   ["launcher error", "launcher", f => {
     f.env.LAUNCH = '{"event":"error","reason":"Missing front-end"}';
     f.env.LAUNCH_CODE = "1";
