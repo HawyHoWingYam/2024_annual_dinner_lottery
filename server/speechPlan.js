@@ -137,7 +137,7 @@ function normalizeForSanitizer(raw) {
 }
 
 const FIELD = /(?:ticket[\s_-]*(?:no|id|number)|participant[\s_-]*id|winner[\s_-]*quota|allowed[\s_-]*tiers?|pool[\s_-]*id)/;
-const INTERNAL = new RegExp("(?<![a-z0-9])(?:" + FIELD.source + "|FT|PT|tier|pool|quota)(?![a-z0-9])", "i");
+const INTERNAL = new RegExp("(?<![a-z0-9])(?:" + FIELD.source + "|FT|PT|tiers?|pools?|quotas?)(?![a-z0-9])", "i");
 const ROLE = /(?<![a-z0-9])Guest(?![a-z0-9])/i;
 function withSeparators(rule) {
   return new RegExp("[_-]*(?:" + rule.source + ")[_-]*", "gi");
@@ -149,7 +149,7 @@ const METADATA = [
   /(?:(?<![a-z0-9])ticket|票券|券[號号]|票[號号]|抽[獎奖]券)[\s_-]*[:：=]?#+\s*[\w./-]+/gi,
   new RegExp("(?:(?<![a-z0-9])" + FIELD.source + "(?![a-z0-9])|票[號号]|抽[獎奖]券(?:編號|编号|號碼|号码|號|号))\\s*(?:[:：=#_-]\\s*)*[a-z0-9][\\w./-]*", "gi"),
   new RegExp("(?<![a-z0-9])(?:group|role|tier|pool)\\s*[:：=#]+\\s*(?:" + CHINESE_RANK.source + "|\uE000\\d+\uE000|[a-z0-9_|./-]+)", "gi"),
-  /(?<![a-z0-9])(?:quota|ticket|pool)\s*(?:[:：=#_-]\s*)*\d[\w./-]*/gi
+  /(?<![a-z0-9])(?:quota|ticket|pool)\s*(?:[:：=#_-]\s*)*\d[a-z0-9./-]*/gi
 ];
 const NAME_WORD = "(?:" + ENGLISH_RANK.source + "|" + ROLE.source + ")";
 const NAME_LABEL = new RegExp([

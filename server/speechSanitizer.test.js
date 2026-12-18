@@ -13,6 +13,22 @@ const { drawRequestHash } = require("./lotteryState");
 const { formatNextDrawViewModel } = require("../product/src/lottery/stageStateMachine.cjs");
 const { phrases, publicText, automaticPhrase, colloquialChoreography, score } = require("./edgeScripts");
 
+test("plural fields and numeric identifiers preserve adjacent words", () => {
+  for (const [input, expected] of [
+    ["Team_pools_quotas_tiers", "Team"],
+    ["Office_pools_tiers", "Office"],
+    ["Pool_2_Voucher", "Voucher"],
+    ["quota_10_Gift", "Gift"],
+    ["ticket_123_Bonus", "Bonus"],
+    ["poolside", "poolside"],
+    ["carpools", "carpools"]
+  ]) {
+    for (const clean of [stage, sanitizeDepartment, sanitizePronunciation, sanitizeWinnerName]) {
+      assert.equal(clean(input), expected, clean.name + ": " + input);
+    }
+  }
+});
+
 test("role and field boundaries remove separators without joining words", () => {
   for (const [input, expected] of [
     ["FT_staff", "staff"], ["FT_Voucher", "Voucher"], ["PT_Only", "Only"],
