@@ -165,6 +165,38 @@ class RehearsalBuild(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "avatar.png"):
             rig.build(source, self.tmp / "appended", out, profile="v2.1")
 
+    def test_v21_cheer_grip_anchor_matches_padded_v2_bounds(self):
+        source = _source_archive()
+        if source is None:
+            self.skipTest("private source archive not mounted")
+
+        def build_parts(profile):
+            out = self.tmp / profile
+            rig.build(source, out, profile=profile)
+            data = json.loads((out / rig.PACK_REL / "rig.json").read_text(encoding="utf-8"))
+            return {part["id"]: part for part in data["parts"]}
+
+        left = build_parts("v2")["arm_L_cheer"]
+        self.assertNotIn("gripAnchor", left)
+        bounds = left["bounds"]
+        candidate = build_parts("v2.1")
+        gx, gy = candidate["arm_L_cheer"]["gripAnchor"]
+        self.assertAlmostEqual(gx, bounds["x"] + bounds["w"] * 0.69, delta=0.2)
+        self.assertAlmostEqual(gy, bounds["y"] + bounds["h"] * 0.28, delta=0.2)
+        self.assertEqual([gx, gy], [719.2, 480.4])
+
+        # Use the padded crop before the shoulder cap extends the exported bounds.
+        manifest = json.loads(rig.V21_PROFILE.read_text(encoding="utf-8"))
+        files = rig.input_files(source, manifest["sources"])
+        image, px, py = rig.crop_and_scale_canvas_layer(
+            rig.read_layer(files["03c_arm_R_cheer.png"]), extra_scale=0.688,
+            anchor_src=(908.0, 845.0), target_src=(882.0, 822.0),
+        )
+        pad = 6
+        gx, gy = candidate["arm_R_cheer"]["gripAnchor"]
+        self.assertAlmostEqual(gx, px + 4 - pad + (image.width + 2 * pad) * 0.35, delta=0.1)
+        self.assertAlmostEqual(gy, py + 34 - pad + (image.height + 2 * pad) * 0.28, delta=0.1)
+
     def test_resize_lanczos_uses_deterministic_hv_pass_order(self):
         pixels = np.random.default_rng(42).integers(256, size=(101, 29, 4), dtype=np.uint8)
         image = Image.fromarray(pixels)

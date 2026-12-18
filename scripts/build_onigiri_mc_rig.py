@@ -24,6 +24,7 @@ PROFILES = {
 }
 PACK_REL = pathlib.Path("public/characters/onigiri_mc")
 DESCRIPTOR_REL = pathlib.Path("src/characters/onigiri_mc/pack.json")
+PART_PAD = 6
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PRODUCT_DIGEST_RAW = "raw-sha256"
@@ -424,7 +425,7 @@ def save_padded_part(
     clip_by: str | None = None,
     pose_tag: str | None = None,
     grip_anchor: tuple[float, float] | None = None,
-    pad: int = 6,
+    pad: int = PART_PAD,
 ):
     w, h = part_img.size
     padded = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
@@ -661,7 +662,10 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
             else:
                 img_s, px, py = crop_and_scale_canvas_layer(im_opt)
             if is_v21 and pid == "arm_L_cheer":
-                grip_pt = (px + dx_adj + img_s.width * 0.69, py + dy_adj + img_s.height * 0.28)
+                grip_pt = (
+                    (px + dx_adj - PART_PAD) + (img_s.width + PART_PAD * 2) * 0.69,
+                    (py + dy_adj - PART_PAD) + (img_s.height + PART_PAD * 2) * 0.28,
+                )
             if is_v21:
                 img_s, px, py = expand_back_shoulder_cap(img_s, px + dx_adj, py + dy_adj, dst_sh_l, is_left=True)
                 add_part(img_s, pid, nm, nm_zh, "body", z, px, py, dst_sh_l, 10, 12, visible=False, pose_tag=tag, grip_anchor=grip_pt)
@@ -694,7 +698,10 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
                     im_opt, extra_scale=0.688, anchor_src=(908.0, 845.0), target_src=shoulder_r_src
                 )
                 dx_adj, dy_adj = 4, 34
-                grip_pt = (px + dx_adj + img_s.width * 0.35, py + dy_adj + img_s.height * 0.28)
+                grip_pt = (
+                    (px + dx_adj - PART_PAD) + (img_s.width + PART_PAD * 2) * 0.35,
+                    (py + dy_adj - PART_PAD) + (img_s.height + PART_PAD * 2) * 0.28,
+                )
             elif anchor is not None:
                 img_s, px, py = crop_and_scale_canvas_layer(im_opt, extra_scale=escale, anchor_src=anchor, target_src=shoulder_r_src)
             else:
