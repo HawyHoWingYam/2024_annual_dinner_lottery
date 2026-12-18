@@ -2,7 +2,7 @@
 
 適用於 Node.js 22 或 24，須已安裝本專案鎖定的伺服器依賴。以下 PowerShell 指令從抽獎專案根目錄執行。範例中的磁碟和資料夾是示例，請按實際位置替換。
 
-**先停抽獎服務和所有匯入、核音、剪片及同步程序。** 記錄場次、最後輪次、有效及作廢筆數、程式提交版本、音庫版本和操作時間。`--stopped` 是操作員確認，工具無法鎖住其他程序。只在可控本機磁碟操作，不要用同步資料夾、網絡磁碟、映射磁碟、專案目錄或網站可讀位置。
+即時 USB 鏡像及換碟見第 6 節。以下第 1–5 節做停機備份及還原時，**先停抽獎服務和所有匯入、核音、剪片及同步程序。** 記錄場次、最後輪次、有效及作廢筆數、程式提交版本、音庫版本和操作時間。`--stopped` 是操作員確認，工具無法鎖住其他程序。只在可控本機磁碟操作，不要用同步資料夾、網絡磁碟、映射磁碟、專案目錄或網站可讀位置。
 
 **換機時保留備份原件。** 用 `verify` 核對後，先 `restore` 至新目錄，再用該副本的 `data` 及 `cache` 啟動。直接以備份原件開場，切換主持設定、重建稽核或開抽都可能令備份失效。啟動器及備份工具會拒絕把帶有備份清單的目錄當作工作場次。
 
@@ -102,7 +102,25 @@ $repair = Invoke-RestMethod -Method Post "$api/admin/audit/repair" -ContentType 
 $repair.state | Select-Object auditPending,storageError
 ```
 
-第一個視窗按 Ctrl+C 停止隔離服務，重跑 `status`。確認稽核為 `matched`。若 `mirror` 不是 `matched`，另行核對主檔和副本版本，不可自動選用舊副本。尚未抽獎的空場次可以沒有副本或稽核。確認影音檔、角色和 Edge 備援版本、影片連結、實機輸出及人工交接後，才由負責人決定是否採用該副本。切勿把預設指向正式目錄的 `recover-lottery.js --restore` 用於隔離演練。
+第一個視窗按 Ctrl+C 停止隔離服務，重跑 `status`。確認稽核為 `matched`。若 `mirror` 不是 `matched`，另行核對主檔和副本版本，不可自動選用舊副本。尚未抽獎的空場次可以沒有副本或稽核。確認影音檔、角色和 Edge 備援版本、影片連結、實機輸出及人工交接後，才由負責人決定是否採用該副本。
+
+### 核對及復原指定目錄的主檔
+
+先停服務，完整保留原件。`recover-lottery.js` 接受本機 `--data <dir> --cache <dir>`，拒絕 UNC 及 URL。**隔離演練每次都要帶齊兩項**，漏填會分別指向正式 `server/data`、`server/cache`。先確認 `$restored` 指向本次副本。
+
+```powershell
+node server/scripts/recover-lottery.js --status --data "$restored\data" --cache "$restored\cache"
+```
+
+只在名單正確、`primary` 為 `missing` 或 `invalid`、`backup` 為 `valid`、`auditMatchesBackup: true` 及 `canRestore: true` 時，核對版本、輪次及筆數，再把下行 `<backupHash>` 連尖括號換成上一步的完整 `backupHash`。遇到 `dataset-mismatch` 或資料不符就停手。
+
+```powershell
+node server/scripts/recover-lottery.js --restore <backupHash> --data "$restored\data" --cache "$restored\cache"
+```
+
+工具再驗摘要，若有損壞主檔會先另存 `state.damaged-<uuid>.json`，再由同目錄 `state.json.bak` 原子寫回主檔。重跑上面的 `--status`，核對 `primary` 為 `valid`、`audit` 為 `matched` 及紀錄相符。
+
+**比對 USB**　停機後把原 `server/cache` 完整複製到獨立目錄 A，另建空目錄 B，只放 USB `<MirrorDir>\state.json` 的副本及原稽核 `lottery_results.csv` 的副本。沿用同一份名單副本，分別以 A、B 作 `--cache` 跑 `--status`，比對版本、筆數及稽核，再核對現場輪次。USB 主檔不是 `--restore` 的 `.bak`，切勿用舊鏡像覆蓋較新的本機主檔。
 
 ## 5. 用同一份還原副本做開場預檢
 
@@ -128,3 +146,24 @@ if ($LASTEXITCODE -ne 0) { throw '預檢失敗，請先核對資料及演出服�
 | `BACKUP_SOURCE` | 選到備份原件，請先還原至新目錄。 |
 | `RESTORE_PAIR_REQUIRED` | 兩個路徑未指向同一次還原的 `data` 和 `cache`，請核對路徑。 |
 | `INCOMPLETE_RESTORE` | 還原完成標記無效、結果目錄遺失，或曾有抽獎主檔而現已遺失。保留原件和所有副本，核對最近一次實際抽獎紀錄後才決定如何復原。 |
+
+## 6. 現場即時 USB 鏡像與備用隨身碟熱插拔復原
+
+正式場開機前插好 USB，先預檢，通過才啟動。鏡像只保存最新抽獎主檔，仍須另做完整停機備份。
+
+```powershell
+.\start-show.ps1 -Offline -MirrorDir 'E:\ShowMirror' -CheckOnly
+.\start-show.ps1 -Offline -MirrorDir 'E:\ShowMirror'
+```
+
+亦可設 `MIRROR_DIR` 環境變數或用 `node server/scripts/startShow.cjs --offline --mirror-dir 'E:\ShowMirror'`。明確指定路徑優先。`-Rehearsal` 禁用 `-MirrorDir`，亦忽略環境變數。
+
+- **路徑**　只用本機磁碟，不用 UNC、網絡 URL 或映射磁碟。與 `DataDir`、`CacheDir`、專案根目錄分開，不能互相包含。避開備份（`manifest.sha256`）、還原（`restore-complete.json`）及綵排（`.synthetic-testing`／`synthetic.only`）目錄。目的地及所有上層不可有符號連結或 junction。
+- **寫入**　只由一套服務寫入。每次開抽、作廢、重設先原子提交本機 `server/cache/state.json`（或指定快取），再非同步寫 USB 暫存檔、`fsync`、原子改名為 `<MirrorDir>\state.json`。Windows 遇 `EPERM`／`EBUSY` 會重試。USB 寫入失敗不阻塞抽獎，亦不回滾本機提交。
+- **監察**　後台「USB 鏡像同步狀態」顯示「零延遲」或「落後 N 筆提交」、最後同步摘要（SHA-256 首 12 位）、同步時間及序號 `syncedSeq / commitSeq`。收場先核對同步，再輸入 `stop` 或按 Ctrl+C。正常停機最多等 2.5 秒嘗試完成待寫工作，不能保證補回失敗的寫入。
+
+### 中途斷線或壞碟
+
+1. 見「USB 鏡像寫入失敗」先核對本機狀態。本機正常可繼續抽獎。警示例如「目標裝置暫時無法存取 · 目前落後 N 筆提交（上次有效摘要 …）。重新插回 USB 後將自動補齊。」實際原因可能顯示系統錯誤。待寫佇列只保留最新已提交快照，失敗後每 **5 秒**重試。
+2. 插回原碟或換上已核准的**備用隨身碟**。確認 Windows 指派相同磁碟代號及路徑（如 `E:\ShowMirror`），代號變了先核對磁碟，再於「磁碟管理」調回。**無須重啟抽獎服務。**
+3. 重試時系統重新查驗路徑、連結及目錄標記，必要時重建鏡像目錄，更新磁碟及目錄識別（`dev`／`ino`），寫入最新 `state.json`。等警示消失、序號相同、回到「零延遲」，再核對同步時間和摘要。

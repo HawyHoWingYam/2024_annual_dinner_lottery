@@ -57,3 +57,48 @@ node server/scripts/voice_pack.js verify --edge --data $data --cache $cache
 5. 僅在能確認完全停用及獨佔後，先將整個快取備份到受控的本機位置。用檔案總管把受影響的那個 `.change-*` 目錄移到備份位置另行保留，再試一次。不要移動版本目錄、指標、音檔或其他層的鎖。若已有同版本資料夾但未啟用，保留現有內容，另用新版本編號重新封裝。
 
 鎖和安裝暫存檔不包含咪高峰錄音。音庫、封裝和備份可能包含私人名單及姓名錄音，請勿連同錯誤報告上載或送出。
+
+## 桌面綵排測試路徑：Xiaomi 13 Ultra（`scrcpy` + OBS 虛擬鏡頭 + `VB-Audio Virtual Cable`）
+
+**僅供無實體 USB 咪／電腦鏡頭時的桌面綵排與功能驗證，嚴禁用於正式晚宴主會場。**
+
+先用 `.\start-show.ps1 -Rehearsal -EnableDevices` 開隔離場。手機用 USB 接駁並允許偵錯。以下指令把 `<ADB序號>` 連尖括號換成實際序號。
+
+### 鏡頭橋接：手機鏡頭 → OBS Virtual Camera → Studio／後台「鏡頭監察」
+
+先確認裝置顯示 `device` 並查支援尺寸，再開前鏡視窗。後鏡改用 `--camera-facing=back`。
+
+```powershell
+adb devices -l
+scrcpy --list-cameras --list-camera-sizes
+scrcpy --serial=<ADB序號> --video-source=camera --camera-facing=front --camera-size=1280x720 --camera-fps=30 --no-audio --window-title="Xiaomi-13U-Cam"
+```
+
+1. OBS Studio 新增「視窗擷取 (Window Capture)」，用 Windows 10/11 擷取方式選 `Xiaomi-13U-Cam`。核對畫面後按「啟動虛擬攝影機 (Start Virtual Camera)」。
+2. 後台「Studio 鏡頭」選 **`OBS Virtual Camera`**，啟動追蹤後在「鏡頭監察 · 只限後台」按「開啟鏡頭預覽」核對取景。首次設定若 Chromium 找不到裝置，以系統管理員身分執行一次 `C:\Program Files\obs-studio\core\win-dshow\data\virtualcam-install.bat`，再重開瀏覽器核對。
+
+### 收音橋接：手機咪 → VB-Audio Virtual Cable → 瀏覽器 `voiceInput.js`
+
+**切勿依賴 `SDL_AUDIODEVICE`。** `scrcpy 5.x`（實測 5.0.1）的 `SDL3.dll` 會忽略此設定而不報錯，`scrcpy` 亦沒有 `--audio-device` 選項。手機咪聲可能直接由系統預設喇叭播出，引起回授。
+
+1. 在 Windows 音效內容把播放端 **`CABLE Input (VB-Audio Virtual Cable)`** 及錄音端 **`CABLE Output (VB-Audio Virtual Cable)`** 都設為 **48000 Hz, 24-bit**。Windows 常把 `CABLE Output` 預設為 `44100 Hz`，造成 `48 → 44.1 → 16 kHz` 兩次重採樣。兩端用 48 kHz 可配合 `mcAudio.js` 的首選取樣率，讓 `voiceInput.js` 以 3:1 整數比降至 16 kHz。
+2. 先靜音實體 PA，戴好密封式有線耳機。另開 PowerShell 執行下列指令，隨即到 Windows **設定 → 系統 → 音效 → 音量混音程式 (Volume mixer) → 應用程式 (Apps) → `scrcpy.exe`**，必須把輸出選為 **`CABLE Input (VB-Audio Virtual Cable)`**。Windows 會按執行檔記住設定，毋須更改全機預設 PA 輸出。
+
+```powershell
+scrcpy --serial=<ADB序號> --no-video --audio-source=mic --audio-buffer=20 --audio-output-buffer=5
+```
+
+3. 對手機咪試講，核對 `CABLE Output` 錄音電平有反應，確認咪聲沒有送到預設喇叭。需要時可改試 `--audio-source=mic-unprocessed` 或 `--audio-source=mic-voice-recognition`，重開後再核對輸出。
+4. 主投影解鎖聲音及授權後，後台咪輸入選 **`CABLE Output (VB-Audio Virtual Cable)`**，MC 輸出選有線耳機。**MC 輸出絕不可選 `CABLE Input`**，以免形成迴路。按「套用並自檢」。MeanVC2 不開返聽。
+5. 試完停咪、停鏡頭，關閉虛擬攝影機及兩個 `scrcpy` 程序。確認手機咪已截聲，才恢復 PA。
+
+## 正式演出日收音硬性規範（近講式有線頭戴耳麥規則）
+
+**禁止**用手機 `scrcpy` 配虛擬音源線、筆電內置咪或藍牙 HFP 耳麥。無線及橋接路徑有延遲、抖動及斷線風險，內置咪易收 PA 串音。藍牙通話模式會降質，瀏覽器不能單憑取樣率準確辨識。
+
+**必須用近講式有線頭戴式耳麥（Close-talking wired USB / 3.5 mm headset mic）**，或用獨立有線 USB 聲卡接有線近講咪。
+
+- 咪固定在嘴角旁 2–3 cm，減少 PA 串音。關閉硬件原咪直通，現場只出一路處理後的聲音。
+- 保持後台「啟用 WebRTC 回音消除與降噪（AEC/NS）」開啟。切換後重跑「變聲自檢」。
+- MeanVC2（約 230 ms）只限後台無返聽操作，勿開耳機返聽。
+- 聲音異常或回授立即按 `Shift+X`，由 PA 混音台確認靜音，未確認先截聲。依[現場操作卡](operator-card.md)恢復至待命，再選 3A 備播、3B 影片或 3C 真人。
