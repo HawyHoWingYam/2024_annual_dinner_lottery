@@ -937,16 +937,17 @@ test('recovery skips revoked seats and tolerates isolated offline clients withou
   await f.fire(9100);
   await f.post('revoke', { seatNonce: 'revoked_seat', minVer: 2 });
   f.at(10100);
-  await f.send(activeWs, { type: 'batch', roundId: 'revoked-recovery', seq: 1, delta: 20 });
+  await f.send(activeWs, { type: 'batch', roundId: 'revoked-recovery', seq: 1, delta: 1 });
   f.cold();
   const resumedActive = await f.join('red', 'active_seat');
-  assert.equal((await f.send(resumedActive, { type: 'batch', roundId: 'revoked-recovery', seq: 1, delta: 20 })).ok, true);
+  assert.equal((await f.send(resumedActive, { type: 'batch', roundId: 'revoked-recovery', seq: 1, delta: 1 })).ok, true);
   await f.fire(38000);
   assert.equal(f.saved().state, 'SEALED');
-  assert.equal(f.saved().sealedResult.coopTotal, 20);
-  await f.post('publish');
+  assert.equal(f.saved().sealedResult.coopTotal, 1);
+  assert.equal(f.saved().abortReason, null);
+  assert.equal((await f.post('publish')).state, 'PUBLISHED');
 
-  // Case 2: 6-player room with 1 offline client seals after reload, while systemic loss still aborts.
+  // Case 2: 6-player room with 1 offline client seals after reload, with a guaranteed lead.
   f.at(50000);
   await f.post('round', { roundId: 'isolated-offline' });
   const onlinePeers = [];
@@ -956,16 +957,151 @@ test('recovery skips revoked seats and tolerates isolated offline clients withou
   f.at(c2.startAt + 5100);
   // 5 of 6 players submit batch 1; purple's phone slept.
   for (const peer of onlinePeers.slice(0, 5)) {
-    await f.send(peer, { type: 'batch', roundId: 'isolated-offline', seq: 1, delta: 10 });
+    await f.send(peer, { type: 'batch', roundId: 'isolated-offline', seq: 1, delta: 100 });
   }
   await f.fire(c2.startAt + 6000);
   f.cold();
   // Trigger reload during RUNNING; 5/6 already have batch 1, only 1/6 (<=20%) is offline.
   await f.snapshot();
+  assert.equal(f.room.core.recoveryThrough, 1);
+  f.at(c2.startAt + 10100);
+  for (const peer of onlinePeers.slice(0, 5)) {
+    assert.ok((await f.send(peer, { type: 'batch', roundId: 'isolated-offline', seq: 2, delta: 1 })).ok);
+  }
   await f.fire(c2.sealAt);
   assert.equal(f.saved().state, 'SEALED');
-  assert.equal(f.saved().sealedResult.coopTotal, 50);
-  await f.post('publish');
+  assert.equal(f.saved().sealedResult.coopTotal, 505);
+  assert.equal(f.saved().abortReason, null);
+  assert.equal((await f.post('publish')).state, 'PUBLISHED');
+});
+
+const unsafe = 'RECOVERY_SCORE_SWING_UNSAFE';
+
+test('cold reload losing six of 42 seats on one team aborts across storage, HTTP and WS', async t => {
+  const f = roomFixture(t);
+  await f.post('round', { roundId });
+  const peers = [];
+  for (const id of TEAM_IDS) {
+    for (let i = 0; i < 7; i++) {
+      peers.push({ ws: await f.join(id, nonce(id + i)), id, lost: id === 'blue' && i > 0 });
+    }
+  }
+  const clock = await f.post('countdown');
+  f.at(clock.startAt + 5100);
+  const send = (ws, delta) => f.send(ws, { type: 'batch', roundId, seq: 1, delta });
+  for (const { ws, id, lost } of peers) {
+    if (!lost) assert.ok((await send(ws, id === 'red' ? 50 : 10)).ok);
+  }
+  await f.fire(clock.startAt + 5200);
+  for (const { ws, lost } of peers) {
+    if (lost) assert.ok((await send(ws, 100)).ok);
+  }
+  assert.equal(f.room.core.teamTotal.blue, 610);
+  f.cold();
+  const recovered = await f.snapshot();
+  assert.equal(recovered.teams.red.totalTaps, 350);
+  assert.equal(recovered.teams.blue.totalTaps, 10);
+  await f.fire(clock.sealAt);
+  const broadcast = peers[0].ws.messages.at(-1);
+  assert.equal(broadcast.type, 'state');
+  f.cold();
+  for (const state of [f.saved(), await f.snapshot(), await f.snapshot(false), broadcast]) {
+    assert.equal(state.state, 'ABORTED');
+    assert.equal(state.sealedResult, null);
+    assert.equal(state.abortReason, unsafe);
+  }
+  assert.equal((await f.post('publish', {}, 409)).ok, false);
+});
+
+// Each row lists accepted batches in sequence order. null marks a missing batch.
+function recoveredGame(rows, options = {}, through = 1) {
+  const core = game(options);
+  for (const id of TEAM_IDS) {
+    const batches = rows[id] ?? Array(through).fill(0);
+    batches.forEach((delta, i) => {
+      if (delta !== null) assert.ok(submit(core, i + 1, delta, { seatNonce: nonce(id) }).ok);
+    });
+  }
+  core.recoveryThrough = through;
+  return core;
+}
+
+function checkRecovery(core, expected) {
+  assert.equal(core.advanceClock(core.sealAt), expected);
+  assert.equal(core.abortReason, expected === 'ABORTED' ? unsafe : null);
+  assert.equal(core.sealedResult === null, expected === 'ABORTED');
+}
+
+test('one missing seat can overtake a one-tap lead or break an observed race tie', () => {
+  checkRecovery(recoveredGame({ red: [1], blue: [null] }), 'ABORTED');
+  checkRecovery(recoveredGame({ red: [10], blue: [null, 10] }), 'ABORTED');
+});
+
+test('race compares remaining round budget against the gap using locked denominators', () => {
+  for (const lead of [51, 50]) {
+    const core = lobby({ maxTapsPerRound: 100, allowEmptyTeams: true });
+    for (const id of ['red', 'blue', 'blue2']) {
+      assert.ok(core.claimSeat(nonce(id), id === 'red' ? 'red' : 'blue', 1, 0).ok);
+    }
+    assert.ok(core.startCountdown(0).ok);
+    assert.ok(submit(core, 1, lead).ok);
+    assert.ok(submit(core, 1, 0, { seatNonce: nonce('blue2') }).ok);
+    assert.ok(submit(core, 2, 90, { seatNonce: nonce('blue') }).ok);
+    core.recoveryThrough = 1;
+    // Blue can rise from 90/2 to 100/2 at most.
+    checkRecovery(core, lead === 51 ? 'SEALED' : 'ABORTED');
+  }
+});
+
+test('charge can tie an earlier finish even when later taps exhausted the cap', () => {
+  const options = { mode: 'charge', chargeTarget: 80, maxTapsPerRound: 100 };
+  checkRecovery(recoveredGame({ red: [80], blue: [null, 100] }, options), 'ABORTED');
+});
+
+test('charge protects a guaranteed finish and an unreachable trailing team', () => {
+  const options = { mode: 'charge', chargeTarget: 80 };
+  checkRecovery(recoveredGame({ red: [80, null], blue: [80, 0] }, options, 2), 'SEALED');
+  const unreachable = { ...options, chargeTarget: 150 };
+  checkRecovery(recoveredGame({ red: [100, 2], blue: [null, 1] }, unreachable), 'SEALED');
+  // Blue cannot catch red, but could break the tie for second.
+  checkRecovery(recoveredGame({ red: [100, 2], blue: [null] }, unreachable), 'ABORTED');
+});
+
+test('charge aborts if one of two tied finishers could have finished earlier', () => {
+  checkRecovery(recoveredGame({ red: [0, 80], blue: [null, 80] },
+    { mode: 'charge', chargeTarget: 80 }), 'ABORTED');
+});
+
+test('charge later missing batch can consume budget before the observed first finish', () => {
+  const rows = { red: [80, null], blue: [0, 80] };
+  const options = { mode: 'charge', chargeTarget: 80 };
+  checkRecovery(recoveredGame(rows, { ...options, maxTapsPerRound: 100 }, 2), 'ABORTED');
+  checkRecovery(recoveredGame(rows, options, 2), 'SEALED');
+});
+
+test('coop aborts only if the missing budget can change the unlock', () => {
+  // Even a room-wide loss is safe when the target remains unreachable.
+  const missing = Object.fromEntries(TEAM_IDS.map(id => [id, [null]]));
+  checkRecovery(recoveredGame(missing, { mode: 'coop', coopTarget: 601 }), 'SEALED');
+  for (const coopTarget of [10, 110, 111]) {
+    const core = recoveredGame({ red: [10], blue: [null] }, { mode: 'coop', coopTarget });
+    checkRecovery(core, coopTarget === 110 ? 'ABORTED' : 'SEALED');
+  }
+});
+
+test('recovery reason survives checkpoint restore and clears on reset or new round', () => {
+  const core = recoveredGame({ blue: [null] });
+  checkRecovery(core, 'ABORTED');
+  const json = core.toCheckpointJson();
+  const restored = RaceCore.fromCheckpointJson(json);
+  assert.equal(restored.abortReason, unsafe);
+  assert.ok(restored.reset().ok);
+  assert.equal(restored.abortReason, null);
+  assert.ok(core.createRound({ roundId: 'next' }).ok);
+  assert.equal(core.abortReason, null);
+  const legacy = JSON.parse(json);
+  delete legacy.abortReason;
+  assert.equal(RaceCore.fromCheckpointJson(JSON.stringify(legacy)).abortReason, null);
 });
 
 test('portal preserves WeChat fragment for Safari handoff, keeps offline tapping on reconnect, caps final jitter and surfaces ack errors', async () => {

@@ -60,6 +60,7 @@ export class RaceCore {
     this.teamTotal = zeros();
     this.teamCheckpointDelta = byTeam(() => []);
     this.sealedResult = null;
+    this.abortReason = null;
     this.lastConflict = null;
     this.recoveryThrough = 0;
     return { ok: true };
@@ -146,32 +147,99 @@ export class RaceCore {
     if (this.state === 'COUNTDOWN' && nowMs >= this.startAt) this.state = 'RUNNING';
     if (this.state === 'RUNNING' && nowMs >= this.endAt) this.state = 'SETTLING';
     if (this.state === 'SETTLING' && nowMs >= this.sealAt) {
-      if (this.recoveryThrough) {
-        let eligibleCount = 0;
-        let missingCount = 0;
-        for (const nonce of this.lockedSeats) {
-          const seat = this.seats.get(nonce);
-          if (!seat || seat.revoked) continue;
-          eligibleCount++;
-          for (let n = 1; n <= this.recoveryThrough; n++) {
-            if (!seat.acceptedBatches.has(n)) {
-              missingCount++;
-              break;
-            }
-          }
-        }
-        // Abort only on systemic recovery loss (or zero recovered seats),
-        // not over isolated offline/sleeping clients or revoked seats.
-        const maxMissing = Math.floor(eligibleCount * 0.2);
-        if (eligibleCount > 0 && (missingCount > maxMissing || missingCount === eligibleCount)) {
-          this.abort();
-          return this.state;
-        }
+      if (this.recoveryThrough > 0 && !this.canSafelySettleAfterRecovery()) {
+        this.abort('RECOVERY_SCORE_SWING_UNSAFE');
+        return this.state;
       }
       this.sealedResult = this.settle();
       this.state = 'SEALED';
     }
     return this.state;
+  }
+
+  canSafelySettleAfterRecovery() {
+    const limit = Math.min(this.batchCount, this.recoveryThrough);
+    if (limit <= 0) return true;
+
+    const { teams, coopTotal } = this.stats(this.sealAt);
+    const batchCap = BigInt(this.maxTapsPerBatch);
+    const roundCap = BigInt(this.maxTapsPerRound);
+    const charge = this.mode === 'charge';
+    const delta = byTeam(() => 0n);
+    const lower = charge && byTeam(id => teams[id].checkpointTotals.map(BigInt));
+    const upper = charge && byTeam(id => [...lower[id]]);
+    for (const nonce of this.lockedSeats) {
+      const seat = this.seats.get(nonce);
+      if (!seat || seat.revoked) continue;
+      const { teamId, acceptedBatches } = seat;
+      let missing = 0n;
+      for (let n = 1; n <= limit; n++) {
+        if (!acceptedBatches.has(n)) missing++;
+      }
+      if (!missing) continue;
+      const confirmed = BigInt(seat.confirmedTaps);
+      if (!charge) {
+        const remaining = roundCap > confirmed ? roundCap - confirmed : 0n;
+        const potential = missing * batchCap;
+        delta[teamId] += potential < remaining ? potential : remaining;
+        continue;
+      }
+
+      // Either side of a checkpoint could have consumed the round budget first.
+      let prefix = 0n;
+      let missingPrefix = 0n;
+      for (let m = 1; m <= this.batchCount; m++) {
+        prefix += BigInt(acceptedBatches.get(m) ?? 0);
+        if (m <= limit && !acceptedBatches.has(m)) missingPrefix++;
+        const possible = prefix + missingPrefix * batchCap;
+        upper[teamId][m] += (possible < roundCap ? possible : roundCap) - prefix;
+        const missingAfter = missing - missingPrefix;
+        if (missingAfter > 0n) {
+          const after = confirmed - prefix + missingAfter * batchCap;
+          const budget = after < roundCap ? roundCap - after : 0n;
+          if (budget < prefix) lower[teamId][m] -= prefix - budget;
+        }
+      }
+    }
+
+    if (this.mode === 'coop') {
+      const total = BigInt(coopTotal);
+      const target = BigInt(this.coopTarget);
+      return total >= target || TEAM_IDS.reduce((sum, id) => sum + delta[id], total) < target;
+    }
+
+    const bounds = byTeam(id => {
+      const denom = BigInt(teams[id].denom);
+      const total = BigInt(teams[id].totalTaps);
+      // Race uses the same average comparison as two charge non-finishers.
+      if (!charge) return { denom, low: total, high: total + delta[id],
+        earliest: Infinity, latest: Infinity, observed: Infinity };
+      const threshold = BigInt(this.chargeTarget) * denom;
+      const firstReach = totals => {
+        for (let m = 1; m <= this.batchCount; m++) {
+          if (totals[m] >= threshold) return m;
+        }
+        return Infinity;
+      };
+      return { denom, low: lower[id][this.batchCount], high: upper[id][this.batchCount],
+        earliest: firstReach(upper[id]), latest: firstReach(lower[id]),
+        observed: teams[id].reachedSeq ?? Infinity };
+    });
+    const alwaysAhead = (a, b) => a.latest < b.earliest ||
+      (b.earliest === Infinity && a.low * b.denom > b.high * a.denom);
+    const fixedTie = team => team.observed === Infinity
+      ? team.earliest === Infinity && team.low === team.high
+      : team.earliest === team.observed && team.latest === team.observed;
+
+    for (const [i, a] of TEAM_IDS.entries()) {
+      for (const b of TEAM_IDS.slice(i + 1)) {
+        const order = compare(teams[a], teams[b], this.mode);
+        if (order < 0 && !alwaysAhead(bounds[a], bounds[b])) return false;
+        if (order > 0 && !alwaysAhead(bounds[b], bounds[a])) return false;
+        if (order === 0 && !(fixedTie(bounds[a]) && fixedTie(bounds[b]))) return false;
+      }
+    }
+    return true;
   }
 
   publish() {
@@ -180,11 +248,12 @@ export class RaceCore {
     return { ok: true };
   }
 
-  abort() {
+  abort(reason = null) {
     if (!this.active && this.state !== 'SEALED') return fail('INVALID_STATE');
     this.state = 'ABORTED';
     this.sealedResult = null;
-    return { ok: true };
+    this.abortReason = typeof reason === 'string' && reason ? reason : null;
+    return { ok: true, ...(this.abortReason ? { abortReason: this.abortReason } : {}) };
   }
 
   submitBatch({ seatNonce, connEpoch, roundId, seq, delta, missedBatches = [] }, nowMs) {
@@ -306,6 +375,7 @@ export class RaceCore {
     return {
       ...this.clock(nowMs),
       ...this.stats(nowMs),
+      abortReason: this.abortReason,
       sealedResult: this.state === 'PUBLISHED' ? this.sealedResult : null,
     };
   }
@@ -314,6 +384,7 @@ export class RaceCore {
     return {
       ...this.clock(nowMs),
       ...this.stats(nowMs),
+      abortReason: this.abortReason,
       sealedResult: this.sealedResult,
       telemetry: { ...this.telemetry },
     };
