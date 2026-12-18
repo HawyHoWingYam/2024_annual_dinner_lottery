@@ -419,8 +419,31 @@ function parsePoolQuotasCsv(csvText) {
   return { rows, errors };
 }
 
+function isReservedWindowsDeviceName(filename) {
+  return typeof filename === "string" &&
+    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(filename.split(".", 1)[0].replace(/ +$/, ""));
+}
+
 function isSafeMediaFilename(name) {
-  return !/[\\/:*?"<>|\x00-\x1F\x7F]/.test(name) && !name.includes("..") && !name.trimEnd().endsWith(".");
+  if (name == null) return true;
+  if (typeof name !== "string") return false;
+  if (/[\u0000-\u001f\u007f\\/<>:"|?*]/.test(name)) return false;
+
+  const trimmed = name.trim();
+  if (!trimmed) return true;
+  // Load lazily because mediaStore imports help, which imports csvData.
+  const mediaStore = require("./mediaStore");
+  const { ALLOWED_VIDEO_EXTENSIONS } = mediaStore;
+  if (typeof mediaStore.validateExistingVideoFilename === "function") {
+    return mediaStore.validateExistingVideoFilename(trimmed).ok;
+  }
+
+  // Match mediaStore versions that provide validateExistingVideoFilename.
+  if (trimmed.includes("..") || path.basename(trimmed) !== trimmed ||
+      trimmed.startsWith(".") || /[. ]$/.test(trimmed)) return false;
+  if (isReservedWindowsDeviceName(trimmed)) return false;
+  const ext = path.extname(trimmed).toLowerCase();
+  return ALLOWED_VIDEO_EXTENSIONS.has(ext) && Boolean(trimmed.slice(0, -ext.length).trim());
 }
 
 function parseAwardsCsv(csvText) {
@@ -482,7 +505,9 @@ function parseAwardsCsv(csvText) {
     if (!sectionTitle) rowErrors.push(`第 ${rowNumber} 列：section_title 不可為空`);
     if (!name) rowErrors.push(`第 ${rowNumber} 列：name 不可為空`);
     if (!isSafeMediaFilename(raw.video_file)) {
-      rowErrors.push(`第 ${rowNumber} 列：video_file「${videoFile}」僅能填寫純檔名（不可包含路徑斜線或 ..）`);
+      const { ALLOWED_VIDEO_EXTENSIONS } = require("./mediaStore");
+      rowErrors.push(`第 ${rowNumber} 列：video_file「${videoFile}」檔名無效，請填寫純檔名，` +
+        `不可使用 Windows 保留裝置名稱，僅支援 ${Array.from(ALLOWED_VIDEO_EXTENSIONS).join(" / ")}`);
     }
 
     if (rowErrors.length > 0) {
@@ -768,6 +793,7 @@ module.exports = {
   parseParticipantsCsv,
   parsePrizesCsv,
   parsePoolQuotasCsv,
+  isSafeMediaFilename,
   parseAwardsCsv,
   formatCsv,
   getTemplateCsv,

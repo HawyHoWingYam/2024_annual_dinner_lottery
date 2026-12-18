@@ -22,6 +22,7 @@ const {
   parseParticipantsCsv,
   parsePrizesCsv,
   parsePoolQuotasCsv,
+  isSafeMediaFilename,
   parseAwardsCsv,
   formatCsv,
   getTemplateCsv,
@@ -704,18 +705,65 @@ test("awards require winners and scope private identity collisions to nonempty s
   assert.doesNotMatch(result.errors.join(), /Secret/);
 });
 
-test("award media accepts Unicode filenames and rejects paths, streams and control characters", () => {
-  const parseFile = file => parseAwardsCsv(formatCsv(["section_id", "section_title", "name", "video_file"],
+function parseAwardVideo(file) {
+  return parseAwardsCsv(formatCsv(["section_id", "section_title", "name", "video_file"],
     [["S", "Award", "Name", file]]));
+}
+
+test("award media accepts Unicode filenames and rejects paths, streams and control characters", () => {
   for (const file of [
     "../evil.mp4", "sub/a.mp4", "sub\\a.mp4", "C:evil.mp4", "clip.mp4:zone", "clip.mp4.", ".", "..",
     "clip.mp4\n", ...Array.from('\0\x01\x1f\x7f\r\n\t*?"<>|', ch => "clip.mp4" + ch + "foo")
   ]) {
-    assert.match(parseFile(file).errors.join(), /video_file/, JSON.stringify(file));
+    assert.equal(isSafeMediaFilename(file), false, JSON.stringify(file));
+    assert.match(parseAwardVideo(file).errors.join(), /video_file/, JSON.stringify(file));
+  }
+  assert.equal(isSafeMediaFilename("clip.mp4\t"), false);
+  assert.equal(isSafeMediaFilename("\t"), false);
+  for (const cell of ['"clip.mp4\t"', '"\t"']) {
+    const result = parseAwardsCsv("section_id,section_title,name,video_file\nS,Award,Name," + cell);
+    assert.match(result.errors.join(), /video_file/, JSON.stringify(cell));
   }
   for (const file of ["中文影片 (1).mp4", "backup-2026_v2.mp4", "backup.mp4", "award-clip (1).mp4"]) {
-    assert.deepEqual(parseFile(file).errors, []);
+    assert.deepEqual(parseAwardVideo(file).errors, []);
   }
+});
+
+test("awards CSV accepts spaces around quoted fields", () => {
+  const result = parseAwardsCsv('section_id,section_title,name,video_file\nS1, "Award" , "Name" , "clip.mp4" ');
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.rows[0].videoFile, "clip.mp4");
+});
+
+test("award media rejects Windows device names, hidden files and unsupported formats", () => {
+  const ports = Array.from({ length: 9 }, (_, i) => [`COM${i + 1}.mp4`, `LPT${i + 1}.mp4`]).flat();
+  for (const file of [
+    "CON.mp4", "con.mp4", "PRN.webm", "AUX.mov", "NUL.m4v", ...ports,
+    "CON .mp4", "nul.backup.mp4", "  NUL.mp4  ",
+    "clip.avi", "clip.mkv", "clip.exe", "clip.html", "clip.svg", "clip.txt",
+    "clip.mp4.txt", "clip", ".mp4", ".hidden.mp4", " .mp4"
+  ]) {
+    assert.equal(isSafeMediaFilename(file), false, file);
+    assert.match(parseAwardVideo(file).errors.join(), /video_file.*Windows.*\.mp4 \/ \.webm \/ \.mov \/ \.m4v/, file);
+  }
+});
+
+test("award media accepts lookalikes, supported formats and optional blank cells", () => {
+  for (const file of [
+    "console.mp4", "con1.mp4", "com10.mp4", "lpt0.mp4", "annual.webm",
+    "clip.mp4", "clip.MP4", "clip.webm", "clip.WebM", "clip.mov", "clip.MOV",
+    "clip.m4v", "clip.M4V", "中文影片 (1).mov", " clip.mp4 ", "", "   ", undefined, null
+  ]) {
+    assert.equal(isSafeMediaFilename(file), true, file);
+    const result = parseAwardVideo(file);
+    assert.deepEqual(result.errors, [], file);
+    assert.equal(result.rows[0].videoFile, (file ?? "").trim());
+  }
+  assert.deepEqual(parseAwardsCsv("section_id,section_title,name\nS,Award,Name").errors, []);
+});
+
+test("award media rejects non-string values other than null and undefined", () => {
+  for (const value of [123, {}, []]) assert.equal(isSafeMediaFilename(value), false);
 });
 
 test("seeded CSV fuzz preserves valid records, privacy, section consistency and expansion caps", () => {
