@@ -2,10 +2,16 @@ import { TEAM_IDS } from './hmac.js';
 import { RaceCore } from './raceCore.js';
 
 const commands = ['round', 'countdown', 'publish', 'abort', 'reset', 'revoke'];
-const WS_BUCKET_CAPACITY = 12;
-const WS_REFILL_PER_MS = 2 / 1000;
-const WS_MAX_RATE_VIOLATIONS = 3;
-const WS_MAX_INVALID_FRAMES = 5;
+export const ADMIN_OPS_MAX_ROWS = 500;
+export const WS_BUCKET_CAPACITY = 12;
+export const WS_REFILL_PER_MS = 2 / 1000;
+export const WS_MAX_RATE_VIOLATIONS = 3;
+export const WS_MAX_INVALID_FRAMES = 5;
+export const SEAT_LIMIT_WINDOW_MS = 60_000;
+export const SEAT_LIMIT_MAX_ENTRIES = 2048;
+export const WS_RECONNECT_WINDOW_MS = 30_000;
+export const WS_RECONNECT_MAX_PER_WINDOW = 10;
+export const WS_PENALTY_COOLDOWN_MS = 10_000;
 const json = (body, status = 200) => Response.json(body, {
   status, headers: { 'Cache-Control': 'no-store' },
 });
@@ -27,7 +33,11 @@ export class RaceRoom {
     this.env = env;
     this.core = null;
     this.lobbyReconciled = false;
-    this.socketLimits = new WeakMap();
+    this.seatLimits = new Map();
+    this.alarmScheduled = false;
+    this.checkpointDirty = false;
+    this.adminOpsCount = null;
+    this.lastAdminOpAt = null;
   }
 
   ensureLoaded() {
@@ -41,6 +51,9 @@ export class RaceRoom {
     const [row] = sql.exec("SELECT v FROM kv_checkpoint WHERE k = 'state'").toArray();
     // Revocation floors are included in the same commit as their audit rows.
     this.core = row ? RaceCore.fromCheckpointJson(row.v) : new RaceCore();
+    this.checkpointDirty = false;
+    this.adminOpsCount = null;
+    this.lastAdminOpAt = null;
     const core = this.core;
     this.resumed = !!row && core.active;
     this.lobbyReconciled = false;
@@ -65,6 +78,24 @@ export class RaceRoom {
     const result = this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO kv_checkpoint (k, v) VALUES ('state', ?)", this.core.toCheckpointJson());
     telemetry.sqliteWrites += result.rowsWritten - 1;
+    this.checkpointDirty = false;
+  }
+
+  async scheduleAlarm(time) {
+    this.alarmScheduled = true;
+    await this.ctx.storage.setAlarm(time);
+  }
+
+  async clearAlarm() {
+    this.alarmScheduled = false;
+    await this.ctx.storage.deleteAlarm();
+  }
+
+  async wakeLobbyAlarm(now) {
+    if (this.core.state === 'LOBBY' && !this.alarmScheduled) {
+      this.core.telemetry.alarmWrites++;
+      await this.scheduleAlarm(now + 1000);
+    }
   }
 
   async broadcastToTeams(messageObj) {
@@ -94,12 +125,16 @@ export class RaceRoom {
   async advance(now, alarm = false) {
     const core = this.core;
     const before = core.state;
+    if (alarm) this.alarmScheduled = false;
     if (!core.active) return;
     if (core.state === 'LOBBY') this.reconcileLobbySeats(now);
     if (alarm) core.telemetry.alarmInvocations++;
     core.advanceClock(now);
     if (alarm || !core.active) {
-      const schedule = core.active;
+      // Park clean lobbies even with open sockets. Flush disconnected seats once.
+      const lobby = core.state === 'LOBBY';
+      if (lobby && !this.checkpointDirty) return;
+      const schedule = lobby ? this.ctx.getWebSockets('player').some(ws => ws.readyState === 1) : core.active;
       if (schedule || !alarm) core.telemetry.alarmWrites++;
       try {
         this.ctx.storage.transactionSync(() => this.checkpoint());
@@ -109,9 +144,9 @@ export class RaceRoom {
       }
       if (schedule) {
         const boundary = { COUNTDOWN: core.startAt, RUNNING: core.endAt, SETTLING: core.sealAt }[core.state];
-        await this.ctx.storage.setAlarm(Math.min(now + 1000, boundary ?? Infinity));
+        await this.scheduleAlarm(Math.min(now + 1000, boundary ?? Infinity));
       } else if (!alarm) {
-        await this.ctx.storage.deleteAlarm();
+        await this.clearAlarm();
       }
     }
     if (core.state !== before) await this.announce(now);
@@ -168,6 +203,11 @@ export class RaceRoom {
     }
   }
 
+  maxAdminOps() {
+    const cap = Number(this.env?.ADMIN_OPS_MAX_ROWS);
+    return Number.isSafeInteger(cap) && cap > 0 ? cap : ADMIN_OPS_MAX_ROWS;
+  }
+
   async admin(name, body, now) {
     const { storage } = this.ctx;
     const { opId, seatNonce } = body;
@@ -182,28 +222,48 @@ export class RaceRoom {
 
     const core = this.core;
     const wasActive = core.active;
+    const wasDirty = this.checkpointDirty;
     const before = core.toCheckpointJson();
     const result = { ...this.command(name, body, now), opId, ...core.clock(now) };
     const status = result.ok ? 200 : 409;
-    const start = result.ok && name === 'round';
+    const startRound = result.ok && name === 'round';
+    const startCountdown = result.ok && name === 'countdown';
     const stop = result.ok && name === 'abort' && wasActive;
-    if (start || stop) core.telemetry.alarmWrites++;
+    if (startRound || startCountdown || stop) core.telemetry.alarmWrites++;
     try {
       storage.transactionSync(() => {
         if (name === 'revoke' && result.ok) {
           this.write('INSERT OR REPLACE INTO revocations (seat_nonce, min_ver, op_id, updated_at) VALUES (?, ?, ?, ?)',
             seatNonce, result.minVer, opId, now);
         }
+        if (this.adminOpsCount === null) {
+          const [meta] = storage.sql.exec('SELECT COUNT(*) AS n, COALESCE(MAX(created_at), 0) AS max_at FROM admin_ops').toArray();
+          this.adminOpsCount = meta?.n ?? 0;
+          this.lastAdminOpAt = meta?.max_at ?? 0;
+        }
+        // Keep insertion order even when commands share a millisecond.
+        const opCreatedAt = Math.max(now, this.lastAdminOpAt + 1);
         this.write('INSERT INTO admin_ops (op_id, response_json, created_at) VALUES (?, ?, ?)',
-          opId, JSON.stringify({ requestKey, result, status }), now);
+          opId, JSON.stringify({ requestKey, result, status }), opCreatedAt);
+        this.adminOpsCount++;
+        this.lastAdminOpAt = opCreatedAt;
+        const cap = this.maxAdminOps();
+        if (this.adminOpsCount > cap) {
+          this.write('DELETE FROM admin_ops WHERE op_id NOT IN (SELECT op_id FROM admin_ops ORDER BY created_at DESC, op_id DESC LIMIT ?)', cap);
+          this.adminOpsCount = cap;
+        }
         this.checkpoint();
       });
     } catch (err) {
       this.core = RaceCore.fromCheckpointJson(before);
+      this.checkpointDirty = wasDirty;
+      this.adminOpsCount = null;
+      this.lastAdminOpAt = null;
       throw err;
     }
-    if (start) await storage.setAlarm(now + 1000);
-    if (stop) await storage.deleteAlarm();
+    if (startRound) await this.scheduleAlarm(now + 1000);
+    else if (startCountdown) await this.scheduleAlarm(Math.min(now + 1000, core.startAt ?? Infinity));
+    if (stop) await this.clearAlarm();
     if (name === 'revoke' && result.ok) this.closeRevoked(seatNonce, result.minVer);
     if (result.ok && name !== 'revoke') await this.announce(now);
     return json(result, status);
@@ -218,12 +278,15 @@ export class RaceRoom {
   // A hibernated attachment can be newer than the last 1s checkpoint.
   // Reconcile only this seat, without enumerating the room on wake-up.
   restoreClaim(identity, now) {
-    if (!this.resumed || identity.roundId !== this.core.roundId || !this.core.active) return;
+    if (!this.resumed || identity.roundId !== this.core.roundId || !this.core.active) return false;
     const { teamId, seatNonce, connEpoch, ver, connectedAt } = identity;
-    if (connEpoch <= (this.core.seats.get(seatNonce)?.connEpoch ?? 0)) return;
+    if (connEpoch <= (this.core.seats.get(seatNonce)?.connEpoch ?? 0)) return false;
     const seenAt = Number.isSafeInteger(connectedAt) ? connectedAt : now;
     const claim = this.core.claimSeat(seatNonce, teamId, ver, seenAt);
-    if (claim.ok) this.core.seats.get(seatNonce).connEpoch = connEpoch;
+    if (!claim.ok) return false;
+    this.core.seats.get(seatNonce).connEpoch = connEpoch;
+    this.checkpointDirty = true;
+    return true;
   }
 
   reconcileLobbySeats(now) {
@@ -237,15 +300,58 @@ export class RaceRoom {
     }
   }
 
-  upgrade(request, now) {
+  getSeatLimit(seatNonce, now) {
+    const limits = this.seatLimits;
+    let entry = limits.get(seatNonce);
+    if (entry) {
+      limits.delete(seatNonce);
+      entry.tokens = Math.min(WS_BUCKET_CAPACITY, entry.tokens + Math.max(0, now - entry.lastAt) * WS_REFILL_PER_MS);
+      entry.lastAt = now;
+      entry.connectTimes = entry.connectTimes.filter(ts => now - ts < WS_RECONNECT_WINDOW_MS);
+      if (entry.lastViolationAt > 0 && now - entry.lastViolationAt >= SEAT_LIMIT_WINDOW_MS) {
+        entry.rateViolations = entry.invalidFrames = entry.lastViolationAt = 0;
+      }
+      if (entry.blockedUntil > 0 && now >= entry.blockedUntil) {
+        entry.blockedUntil = 0;
+        entry.blockReason = null;
+      }
+    } else {
+      if (limits.size >= SEAT_LIMIT_MAX_ENTRIES) {
+        for (const [key, e] of limits) {
+          if (now - e.lastAt >= SEAT_LIMIT_WINDOW_MS && now >= e.blockedUntil
+              && e.connectTimes.every(ts => now - ts >= WS_RECONNECT_WINDOW_MS)) limits.delete(key);
+        }
+        while (limits.size >= SEAT_LIMIT_MAX_ENTRIES) limits.delete(limits.keys().next().value);
+      }
+      entry = {
+        tokens: WS_BUCKET_CAPACITY, lastAt: now, rateViolations: 0, invalidFrames: 0,
+        lastViolationAt: 0, connectTimes: [], blockedUntil: 0, blockReason: null,
+      };
+    }
+    limits.set(seatNonce, entry);
+    return entry;
+  }
+
+  async upgrade(request, now) {
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return error('UPGRADE_REQUIRED', 426);
     const { teamId, seatNonce, ver } = JSON.parse(request.headers.get('X-Seat'));
+    const limit = this.getSeatLimit(seatNonce, now);
+    const [client, server] = Object.values(new WebSocketPair());
+    if (limit.connectTimes.length >= WS_RECONNECT_MAX_PER_WINDOW) {
+      limit.blockedUntil = Math.max(limit.blockedUntil, now + WS_PENALTY_COOLDOWN_MS);
+      limit.blockReason ??= 'RATE_LIMITED';
+    }
+    if (now < limit.blockedUntil) {
+      this.ctx.acceptWebSocket(server);
+      close(server, 1008, limit.blockReason || 'RATE_LIMITED');
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    limit.connectTimes.push(now);
     const peers = this.ctx.getWebSockets('seat:' + seatNonce);
     if (this.resumed) {
       for (const peer of peers) this.restoreClaim(peer.deserializeAttachment(), now);
     }
     const claim = this.core.claimSeat(seatNonce, teamId, ver, now);
-    const [client, server] = Object.values(new WebSocketPair());
     if (!claim.ok) {
       this.ctx.acceptWebSocket(server);
       close(server, claim.code === 'TOKEN_REVOKED' ? 4003 : 4004, claim.code);
@@ -254,6 +360,8 @@ export class RaceRoom {
       this.ctx.acceptWebSocket(server, ['player', 'team:' + teamId, 'seat:' + seatNonce]);
       server.serializeAttachment({ teamId, seatNonce, ver, connEpoch, roundId: this.core.roundId, connectedAt: now });
       this.core.telemetry.wsAccepted++;
+      this.checkpointDirty = true;
+      await this.wakeLobbyAlarm(now);
       for (const peer of peers) {
         const att = peer.deserializeAttachment();
         if (!att || att.roundId !== this.core.roundId) close(peer, 4004, 'ROUND_CLOSED');
@@ -274,17 +382,15 @@ export class RaceRoom {
     if (!seat || seat.roundId !== core.roundId) return close(ws, 4004, 'ROUND_CLOSED');
     const { seatNonce, connEpoch, ver } = seat;
     if (ver < (core.revokedMinVer.get(seatNonce) ?? 1)) return close(ws, 4003, 'TOKEN_REVOKED');
-    let limit = this.socketLimits.get(ws);
-    if (!limit) {
-      limit = { tokens: WS_BUCKET_CAPACITY, lastAt: now, rateViolations: 0, invalidFrames: 0 };
-      this.socketLimits.set(ws, limit);
-    }
-    const elapsed = Math.max(0, now - limit.lastAt);
-    limit.tokens = Math.min(WS_BUCKET_CAPACITY, limit.tokens + elapsed * WS_REFILL_PER_MS);
-    limit.lastAt = now;
+    const limit = this.getSeatLimit(seatNonce, now);
     if (limit.tokens < 1) {
       limit.rateViolations++;
-      if (limit.rateViolations >= WS_MAX_RATE_VIOLATIONS) return close(ws, 1008, 'RATE_LIMITED');
+      limit.lastViolationAt = now;
+      if (limit.rateViolations >= WS_MAX_RATE_VIOLATIONS) {
+        limit.blockedUntil = now + WS_PENALTY_COOLDOWN_MS;
+        limit.blockReason = 'RATE_LIMITED';
+        return close(ws, 1008, limit.blockReason);
+      }
       return send(ws, JSON.stringify({
         type: 'ack', roundId: core.roundId, serverNow: now, ok: false, code: 'RATE_LIMITED',
       }));
@@ -299,8 +405,13 @@ export class RaceRoom {
     if (msg?.type === 'batch') {
       // Never accept an identity or epoch supplied in a frame.
       result = core.submitBatch({ ...msg, seatNonce, connEpoch }, now);
+      if (result.ok) this.checkpointDirty = true;
     } else if (msg?.type === 'heartbeat') {
       result = core.heartbeat(seatNonce, connEpoch, now);
+      if (result.ok) {
+        this.checkpointDirty = true;
+        await this.wakeLobbyAlarm(now);
+      }
     } else if (msg?.type === 'ping') {
       result = { ok: true };
     } else {
@@ -312,7 +423,12 @@ export class RaceRoom {
     }));
     if (result.code === 'INVALID_MESSAGE') {
       limit.invalidFrames++;
-      if (limit.invalidFrames >= WS_MAX_INVALID_FRAMES) close(ws, 1008, 'TOO_MANY_INVALID_FRAMES');
+      limit.lastViolationAt = now;
+      if (limit.invalidFrames >= WS_MAX_INVALID_FRAMES) {
+        limit.blockedUntil = now + WS_PENALTY_COOLDOWN_MS;
+        limit.blockReason = 'TOO_MANY_INVALID_FRAMES';
+        close(ws, 1008, limit.blockReason);
+      }
     }
   }
 

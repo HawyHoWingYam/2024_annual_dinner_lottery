@@ -13,6 +13,16 @@ export function timingSafeEqualStr(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   const left = encoder.encode(a);
   const right = encoder.encode(b);
+  const subtle = globalThis.crypto?.subtle;
+  if (typeof subtle?.timingSafeEqual === 'function') {
+    if (left.byteLength === right.byteLength) {
+      if (!left.byteLength) return true;
+      return Boolean(subtle.timingSafeEqual(left, right));
+    }
+    // The native primitive requires equal byte lengths.
+    if (right.byteLength) subtle.timingSafeEqual(right, right);
+    return false;
+  }
   let diff = left.length ^ right.length;
   for (let i = 0; i < Math.max(left.length, right.length); i++) {
     diff |= (left[i] ?? 0) ^ (right[i] ?? 0);

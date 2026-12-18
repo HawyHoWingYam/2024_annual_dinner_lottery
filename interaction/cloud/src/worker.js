@@ -10,11 +10,48 @@ function forward(env, path, init) {
   return env.RACE_ROOM.get(id).fetch(new Request('https://room' + path, init));
 }
 
+function isLoopbackHost(hostname) {
+  return ['127.0.0.1', 'localhost', '[::1]', '::1'].includes(hostname);
+}
+
+function parseCanonicalOrigin(value) {
+  if (typeof value !== 'string' || !value || value === 'null' || value.trim() !== value
+      || value.endsWith('/')) return null;
+  // URL parsing can erase dot segments, empty queries and fragment delimiters.
+  if (!/^https?:\/\/[^/\\?#@\s]+$/i.test(value)) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.origin === 'null' || !['https:', 'http:'].includes(parsed.protocol)
+        || parsed.username || parsed.password || parsed.pathname !== '/' || parsed.search || parsed.hash) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function isAllowedWsOrigin(originHeader, requestUrl, env) {
+  if (originHeader === null) {
+    const requireOrigin = [true, '1', 'true'].includes(env.REQUIRE_WS_ORIGIN);
+    return !requireOrigin;
+  }
+  const origin = parseCanonicalOrigin(originHeader);
+  if (!origin) return false;
+  const allowed = env.ALLOWED_WS_ORIGINS;
+  if (typeof allowed === 'string' && allowed.trim()) {
+    return allowed.split(',').some(entry => parseCanonicalOrigin(entry.trim()) === origin);
+  }
+  const requestAllowed = requestUrl.protocol === 'https:'
+    || (requestUrl.protocol === 'http:' && isLoopbackHost(requestUrl.hostname));
+  return requestAllowed && origin === requestUrl.origin;
+}
+
 export default {
   async fetch(request, env) {
-    const { pathname, searchParams } = new URL(request.url);
+    const url = new URL(request.url);
+    const { pathname, searchParams } = url;
     if (pathname === '/ws/player' && request.method === 'GET') {
       if (!env.PLAYER_HMAC_SECRET) return error('NOT_CONFIGURED', 503);
+      if (!isAllowedWsOrigin(request.headers.get('Origin'), url, env)) return error('FORBIDDEN_ORIGIN', 403);
       const seat = await verifySeatToken(searchParams.get('token'), env.PLAYER_HMAC_SECRET);
       if (!seat) return error('UNAUTHORIZED', 401);
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return error('UPGRADE_REQUIRED', 426);
