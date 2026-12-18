@@ -7,7 +7,7 @@ import { RaceCore } from '../cloud/src/raceCore.js';
 import {
   RaceRoom, MAX_ADMIN_BODY_BYTES, ADMIN_OPS_MAX_ROWS, WS_BUCKET_CAPACITY, WS_MAX_INVALID_FRAMES,
   SEAT_LIMIT_MAX_ENTRIES, SEAT_LIMIT_WINDOW_MS, WS_PENALTY_COOLDOWN_MS,
-  WS_RECONNECT_MAX_PER_WINDOW, WS_RECONNECT_WINDOW_MS,
+  WS_RECONNECT_MAX_PER_WINDOW, WS_RECONNECT_WINDOW_MS, RECOVERY_CLOCK_SKEW_MS,
 } from '../cloud/src/raceRoom.js';
 import worker from '../cloud/src/worker.js';
 
@@ -413,6 +413,160 @@ test('successful batches mark the running checkpoint dirty until the next alarm'
   assert.equal(f.saved().teamTotal.red, 12);
 });
 
+for (const [offset, replay] of [[-900, false], [4300, false], [4300, true]]) {
+  test(`cold recovery at start + ${offset}ms with batch 1 replay=${replay}`, async t => {
+    const f = roomFixture(t);
+    assert.equal(RECOVERY_CLOCK_SKEW_MS, 2000);
+    await f.post('round', round);
+    const ws = await f.join();
+    const { startAt, sealAt } = await f.post('countdown');
+    await f.fire(startAt + 4100);
+    const batch = { type: 'batch', roundId: round.roundId, seq: 1, delta: 12 };
+    f.at(startAt + 4600);
+    assert.equal((await f.send(ws, batch)).ok, true);
+    assert.equal(f.room.maxSeenBatch, 1);
+    assert.deepEqual(f.saved().recoveryWatermark,
+      { roundId: round.roundId, maxSeenBatch: 0, lastWallMs: startAt + 4100 });
+    f.cold();
+    f.at(startAt + offset);
+    f.room.ensureLoaded();
+    const { core } = f.room;
+    assert.equal(core.recoveryThrough, offset < 0 ? core.batchCount : 1);
+    if (replay) {
+      f.at(startAt + 5000);
+      assert.equal((await f.send(ws, batch)).ok, true);
+    }
+    await f.fire(sealAt);
+    if (replay) {
+      assert.equal(core.state, 'SEALED');
+      assert.equal(core.sealedResult.teams.red.totalTaps, 12);
+      for (const view of [core.getPublicSnapshot(sealAt), core.getAdminSnapshot(sealAt), core.sealedResult]) {
+        assert.doesNotMatch(JSON.stringify(view), /recoveryWatermark|lastCheckpointAt/);
+      }
+    } else {
+      assert.equal(core.state, 'ABORTED');
+      assert.equal(core.abortReason, 'RECOVERY_SCORE_SWING_UNSAFE');
+      assert.equal(core.sealedResult, null);
+    }
+  });
+}
+
+test('short intervals protect a RAM-only batch even with just lastCheckpointAt', async t => {
+  const f = roomFixture(t);
+  await f.post('round', { ...round, batchIntervalMs: 1000, batchCount: 30 });
+  const ws = await f.join();
+  const { startAt } = await f.post('countdown');
+  await f.fire(startAt + 400);
+  f.at(startAt + 500);
+  assert.equal((await f.send(ws, { type: 'batch', roundId: round.roundId, seq: 1, delta: 12 })).ok, true);
+  const saved = f.saved();
+  assert.equal(saved.lastCheckpointAt, startAt + 400);
+  assert.equal(saved.recoveryWatermark.lastWallMs, saved.lastCheckpointAt);
+  assert.equal(saved.recoveryWatermark.maxSeenBatch, 0);
+  function reload(offset) {
+    f.at(startAt + offset);
+    f.cold();
+    f.room.ensureLoaded();
+    return f.room.core.recoveryThrough;
+  }
+  assert.equal(reload(450), 1);
+  delete saved.recoveryWatermark;
+  f.db.prepare("UPDATE kv_checkpoint SET v=? WHERE k='state'").run(saved.toCheckpointJson());
+  assert.equal(reload(450), 1);
+  assert.equal(reload(399), saved.batchCount);
+});
+
+test('recovery uses the later safe integer timestamp for the current round', async t => {
+  const f = roomFixture(t);
+  await f.post('round', round);
+  const { startAt } = await f.post('countdown');
+  await f.fire(startAt);
+  const saved = f.saved();
+  for (const [wmWall, coreWall, expected] of [
+    [startAt, startAt + 1, startAt + 1],
+    [startAt + 1, startAt, startAt + 1],
+    [startAt + 0.5, startAt, startAt],
+    [startAt, Number.MAX_SAFE_INTEGER + 1, startAt],
+  ]) {
+    saved.recoveryWatermark.lastWallMs = wmWall;
+    saved.lastCheckpointAt = coreWall;
+    f.db.prepare("UPDATE kv_checkpoint SET v=? WHERE k='state'").run(saved.toCheckpointJson());
+    f.cold();
+    f.room.ensureLoaded();
+    assert.equal(f.room.lastWallMs, expected);
+    assert.equal(f.room.core.recoveryThrough, expected > startAt ? saved.batchCount : 0);
+  }
+});
+
+test('legacy recovery without timestamps uses both accepted sequences and wall time', async t => {
+  const f = roomFixture(t);
+  await f.post('round', round);
+  const ws = await f.join();
+  const { startAt } = await f.post('countdown');
+  f.at(startAt + 10000);
+  assert.equal((await f.send(ws, { type: 'batch', roundId: round.roundId, seq: 2, delta: 8 })).ok, true);
+  await f.fire(startAt + 10000);
+  const saved = f.saved();
+  delete saved.lastCheckpointAt;
+  delete saved.recoveryWatermark;
+  f.db.prepare("UPDATE kv_checkpoint SET v=? WHERE k='state'").run(saved.toCheckpointJson());
+  for (const [offset, expected] of [[0, 2], [15000, 3]]) {
+    f.at(startAt + offset);
+    f.cold();
+    f.room.ensureLoaded();
+    assert.equal(f.room.lastWallMs, null);
+    assert.equal(f.room.core.recoveryThrough, expected);
+  }
+});
+
+test('batch progress survives rollback and cold loads but stays local to one round', async t => {
+  const f = roomFixture(t);
+  await f.post('round', round);
+  const ws = await f.join();
+  const { startAt } = await f.post('countdown');
+  await f.fire(startAt);
+  f.at(startAt + 10000);
+  assert.equal((await f.send(ws, { type: 'batch', roundId: round.roundId, seq: 2, delta: 8 })).ok, true);
+  f.storage.failCheckpoint = true;
+  await assert.rejects(f.post('revoke', { seatNonce: seat.seatNonce, minVer: 2 }), /checkpoint failed/);
+  f.storage.failCheckpoint = false;
+  assert.equal(f.room.core.revocationOpRecords, undefined);
+  assert.equal(f.room.maxSeenBatch, 2);
+  assert.equal(f.room.lastWallMs, startAt);
+  // Clock rolls back before the flush, so reload cannot rely on rollback detection.
+  await f.fire(startAt);
+  assert.deepEqual(f.saved().recoveryWatermark, { roundId: round.roundId, maxSeenBatch: 2, lastWallMs: startAt });
+  // Isolate the persisted floor from the fallback scan of accepted batches.
+  const saved = f.saved();
+  const original = saved.toCheckpointJson();
+  const update = f.db.prepare("UPDATE kv_checkpoint SET v=? WHERE k='state'");
+  saved.seats.get(seat.seatNonce).acceptedBatches.clear();
+  update.run(saved.toCheckpointJson());
+  f.cold();
+  f.room.ensureLoaded();
+  assert.equal(f.room.core.recoveryThrough, 2);
+  saved.recoveryWatermark.roundId = 'other';
+  update.run(saved.toCheckpointJson());
+  f.cold();
+  f.room.ensureLoaded();
+  assert.equal(f.room.core.recoveryThrough, 0);
+  assert.equal(f.room.lastWallMs, null);
+  update.run(original);
+  f.cold();
+  f.room.ensureLoaded();
+  f.at(1);
+  await f.post('abort');
+  assert.equal(f.saved().recoveryWatermark.lastWallMs, startAt);
+  assert.equal(f.saved().lastCheckpointAt, startAt);
+  await f.post('round', { roundId: 'fresh' });
+  assert.equal(f.saved().lastCheckpointAt, 1);
+  assert.deepEqual(f.saved().recoveryWatermark, { roundId: 'fresh', maxSeenBatch: 0, lastWallMs: 1 });
+  await f.post('abort');
+  await f.post('reset');
+  assert.equal(f.saved().recoveryWatermark, null);
+  assert.equal(f.saved().lastCheckpointAt, null);
+});
+
 test('a disconnected seat gets one final flush without rescheduling', async t => {
   const f = roomFixture(t);
   await f.post('round', round);
@@ -475,6 +629,72 @@ test('same-time admin operations retain the latest 500 across rounds and cold lo
   assert.equal(f.db.prepare('SELECT min_ver FROM revocations WHERE seat_nonce=?').get(seat.seatNonce).min_ver, 2);
   assert.equal(f.saved().revokedMinVer.get(seat.seatNonce), 2);
   assert.equal(f.db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='index'").get().n, 0);
+});
+
+const revoke = { opId: 'op-1', seatNonce: seat.seatNonce, minVer: 2 };
+
+test('pruned revoke replays its receipt and closes stale sockets without writing', async t => {
+  const f = roomFixture(t);
+  f.room.env.ADMIN_OPS_MAX_ROWS = '2';
+  const receipt = await f.post('revoke', revoke);
+  await f.post('reset');
+  await f.post('round', round);
+  assert.deepEqual(retained(f), ['op-2', 'op-3']);
+  f.cold();
+  f.at(123);
+  const stale = new FakeSocket();
+  stale.serializeAttachment(seat);
+  f.ctx.acceptWebSocket(stale, ['seat:' + seat.seatNonce]);
+  const before = f.queries.length;
+  assert.deepEqual(await f.post('revoke', revoke), receipt);
+  assert.deepEqual(stale.closed, { code: 4003, reason: 'TOKEN_REVOKED' });
+  for (const [name, body] of [
+    ['revoke', { ...revoke, seatNonce: 'seat_02', minVer: 3 }],
+    ['revoke', { ...revoke, minVer: 3 }],
+    ['abort', { opId: revoke.opId }],
+  ]) {
+    assert.deepEqual(await f.post(name, body, 409), { ok: false, code: 'OP_ID_REUSED' });
+  }
+  assert.equal(f.queries.slice(before).some(q => /^(INSERT|UPDATE|DELETE)/.test(q)), false);
+  const floor = f.db.prepare('SELECT min_ver FROM revocations WHERE seat_nonce=?');
+  assert.equal(floor.get('seat_02'), undefined);
+  assert.equal(floor.get(seat.seatNonce).min_ver, 2);
+  await f.post('revoke', { seatNonce: 'seat_02', minVer: 3 });
+  assert.equal(floor.get('seat_02').min_ver, 3);
+});
+
+test('prototype names are independent revocation IDs even after JSON reload and pruning', async t => {
+  const f = roomFixture(t);
+  await f.post('revoke', revoke);
+  for (const opId of ['constructor', 'toString', '__proto__']) {
+    f.cold();
+    f.room.env.ADMIN_OPS_MAX_ROWS = '1';
+    const body = { ...revoke, opId };
+    const receipt = await f.post('revoke', body);
+    await f.post('reset');
+    assert.ok(!retained(f).includes(opId));
+    f.cold();
+    assert.deepEqual(await f.post('revoke', body), receipt);
+    assert.equal((await f.post('abort', { opId }, 409)).code, 'OP_ID_REUSED');
+  }
+});
+
+test('legacy pruned revocation without a request fingerprint fails closed', async t => {
+  const f = roomFixture(t);
+  f.room.env.ADMIN_OPS_MAX_ROWS = '1';
+  await f.post('revoke', revoke);
+  await f.post('reset');
+  const legacy = f.saved();
+  assert.ok(legacy.revocationOps.has(revoke.opId));
+  delete legacy.revocationOpRecords;
+  f.db.prepare("UPDATE kv_checkpoint SET v=? WHERE k='state'").run(legacy.toCheckpointJson());
+  f.cold();
+  const before = f.queries.length;
+  for (const body of [revoke, { ...revoke, seatNonce: 'seat_02' }]) {
+    assert.equal((await f.post('revoke', body, 409)).code, 'OP_ID_REUSED');
+  }
+  assert.equal(f.queries.slice(before).some(q => /^(INSERT|UPDATE|DELETE)/.test(q)), false);
+  assert.equal(f.db.prepare("SELECT * FROM revocations WHERE seat_nonce='seat_02'").get(), undefined);
 });
 
 test('checkpoint failure rolls back pruning, invalidates metadata and restores dirty lobby', async t => {

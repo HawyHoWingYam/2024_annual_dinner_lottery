@@ -3,6 +3,7 @@ import { RaceCore } from './raceCore.js';
 
 const commands = ['round', 'countdown', 'publish', 'abort', 'reset', 'revoke'];
 export const ADMIN_OPS_MAX_ROWS = 500;
+export const RECOVERY_CLOCK_SKEW_MS = 2_000;
 export const MAX_ADMIN_BODY_BYTES = 65_536;
 export const WS_BUCKET_CAPACITY = 12;
 export const WS_REFILL_PER_MS = 2 / 1000;
@@ -68,12 +69,29 @@ export class RaceRoom {
     this.ctx = ctx;
     this.env = env;
     this.core = null;
+    this.maxSeenBatch = 0;
+    this.lastWallMs = null;
     this.lobbyReconciled = false;
     this.seatLimits = new Map();
     this.alarmScheduled = false;
     this.checkpointDirty = false;
     this.adminOpsCount = null;
     this.lastAdminOpAt = null;
+  }
+
+  restoreRecoveryProgress() {
+    const { roundId, recoveryWatermark, lastCheckpointAt, seats } = this.core;
+    const sameRound = roundId && (recoveryWatermark == null || recoveryWatermark.roundId === roundId);
+    const wm = sameRound ? recoveryWatermark : null;
+    const wmWall = Number.isSafeInteger(wm?.lastWallMs) ? wm.lastWallMs : null;
+    const coreWall = sameRound && Number.isSafeInteger(lastCheckpointAt) ? lastCheckpointAt : null;
+    this.maxSeenBatch = wm?.maxSeenBatch ?? 0;
+    this.lastWallMs = wmWall !== null && coreWall !== null ? Math.max(wmWall, coreWall) : (wmWall ?? coreWall);
+    for (const seat of seats.values()) {
+      for (const seq of seat.acceptedBatches.keys()) {
+        this.maxSeenBatch = Math.max(this.maxSeenBatch, seq);
+      }
+    }
   }
 
   ensureLoaded() {
@@ -94,11 +112,22 @@ export class RaceRoom {
     core.telemetry.alarmSkips ??= 0;
     this.resumed = !!row && core.active;
     this.lobbyReconciled = false;
-    if (core.active && core.startAt !== null) {
-      // A crash may have lost the last sub-second of RAM writes. Require replay
-      // of every eligible batch through the interruption before publishing.
-      const eligible = Math.floor((Date.now() - core.startAt + 500) / core.batchIntervalMs);
-      core.recoveryThrough = Math.max(core.recoveryThrough, Math.min(core.batchCount, eligible));
+    this.restoreRecoveryProgress();
+    if (row && core.active && core.startAt !== null) {
+      const now = Date.now();
+      const { lastWallMs, maxSeenBatch } = this;
+      if (lastWallMs !== null && now < lastWallMs) {
+        // A backwards step makes the elapsed time since the checkpoint unknowable.
+        core.recoveryThrough = core.batchCount;
+      } else {
+        // Cover one alarm interval of unflushed batches even on a fast reload.
+        const refNow = lastWallMs !== null ? Math.max(now, lastWallMs + 1000) : now;
+        const skewMarginMs = Math.min(RECOVERY_CLOCK_SKEW_MS,
+          Math.max(0, Math.floor((core.batchIntervalMs - 1000) / 2)));
+        const eligible = Math.floor((refNow - core.startAt + 500 + skewMarginMs) / core.batchIntervalMs);
+        const floorBatch = Math.max(eligible, maxSeenBatch);
+        core.recoveryThrough = Math.max(core.recoveryThrough, Math.min(core.batchCount, floorBatch));
+      }
     }
   }
 
@@ -107,11 +136,17 @@ export class RaceRoom {
     this.core.telemetry.sqliteWrites += cursor.rowsWritten;
   }
 
-  checkpoint() {
+  checkpoint(now = Date.now()) {
     // Include this write in the persisted counter. Read the actual SQL cursor
     // as well, so a change to the schema's write cost shows up in telemetry.
     const { telemetry } = this.core;
     telemetry.sqliteWrites++;
+    const { roundId } = this.core;
+    this.lastWallMs = roundId ? Math.max(this.lastWallMs ?? -Infinity, now) : null;
+    this.core.lastCheckpointAt = this.lastWallMs;
+    this.core.recoveryWatermark = roundId
+      ? { roundId, maxSeenBatch: this.maxSeenBatch, lastWallMs: this.lastWallMs }
+      : null;
     const result = this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO kv_checkpoint (k, v) VALUES ('state', ?)", this.core.toCheckpointJson());
     telemetry.sqliteWrites += result.rowsWritten - 1;
@@ -177,7 +212,7 @@ export class RaceRoom {
       const schedule = lobby ? this.ctx.getWebSockets('player').some(ws => ws.readyState === 1) : core.active;
       if (schedule || !alarm) core.telemetry.alarmWrites++;
       try {
-        this.ctx.storage.transactionSync(() => this.checkpoint());
+        this.ctx.storage.transactionSync(() => this.checkpoint(now));
       } catch (err) {
         this.core = null;
         throw err;
@@ -259,14 +294,17 @@ export class RaceRoom {
     const { opId, seatNonce } = body;
     const requestKey = name + JSON.stringify(body, Object.keys(body).sort());
     const [saved] = storage.sql.exec('SELECT response_json FROM admin_ops WHERE op_id = ?', opId).toArray();
-    if (saved) {
-      const replay = JSON.parse(saved.response_json);
+    const core = this.core;
+    const records = core.revocationOpRecords;
+    if (saved || (records && Object.hasOwn(records, opId))) {
+      const replay = saved ? JSON.parse(saved.response_json) : records[opId];
       if (replay.requestKey !== requestKey) return error('OP_ID_REUSED', 409);
       if (name === 'revoke' && replay.result.ok) this.closeRevoked(seatNonce, replay.result.minVer);
       return json(replay.result, replay.status);
     }
 
-    const core = this.core;
+    // Legacy checkpoints retain the result but cannot prove the original request.
+    if (core.revocationOps.has(opId)) return error('OP_ID_REUSED', 409);
     const wasActive = core.active;
     const wasDirty = this.checkpointDirty;
     const before = core.toCheckpointJson();
@@ -278,7 +316,17 @@ export class RaceRoom {
     if (startRound || startCountdown || stop) core.telemetry.alarmWrites++;
     try {
       storage.transactionSync(() => {
+        if (startRound || (result.ok && name === 'reset')) {
+          this.maxSeenBatch = 0;
+          this.lastWallMs = null;
+          this.core.lastCheckpointAt = null;
+        }
         if (name === 'revoke' && result.ok) {
+          // JSON parsing restores Object.prototype. Define even "__proto__" as data.
+          core.revocationOpRecords ??= Object.create(null);
+          Object.defineProperty(core.revocationOpRecords, opId, {
+            value: { requestKey, result, status }, enumerable: true,
+          });
           this.write('INSERT OR REPLACE INTO revocations (seat_nonce, min_ver, op_id, updated_at) VALUES (?, ?, ?, ?)',
             seatNonce, result.minVer, opId, now);
         }
@@ -298,10 +346,11 @@ export class RaceRoom {
           this.write('DELETE FROM admin_ops WHERE op_id NOT IN (SELECT op_id FROM admin_ops ORDER BY created_at DESC, op_id DESC LIMIT ?)', cap);
           this.adminOpsCount = cap;
         }
-        this.checkpoint();
+        this.checkpoint(now);
       });
     } catch (err) {
       this.core = RaceCore.fromCheckpointJson(before);
+      this.restoreRecoveryProgress();
       this.checkpointDirty = wasDirty;
       this.adminOpsCount = null;
       this.lastAdminOpAt = null;
@@ -451,7 +500,10 @@ export class RaceRoom {
     if (msg?.type === 'batch') {
       // Never accept an identity or epoch supplied in a frame.
       result = core.submitBatch({ ...msg, seatNonce, connEpoch }, now);
-      if (result.ok) this.checkpointDirty = true;
+      if (result.ok) {
+        for (const seq of result.ackedSeqs) this.maxSeenBatch = Math.max(this.maxSeenBatch, seq);
+        this.checkpointDirty = true;
+      }
     } else if (msg?.type === 'heartbeat') {
       result = core.heartbeat(seatNonce, connEpoch, now);
       if (result.ok) {
