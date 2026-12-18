@@ -224,10 +224,12 @@ def run_lipsync(show):
         trace = {"audio":audio, "studio":image, "voices":voices,
                  "columns":{"audio.levels":["epochMs","level"], "studio.cues.frames":["epochMs","level"],
                             "studio.draws":["epochMs","ParamMouthOpenY","openAlpha"]}}
-        (show.out / "lipsync-trace.json").write_text(json.dumps(trace, separators=(",",":")), encoding="utf-8")
+        (show.out / "lipsync-trace.json").write_text(
+            json.dumps(trace, separators=(",", ":"), allow_nan=False), encoding="utf-8")
         rows, stats = analyze(audio, image, voices)
         show.measurements["lipsync"] = stats
-        (show.out / "lipsync.json").write_text(json.dumps({"summary":stats, "cues":rows}, indent=2), encoding="utf-8")
+        (show.out / "lipsync.json").write_text(
+            json.dumps({"summary": stats, "cues": rows}, indent=2, allow_nan=False), encoding="utf-8")
         for kind in ("name","live"):
             data = stats[kind]
             show.note("A11 WebGL timing", kind=kind, first=data["openVsSignalMs"], pulse=data["pulseOpenMs"],

@@ -129,7 +129,8 @@ def trial(show, voice):
         show.wait_idle()
     trace.update(voice=voice, primeMs=primed["ms"]-opened["ms"], health=health,
                  routes=show.stage.evaluate("window.virtualMic.routes()")[before:])
-    (show.out / ("latency-"+voice+".json")).write_text(json.dumps(trace, separators=(",",":")),encoding="utf-8")
+    (show.out / ("latency-"+voice+".json")).write_text(
+        json.dumps(trace, separators=(",", ":"), allow_nan=False), encoding="utf-8")
     return analyze(trace)
 
 
@@ -163,7 +164,8 @@ def run_latency(show):
                   steady=result.get("steadyMs"), all=result.get("includingWarmupMs"),
                   missing=result.get("missing"), outputEstimate=result.get("browserEstimatedOutputMs"),
                   review=result.get("review"), errors=result["errors"])
-        (show.out / "latency.json").write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding="utf-8")
+        (show.out / "latency.json").write_text(
+            json.dumps(results, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     assert show.get_log("media")==["virtual-mic"]*3, show.get_log("media")
     assert not show.get_log("media",show.preview) and not show.get_log("levels",show.preview)
     failed = {name:data["errors"] for name,data in voices.items() if data["errors"]}
