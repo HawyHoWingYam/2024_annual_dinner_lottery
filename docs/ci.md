@@ -10,10 +10,10 @@
 
 | 工作 | 環境 | 核對內容 |
 | --- | --- | --- |
-| Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，執行伺服器、前端測試及正式建置 |
-| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，核對啟動器及場次備份、GPU 即時變聲及修訂、GPU 語音渲染及嘴形對齊、飯糰主持骨架（rig）。另執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)、[同稿語音比較](delivery-lab.md)、[試咪台、響度配平和私人盲聽](host-audition.md)、離線綵排包和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列八組 Chromium 綵排 |
+| Tests and build | Node.js 22、24 各一次 | [建立測試資料](../server/testing/prepareCiData.cjs)，依鎖檔安裝套件，核對 Docker 設定、`.dockerignore` 和 `.gitignore` 的排除規則及語音和骨架（rig）相依套件的鎖定版本，執行伺服器、前端測試及正式建置 |
+| Stage and Admin in Chromium | Node.js 24、Python 3.12、Playwright 1.58.0 | 獨立建置網頁，核對啟動器及場次備份、GPU 即時變聲及修訂、GPU 語音渲染及嘴形對齊、飯糰主持骨架（rig）。執行 `e2e/harness_hardening.test.cjs`、`scripts/test_rehearsal_helpers.py` 和 `scripts/test_rig_verify_hardening.py`，並靜態核對雲端的 `interaction/cloud/public/_headers`。另執行 Python 測試、合成雙軌延遲、動作盲測工具、[接咪對照](whole-handoff.md)、[同稿語音比較](delivery-lab.md)、[試咪台、響度配平和私人盲聽](host-audition.md)、離線綵排包和[變聲狀態合併](live-voice-blocks.md)的純邏輯測試、合成音聽評、[匿名電腦比較頁](machine-report.md)、[長句聽寫](demo-listening.md)的純離線邏輯、逐句核音和用途改動測試及下列八組 Chromium 綵排 |
 | Interaction tests | Node.js 24 | 建立測試資料，依鎖檔安裝套件，核對參加者名冊、圖卡、問答、抽獎、競賽及計分，另執行 `npm --prefix interaction/cloud test` 核對雲端競賽邏輯 |
-| Xiaomi bridge on Windows PowerShell 5.1 | Windows Server 2025、Node.js 24、Windows PowerShell 5.1 | 透過 `e2e/xiaomi_bridge.test.cjs` 核對 `scripts/start-xiaomi-bridge.ps1` |
+| Xiaomi bridge on Windows PowerShell 5.1 | Windows Server 2025、Node.js 24、Windows PowerShell 5.1 | 透過 `e2e/xiaomi_bridge.test.cjs` 核對 `scripts/start-xiaomi-bridge.ps1`、`e2e/xiaomi_a08_qualify.test.cjs` 核對 `scripts/qualify-xiaomi-a08.ps1`、`e2e/show_day_preflight.test.cjs` 核對 `scripts/show-day-preflight.ps1`，以及 `e2e/launcher_wrapper.test.cjs` 核對 `start-with-aimc.ps1` |
 
 Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含個人資料的樣本，分別為獎項 `prizes.csv` 及配額 `pool_quotas.csv`。`prepareCiData.cjs` 要求 `server/data` 只有這兩份檔案，再產生 700 名虛構參加者和三組頒獎名單。遇到其他檔案會中止。請在全新副本重試，保留原工作目錄所有資料。
 
@@ -46,7 +46,9 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
   git archive --format=tar HEAD product ':(glob)server/*.js' server/assets/sfx \
     ':(glob)server/package*.json' ':(glob)server/scripts/*.js' \
     ':(glob)server/scripts/*.cjs' server/testing \
-    server/data/prizes.csv server/data/pool_quotas.csv | tar -x -C "$work"
+    server/data/prizes.csv server/data/pool_quotas.csv \
+    Dockerfile docker-compose.yml .dockerignore .gitignore scripts/requirements-rig.txt \
+    ':(glob)server/scripts/requirements-voice*.txt' | tar -x -C "$work"
   cd "$work"
   node server/testing/prepareCiData.cjs
   npm --prefix server ci --ignore-scripts --no-audit --no-fund
@@ -93,8 +95,11 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
     server/scripts/render_voice.py server/scripts/test_render_voice.py \
     server/scripts/render_voice_gpu.py server/scripts/test_render_voice_gpu.py \
     server/scripts/align_visemes.py server/scripts/test_align_visemes.py \
-    server/scripts/voice_pack.js ':(glob)e2e/*.py' e2e/machine_report.html ':(glob)e2e/*.js' \
-    e2e/show-server.cjs e2e/console_load_server.cjs e2e/launcher.test.cjs | tar -x -C "$work"
+    server/scripts/voice_pack.js server/scripts/prebake_tts.js ':(glob)e2e/*.py' e2e/machine_report.html ':(glob)e2e/*.js' \
+    e2e/show-server.cjs e2e/console_load_server.cjs e2e/launcher.test.cjs \
+    server/scripts/requirements-voice-blackwell-cu128.txt scripts/build_worker_sprites.py \
+    scripts/test_rehearsal_helpers.py scripts/test_rig_verify_hardening.py \
+    interaction/cloud/public/_headers e2e/harness_hardening.test.cjs | tar -x -C "$work"
   cd "$work"
   npm --prefix server ci --ignore-scripts --no-audit --no-fund
   npm --prefix product ci --ignore-scripts --no-audit --no-fund
@@ -106,6 +111,7 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
   npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
   node --test e2e/host_*.test.cjs
   node --test e2e/launcher.test.cjs
+  node --test e2e/harness_hardening.test.cjs
   ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*test*.py"
   python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
   python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
@@ -117,6 +123,7 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
   python -B scripts/test_onigiri_mc_rig.py
   python -B scripts/test_pa_latency.py
   python -B scripts/test_pose_panel.py
+  python -B -X utf8 -m unittest scripts/test_rehearsal_helpers.py scripts/test_rig_verify_hardening.py
   python -B e2e/listening_test.py
   python -B -X utf8 e2e/host_panel_smoke.py
   python -B -X utf8 e2e/machine_report_browser.py
@@ -162,9 +169,12 @@ Tests and build 和 Interaction tests 均只從 `server/data` 取出兩份不含
   work="$(mktemp -d)"
   echo "$work"
   git archive --format=tar HEAD e2e/xiaomi_bridge.test.cjs \
-    scripts/start-xiaomi-bridge.ps1 | tar -x -C "$work"
+    scripts/start-xiaomi-bridge.ps1 \
+    e2e/xiaomi_a08_qualify.test.cjs scripts/qualify-xiaomi-a08.ps1 \
+    e2e/show_day_preflight.test.cjs scripts/show-day-preflight.ps1 \
+    interaction/audio/manifest.json e2e/launcher_wrapper.test.cjs start-with-aimc.ps1 | tar -x -C "$work"
   cd "$work"
-  node --test e2e/xiaomi_bridge.test.cjs
+  node --test e2e/xiaomi_bridge.test.cjs e2e/xiaomi_a08_qualify.test.cjs e2e/show_day_preflight.test.cjs e2e/launcher_wrapper.test.cjs
 )
 ```
 

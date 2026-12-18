@@ -38,6 +38,12 @@ jobs:
             /server/testing/
             /server/data/prizes.csv
             /server/data/pool_quotas.csv
+            /Dockerfile
+            /docker-compose.yml
+            /.dockerignore
+            /.gitignore
+            /scripts/requirements-rig.txt
+            /server/scripts/requirements-voice*.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
@@ -78,10 +84,12 @@ jobs:
             /server/scripts/startShow.cjs
             /server/scripts/requirements-voice.txt
             /server/scripts/requirements-voice-gpu.txt
+            /server/scripts/requirements-voice-blackwell-cu128.txt
             /start-show.ps1
             /start-with-aimc.ps1
             /server/scripts/listening*.cjs
             /scripts/build_onigiri_mc_rig.py
+            /scripts/build_worker_sprites.py
             /scripts/test_onigiri_mc_rig.py
             /scripts/onigiri_mc_manifest.json
             /scripts/onigiri_mc_v21_manifest.json
@@ -95,6 +103,8 @@ jobs:
             /scripts/rehearsal_room.py
             /scripts/rehearsal_room.html
             /scripts/test_pose_panel.py
+            /scripts/test_rehearsal_helpers.py
+            /scripts/test_rig_verify_hardening.py
             /server/scripts/host_*.py
             /server/scripts/host_*.js
             /server/scripts/host_*.cjs
@@ -135,12 +145,14 @@ jobs:
             /server/scripts/test_align_visemes.py
             /server/scripts/voice_pack.js
             /server/scripts/prebake_tts.js
+            /interaction/cloud/public/_headers
             /e2e/*.py
             /e2e/machine_report.html
             /e2e/*.js
             /e2e/show-server.cjs
             /e2e/console_load_server.cjs
             /e2e/launcher.test.cjs
+            /e2e/harness_hardening.test.cjs
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -165,6 +177,7 @@ jobs:
         run: |
           node --test e2e/host_*.test.cjs
           node --test e2e/launcher.test.cjs
+          node --test e2e/harness_hardening.test.cjs
           ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*test*.py"
           python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
           python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
@@ -176,6 +189,7 @@ jobs:
           python -B scripts/test_onigiri_mc_rig.py
           python -B scripts/test_pa_latency.py
           python -B scripts/test_pose_panel.py
+          python -B -X utf8 -m unittest scripts/test_rehearsal_helpers.py scripts/test_rig_verify_hardening.py
           python -B e2e/listening_test.py
           python -B -X utf8 e2e/host_panel_smoke.py
           python -B -X utf8 e2e/machine_report_browser.py
@@ -234,8 +248,15 @@ jobs:
           sparse-checkout: |
             /e2e/xiaomi_bridge.test.cjs
             /scripts/start-xiaomi-bridge.ps1
+            /e2e/xiaomi_a08_qualify.test.cjs
+            /scripts/qualify-xiaomi-a08.ps1
+            /e2e/show_day_preflight.test.cjs
+            /scripts/show-day-preflight.ps1
+            /interaction/audio/manifest.json
+            /e2e/launcher_wrapper.test.cjs
+            /start-with-aimc.ps1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           package-manager-cache: false
-      - run: node --test e2e/xiaomi_bridge.test.cjs
+      - run: node --test e2e/xiaomi_bridge.test.cjs e2e/xiaomi_a08_qualify.test.cjs e2e/show_day_preflight.test.cjs e2e/launcher_wrapper.test.cjs
