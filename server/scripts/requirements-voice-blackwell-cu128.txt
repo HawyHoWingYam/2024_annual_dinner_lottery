@@ -1,0 +1,24 @@
+# Blackwell RTX 5060 Ti (sm_120), CUDA 12.8, validated on Python 3.12.13, Windows x64.
+# PyTorch, MeanVC2, RVC, CTC-aligner and HK-Qwen3-TTS use artifacts/voice-gpu-py312.
+# Keep this venv separate from artifacts/mc-onnx (ONNX requirements-voice-gpu.txt).
+#
+# From the repository root with artifacts/voice-gpu-py312 activated, install PyTorch first:
+# python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0+cu128 torchaudio==2.11.0+cu128 torchvision==0.26.0+cu128
+# python -m pip install -r server/scripts/requirements-voice-blackwell-cu128.txt
+# Alternatively, install everything from a complete offline wheelhouse:
+# python -m pip install --no-index --find-links <wheelhouse> -r server/scripts/requirements-voice-blackwell-cu128.txt
+
+torch==2.11.0+cu128
+torchaudio==2.11.0+cu128
+torchvision==0.26.0+cu128
+transformers==5.27.1
+pycantonese==5.0.0
+numpy==2.5.5
+scipy==1.18.1
+soundfile==0.13.1
+safetensors==0.8.0
+tokenizers==0.23.3
+huggingface_hub==2.8.0
+pyloudnorm==0.1.1
+PyYAML==6.0.5
+pillow==13.0.0

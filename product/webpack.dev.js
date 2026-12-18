@@ -10,6 +10,8 @@ module.exports = merge(baseConfig, {
   mode: 'development',
   devtool: 'eval-source-map',
   devServer: {
+    host: "127.0.0.1",
+    allowedHosts: "auto",
     hot: true,
     compress: false,
     port: 9000,
@@ -17,7 +19,7 @@ module.exports = merge(baseConfig, {
     proxy: [
       {
         context: ["/api", "/server/data"],
-        target: "http://localhost:18888"
+        target: "http://127.0.0.1:18888"
       }
     ]
     // Remove onBeforeSetupMiddleware to avoid double server start
