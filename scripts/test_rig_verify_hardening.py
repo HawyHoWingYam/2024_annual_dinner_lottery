@@ -218,6 +218,68 @@ class SpriteHardeningTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"--help", result.stdout)
 
+    def test_v22_read_only_manifest_and_cli_hardening(self):
+        scripts = Path(__file__).resolve().parent
+        builder = scripts / "build_onigiri_mc_rig.py"
+        manifests = [scripts / f"onigiri_mc{suffix}_manifest.json" for suffix in ("", "_v21", "_v22")]
+        before = {p: p.read_bytes() for p in [builder, *manifests]}
+        for path, raw in before.items():
+            with self.subTest(file=path.name):
+                self.assertNotRegex(raw.decode("utf-8"), r"(?i)[a-z]:[\\/]|[\\/](?:users|home)[\\/]|%username%")
+        docs = [json.loads(before[path]) for path in manifests]
+        for profile, doc in zip(("v2", "v2.1", "v2.2"), docs):
+            self.assertEqual(doc.get("profile", "v2"), profile)
+            self.assertEqual(len(doc["sources"]), 35)
+            self.assertEqual(doc["sources"], docs[0]["sources"])
+            self.assertEqual(len(doc["products"]), 68)
+            self.assertEqual(doc["products"].keys(), docs[0]["products"].keys())
+            self.assertEqual(doc["products"]["pack.json"], docs[0]["products"]["pack.json"])
+            pivots = doc["geometry"]["pivots"]
+            self.assertEqual(len(pivots), 65)
+            self.assertEqual(sum(pid.startswith("prop_") for pid in pivots), 15)
+            self.assertNotIn("mouth_alt_yawn", pivots)
+            self.assertEqual(len(doc["geometry"]["anchors"]), 5)
+        self.assertEqual(len({doc["products"]["rig.json"] for doc in docs}), 3)
+        v22 = docs[-1]
+        self.assertEqual(v22["geometry"], docs[1]["geometry"])
+        arms = v22["armOverrides"]
+        self.assertEqual(len(arms), 14)
+        self.assertEqual(set(v22["gripAnchors"]), {"arm_L", "arm_L_cheer", "arm_R_cheer", "arm_R_wave"})
+        boxes = {pid: meta["bounds"] for pid, meta in arms.items()}
+        for pid, meta in arms.items():
+            self.assertEqual(meta["file"], f"{pid}.png")
+            self.assertEqual(meta["rgbaSha256"], v22["products"][f"parts/{pid}.png"])
+            self.assertEqual(meta.get("gripAnchor"), v22["gripAnchors"].get(pid))
+        for pid, (x, y) in v22["gripAnchors"].items():
+            b = boxes[pid]
+            self.assertTrue(b["x"] < x < b["x"] + b["w"] and b["y"] < y < b["y"] + b["h"])
+        self.assertLess(max(boxes[f"arm_{side}_idle"]["h"] for side in "LR"), 220)
+        self.assertLessEqual(abs(boxes["arm_L_cheer"]["h"] - boxes["arm_R_cheer"]["h"]), 2)
+        for pose in ("wave", "thumbsup", "cheer", "idle"):
+            right = boxes[f"arm_R_{pose}"]
+            left = boxes["arm_L" if pose == "wave" else f"arm_L_{pose}"]
+            self.assertLessEqual(right["x"] + right["w"], left["x"])
+
+        def cli(*args):
+            return subprocess.run([sys.executable, "-B", str(builder), *args],
+                                  env=dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0"),
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+
+        result = cli("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for flag in (b"--verify", b"--arm-overrides-dir", b"v2.2"):
+            self.assertIn(flag, result.stdout)
+        missing = self.root / "未建立"
+        for profile in ("v2", "v2.1", "v2.2"):
+            result = cli("--profile", profile, "--verify", str(missing))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(b"Verification failed", result.stderr)
+            self.assertNotIn(b"Traceback", result.stderr)
+            self.assertNotIn(str(self.root).encode("utf-8"), result.stderr)
+            self.assertFalse(result.stdout)
+        self.assertFalse(missing.exists())
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+
 
 if __name__ == "__main__":
     unittest.main()
