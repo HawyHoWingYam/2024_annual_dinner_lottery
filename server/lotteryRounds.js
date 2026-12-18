@@ -54,6 +54,17 @@ function blockedByShow(showState) {
     (showState.video.active && showState.video.mode === "fullscreen");
 }
 
+function isStageDrawRequest(req) {
+  const body = req?.body;
+  const headers = req?.headers ?? {};
+  if (body && Object.hasOwn(body, "stageId") && body.stageId !== undefined) return true;
+  if (Object.hasOwn(headers, "x-stage-id") && headers["x-stage-id"] !== undefined) return true;
+  const normalize = value => typeof value === "string" ? value.trim().toLowerCase() : "";
+  const values = value => Array.isArray(value) ? value : [value];
+  return values(headers["x-client-role"]).some(value => normalize(value) === "stage") ||
+    values(headers["x-stage-client"]).some(value => !["", "0", "false"].includes(normalize(value)));
+}
+
 function attachLotteryRounds(router, {
   store, getDataset, readDataset, getShow, buildStageState, buildAdminState, computeCurrentHealth,
   persist, broadcast, isPrimaryStage, onRoundEvent, handoffPending, voidPromptPending, random
@@ -86,6 +97,9 @@ function attachLotteryRounds(router, {
   }
 
   router.post("/draw", (req, res) => {
+    if (isStageDrawRequest(req) && !isPrimaryStage(req)) {
+      return fail(res, 409, "STAGE_NOT_PRIMARY", "只接受主投影或控制台開抽。");
+    }
     const { requestId, prizeId, roundId, expectedVersion, expectedShowSeq = null } = req.body || {};
     const state = store.state;
     if (!identifier(requestId)) return fail(res, 400, "INVALID_REQUEST", "請提供有效開抽識別碼。");
@@ -229,4 +243,4 @@ function attachLotteryRounds(router, {
   });
 }
 
-module.exports = { publicPrize, publicAward, summary, blockedByShow, attachLotteryRounds };
+module.exports = { isStageDrawRequest, publicPrize, publicAward, summary, blockedByShow, attachLotteryRounds };

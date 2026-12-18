@@ -1,3 +1,4 @@
+const { randomUUID } = require("node:crypto");
 const express = require("express");
 const bodyParser = require("body-parser");
 const path = require("path");
@@ -204,7 +205,68 @@ function resolveCanonicalDir(targetPath) {
   }
 }
 
+function extractStageId(req) {
+  const body = req.body;
+  const bodyId = body && typeof body === "object" && Object.hasOwn(body, "stageId") ? body.stageId : undefined;
+  const headerId = req.headers?.["x-stage-id"];
+  const trimmedHeader = typeof headerId === "string" ? headerId.trim() : null;
+  if (bodyId !== undefined && (typeof bodyId !== "string" || !bodyId.length)) return null;
+  if (headerId !== undefined && !trimmedHeader) return null;
+  if (bodyId !== undefined && trimmedHeader !== null && bodyId !== trimmedHeader) return null;
+  return bodyId ?? trimmedHeader ?? null;
+}
+
+function isWindowsReservedFilename(filename) {
+  if (typeof filename !== "string") return false;
+  return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(filename.split(".", 1)[0].trim());
+}
+
+function invalidPathSegment(name) {
+  return !name || name.startsWith(".") || /[. ]$|[\/\\\u0000-\u001f\u007f<>:"|?*]/.test(name) ||
+    isWindowsReservedFilename(name);
+}
+
+function validateExactVideoFilename(filename) {
+  if (typeof filename !== "string" || filename.length > 255 || invalidPathSegment(filename) ||
+      filename.includes("..") || path.basename(filename) !== filename ||
+      !mediaStore.isAllowedVideoFilename(filename) || !path.parse(filename).name.trim()) {
+    return { ok: false, error: "無效的影片檔名" };
+  }
+  return { ok: true, filename };
+}
+
+function strictlyInside(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+async function retryVideoOperation(operation, { maxAttempts = 5, baseDelayMs = 20 }) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return operation();
+    } catch (err) {
+      if (attempt >= maxAttempts || !["EPERM", "EBUSY", "EACCES"].includes(err.code)) throw err;
+      await new Promise(resolve => setTimeout(resolve, baseDelayMs * attempt));
+    }
+  }
+}
+
+function renameFileWithWindowsRetry(srcPath, destPath, { fsImpl = fs, ...options } = {}) {
+  return retryVideoOperation(() => fsImpl.renameSync(srcPath, destPath), options);
+}
+
+async function unlinkFileWithRetry(filePath, { fsImpl = fs, ...options } = {}) {
+  try {
+    await retryVideoOperation(() => fsImpl.unlinkSync(filePath), options);
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+}
+
 function createApp({
+  maxVideoUploadBytes = mediaStore.MAX_VIDEO_UPLOAD_BYTES,
+  videoFs = fs,
+  videoRenameRetryMs = 20,
   dataDir = path.join(__dirname, "data"),
   cacheDir = path.join(__dirname, "cache"),
   mirrorDir = null,
@@ -230,6 +292,8 @@ function createApp({
           mirror: String(mirrorDir).trim()
         }).mirror
       : null;
+  const activeVideoFs = videoFs;
+  const videoRetry = { fsImpl: activeVideoFs, baseDelayMs: videoRenameRetryMs };
   const resolvedVideosDir = path.join(resolvedDataDir, "videos");
   const resolvedAudioCacheDir = path.join(resolvedDataDir, "audio_cache");
   if (rehearsal?.demoAuto && rehearsal.demoExtra !== true) {
@@ -352,7 +416,8 @@ function createApp({
     return !d.active && d.live === "off" && !d.segment;
   });
   function isPrimaryStage(req) {
-    return channel.owns(req.body?.stageId);
+    const stageId = extractStageId(req);
+    return Boolean(stageId && channel.owns(stageId));
   }
   function handleLotteryRoundEvent(event, roundResult) {
     director.round(event, roundResult);
@@ -874,7 +939,7 @@ function createApp({
         return res.status(403).json({ ok: false, error: "不允許的跨來源請求" });
       }
       res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name, X-Stage-Id, X-Stage-Client, X-Client-Role");
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
     }
     if (req.method === "OPTIONS") {
@@ -968,7 +1033,7 @@ function createApp({
   apiRouter.post("/stage/select-prize", (req, res) => {
     if (!canEditLottery(req, res)) return;
     const body = req.body || {};
-    if ((body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+    if ((body.stageId || req.headers?.["x-stage-id"] !== undefined || channel.view().connected) && !isPrimaryStage(req)) {
       return res.status(409).json({ ok: false, code: "NOT_PRIMARY", error: "只接受主投影切換獎項。" });
     }
     if (lotteryRounds.blockedByShow(showState)) {
@@ -1263,7 +1328,7 @@ function createApp({
     const stale = body.expectedAwardRevision != null
       ? !revision || revision !== body.expectedAwardRevision
       : body.expectedShowSeq != null && body.expectedShowSeq !== showState.showSeq;
-    if (fromStage && (body.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+    if (fromStage && (body.stageId || req.headers?.["x-stage-id"] !== undefined || channel.view().connected) && !isPrimaryStage(req)) {
       res.status(409).json({ ok: false, error: "只接受正式主投影翻頁" });
       return false;
     }
@@ -1406,65 +1471,66 @@ function createApp({
   apiRouter.post("/admin/videos/upload", (req, res) => {
     const rawFilename = req.headers["x-file-name"] || req.query.filename || "";
     const sanitized = mediaStore.sanitizeVideoFilename(rawFilename);
-    if (!sanitized.ok) {
+    const targetPath = sanitized.ok && path.resolve(resolvedVideosDir, sanitized.filename);
+    if (!sanitized.ok || isWindowsReservedFilename(sanitized.filename) || !strictlyInside(resolvedVideosDir, targetPath)) {
       req.resume();
-      return res.status(400).json({ ok: false, error: sanitized.error });
+      return res.status(400).json({ ok: false, error: sanitized.error || "無效的影片檔名" });
     }
 
-    fs.mkdirSync(resolvedVideosDir, { recursive: true });
-    const targetPath = path.join(resolvedVideosDir, sanitized.filename);
-    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-    const writeStream = fs.createWriteStream(tmpPath);
-
+    activeVideoFs.mkdirSync(resolvedVideosDir, { recursive: true });
+    const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
+    const writeStream = activeVideoFs.createWriteStream(tmpPath, { flags: "wx" });
     let receivedBytes = 0;
     let failed = false;
+    let finished = false;
+    let streamClosed = false;
+    let ownsTmpFile = true;
 
     const failUpload = (statusCode, errorMsg) => {
       if (failed) return;
       failed = true;
+      req.unpipe(writeStream);
+      req.resume();
+      const cleanup = async () => {
+        try {
+          if (ownsTmpFile) await unlinkFileWithRetry(tmpPath, videoRetry);
+        } catch (err) {
+          console.error("[video] 清理暫存檔失敗", err);
+        }
+        if (!res.headersSent && !res.writableEnded) {
+          if (statusCode === 413) res.setHeader("Connection", "close");
+          res.status(statusCode).json({ ok: false, error: errorMsg });
+        }
+      };
+      if (streamClosed || writeStream.closed) return cleanup();
+      writeStream.once("close", cleanup);
       writeStream.destroy();
-      try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-      } catch (_) {
-        // Ignore cleanup failure
-      }
-      if (!res.headersSent) {
-        res.status(statusCode).json({ ok: false, error: errorMsg });
-      }
     };
 
     req.on("data", chunk => {
       if (failed) return;
       receivedBytes += chunk.length;
-      if (receivedBytes > mediaStore.MAX_VIDEO_UPLOAD_BYTES) {
-        req.pause();
-        failUpload(413, "影片檔案超過 2GB 上限");
-      }
+      if (receivedBytes > maxVideoUploadBytes) failUpload(413, "影片檔案超過 2GB 上限");
     });
-
-    req.on("aborted", () => {
-      failUpload(499, "影片上傳已中斷");
+    req.on("aborted", () => failUpload(499, "影片上傳已中斷"));
+    req.on("close", () => {
+      if (!req.complete && !finished && !failed) failUpload(499, "影片上傳已中斷");
     });
-
-    req.on("error", err => {
-      failUpload(400, `讀取上傳串流失敗：${err.message}`);
-    });
-
+    req.on("error", err => failUpload(400, `讀取上傳串流失敗：${err.message}`));
     writeStream.on("error", err => {
+      if (err.code === "EEXIST") ownsTmpFile = false;
       failUpload(500, `寫入影片檔案失敗：${err.message}`);
     });
 
-    writeStream.on("finish", () => {
-      if (failed) return;
-      if (receivedBytes <= 0) {
-        failUpload(400, "上傳的影片內容為空");
-        return;
-      }
+    writeStream.once("finish", () => { finished = true; });
+    writeStream.once("close", async () => {
+      streamClosed = true;
+      if (failed || !finished) return;
+      if (receivedBytes <= 0) return failUpload(400, "上傳的影片內容為空");
       try {
-        fs.renameSync(tmpPath, targetPath);
+        await renameFileWithWindowsRetry(tmpPath, targetPath, videoRetry);
       } catch (err) {
-        failUpload(500, `儲存影片檔案失敗：${err.message}`);
-        return;
+        return failUpload(500, `儲存影片檔案失敗：${err.message}`);
       }
 
       invalidateVideoCache();
@@ -1508,18 +1574,20 @@ function createApp({
   });
 
   apiRouter.delete("/admin/videos/:filename", (req, res) => {
-    const sanitized = mediaStore.sanitizeVideoFilename(req.params.filename || "");
-    if (!sanitized.ok) {
-      return res.status(400).json({ ok: false, error: sanitized.error });
+    const validated = validateExactVideoFilename(req.params.filename);
+    if (!validated.ok) return res.status(400).json(validated);
+    const { filename } = validated;
+    const targetPath = path.resolve(resolvedVideosDir, filename);
+    if (!strictlyInside(resolvedVideosDir, targetPath)) {
+      return res.status(400).json({ ok: false, error: "無效的影片檔名" });
     }
-    const targetPath = path.join(resolvedVideosDir, sanitized.filename);
+    const missing = () => res.status(404).json({ ok: false, error: `找不到影片檔案：${filename}` });
     let fileStat;
     try {
-      fileStat = fs.statSync(targetPath);
+      fileStat = activeVideoFs.lstatSync(targetPath);
+      if (!fileStat.isFile() || fileStat.isSymbolicLink()) return missing();
     } catch (err) {
-      if (err.code === "ENOENT") {
-        return res.status(404).json({ ok: false, error: `找不到影片檔案：${sanitized.filename}` });
-      }
+      if (err.code === "ENOENT") return missing();
       return res.status(500).json({ ok: false, error: `讀取影片資訊失敗：${err.message}` });
     }
 
@@ -1539,26 +1607,26 @@ function createApp({
         return res.status(409).json({
           ok: false,
           code: "VIDEO_CHANGED",
-          error: `影片「${sanitized.filename}」在確認期間已被覆蓋或更新，已取消刪除。請核對最新清單後再操作。`,
+          error: `影片「${filename}」在確認期間已被覆蓋或更新，已取消刪除。請核對最新清單後再操作。`,
           state: buildAdminState()
         });
       }
     }
 
-    if (showState.video.active && showState.video.filename === sanitized.filename) {
+    if (showState.video.active && showState.video.filename === filename) {
       const stopped = showController.applyVideoControl(showState, getCurrentPlaylist(), { action: "stop" });
       if (stopped.ok) showState = stopped.showState;
     }
 
     try {
-      fs.unlinkSync(targetPath);
+      activeVideoFs.unlinkSync(targetPath);
     } catch (err) {
       return res.status(500).json({ ok: false, error: `刪除影片失敗：${err.message}` });
     }
 
     invalidateVideoCache();
     mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
-      items: (mediaConfig.items || []).filter(item => item.filename !== sanitized.filename)
+      items: (mediaConfig.items || []).filter(item => item.filename !== filename)
     });
     getCurrentPlaylist();
     showState.showSeq += 1;
@@ -1567,7 +1635,7 @@ function createApp({
   });
 
   apiRouter.post("/stage/video-telemetry", (req, res) => {
-    if ((req.body?.stageId || channel.view().connected) && !isPrimaryStage(req)) {
+    if ((req.body?.stageId || req.headers?.["x-stage-id"] !== undefined || channel.view().connected) && !isPrimaryStage(req)) {
       return res.status(409).json({ok:false, error:"只接受正式主投影回報"});
     }
     const result = showController.applyVideoTelemetry(showState, req.body || {});
@@ -1726,18 +1794,38 @@ function createApp({
   });
 
   apiRouter.get("/avatar/audio/*", (req, res) => {
-    const rawRel = String(req.params[0] || "").trim();
-    if (!rawRel || rawRel.includes("..") || !/\.(mp3|wav)$/i.test(rawRel)) {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    const rawRel = String(req.params[0] || "");
+    const parts = rawRel.split("/");
+    const filename = parts.at(-1);
+    const ext = path.extname(filename).toLowerCase();
+    if (parts.some(invalidPathSegment) || ![".mp3", ".wav"].includes(ext) || !path.parse(filename).name.trim()) {
       return res.status(400).json({ ok: false, error: "無效的音訊路徑" });
     }
-    const target = path.resolve(activeTtsService.cacheDir, rawRel);
-    const cacheRootWithSep = activeTtsService.cacheDir.endsWith(path.sep)
-      ? activeTtsService.cacheDir
-      : activeTtsService.cacheDir + path.sep;
-    if (!target.startsWith(cacheRootWithSep) || !fs.existsSync(target)) {
-      return res.status(404).json({ ok: false, error: "找不到對應的快取音訊檔" });
+    const missing = () => res.status(404).json({ ok: false, error: "找不到對應的快取音訊檔" });
+    let realTarget;
+    try {
+      let dir = path.resolve(activeTtsService.cacheDir);
+      const isDirectory = name => {
+        const stat = fs.lstatSync(name);
+        return stat.isDirectory() && !stat.isSymbolicLink();
+      };
+      if (!isDirectory(dir)) return missing();
+      const canonicalRoot = fs.realpathSync(dir);
+      for (const part of parts.slice(0, -1)) {
+        dir = path.join(dir, part);
+        if (!isDirectory(dir)) return missing();
+      }
+      const target = path.join(dir, filename);
+      const stat = fs.lstatSync(target);
+      if (!stat.isFile() || stat.isSymbolicLink()) return missing();
+      realTarget = fs.realpathSync(target);
+      if (!strictlyInside(canonicalRoot, realTarget)) return missing();
+    } catch {
+      return missing();
     }
-    return res.sendFile(target);
+    res.type(ext === ".wav" ? "audio/wav" : "audio/mpeg");
+    return res.sendFile(realTarget);
   });
 
   // 15. Local CC0 SFX stinger endpoints (/api/sfx, /api/sfx/:name)
@@ -2004,6 +2092,10 @@ if (require.main === module) {
 }
 
 module.exports = {
+  isWindowsReservedFilename,
+  validateExactVideoFilename,
+  renameFileWithWindowsRetry,
+  unlinkFileWithRetry,
   createApp,
   run,
   parseRunArgs,
