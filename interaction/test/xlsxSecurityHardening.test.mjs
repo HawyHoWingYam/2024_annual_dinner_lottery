@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import vm from 'node:vm';
 import { lstatSync, constants } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import ExcelJS from 'exceljs';
-import { validateXlsxArchive, readBuffer, inspectMentiWorkbook, extractQuizRows } from '../src/scoring/mentiXlsx.js';
+import { cellToCleanString, validateXlsxArchive, readBuffer, inspectMentiWorkbook, extractQuizRows } from '../src/scoring/mentiXlsx.js';
 import { createDownloadsWatcher, safeWatchDir } from '../server/downloadsWatcher.mjs';
 import { createStore } from '../server/store.mjs';
 import { createQuizService } from '../server/quizService.mjs';
@@ -200,6 +202,62 @@ async function temporary(t) {
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
+
+const iso = '2026-12-18T18:30:00.000Z';
+
+test('cellToCleanString formats dates as UTC and blanks invalid dates', () => {
+  const foreign = vm.runInNewContext('new Date(iso)', { iso });
+  assert.equal(cellToCleanString({ value: foreign }), iso);
+  for (const [date, expected] of [[new Date(iso), iso], [new Date(NaN), '']]) {
+    assert.equal(cellToCleanString({ value: date }), expected);
+    assert.equal(cellToCleanString({ value: { formula: 'A2', result: date } }), expected);
+    assert.equal(cellToCleanString({ value: { hyperlink: 'https://example.org', text: date } }), expected);
+  }
+  assert.equal(cellToCleanString({ value: ' 007 ' }), ' 007 ');
+  assert.equal(cellToCleanString({ value: 7 }), '7');
+});
+
+test('XLSX date joins, samples and quiz answers agree across host timezones', async t => {
+  const file = path.join(await temporary(t), 'dates.xlsx');
+  const book = new ExcelJS.Workbook();
+  const scores = book.addWorksheet('Scores');
+  scores.addRow(['Voter ID', 'Nickname', 'Score']);
+  scores.addRow([new Date(iso), '007', 42]);
+  const answers = book.addWorksheet('Answers');
+  answers.addRow(['Voter ID', 'Q1', 'Q2']);
+  answers.addRow([new Date(iso), new Date(iso), { formula: 'B2', result: new Date(iso) }]);
+  answers.getCell('C2').numFmt = 'yyyy-mm-dd hh:mm:ss';
+  await book.xlsx.writeFile(file);
+
+  const moduleUrl = new URL('../src/scoring/mentiXlsx.js', import.meta.url).href;
+  const script = `
+    const { file, moduleUrl, iso } = process.env;
+    const { inspectMentiWorkbook, extractQuizRows, cellToCleanString } = await import(moduleUrl);
+    const date = new Date(iso);
+    const { sheets, verdict } = await inspectMentiWorkbook(file, { redactSamples: false });
+    const { entries } = await extractQuizRows(file, { answerKey: { Q1: iso, Q2: iso } });
+    console.log(JSON.stringify({
+      offset: date.getTimezoneOffset(), scalar: cellToCleanString({ value: date }),
+      samples: sheets.map(sheet => sheet.sampleRows), verdict, entries,
+    }));
+  `;
+  const offsets = new Set();
+  for (const TZ of ['UTC', 'Asia/Hong_Kong', 'America/Los_Angeles']) {
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8', env: { ...process.env, TZ, file, moduleUrl, iso },
+    });
+    assert.equal(child.status, 0, TZ + ' ' + (child.error ?? child.stderr));
+    const { offset, ...output } = JSON.parse(child.stdout);
+    offsets.add(offset);
+    assert.deepEqual(output, {
+      scalar: iso, verdict: 'GO',
+      samples: [[[iso, '007', '42']], [[iso, iso, iso]]],
+      entries: [{ voterKey: iso, rawCode: '007', rawScore: 42, correctCount: 2,
+        sourceRow: 2, answers: { Q1: iso, Q2: iso } }],
+    }, TZ);
+  }
+  assert.ok(offsets.size >= 2, 'Expected at least two distinct host timezone offsets');
+});
 
 test('quiz import translates unsafe archive and removes saved copy', async t => {
   const dir = await temporary(t);

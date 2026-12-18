@@ -14,14 +14,21 @@ function valueOfCell(cell) {
   return value;
 }
 
+function formatCellScalar(value) {
+  if (value instanceof Date || Object.prototype.toString.call(value) === '[object Date]') {
+    return typeof value.getTime === 'function' && Number.isFinite(value.getTime()) ? value.toISOString() : '';
+  }
+  // In particular, never trim a join key or silently pad a numeric nickname.
+  return String(value);
+}
+
 export function cellToCleanString(cell) {
   const value = valueOfCell(cell);
   if (value == null) return '';
   if (value.richText) return value.richText.map(run => run.text).join('');
-  if (value.hyperlink) return String(value.text ?? cell.text ?? '');
+  if (value.hyperlink) return formatCellScalar(value.text ?? cell.text ?? '');
   if (value.error) return String(value.error);
-  // In particular, never trim a join key or silently pad a numeric nickname.
-  return String(value);
+  return formatCellScalar(value);
 }
 
 export const XLSX_ARCHIVE_LIMITS = Object.freeze({
