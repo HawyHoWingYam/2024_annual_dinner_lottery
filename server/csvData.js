@@ -19,6 +19,9 @@ const REQUIRED_PRIZE_HEADERS = CSV_HEADERS.prizes.filter(col => col !== "sub_ite
 const REQUIRED_AWARD_HEADERS = ["section_id", "section_title", "name"];
 const OPTIONAL_AWARD_HEADERS = ["subtitle", "department", "note", "per_page", "video_file", "winner_id", "pronunciation"];
 const MAX_AWARD_PER_PAGE = 20;
+const MAX_PRIZE_COUNT = 10000;
+const MAX_TOTAL_PRIZE_SLOTS = 50000;
+const MAX_POOL_WINNER_QUOTA = 50000;
 
 const ELIGIBLE_TRUE = new Set(["y", "yes", "true", "1"]);
 const ELIGIBLE_FALSE = new Set(["n", "no", "false", "0"]);
@@ -92,7 +95,7 @@ function parseSubItems(raw, totalCount) {
     return { subItems: [], errors: [] };
   }
 
-  const segments = trimmed.split(/[|｜]/).map(seg => seg.trim());
+  const segments = trimmed.split(/[|｜]/, MAX_PRIZE_COUNT + 1).map(seg => seg.trim());
   if (segments.some(seg => !seg)) {
     return {
       subItems: [],
@@ -100,10 +103,17 @@ function parseSubItems(raw, totalCount) {
     };
   }
 
+  if (segments.length > MAX_PRIZE_COUNT) {
+    return { subItems: [], errors: [`sub_items 項目數不可超過 ${MAX_PRIZE_COUNT}`] };
+  }
+
   const findLastColon = str => Math.max(str.lastIndexOf(":"), str.lastIndexOf("："));
 
   if (segments.length === 1 && findLastColon(segments[0]) === -1) {
     const qty = Number.isInteger(totalCount) && totalCount > 0 ? totalCount : 1;
+    if (qty > MAX_PRIZE_COUNT) {
+      return { subItems: [], errors: [`sub_items 數量不可超過 ${MAX_PRIZE_COUNT}`] };
+    }
     return {
       subItems: [{ name: segments[0], quantity: qty }],
       errors: []
@@ -112,49 +122,46 @@ function parseSubItems(raw, totalCount) {
 
   const subItems = [];
   const errors = [];
+  let expandedTotal = 0;
 
   for (const seg of segments) {
     const lastColonIdx = findLastColon(seg);
-    if (lastColonIdx === -1) {
-      subItems.push({ name: seg, quantity: 1 });
-      continue;
-    }
-
-    const name = seg.slice(0, lastColonIdx).trim();
-    const qtyRaw = seg.slice(lastColonIdx + 1).trim();
+    const name = lastColonIdx === -1 ? seg : seg.slice(0, lastColonIdx).trim();
+    const qtyRaw = lastColonIdx === -1 ? "1" : seg.slice(lastColonIdx + 1).trim();
 
     if (!name) {
       errors.push(`sub_items 項目「${seg}」缺少獎品名稱`);
       continue;
     }
 
-    if (!/^\d+$/.test(qtyRaw)) {
-      errors.push(`sub_items 項目「${seg}」數量「${qtyRaw}」無效（需為正整數）`);
+    const quantity = parseStrictPositiveInt(qtyRaw, MAX_PRIZE_COUNT);
+    if (quantity === null) {
+      errors.push(`sub_items 項目「${seg}」數量無效（需為 1 至 ${MAX_PRIZE_COUNT} 的正整數）`);
       continue;
     }
 
-    const quantity = Number(qtyRaw);
-    if (!Number.isSafeInteger(quantity) || quantity <= 0) {
-      errors.push(`sub_items 項目「${seg}」數量「${qtyRaw}」必須大於 0`);
-      continue;
+    expandedTotal += quantity;
+    if (expandedTotal > MAX_PRIZE_COUNT) {
+      errors.push(`sub_items 展開後的總數不可超過 ${MAX_PRIZE_COUNT}`);
+      break;
     }
 
     subItems.push({ name, quantity });
   }
 
-  return { subItems, errors };
+  return { subItems: errors.length ? [] : subItems, errors };
 }
 
-function parseStrictNonNegativeInt(v) {
+function parseStrictNonNegativeInt(v, max = MAX_TOTAL_PRIZE_SLOTS) {
   const trimmed = String(v ?? "").trim();
   if (!/^\d+$/.test(trimmed)) return null;
   const num = Number(trimmed);
-  if (!Number.isSafeInteger(num) || num < 0) return null;
+  if (!Number.isSafeInteger(num) || num < 0 || num > max) return null;
   return num;
 }
 
-function parseStrictPositiveInt(v) {
-  const num = parseStrictNonNegativeInt(v);
+function parseStrictPositiveInt(v, max = MAX_PRIZE_COUNT) {
+  const num = parseStrictNonNegativeInt(v, max);
   if (num === null || num <= 0) return null;
   return num;
 }
@@ -286,6 +293,8 @@ function parsePrizesCsv(csvText) {
 
   const rows = [];
   const errors = [];
+  let totalPrizeSlots = 0;
+  let totalExpandedSubItems = 0;
 
   for (const { raw, rowNumber } of parsed.dataRows) {
     const rowErrors = [];
@@ -294,8 +303,8 @@ function parsePrizesCsv(csvText) {
     const itemName = raw.item_name;
     const subItemsRaw = String(raw.sub_items ?? "").trim();
     const tier = normalizeTier(raw.tier);
-    const count = parseStrictPositiveInt(raw.count);
-    const drawCount = parseStrictPositiveInt(raw.draw_count);
+    const count = parseStrictPositiveInt(raw.count, MAX_PRIZE_COUNT);
+    const drawCount = parseStrictPositiveInt(raw.draw_count, MAX_PRIZE_COUNT);
     const parsedSubItems = parseSubItems(subItemsRaw, count);
 
     if (!prizeId) rowErrors.push(`第 ${rowNumber} 列：prize_id 不可為空`);
@@ -304,10 +313,10 @@ function parsePrizesCsv(csvText) {
       rowErrors.push(`第 ${rowNumber} 列：tier 值「${raw.tier}」無效（需為 ${VALID_TIERS.join("/")}）`);
     }
     if (count === null) {
-      rowErrors.push(`第 ${rowNumber} 列：count 值「${raw.count}」無效（需為正整數）`);
+      rowErrors.push(`第 ${rowNumber} 列：count 值「${raw.count}」無效（需為 1 至 ${MAX_PRIZE_COUNT} 的正整數）`);
     }
     if (drawCount === null) {
-      rowErrors.push(`第 ${rowNumber} 列：draw_count 值「${raw.draw_count}」無效（需為正整數）`);
+      rowErrors.push(`第 ${rowNumber} 列：draw_count 值「${raw.draw_count}」無效（需為 1 至 ${MAX_PRIZE_COUNT} 的正整數）`);
     }
     if (parsedSubItems.errors.length > 0) {
       parsedSubItems.errors.forEach(msg => rowErrors.push(`第 ${rowNumber} 列：${msg}`));
@@ -317,6 +326,18 @@ function parsePrizesCsv(csvText) {
       errors.push(...rowErrors);
       continue;
     }
+
+    const expanded = Math.max(count, parsedSubItems.subItems.reduce((sum, item) => sum + item.quantity, 0));
+    if (totalPrizeSlots + count > MAX_TOTAL_PRIZE_SLOTS) {
+      errors.push(`第 ${rowNumber} 列：prizes.csv 的 count 總和不可超過 ${MAX_TOTAL_PRIZE_SLOTS}`);
+      break;
+    }
+    if (totalExpandedSubItems + expanded > MAX_TOTAL_PRIZE_SLOTS) {
+      errors.push(`第 ${rowNumber} 列：prizes.csv 的 sub_items 展開總數不可超過 ${MAX_TOTAL_PRIZE_SLOTS}`);
+      break;
+    }
+    totalPrizeSlots += count;
+    totalExpandedSubItems += expanded;
 
     rows.push({
       prizeId,
@@ -342,20 +363,21 @@ function parsePoolQuotasCsv(csvText) {
 
   const rows = [];
   const errors = [];
+  let totalWinnerQuota = 0;
 
   for (const { raw, rowNumber } of parsed.dataRows) {
     const rowErrors = [];
     const pool = raw.pool;
     const group = normalizeGroup(raw.group);
     const role = normalizeRole(raw.role);
-    const winnerQuota = parseStrictNonNegativeInt(raw.winner_quota);
+    const winnerQuota = parseStrictNonNegativeInt(raw.winner_quota, MAX_POOL_WINNER_QUOTA);
     const parsedTiers = parseAllowedTiers(raw.allowed_tiers);
 
     if (!pool) rowErrors.push(`第 ${rowNumber} 列：pool 不可為空`);
     if (!group) rowErrors.push(`第 ${rowNumber} 列：group 不可為空`);
     if (!role) rowErrors.push(`第 ${rowNumber} 列：role 不可為空`);
     if (winnerQuota === null) {
-      rowErrors.push(`第 ${rowNumber} 列：winner_quota 值「${raw.winner_quota}」無效（需為非負整數）`);
+      rowErrors.push(`第 ${rowNumber} 列：winner_quota 值「${raw.winner_quota}」無效（需為 0 至 ${MAX_POOL_WINNER_QUOTA} 的整數）`);
     }
     if (parsedTiers.errors.length > 0) {
       parsedTiers.errors.forEach(msg => rowErrors.push(`第 ${rowNumber} 列：${msg}`));
@@ -368,6 +390,12 @@ function parsePoolQuotasCsv(csvText) {
       errors.push(...rowErrors);
       continue;
     }
+
+    if (totalWinnerQuota + winnerQuota > MAX_POOL_WINNER_QUOTA) {
+      errors.push(`第 ${rowNumber} 列：pool_quotas.csv 的 winner_quota 總和不可超過 ${MAX_POOL_WINNER_QUOTA}`);
+      break;
+    }
+    totalWinnerQuota += winnerQuota;
 
     rows.push({
       pool,
@@ -543,14 +571,45 @@ function escapeCsvCell(value) {
   return str;
 }
 
-function formatCsv(headers, rows, { bom = true } = {}) {
-  const lines = [headers.map(escapeCsvCell).join(",")];
+function neutralizeCsvFormulaCell(value) {
+  const str = String(value ?? "");
+  return /^(?:[\t\r]|[ \t\r\n]*[=+\-@])/.test(str) ? `'${str}` : str;
+}
+
+function formatCsv(headers, rows, { bom = true, neutralizeFormulas = false } = {}) {
+  const formatCell = neutralizeFormulas ? value => escapeCsvCell(neutralizeCsvFormulaCell(value)) : escapeCsvCell;
+  const lines = [headers.map(formatCell).join(",")];
   for (const row of rows) {
     const cells = Array.isArray(row) ? row : headers.map(header => row[header]);
-    lines.push(cells.map(escapeCsvCell).join(","));
+    lines.push(cells.map(formatCell).join(","));
   }
   const content = `${lines.join("\r\n")}\r\n`;
   return bom ? `${UTF8_BOM}${content}` : content;
+}
+
+// Mirror help.js for downloads only. The on-disk audit CSV is hashed verbatim.
+const AUDIT_CSV_HEADERS = [
+  "獎項編號", "輪次標籤", "抽獎主題(A)", "具體獎品(B)", "內部層級", "票號", "參加者ID",
+  "姓名", "部門", "組別", "狀態", "抽出時間", "作廢時間"
+];
+
+function buildSafeDownloadAuditCsv(records = [], { bom = true } = {}) {
+  const rows = (Array.isArray(records) ? records : []).map(rec => [
+    rec?.prizeId ?? "",
+    rec?.label ?? "",
+    rec?.itemName ?? "",
+    rec?.subItem || "",
+    rec?.tier ?? "",
+    rec?.ticketNo ?? "",
+    rec?.participantId ?? "",
+    rec?.name ?? "",
+    rec?.department ?? "",
+    rec?.pool ?? "",
+    rec?.status ?? "",
+    rec?.drawnAt ?? "",
+    rec?.voidedAt ?? ""
+  ]);
+  return formatCsv(AUDIT_CSV_HEADERS, rows, { bom, neutralizeFormulas: true });
 }
 
 function getTemplateCsv(kind) {
@@ -703,6 +762,14 @@ module.exports = {
   VALID_TIERS,
   CSV_HEADERS,
   MAX_AWARD_PER_PAGE,
+  MAX_PRIZE_COUNT,
+  MAX_TOTAL_PRIZE_SLOTS,
+  MAX_POOL_WINNER_QUOTA,
+  AUDIT_CSV_HEADERS,
+  parseStrictNonNegativeInt,
+  parseStrictPositiveInt,
+  neutralizeCsvFormulaCell,
+  buildSafeDownloadAuditCsv,
   normalizeGroup,
   normalizeRole,
   normalizeTier,

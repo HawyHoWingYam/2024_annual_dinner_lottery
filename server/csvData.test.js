@@ -6,6 +6,14 @@ const path = require("path");
 const {
   UTF8_BOM,
   CSV_HEADERS,
+  MAX_PRIZE_COUNT,
+  MAX_TOTAL_PRIZE_SLOTS,
+  MAX_POOL_WINNER_QUOTA,
+  parseStrictPositiveInt,
+  parseStrictNonNegativeInt,
+  AUDIT_CSV_HEADERS,
+  neutralizeCsvFormulaCell,
+  buildSafeDownloadAuditCsv,
   normalizeGroup,
   normalizeRole,
   parseEligible,
@@ -22,6 +30,128 @@ const {
 } = require("./csvData");
 
 const { validateDataset } = require("../product/src/lottery/lotteryEngine.cjs");
+const help = require("./help");
+
+test("strict integers enforce default and custom limits", () => {
+  assert.equal(parseStrictPositiveInt("1"), 1);
+  assert.equal(parseStrictPositiveInt("10000"), MAX_PRIZE_COUNT);
+  assert.equal(parseStrictPositiveInt(0), null);
+  assert.equal(parseStrictPositiveInt(MAX_PRIZE_COUNT + 1), null);
+  assert.equal(parseStrictNonNegativeInt("0"), 0);
+  assert.equal(parseStrictNonNegativeInt("50000"), MAX_TOTAL_PRIZE_SLOTS);
+  assert.equal(parseStrictNonNegativeInt(MAX_TOTAL_PRIZE_SLOTS + 1), null);
+  for (const parse of [parseStrictPositiveInt, parseStrictNonNegativeInt]) {
+    assert.equal(parse(3, 3), 3);
+    assert.equal(parse(4, 3), null);
+    assert.equal(parse(Number.MAX_SAFE_INTEGER + 1, Infinity), null);
+    for (const bad of ["999999999", Number.MAX_SAFE_INTEGER, "-1", "+2", "1.2", "1e3", "abc", ""]) {
+      assert.equal(parse(bad), null);
+    }
+  }
+});
+
+const tooManyItems = "A|".repeat(MAX_PRIZE_COUNT) + "A";
+
+test("parseSubItems discards partial results on quantity or segment overflow", () => {
+  for (const raw of ["禮券", "禮券:999999999", "A:6000|B:6000", "A:10000|B", tooManyItems]) {
+    const result = parseSubItems(raw, 999999999);
+    assert.deepEqual(result.subItems, []);
+    assert.match(result.errors.join(), /sub_items.*10000/);
+  }
+});
+
+function prizeCsv(count, subItems = "", drawCount = 1, size = 1) {
+  return formatCsv(CSV_HEADERS.prizes, Array.from({ length: size }, (_, i) =>
+    ["P" + i, "輪次", "獎品", subItems, "Small", count, drawCount]
+  ));
+}
+
+test("oversized prize rows never reach expansion during existing draw validation", () => {
+  const existingRecords = [{ prizeId: "P0", tier: "Small", status: "VALID" }];
+  const valid = parsePrizesCsv(prizeCsv(1));
+  const control = validateDataset({ prizes: valid.rows, existingRecords });
+  assert.equal(control.checks.find(c => c.key === "existing_records_compatibility").status, "OK");
+  for (const csv of [prizeCsv(999999999), prizeCsv(1, "禮券:999999999")]) {
+    const parsed = parsePrizesCsv(csv);
+    assert.deepEqual(parsed.rows, []);
+    assert.match(parsed.errors.join(), /(?:count|sub_items).*10000/);
+    const result = validateDataset({ prizes: parsed.rows, existingRecords });
+    assert.equal(result.ok, false);
+    assert.match(result.checks.find(c => c.key === "existing_records_compatibility").detail, /P0/);
+  }
+});
+
+test("prizes reject excessive draw counts, sub-item sums and segment counts", () => {
+  for (const csv of [prizeCsv(1, "", 999999999), prizeCsv(1, "A:6000|B:6000"), prizeCsv(1, tooManyItems)]) {
+    const parsed = parsePrizesCsv(csv);
+    assert.deepEqual(parsed.rows, []);
+    assert.match(parsed.errors.join(), /(?:draw_count|sub_items).*10000/);
+  }
+});
+
+test("prizes accept exact limits and stop at either dataset cap", () => {
+  const valid = parsePrizesCsv(prizeCsv(10000, "A:5000|B:5000", 10000, 5));
+  assert.deepEqual(valid.errors, []);
+  assert.equal(valid.rows.reduce((sum, row) => sum + row.count, 0), MAX_TOTAL_PRIZE_SLOTS);
+  const counts = parsePrizesCsv(prizeCsv(10000, "", 1, 6));
+  assert.equal(counts.rows.length, 5);
+  assert.equal(counts.errors.length, 1);
+  assert.match(counts.errors[0], /count.*50000/);
+  assert.doesNotMatch(counts.errors[0], /sub_items/);
+  const items = parsePrizesCsv(prizeCsv(1, "A:10000", 1, 6));
+  assert.equal(items.rows.length, 5);
+  assert.equal(items.errors.length, 1);
+  assert.match(items.errors[0], /sub_items.*50000/);
+});
+
+test("winner quotas enforce per-row and cumulative limits", () => {
+  const csv = formatCsv(CSV_HEADERS.pool_quotas, [999999999, 50000, 1, 0].map((quota, i) =>
+    ["pool" + i, "SHOP", "FT", quota, "Small"]
+  ));
+  const parsed = parsePoolQuotasCsv(csv);
+  assert.deepEqual(parsed.rows.map(row => row.winnerQuota), [MAX_POOL_WINNER_QUOTA]);
+  assert.equal(parsed.errors.length, 2);
+  assert.match(parsed.errors[0], /winner_quota.*0 至 50000/);
+  assert.match(parsed.errors[1], /winner_quota.*總和.*50000/);
+});
+
+test("formula neutralization handles whitespace and is idempotent", () => {
+  for (const value of ["=CMD", "+1", "-2", "@SUM(A1)", "\tfoo", "\rfoo", "  =1+1", "\n+1", " \t-2", "  @x"]) {
+    assert.equal(neutralizeCsvFormulaCell(value), "'" + value);
+  }
+  for (const value of [null, undefined, ""]) assert.equal(neutralizeCsvFormulaCell(value), "");
+  for (const value of ["陳志明", "TKT-0001", "2026-12-18T00:00:00Z", "a=b", "user@example.com", "  normal", "'=CMD"]) {
+    assert.equal(neutralizeCsvFormulaCell(value), value);
+  }
+});
+
+test("formatCsv neutralizes only on request and before quoting", () => {
+  const rows = [["=CMD"], ["=1,2"]];
+  assert.equal(formatCsv(["id"], rows), UTF8_BOM + 'id\r\n=CMD\r\n"=1,2"\r\n');
+  assert.equal(formatCsv(["id"], rows, { neutralizeFormulas: true }), UTF8_BOM + "id\r\n'=CMD\r\n\"'=1,2\"\r\n");
+});
+
+test("safe audit downloads preserve the canonical schema and normal bytes", () => {
+  assert.equal(AUDIT_CSV_HEADERS.length, 13);
+  assert.deepEqual(AUDIT_CSV_HEADERS, help.AUDIT_HEADERS);
+  const records = [{
+    prizeId: "P1", label: "一", itemName: "獎品", subItem: "禮券", tier: "Small",
+    ticketNo: "TKT-0001", participantId: "A1", name: "陳志明", department: "部門",
+    pool: "SHOP", status: "VOIDED", drawnAt: "2026-12-18T00:00:00Z", voidedAt: "2026-12-18T00:01:00Z"
+  }];
+  assert.equal(buildSafeDownloadAuditCsv(records), help.buildAuditCsv(records));
+  assert.equal(buildSafeDownloadAuditCsv(records, { bom: false }), help.buildAuditCsv(records).slice(1));
+});
+
+test("audit download escapes formulas without changing the hashed audit CSV", () => {
+  const records = [{
+    prizeId: "=CMD", label: "+1", itemName: "-2", subItem: "@SUM",
+    ticketNo: "\tT1", participantId: "\rP1", name: '=X("a",2)'
+  }];
+  const header = UTF8_BOM + AUDIT_CSV_HEADERS.join(",") + "\r\n";
+  assert.equal(buildSafeDownloadAuditCsv(records), header + "'=CMD,'+1,'-2,'@SUM,,'\tT1,\"'\rP1\",\"'=X(\"\"a\"\",2)\",,,,,\r\n");
+  assert.equal(help.buildAuditCsv(records), header + '=CMD,+1,-2,@SUM,,\tT1,"\rP1","=X(""a"",2)",,,,,\r\n');
+});
 
 test("normalizers and field parsers handle canonical values and invalid inputs", () => {
   assert.equal(normalizeGroup("  shop "), "SHOP");
