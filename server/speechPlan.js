@@ -120,8 +120,12 @@ const SOUNDBOARD_PRESETS = Object.freeze([
   })
 ]);
 
+function safeText(raw) {
+  return typeof raw === "string" ? raw : "";
+}
+
 function normalizeVoiceId(voiceId) {
-  const key = String(voiceId || "").trim();
+  const key = safeText(voiceId).trim();
   return Object.hasOwn(VOICE_PROFILES, key) ? key : DEFAULT_VOICE_ID;
 }
 
@@ -130,9 +134,10 @@ function listVoiceProfiles() {
 }
 
 function normalizeForSanitizer(raw) {
-  return String(raw ?? "")
-    .replace(/[\u00AD\u034F\u200B-\u200D\u2060\uFEFF]/g, "")
-    .replace(/[^！，？：；（）～]+/g, segment => segment.normalize("NFKC"))
+  return safeText(raw)
+    .replace(/[\r\n\t]/g, " ")
+    .replace(/[\p{Cc}\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800]+/gu, "")
+    .replace(/[^！，？：；（）～]+/gu, segment => segment.normalize("NFKC"))
     .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, " ");
 }
 
@@ -140,7 +145,7 @@ const FIELD = /(?:ticket[\s_-]*(?:no|id|number)|participant[\s_-]*id|winner[\s_-
 const INTERNAL = new RegExp("(?<![a-z0-9])(?:" + FIELD.source + "|FT|PT|tiers?|pools?|quotas?)(?![a-z0-9])", "i");
 const ROLE = /(?<![a-z0-9])Guest(?![a-z0-9])/i;
 function withSeparators(rule) {
-  return new RegExp("[_-]*(?:" + rule.source + ")[_-]*", "gi");
+  return new RegExp("(?<![_-])[_-]*(?:" + rule.source + ")[_-]*", "gi");
 }
 const BARE_FIELDS = withSeparators(INTERNAL);
 const GUEST_TOKEN = withSeparators(ROLE);
@@ -149,7 +154,7 @@ const METADATA = [
   /(?:(?<![a-z0-9])ticket|票券|券[號号]|票[號号]|抽[獎奖]券)[\s_-]*[:：=]?#+\s*[\w./-]+/gi,
   new RegExp("(?:(?<![a-z0-9])" + FIELD.source + "(?![a-z0-9])|票[號号]|抽[獎奖]券(?:編號|编号|號碼|号码|號|号))\\s*(?:[:：=#_-]\\s*)*[a-z0-9][\\w./-]*", "gi"),
   new RegExp("(?<![a-z0-9])(?:group|role|tier|pool)\\s*[:：=#]+\\s*(?:" + CHINESE_RANK.source + "|\uE000\\d+\uE000|[a-z0-9_|./-]+)", "gi"),
-  /(?<![a-z0-9])(?:quota|ticket|pool)\s*(?:[:：=#_-]\s*)*\d[a-z0-9./-]*/gi
+  /(?<![a-z0-9])(?:quota|ticket|pool|tier)\s*(?:[:：=#_-]\s*)*\d[a-z0-9./-]*/gi
 ];
 const NAME_WORD = "(?:" + ENGLISH_RANK.source + "|" + ROLE.source + ")";
 const NAME_LABEL = new RegExp([
@@ -175,7 +180,7 @@ function cleanWinnerAnnotations(text) {
 function cleanSeams(text) {
   return text.replace(/[(\[（【][\s,，、/|_-]*[)\]）】]/g, " ")
     .replace(/\[(JA|EN|YUE)\][\s,，、|_-]*\[\/\1\]/gi, " ")
-    .replace(/[_-]+(?=精選禮品)|(?<=精選禮品)[_-]+/g, " ")
+    .replace(/(?<![_-])[_-]+(?=精選禮品)|(?<=精選禮品)[_-]+/g, " ")
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\s+([，。！？、：；）,!?])/g, "$1")
     .replace(/^[\s|/、,，_-]+|[\s|/、,，_-]+$/g, "");
@@ -191,12 +196,13 @@ function sanitizeSpeech(raw, mode) {
   for (let pass = 0; pass < 4; pass++) {
     const previous = text;
     for (const rule of METADATA) text = text.replace(rule, " ");
-    if (personal) text = text.replace(NAME_LABEL, " ").replace(/[_/|-]+ +[_/|-]+/g, " ");
+    if (personal) text = text.replace(NAME_LABEL, " ").replace(/(?<![_/|-])[_/|-]+ +[_/|-]+/g, " ");
     text = text.replace(BARE_FIELDS, " ");
     if (!personal) text = text.replace(GUEST_TOKEN, " ");
     text = text.replace(personal ? CJK_ONLY : ALL_RANKS, replacement);
     if (personal) text = cleanWinnerAnnotations(text);
-    text = cleanSeams(text.replace(/_+ +| +_+|(?<![\s-])-+ +| +-+(?![\s-])/g, " "));
+    text = text.replace(/[ \t]{2,}/g, " ");
+    text = cleanSeams(text.replace(/(?<!_)_+ +| +_+|(?<![\s-])-+ +| +-+(?![\s-])/g, " "));
     if (previous === text) break;
   }
   if (personal && (SINGLE_LABEL.test(text) || PUBLIC_NAMES.test(text) || text.search(NAME_LABEL) !== -1)) return "";
@@ -223,7 +229,7 @@ function sanitizePronunciation(raw) {
 }
 
 function publicCaption(text) {
-  return String(text || "").replace(/\[\/?(?:ja|en|yue)\]/gi, "");
+  return safeText(text).replace(/\[\/?(?:ja|en|yue)\]/gi, "");
 }
 
 function sanitizeDepartment(raw) {
@@ -239,7 +245,7 @@ function hasKana(str) {
  * Supports explicit [JA]...[/JA] tags AND automatic detection of Hiragana/Katakana clauses.
  */
 function splitMultilingualSegments(rawText) {
-  const input = String(rawText || "").trim();
+  const input = safeText(rawText).trim();
   if (!input) return [];
 
   const explicitBlocks = [];
@@ -308,7 +314,7 @@ function splitMultilingualSegments(rawText) {
 
 function computeClipHash(voiceId, text) {
   const normalizedVoice = normalizeVoiceId(voiceId);
-  const normalizedText = String(text || "").trim().replace(/\s+/g, " ");
+  const normalizedText = safeText(text).trim().replace(/\s+/g, " ");
   return crypto
     .createHash("sha1")
     .update(`${normalizedVoice}::${normalizedText}`, "utf8")
@@ -317,16 +323,17 @@ function computeClipHash(voiceId, text) {
 }
 
 function buildAwardCoverKey(sectionId) {
-  return `award_cover_${String(sectionId || "").trim()}`;
+  return `award_cover_${safeText(sectionId).trim()}`;
 }
 
 // A sequence number is a position and must never identify a recording. Explicit IDs
 // distinguish two winners who happen to have exactly the same public name and team.
 function buildAwardWinnerKey(sectionId, _index, winner) {
-  const identity = winner?.winnerId
-    ? ["id", String(winner.winnerId).trim()]
-    : ["legacy", sanitizeDepartment(winner?.department), String(winner?.name || "").trim()];
-  return "award_winner_" + digest(JSON.stringify([String(sectionId).trim(), ...identity])).slice(0, 32);
+  const winnerId = safeText(winner?.winnerId);
+  const identity = winnerId
+    ? ["id", winnerId.trim()]
+    : ["legacy", sanitizeDepartment(winner?.department), safeText(winner?.name).trim()];
+  return "award_winner_" + digest(JSON.stringify([safeText(sectionId).trim(), ...identity])).slice(0, 32);
 }
 
 function buildAwardCoverScript(section) {
@@ -356,7 +363,7 @@ function getPronunciation(winner) {
 }
 
 function scriptHash(text, pronunciation = "") {
-  return digest(JSON.stringify([String(text).trim(), pronunciation]));
+  return digest(JSON.stringify([safeText(text).trim(), safeText(pronunciation)]));
 }
 
 function lotteryName(raw) {
@@ -469,11 +476,12 @@ const COLLOQUIAL_SOUNDBOARD = Object.freeze({
 });
 
 function buildColloquialText(item) {
-  switch (item.category) {
+  const text = safeText(item?.text);
+  switch (item?.category) {
     case "soundboard":
-      return Object.hasOwn(COLLOQUIAL_SOUNDBOARD, item.key) ? COLLOQUIAL_SOUNDBOARD[item.key] : sanitizeNonTieredText(item.text);
+      return Object.hasOwn(COLLOQUIAL_SOUNDBOARD, safeText(item.key)) ? COLLOQUIAL_SOUNDBOARD[item.key] : sanitizeNonTieredText(text);
     case "award-cover": {
-      const m = /^接下來係頒獎環節，(.+?)！(恭喜晒各位得獎同事！|(.+?)，請大家掌聲鼓勵！)$/u.exec(item.text);
+      const m = /^接下來係頒獎環節，(.+?)！(恭喜晒各位得獎同事！|(.+?)，請大家掌聲鼓勵！)$/u.exec(text);
       if (m) {
         const title = sanitizeNonTieredText(m[1]);
         const subtitle = sanitizeNonTieredText(m[3]);
@@ -481,50 +489,50 @@ function buildColloquialText(item) {
           ? `跟住落嚟到頒獎環節喇，${title}！${subtitle}，大家畀啲熱烈掌聲鼓勵下佢哋啦！`
           : `跟住落嚟到頒獎環節喇，${title}！恭喜晒各位得獎同事呀！`;
       }
-      return sanitizeNonTieredText(item.text).replace(/^接下來/u, "跟住落嚟");
+      return sanitizeNonTieredText(text).replace(/^接下來/u, "跟住落嚟");
     }
     case "lottery-open": {
-      const m = /^屋頂打開喇！一齊睇下邊位好運同事帶走 (.*)！$/u.exec(item.text);
+      const m = /^屋頂打開喇！一齊睇下邊位好運同事帶走 (.*)！$/u.exec(text);
       return m
         ? `跟住落嚟開獎喇！睇下邊位咁幸運，帶走 ${lotteryName(m[1])} 返屋企！`
         : "跟住落嚟開獎喇！睇下邊位咁幸運！";
     }
     case "lottery-redraw": {
-      const m = /^補抽開始喇！睇下今次 (.*) 花落誰家！$/u.exec(item.text);
+      const m = /^補抽開始喇！睇下今次 (.*) 花落誰家！$/u.exec(text);
       return m
         ? `跟住落嚟補抽喇！睇下今次邊位咁幸運，帶走 ${lotteryName(m[1])} 返屋企！`
         : "跟住落嚟補抽喇！睇下今次邊位咁幸運！";
     }
     case "lottery-congrats": {
-      const single = /^結果出爐喇！恭喜晒抽中 (.*) 嘅好運同事！$/u.exec(item.text);
+      const single = /^結果出爐喇！恭喜晒抽中 (.*) 嘅好運同事！$/u.exec(text);
       if (single) return `恭喜晒呀！抽中 ${lotteryName(single[1])} 嘅好運同事，拎晒好禮返屋企啦！`;
-      const multi = /^恭喜晒以上各位抽中 (.*) 嘅好運同事！$/u.exec(item.text);
+      const multi = /^恭喜晒以上各位抽中 (.*) 嘅好運同事！$/u.exec(text);
       if (multi) return `恭喜晒以上各位好運同事呀！一齊帶走 ${lotteryName(multi[1])}，拎晒好禮返屋企啦！`;
-      return sanitizeNonTieredText(item.text);
+      return sanitizeNonTieredText(text);
     }
     case "award-winner":
-      return sanitizeWinnerScript(item.spokenText || item.text);
+      return sanitizeWinnerScript(safeText(item?.spokenText) || text);
     default:
-      return sanitizeNonTieredText(item.spokenText || item.text);
+      return sanitizeNonTieredText(safeText(item?.spokenText) || text);
   }
 }
 
 // Short, complete utterances for the role packs. Edge stays compatible with the
 // original public script. Numbers, winner names and product names are never guessed.
 function performance(item, options, mode = "roles", style = "expressive") {
-  const name = item.category === "award-winner";
+  const name = item?.category === "award-winner";
   const role = selectRole(options);
   const edge = mode === "edge";
   if (name || edge) {
     role.personality = DEFAULT_PERSONALITY;
     role.emotion = DEFAULT_EMOTION;
   }
-  let spokenText = item.spokenText || item.text;
+  let spokenText = safeText(item?.spokenText) || safeText(item?.text);
   let direction = "自然連貫，收尾清晰";
   let motionPreset = "greet_wave";
   const revision = !edge && style === "expressive";
   const colloquial = !edge && style === "colloquial";
-  switch (item.category) {
+  switch (item?.category) {
     case "award-winner":
       direction = "清楚平穩宣讀，部門之後稍停，姓名連貫，唔好加字";
       motionPreset = "award_announce";
@@ -546,7 +554,7 @@ function performance(item, options, mode = "roles", style = "expressive") {
       motionPreset = "roof_open_hype";
       break;
     case "lottery-congrats":
-      if (revision) spokenText = item.text
+      if (revision) spokenText = safeText(item.text)
         .replace(/^結果出爐喇！恭喜晒抽中 (.*) 嘅好運同事！$/u, (_, prize) => `恭喜晒！${lotteryName(prize)} 係你㗎喇！`)
         .replace(/^恭喜晒以上各位抽中 (.*) 嘅好運同事！$/u, (_, prize) => `恭喜晒各位！一齊攞走 ${lotteryName(prize)}！`);
       else if (colloquial) spokenText = buildColloquialText(item);
