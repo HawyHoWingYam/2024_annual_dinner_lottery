@@ -29,16 +29,38 @@ def _has_ffmpeg() -> bool:
     try:
         rgpu._ffmpeg_path()
         return True
-    except ValueError:
-        return False
+    except ValueError as exc:
+        if "requires praat-parselmouth or local ffmpeg" in str(exc):
+            return False
+        raise
 
 
 def _has_dsp_backend() -> bool:
     try:
         rgpu._dsp_engine()
         return True
-    except ValueError:
-        return False
+    except ValueError as exc:
+        if ("requires praat-parselmouth or local ffmpeg" in str(exc)
+                or "requires scipy or praat-parselmouth" in str(exc)):
+            return False
+        raise
+
+
+def _has_scipy_resample() -> bool:
+    try:
+        from scipy.signal import resample_poly
+        return True
+    except ModuleNotFoundError as exc:
+        if exc.name in ("scipy", "scipy.signal"):
+            return False
+        raise
+
+
+def _make_high_crest_signal() -> np.ndarray:
+    t = np.arange(48000) / 24000
+    x = (0.05 + 0.035 * np.sin(2 * np.pi * 4 * t)) * np.sin(2 * np.pi * 205 * t)
+    x[1200::3500] = 0.99
+    return x
 
 
 def make_sine_wav(path: Path, rate: int, channels: int, freq: float, dur_s: float = 0.6, amp: float = 0.08) -> None:
@@ -58,6 +80,7 @@ def make_sine_wav(path: Path, rate: int, channels: int, freq: float, dur_s: floa
 
 class RenderVoiceGpuTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, {}, clear=False))
         tmp = self.enterContext(tempfile.TemporaryDirectory(prefix="TEST-render-gpu-"))
         self.root = Path(tmp).resolve()
         self.work = self.root / "work"
@@ -337,7 +360,7 @@ class RenderVoiceGpuTest(unittest.TestCase):
         for backend in ("qwen3-tts", "cosyvoice2-yue"):
             with self.assertRaisesRegex(ValueError, "anchor-text"):
                 rgpu.run(self.make_args(backend=backend))
-        path.write_text("   ")
+        path.write_text("   ", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "anchor-text"):
             rgpu.run(self.make_args(backend="qwen3-tts"))
         mood = "female_lively:neutral"
@@ -683,10 +706,22 @@ class RenderVoiceGpuTest(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("-ngl") + 1], "0")
             self.assertNotIn("--tts-speaker-file", cmd)
 
+    def test_enforce_offline_env_restored_after_teardown(self):
+        os.environ["HF_HUB_OFFLINE"] = "0"
+        os.environ.pop("MODELSCOPE_CACHE", None)
+        case = RenderVoiceGpuTest()
+        try:
+            case.setUp()
+            rgpu._enforce_offline_env()
+            self.assertEqual(os.environ["HF_HUB_OFFLINE"], "1")
+            self.assertEqual(os.environ["MODELSCOPE_CACHE"], "")
+        finally:
+            case.doCleanups()
+        self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
+        self.assertNotIn("MODELSCOPE_CACHE", os.environ)
+
     def test_high_crest_pcm16_loudness_and_true_peak(self):
-        t = np.arange(48000) / 24000
-        x = (0.05 + 0.035 * np.sin(2 * np.pi * 4 * t)) * np.sin(2 * np.pi * 205 * t)
-        x[1200::3500] = 0.99
+        x = _make_high_crest_signal()
         self.assertGreater(20 * np.log10(np.max(abs(x)) / np.sqrt(np.mean(x*x))), 18)
         limited, stats = rgpu.normalize_lufs(x)
         path = self.root / "limited.wav"
@@ -695,10 +730,15 @@ class RenderVoiceGpuTest(unittest.TestCase):
         self.assertEqual(stats["lufsAfter"], rgpu.measure_lufs(pcm, rate))
         self.assertAlmostEqual(stats["lufsAfter"], -16, delta=1)
         self.assertLessEqual(stats["truePeakDbtp"], -1)
-        try:
-            from scipy.signal import resample_poly
-        except ImportError:
-            return
+
+    @unittest.skipUnless(_has_scipy_resample(), "scipy required")
+    def test_high_crest_true_peak_matches_scipy_resample_poly(self):
+        from scipy.signal import resample_poly
+
+        limited, stats = rgpu.normalize_lufs(_make_high_crest_signal())
+        path = self.root / "limited.wav"
+        rgpu.write_wav_mono_24k_pcm16(path, limited)
+        pcm, _ = rgpu.read_wav_float32(path)
         peak = 20 * math.log10(np.max(np.abs(resample_poly(pcm, 4, 1))))
         self.assertAlmostEqual(stats["truePeakDbtp"], peak, places=5)
 
@@ -785,7 +825,7 @@ class RenderVoiceGpuTest(unittest.TestCase):
         proof = self.work / "render-receipts" / f"{take}.json"
         data = json.loads(proof.read_bytes())
         data["sha256"] = rgpu.audio_sha(wav)
-        proof.write_text(json.dumps(data))
+        proof.write_text(json.dumps(data), encoding="utf-8")
         args = rgpu.build_parser().parse_args(["--work", str(self.work), "--audit"])
         self.assertEqual(args.lufs_tolerance, 1.5)
         self.assertEqual(rgpu.audit_workspace(self.work)["outOfTolerance"], [take])
@@ -953,9 +993,15 @@ class RenderVoiceGpuTest(unittest.TestCase):
         frequencies = np.arange(1, 41) * 100
         envelope = 0.08 * np.exp(-((frequencies - 1100) / 210) ** 2)
         tone = np.sin(2 * np.pi * np.arange(rate)[:, None] / rate * frequencies) @ envelope
+        modes = []
         if _has_ffmpeg():
+            if rgpu._has_scipy_envelope():
+                modes.append(False)
+            if rgpu._has_rubberband(rgpu._ffmpeg_path()):
+                modes.append(True)
+        if modes:
             with patch.object(rgpu, "_dsp_engine", return_value="ffmpeg"):
-                for rubberband in {False, rgpu._has_rubberband(rgpu._ffmpeg_path())}:
+                for rubberband in modes:
                     with self.subTest(rubberband=rubberband), patch.object(rgpu, "_has_rubberband", return_value=rubberband):
                         shifted = rgpu._apply_formant_shift(tone, rate, -1.0)
                         peak = np.argmax(np.abs(np.fft.rfft(shifted))) * rate / len(shifted)

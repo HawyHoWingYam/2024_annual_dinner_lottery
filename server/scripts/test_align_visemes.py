@@ -250,7 +250,7 @@ class AlignVisemesTest(unittest.TestCase):
         aligner.align_take = lambda samples, rate, duration, chunks: aligner.align_emissions(
             probs, duration, chunks)
         row = {"takeId": self.take_id, "text": original}
-        (self.work / "render.json").write_text(json.dumps([row]))
+        (self.work / "render.json").write_text(json.dumps([row]), encoding="utf-8")
         stdout = io.StringIO()
         with patch.object(av, "load_aligner", return_value=aligner), patch("sys.stdout", stdout):
             self.assertEqual(av.main(["--work", str(self.work), "--require-all-aligned"]), 0)
@@ -340,11 +340,11 @@ class AlignVisemesTest(unittest.TestCase):
         text = next(line["text"] for line in lines if line["id"] == audio.stem)
         self.wav_path.write_bytes(audio.read_bytes())
         receipt = self.work / "render-receipts" / f"{self.take_id}.json"
-        receipt.write_text(json.dumps({"sha256": av.sha256_bytes(audio.read_bytes())}))
-        (self.work / "render.json").write_text(json.dumps([{"takeId": self.take_id, "text": text}]))
+        receipt.write_text(json.dumps({"sha256": av.sha256_bytes(audio.read_bytes())}), encoding="utf-8")
+        (self.work / "render.json").write_text(json.dumps([{"takeId": self.take_id, "text": text}]), encoding="utf-8")
         python = artifacts / "tts-gpu-env/Scripts/python.exe"
         subprocess.run([str(python if python.exists() else sys.executable), "-B", "-X", "utf8",
-                        av.__file__, "--work", str(self.work), "--model-dir", str(model)], check=True)
+                        av.__file__, "--work", str(self.work), "--model-dir", str(model)], check=True, timeout=120)
         report = json.loads((self.work / "alignment-report.json").read_bytes())
         self.assertEqual(report["aligned"], 1, report)
         data = json.loads(self.wav_path.with_suffix(".segments.json").read_bytes())
@@ -367,10 +367,10 @@ class AlignVisemesTest(unittest.TestCase):
         sidecar = self.wav_path.with_suffix(".segments.json")
         for aligner in (Low(), None, Failed(), BadTiming()):
             raw = json.dumps({"sha256": self.wav_sha, "timingSource": "aligned", "segments": []})
-            sidecar.write_text(raw)
+            sidecar.write_text(raw, encoding="utf-8")
             report = av.align_workspace(self.make_args(dry_run=True), aligner)
             self.assertTrue(report["takes"][0]["wouldRemoveStaleSidecar"])
-            self.assertEqual(sidecar.read_text(), raw)
+            self.assertEqual(sidecar.read_text(encoding="utf-8"), raw)
             report = av.align_workspace(self.make_args(), aligner)
             self.assertTrue(report["takes"][0]["staleSidecarRemoved"])
             self.assertFalse(sidecar.exists())
@@ -380,12 +380,12 @@ class AlignVisemesTest(unittest.TestCase):
         data = {"sha256": self.wav_sha, "timingSource": "measured",
                 "segments": [{"startMs": 0, "endMs": 800}]}
         raw = json.dumps(data, indent=2)
-        sidecar.write_text(raw)
+        sidecar.write_text(raw, encoding="utf-8")
         av.align_workspace(self.make_args())
-        self.assertEqual(sidecar.read_text(), raw)
+        self.assertEqual(sidecar.read_text(encoding="utf-8"), raw)
         stale = json.loads(raw)
         stale["segments"][0]["visemes"] = [{"viseme": "U"}]
-        sidecar.write_text(json.dumps(stale))
+        sidecar.write_text(json.dumps(stale), encoding="utf-8")
         report = av.align_workspace(self.make_args())
         self.assertTrue(report["takes"][0]["staleVisemesCleared"])
         self.assertEqual(json.loads(sidecar.read_bytes()), data)
