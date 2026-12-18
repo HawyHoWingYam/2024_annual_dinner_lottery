@@ -8,7 +8,8 @@ const {
   buildLotteryOpenScript, buildLotteryCongratsScript, buildColloquialText, performance,
   sanitizePrizeItemName, scriptHash, planSignature
 } = require("./speechPlan");
-const { publicPrize } = require("./lotteryRounds");
+const { publicPrize, publicAward, attachLotteryRounds } = require("./lotteryRounds");
+const { drawRequestHash } = require("./lotteryState");
 const { formatNextDrawViewModel } = require("../product/src/lottery/stageStateMachine.cjs");
 const { phrases, publicText, automaticPhrase, colloquialChoreography, score } = require("./edgeScripts");
 
@@ -51,6 +52,51 @@ test("winner annotations strip role and rank lists while retaining public names 
   for (const name of ["陳志明 (Grand Hyatt)", "FinTech R&D", "Small Guest", "[JA]たなか[/JA]"]) {
     assert.equal(sanitizeWinnerName(name), name);
   }
+});
+
+test("#330 F01 publicAward sanitizes Stage fields and preserves legitimate winner names", () => {
+  const names = ["Small Guest", "John Small", "Mary Guest", "Grand Hyatt", "陳志明", "Michelle Chan"];
+  const award = publicAward({
+    title: "頭獎 Service",
+    subtitle: "PT Recognition",
+    winners: ["陳志明 (FT / Guest)", "林家豪 FT_PT 頭獎 ticketNo:123", "FT 頭獎 ticketNo:123", ...names]
+      .map(name => ({ name, department: "Office_FT", note: "Thanks ticketNo:123" }))
+  });
+  assert.equal(award.title, "精選禮品 Service");
+  assert.equal(award.subtitle, "Recognition");
+  assert.deepEqual(award.winners, ["陳志明", "林家豪", "", ...names]
+    .map(name => ({ name, department: "Office", note: "Thanks" })));
+});
+
+test("#330 F01 POST /draw replay sanitizes Stage winners without changing saved records", () => {
+  const names = ["Small Guest", "Grand Hyatt", "陳志明"];
+  const body = { requestId: "request-001", prizeId: "P1", roundId: "round-001", expectedVersion: 0 };
+  const records = ["陳志明 (PT / Grand)", "黃詩韻 FT_頭獎 ticket_no_DEMO97", "FT 頭獎 ticketNo:123", ...names]
+    .map((name, i) => ({
+      recordId: "R" + i, name, department: "Office_PT", subItem: "FT_Voucher",
+      prizeId: body.prizeId, label: "頭獎 Lucky", itemName: "PT_Gift"
+    }));
+  const original = structuredClone(records);
+  const round = {
+    requestId: body.requestId, requestHash: drawRequestHash(body), roundId: body.roundId,
+    version: 1, status: "saved", isRedraw: true, recordIds: records.map(record => record.recordId)
+  };
+  const store = { state: { records, rounds: [round] }, verifyDisk() {} };
+  let draw;
+  attachLotteryRounds({
+    get() {},
+    post(path, handler) {
+      if (path === "/draw") draw = handler;
+    }
+  }, { store, buildStageState: () => ({}) });
+
+  const result = draw({ body }, { json: payload => payload });
+  assert.equal(result.replayed, true);
+  assert.deepEqual(result.prize, publicPrize(original[0], round.isRedraw));
+  assert.deepEqual(result.winners, ["陳志明", "黃詩韻", "", ...names].map((name, i) => ({
+    recordId: original[i].recordId, name, department: "Office", subItem: "Voucher"
+  })));
+  assert.deepEqual(store.state.records, original);
 });
 
 test("internal values and identifiers disappear across all speech fields", () => {

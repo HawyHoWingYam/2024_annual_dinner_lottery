@@ -194,7 +194,7 @@ test("older USB subset catches up and an in-session reset syncs without shutdown
 const participants = [
   "ticket_no,participant_id,name,department,group,role,eligible",
   ...Array.from({ length: 18 }, (_, i) =>
-    ["T-" + i, "PERSON-" + i, i ? "示例" + i : "Small", i ? "PT" : "", "DEMO", "FT", "Y"].join(","))
+    ["T-" + i, "PERSON-" + i, i ? "示例" + i : "John Small", i ? "PT" : "", "DEMO", "FT", "Y"].join(","))
 ].join("\n");
 const prizes = [
   "prize_id,label,item_name,sub_items,tier,count,draw_count",
@@ -203,7 +203,7 @@ const prizes = [
 ].join("\n");
 const quotas = "pool,group,role,winner_quota,allowed_tiers\nTEAM,DEMO,FT,11,Grand|Small";
 const awards = "section_id,section_title,name,department,note,winner_id,pronunciation\n" +
-  "A1,Large Bag,Guest,FT,票號 777,PRIVATE-ID,PRIVATE-NAME";
+  "A1,Large Bag,Mary Guest,FT,票號 777,PRIVATE-ID,PRIVATE-NAME";
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-commit-"));
@@ -303,7 +303,7 @@ test("lost HTTP response, concurrent draws, presenter ACK ordering, restart and 
   assert.deepEqual(a.winners, b.winners);
   assert.equal(a.winners.length, 10);
   assert.equal(a.prize.itemName, "Grand Hyatt");
-  assert.equal(a.winners[0].name, "Small");
+  assert.equal(a.winners[0].name, "John Small");
   assert.equal(a.winners[0].subItem, "Small World");
   assert.equal((await f.admin()).currentRoundPrizeId, body.prizeId);
   assert.ok(!Object.hasOwn(await f.stage(), "currentRoundPrizeId"));
@@ -842,7 +842,7 @@ test("award and full-screen controls block draws despite unchanged version, corn
   const { expectedShowSeq, ...withoutSeq } = body;
   await f.request("/admin/awards/present", { sectionId: "A1", skipCover: true });
   const award = (await f.stage()).award;
-  assert.equal(award.winners[0].name, "Guest");
+  assert.equal(award.winners[0].name, "Mary Guest");
   assert.equal(award.winners[0].department, "");
   assert.equal(award.title, "Large Bag");
   assert.doesNotMatch(JSON.stringify(award), /PRIVATE|777|pronunciation|winnerId/);

@@ -1,7 +1,7 @@
 const { randomUUID } = require("node:crypto");
 const { computeQuotaStats, drawForPrize, findNextPrizeId } = require("../product/src/lottery/lotteryEngine.cjs");
 const { identifier, digest, drawRequestHash, datasetDigest } = require("./lotteryState");
-const { sanitizeNonTieredText, sanitizeDepartment, sanitizePrizeItemName } = require("./speechPlan");
+const { sanitizeNonTieredText, sanitizeDepartment, sanitizePrizeItemName, sanitizeWinnerName } = require("./speechPlan");
 
 function publicPrize(prize, isRedraw = prize.isRedraw) {
   return {
@@ -19,7 +19,7 @@ function publicAward(award) {
     title: sanitizeNonTieredText(award.title),
     subtitle: sanitizeNonTieredText(award.subtitle),
     winners: award.winners.map(winner => ({
-      name: winner.name,
+      name: sanitizeWinnerName(winner.name),
       department: sanitizeDepartment(winner.department),
       note: sanitizeNonTieredText(winner.note)
     }))
@@ -42,7 +42,7 @@ function resultFor(state, round) {
     prize: publicPrize(records[0], round.isRedraw),
     winners: records.map(record => ({
       recordId: record.recordId,
-      name: record.name,
+      name: sanitizeWinnerName(record.name),
       department: sanitizeDepartment(record.department),
       subItem: sanitizeNonTieredText(record.subItem || "")
     }))
