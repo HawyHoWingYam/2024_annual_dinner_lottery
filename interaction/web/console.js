@@ -37,6 +37,8 @@ const messages = {
   CLIP_NOT_RECORDED: '尚未錄製此語音片段。',
   CLIP_NOT_FOUND: '找不到指定的語音片段。',
   TOO_MANY_CLIENTS: '連線數目已達上限，請稍候重試。',
+  QUIZ_POOL_CHANGED: '入圍名單或評分條件已變更，請重新核對成績後再鎖榜。',
+  REISSUE_CONFIG_CHANGED: '雲端設定於補發期間已變更，請重新核對設定並重試。',
   CLOUD_REVOKE_FAILED: '雲端撤銷失敗，請檢查網絡連線後重試。',
   MISSING_IDENTIFIER: '請填寫識別資料。',
   INVALID_OP: '操作無效，請重新核對。',
@@ -454,8 +456,11 @@ $('quizUpload').onsubmit = action(async () => {
 $('lockRanking').onclick = action(async () => {
   requireSaved();
   const expectedSha256 = quizState.lastImport.sha256;
+  const expectedPoolRevision = quizState.poolRevision;
   if (confirm('鎖定排名及規則後無法再次匯入。確定已核對成績？')) {
-    await quizAction('ranking/lock', { expectedSha256 });
+    const body = { expectedSha256 };
+    if (expectedPoolRevision !== undefined) body.expectedPoolRevision = expectedPoolRevision;
+    await quizAction('ranking/lock', body);
   }
 });
 $('drawQuiz').onclick = action(async () => {
@@ -468,7 +473,12 @@ for (const button of document.querySelectorAll('[data-view]')) {
 }
 const updates = new EventSource(base + '/events');
 updates.addEventListener('projection', async event => {
-  if (audioState && !$('race').hidden) syncAudio(JSON.parse(event.data).audio);
+  if (audioState && !$('race').hidden) {
+    let payload;
+    try { payload = JSON.parse(event.data); }
+    catch { /* Still refresh quiz data. */ }
+    if (payload?.audio) syncAudio(payload.audio);
+  }
   if ($('quiz').hidden) return;
   try { await refreshQuiz(); }
   catch { $('watchStatus').textContent = '成績更新失敗，請重新開啟此分頁。'; }
@@ -480,6 +490,21 @@ setInterval(async () => {
 }, 2000);
 
 let audioState, audioRequest = 0;
+let lastAudioRevision = -1, lastStopSeq = -1;
+const hasValidAudioSeq = value => Number.isSafeInteger(value) && value >= 0;
+function isStaleAudio(candidate, { allowEqualRevision = true } = {}) {
+  if (!candidate || typeof candidate !== 'object') return true;
+  const rev = hasValidAudioSeq(candidate.audioRevision) ? candidate.audioRevision : null;
+  const stop = hasValidAudioSeq(candidate.stopSeq) ? candidate.stopSeq : null;
+  if (stop !== null && lastStopSeq >= 0 && stop < lastStopSeq) return true;
+  if (rev !== null && lastAudioRevision >= 0) {
+    return allowEqualRevision ? rev < lastAudioRevision : rev <= lastAudioRevision;
+  }
+  if (rev === null && lastAudioRevision >= 0) {
+    return !(stop !== null && stop > lastStopSeq);
+  }
+  return false;
+}
 let outputs = [];
 function displayOutputs() {
   const { sinkId } = audioState;
@@ -496,7 +521,18 @@ function displayOutputs() {
   select.disabled = false;
   $('customSink').hidden = true;
 }
-function displayAudio(state) {
+function displayAudio(state, { resetWatermark = false } = {}) {
+  if (!state || typeof state !== 'object') return;
+  if (!resetWatermark && isStaleAudio(state)) return;
+  const rev = hasValidAudioSeq(state.audioRevision) ? state.audioRevision : null;
+  const stop = hasValidAudioSeq(state.stopSeq) ? state.stopSeq : null;
+  if (resetWatermark) {
+    lastAudioRevision = rev ?? -1;
+    lastStopSeq = stop ?? -1;
+  } else {
+    if (rev !== null) lastAudioRevision = Math.max(lastAudioRevision, rev);
+    if (stop !== null) lastStopSeq = Math.max(lastStopSeq, stop);
+  }
   const changed = state.sinkId !== audioState?.sinkId;
   audioState = state;
   $('audioToggle').setAttribute('aria-pressed', String(state.enabled));
@@ -515,7 +551,7 @@ async function audioAction(route, body) {
   const request = ++audioRequest;
   try {
     const result = await api('/audio/' + route, body, route === 'settings' ? 'PUT' : 'POST');
-    if (request === audioRequest) displayAudio(result);
+    if (request === audioRequest) displayAudio(result, { resetWatermark: route === 'state' });
   } catch (error) {
     if (request === audioRequest && audioState) {
       displayAudio(audioState);
@@ -565,8 +601,14 @@ async function refreshAudio() {
   await listOutputs();
 }
 function syncAudio(audio) {
-  if (['enabled', 'volume', 'sinkId', 'stopSeq'].some(k => audio[k] !== audioState[k])) {
-    displayAudio({ ...audioState, ...audio });
+  if (!audioState || isStaleAudio(audio, { allowEqualRevision: false })) return;
+  const next = { ...audioState, ...audio };
+  if (!hasValidAudioSeq(audio.audioRevision) && hasValidAudioSeq(audioState.audioRevision)) {
+    next.audioRevision = audioState.audioRevision;
+  }
+  if (['enabled', 'volume', 'sinkId', 'stopSeq', 'audioRevision'].some(k =>
+    Object.hasOwn(audio, k) && audio[k] !== audioState[k])) {
+    displayAudio(next);
   }
 }
 globalThis.navigator?.mediaDevices?.addEventListener?.('devicechange', listOutputs);
@@ -598,6 +640,13 @@ $('pollIntro').onclick = action(() => audioAction('cue', { cueId: 'prize_poll_in
 const modes = { race: '飯糰競速', charge: '飯糰集氣', coop: '全場合作' };
 const phases = { IDLE: '待機', LOBBY: '等候入隊', COUNTDOWN: '倒數', RUNNING: '比賽中',
   SETTLING: '結算中', SEALED: '已封盤，等待發布', PUBLISHED: '已發布', ABORTED: '已中止' };
+const abortReasons = {
+  RECOVERY_SCORE_SWING_UNSAFE: '雲端重啟期間資料未完整同步，為確保公平已自動中止',
+};
+function formatAbortReason(reason) {
+  if (typeof reason !== 'string' || !reason) return '';
+  return Object.hasOwn(abortReasons, reason) ? abortReasons[reason] : '系統安全保護已自動中止';
+}
 let raceState, raceBusy = false, raceRequest = 0;
 let raceRefreshing = false;
 function displayRace(state) {
@@ -619,8 +668,10 @@ function displayRace(state) {
     form.allowEmptyTeams.checked = allowEmptyTeams;
   }
   const deadline = state.state === 'RUNNING' ? state.endAt : state.state === 'COUNTDOWN' ? state.startAt : null;
+  const abortText = state.state === 'ABORTED' ? formatAbortReason(state.abortReason) : '';
   $('raceState').textContent = modes[state.mode] + ' · ' + phases[state.state] +
-    (deadline ? '　' + Math.ceil((deadline - state.serverNow) / 1000) + ' 秒' : '');
+    (deadline ? '　' + Math.ceil((deadline - state.serverNow) / 1000) + ' 秒' : '') +
+    (abortText ? '（' + abortText + '）' : '');
   $('raceTotal').textContent = '全場合計　' + state.coopTotal.toLocaleString() + ' / ' + state.coopTarget.toLocaleString();
   $('readiness').replaceChildren(...state.teams.map(({ teamId, activeCount, avgDisplay }) => {
     const card = element('div', undefined, activeCount ? 'team' : 'team empty');
@@ -630,7 +681,8 @@ function displayRace(state) {
     return card;
   }));
   setText($('guard'), lobby && empty ? allowEmptyTeams ? '已允許零人隊，請確認每隊人數。' :
-    '有隊伍尚未就緒，暫時無法開賽。' : '');
+    '有隊伍尚未就緒，暫時無法開賽。' :
+    abortText ? '回合已自動中止：' + abortText + '。' : '');
   $('populate').hidden = !local;
   disable('populate', !lobby || !local);
   disable('countdown', !connected || !lobby || (empty && !allowEmptyTeams));
@@ -643,10 +695,13 @@ function displayRace(state) {
   $('telemetry').replaceChildren(...Object.entries({ connectedSockets: '連線人數', wsMessagesIn: 'WS 收到訊息',
     sqliteWrites: 'SQLite 寫入', clampedBatches: '截頂批次', conflictBatches: '衝突批次' })
     .flatMap(([key, label]) => [element('dt', label), element('dd', telemetry[key].toLocaleString())]));
-  $('raceHistory').replaceChildren(...history.slice(-5).reverse().map(row => element('li',
-    new Date(row.at).toLocaleTimeString('zh-HK', HKT) + ' · ' + (row.sourceMode === 'cloud' ? '正式' : '綵排') +
-    ' · ' + modes[row.mode] + ' · ' + phases[row.state] + '　' + row.coopTotal.toLocaleString() + ' 次 ' +
-    row.winners.map(id => teams[id][0]).join('、'))));
+  $('raceHistory').replaceChildren(...history.slice(-5).reverse().map(row => {
+    const rowAbort = row.state === 'ABORTED' ? formatAbortReason(row.abortReason) : '';
+    return element('li',
+      new Date(row.at).toLocaleTimeString('zh-HK', HKT) + ' · ' + (row.sourceMode === 'cloud' ? '正式' : '綵排') +
+      ' · ' + modes[row.mode] + ' · ' + phases[row.state] + (rowAbort ? '（' + rowAbort + '）' : '') +
+      '　' + row.coopTotal.toLocaleString() + ' 次 ' + row.winners.map(id => teams[id][0]).join('、'));
+  }));
 }
 async function refreshRace() {
   if (raceBusy || raceRefreshing) return;

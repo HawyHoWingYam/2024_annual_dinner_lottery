@@ -891,7 +891,12 @@ test('untrusted snapshot fields stay private and confirmed leader changes thrott
 
 async function consoleFixture(sourceUrl = new URL('../web/console.js', import.meta.url)) {
   const elements = new Map();
+  const sseListeners = {};
   const make = () => ({
+    attributes: new Map(), classList: { toggle() {} },
+    setAttribute(key, value) { this.attributes.set(key, value); },
+    getAttribute(key) { return this.attributes.get(key); },
+    add(node) { this.children.push(node); },
     children: [], dataset: {}, style: { setProperty() {} },
     append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children = nodes; },
@@ -907,12 +912,103 @@ async function consoleFixture(sourceUrl = new URL('../web/console.js', import.me
   const context = {
     document: { getElementById: get, createElement: make,
       querySelectorAll: selector => selector === '[data-fallback]' ? [fallback] : [] },
-    EventSource: class { addEventListener() {} }, setInterval() {},
+    EventSource: class { addEventListener(name, listener) { sseListeners[name] = listener; } },
+    Option: class {}, setInterval() {},
     fetch: () => new Promise(() => {}),
   };
   runInNewContext(await readFile(sourceUrl, 'utf8'), context);
-  return { context, get, fallback };
+  return { context, get, fallback, sseListeners };
 }
+
+test('A3 locks the reviewed import and optional pool revision before confirmation', async () => {
+  for (const poolRevision of ['pool-rev-1', undefined]) {
+    const { context, get } = await consoleFixture();
+    context.initial = { lastImport: { sha256: 'first' }, poolRevision };
+    runInNewContext('quizState = initial', context);
+    context.confirm = () => {
+      runInNewContext("quizState = { lastImport: { sha256: 'second' }, poolRevision: 'next' }", context);
+      return true;
+    };
+    context.refreshQuiz = async () => {};
+    let request;
+    context.fetch = async (url, options) => {
+      request = [url, options.method, JSON.parse(options.body)];
+      return Response.json({});
+    };
+    await get('lockRanking').onclick();
+    const expected = { actor: 'A3', expectedSha256: 'first' };
+    if (poolRevision !== undefined) expected.expectedPoolRevision = poolRevision;
+    assert.deepEqual(request, ['/api/interaction/quiz/ranking/lock', 'POST', expected]);
+  }
+});
+
+test('A3 protects a projection mute against delayed settings and stale projections', async () => {
+  const { context, get, sseListeners } = await consoleFixture();
+  get('quiz').hidden = true;
+  const project = audio => sseListeners.projection({ data: JSON.stringify({ audio }) });
+  const check = enabled => {
+    assert.equal(get('audioToggle').textContent, enabled ? '語音 On' : '語音 Off');
+    assert.equal(get('audioToggle').getAttribute('aria-pressed'), String(enabled));
+  };
+  const initial = { clips: [], volume: 1, sinkId: '', enabled: true, stopSeq: 2, audioRevision: 3 };
+  context.displayAudio(initial);
+  const pending = Promise.withResolvers();
+  context.fetch = () => pending.promise;
+  const settings = context.audioAction('settings', { enabled: true });
+  await project({ enabled: false, stopSeq: 3, audioRevision: 5 });
+  check(false);
+  pending.resolve(Response.json({ ...initial, audioRevision: 4 }));
+  await settings;
+  check(false);
+  for (const [audioRevision, stopSeq] of [[4, 2], [4, 3], [5, 3], [6, 2], [undefined, 3]]) {
+    await project({ enabled: true, audioRevision, stopSeq });
+    check(false);
+  }
+  await project({ enabled: true, audioRevision: 6, stopSeq: 3 });
+  check(true);
+  await project({ enabled: false, stopSeq: 4 });
+  check(false);
+  context.fetch = async () => Response.json({ ...initial, audioRevision: 0, stopSeq: 3 });
+  await context.refreshAudio();
+  check(true);
+  await project({ enabled: false, audioRevision: 1, stopSeq: 3 });
+  check(false);
+  get('quiz').hidden = false;
+  let refreshes = 0;
+  context.refreshQuiz = async () => { refreshes++; };
+  for (const data of ['{', '{}']) await sseListeners.projection({ data });
+  assert.equal(refreshes, 2);
+});
+
+test('A3 explains automatic aborts once and hides unknown reason codes', async () => {
+  const { context, get } = await consoleFixture();
+  let guard = '', writes = 0;
+  Object.defineProperty(get('guard'), 'textContent', {
+    get() { return guard; }, set(value) { guard = value; writes++; },
+  });
+  const recovery = 'RECOVERY_SCORE_SWING_UNSAFE';
+  function render(state, abortReason) {
+    const row = { state, abortReason, mode: 'race', coopTotal: 0, winners: [], at: 0 };
+    context.displayRace({ ...row, teams: [], coopTarget: 1, history: [row],
+      telemetry: { connectedSockets: 0, wsMessagesIn: 0, sqliteWrites: 0, clampedBatches: 0, conflictBatches: 0 } });
+    return [get('raceState').textContent, guard, get('raceHistory').children[0].textContent];
+  }
+  render('ABORTED', recovery);
+  for (const reason of [recovery, 'UNKNOWN_REASON', 'toString']) {
+    const explanation = reason === recovery ? '雲端重啟期間資料未完整同步，為確保公平已自動中止' : '系統安全保護已自動中止';
+    for (const value of render('ABORTED', reason)) {
+      assert.ok(value.includes(explanation));
+      assert.doesNotMatch(value, /RECOVERY_SCORE_SWING_UNSAFE|UNKNOWN_REASON|toString|function/);
+    }
+    if (reason === recovery) assert.equal(writes, 1);
+  }
+  for (const state of ['ABORTED', 'IDLE', 'LOBBY', 'PUBLISHED']) {
+    for (const value of render(state, state === 'ABORTED' ? null : recovery)) {
+      assert.doesNotMatch(value, /（|自動中止|RECOVERY_SCORE_SWING_UNSAFE/);
+    }
+    assert.equal(guard, '');
+  }
+});
 
 test('A3 translates API and watcher codes without exposing unknown or inherited keys', async () => {
   const { context, get } = await consoleFixture();
@@ -927,7 +1023,7 @@ test('A3 translates API and watcher codes without exposing unknown or inherited 
     'CLIP_NOT_RECORDED', 'CLIP_NOT_FOUND', 'TOO_MANY_CLIENTS', 'CLOUD_REVOKE_FAILED',
     'MISSING_IDENTIFIER', 'INVALID_OP', 'CODE_CAPACITY', 'INVALID_TEAM',
     'INVALID_COUNT', 'INVALID_PAGE_SIZE', 'INVALID_SOURCE_MODE', 'INVALID_FALLBACK',
-    'RACE_CLOSED',
+    'RACE_CLOSED', 'QUIZ_POOL_CHANGED', 'REISSUE_CONFIG_CHANGED',
   ];
   const rejected = '伺服器拒絕此操作，請核對狀態後重試。';
   for (const code of codes) {
@@ -937,7 +1033,8 @@ test('A3 translates API and watcher codes without exposing unknown or inherited 
     assert.doesNotMatch(message, /[A-Z]/, code);
     assert.notEqual(message, '監看下載資料夾時發生異常，請確認資料夾狀態。', code);
     for (const body of [{ reason: code, error: 'INVALID_REQUEST' }, { reason: 'toString', error: code }]) {
-      context.fetch = async () => Response.json(body, { status: 400 });
+      const status = ['QUIZ_POOL_CHANGED', 'REISSUE_CONFIG_CHANGED'].includes(code) ? 409 : 400;
+      context.fetch = async () => Response.json(body, { status });
       await assert.rejects(context.api('/test'), { message });
     }
   }
