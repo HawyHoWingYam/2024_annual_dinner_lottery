@@ -10,15 +10,15 @@ from pathlib import Path
 import socket
 import statistics
 import struct
+import sys
 import threading
 from urllib.parse import urlsplit
 import wave
 
-from playwright.sync_api import sync_playwright
-
 ROOT = Path(__file__).resolve().parents[1]
 EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
 AUDIO = ROOT / "product/src/lottery/mcAudio.js"
+CUE_BEATS = ROOT / "product/src/lottery/cueBeats.cjs"
 RATE = 48_000
 SECONDS = 2
 
@@ -33,6 +33,8 @@ const sleep = ms => new Promise(done => setTimeout(done, ms));
 const inputs = ["/api/avatar/audio/tone.wav", "/api/avatar/audio/tone.json"];
 const absolute = (i, cached) => location.origin + inputs[i] + (cached ? "?warm" : "?fresh");
 const samples = new Float32Array(512);
+const analysers = [];
+const mixedMonitor = () => analysers.find(node => node.stageMonitor === "mixed") || analysers.at(-1);
 let ctx, analyser, trial, player;
 const invariant = (ok, msg) => { if (!ok) throw Error(msg); };
 async function until(ready, label) {
@@ -71,7 +73,11 @@ window.fetch = async (url, init) => {
 const NativeContext = window.AudioContext;
 window.AudioContext = class extends NativeContext {
   constructor(options) { super(options); ctx = this; }
-  createAnalyser() { analyser = super.createAnalyser(); return analyser; }
+  createAnalyser() {
+    const node = super.createAnalyser();
+    analysers.push(node);
+    return node;
+  }
   async decodeAudioData(bytes) {
     const row = trial;
     invariant(bytes.byteLength === row.byteCount, "unexpected byte count");
@@ -146,7 +152,10 @@ async function measure(index, cached, cancelDecode, n, byteCount) {
 
 window.runProbe = async ({iterations, byteCount}) => {
   await until(() => ctx?.state === "running", "context unlock");
-  invariant(analyser.fftSize === 512 && ctx.sampleRate === 48000, "analysis settings changed");
+  analyser = mixedMonitor();
+  invariant(analysers.length >= 2 && analysers.every(node => node.fftSize === 512) &&
+    analysers.some(node => node.stageMonitor === "speech") &&
+    analyser.stageMonitor === "mixed" && ctx.sampleRate === 48000, "analysis settings changed");
   // Prime HTTP response caches. This is deliberately not an AudioBuffer cache.
   for (const index of [0,1]) {
     const response = await nativeFetch(absolute(index, true), {cache:"reload"});
@@ -180,12 +189,41 @@ def tone():
     return output.getvalue()
 
 
+def cjs_shim_bytes(cue_beats_bytes=None):
+    if cue_beats_bytes is None:
+        cue_beats_bytes = CUE_BEATS.read_bytes()
+    return b"""(() => {
+  "use strict";
+  const cache = Object.create(null);
+  const factories = {
+    "./cueBeats.cjs": (module, exports) => {
+""" + cue_beats_bytes + b"""
+    }
+  };
+  window.require = id => {
+    if (!Object.prototype.hasOwnProperty.call(factories, id)) {
+      throw new Error("Unsupported CommonJS require in transport probe: " + id);
+    }
+    if (!Object.prototype.hasOwnProperty.call(cache, id)) {
+      const mod = { exports: {} };
+      factories[id](mod, mod.exports);
+      cache[id] = mod.exports;
+    }
+    return cache[id];
+  };
+})();
+"""
+
+
 def handler(wav, envelope, hits):
+    js = "text/javascript; charset=utf-8"
     resources = {
-        "/": ("text/html", b'<!doctype html><button id="enable">Start</button><script type="module" src="/probe.js"></script>'),
-        "/probe.js": ("text/javascript", PROBE.encode()),
-        "/mcAudio.js": ("text/javascript", AUDIO.read_bytes()),
-        "/voiceInput": ("text/javascript", b'export function openConvertedInput(){throw Error("No live input");}'),
+        "/": ("text/html; charset=utf-8", b'<!doctype html><button id="enable">Start</button>'
+              b'<script src="/cjs-shim.js"></script><script type="module" src="/probe.js"></script>'),
+        "/cjs-shim.js": (js, cjs_shim_bytes()),
+        "/probe.js": (js, PROBE.encode("utf-8")),
+        "/mcAudio.js": (js, AUDIO.read_bytes()),
+        "/voiceInput": (js, b'export function openConvertedInput(){throw Error("No live input");}'),
         "/api/avatar/audio/tone.wav": ("audio/wav", wav),
         "/api/avatar/audio/tone.json": ("application/json", envelope)
     }
@@ -232,9 +270,13 @@ def summarize(rows):
 
 
 def run(iterations):
+    if not __debug__:
+        raise RuntimeError("Run without -O")
+    from playwright.sync_api import sync_playwright
+
     wav = tone()
-    envelope = json.dumps({"audio": "data:audio/wav;base64," + base64.b64encode(wav).decode()},
-                          separators=(",", ":")).encode()
+    envelope = json.dumps({"audio": "data:audio/wav;base64," + base64.b64encode(wav).decode("utf-8")},
+                          separators=(",", ":")).encode("utf-8")
     hits = {}
     with ThreadingHTTPServer(("127.0.0.1", 0), handler(wav, envelope, hits)) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -251,7 +293,9 @@ def run(iterations):
                     errors = []
                     page.on("pageerror", lambda exc: errors.append(str(exc)))
                     page.goto(origin)
-                    page.wait_for_function("typeof runProbe === 'function'", timeout=5000)
+                    # goto waits for deferred modules. Avoid eval-based polling under CSP.
+                    if not page.evaluate("typeof window.runProbe === 'function'"):
+                        raise RuntimeError(errors[0] if errors else "Probe module failed to load")
                     page.click("#enable")
                     result = page.evaluate("options => runProbe(options)", {"iterations": iterations, "byteCount": len(wav)})
                     if errors:
@@ -261,7 +305,9 @@ def run(iterations):
                     browser.close()
         finally:
             server.shutdown()
-            thread.join()
+            thread.join(timeout=5)
+            if thread.is_alive():
+                raise RuntimeError("Transport HTTP server did not stop")
     for route in ("tone.wav", "tone.json"):
         for query, expected in (("warm", 1), ("fresh", (iterations + 1) * 2)):
             received = hits.get("/api/avatar/audio/" + route + "?" + query)
@@ -270,16 +316,25 @@ def run(iterations):
     return {
         "browser": version, "sampleRate": result["sampleRate"], "perCase": iterations,
         "sourceSha256": hashlib.sha256(AUDIO.read_bytes()).hexdigest(),
+        "cueBeatsSha256": hashlib.sha256(CUE_BEATS.read_bytes()).hexdigest(),
         "wavBytes": len(wav), "base64JsonBytes": len(envelope), "serverGets": hits,
         "milliseconds": "median, nearest-rank p95, max",
         "cases": {name: summarize(rows) for name, rows in result["rows"].items()}
     }
 
 
-if __name__ == "__main__":
+def main():
+    if not __debug__:
+        raise SystemExit("Run without -O")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iterations", type=int, default=24)
     args = parser.parse_args()
     if not 20 <= args.iterations <= 100:
         parser.error("--iterations must be between 20 and 100")
     print(json.dumps(run(args.iterations), indent=2))
+
+
+if __name__ == "__main__":
+    main()
