@@ -1,4 +1,5 @@
 const fs = require("fs");
+const crypto = require("node:crypto");
 const path = require("path");
 const xlsxModule = require("node-xlsx");
 const { UTF8_BOM, formatCsv } = require("./csvData");
@@ -30,18 +31,14 @@ function createDefaultState() {
   return lottery.newState();
 }
 
-function ensureDir(dirPath) {
-  if (!fs.existsSync(dirPath)) {
-    fs.mkdirSync(dirPath, { recursive: true });
-  }
-}
+const retryWait = new Int32Array(new SharedArrayBuffer(4));
+const bomBytes = Buffer.from(UTF8_BOM);
 
-function renameWithWindowsRetry(srcPath, destPath) {
+function withWindowsRetry(operation) {
   const maxAttempts = 4;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      fs.renameSync(srcPath, destPath);
-      return;
+      return operation();
     } catch (err) {
       const retryable = err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES");
       if (!retryable || attempt === maxAttempts) {
@@ -50,10 +47,32 @@ function renameWithWindowsRetry(srcPath, destPath) {
       // Give transient Windows sharing locks time to clear. Keep the single
       // synchronous commit short (at most 30 ms of retry delays per rename).
       if (process.platform === "win32") {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 * attempt);
+        Atomics.wait(retryWait, 0, 0, 5 * attempt);
       }
     }
   }
+}
+
+function renameWithWindowsRetry(srcPath, destPath) {
+  withWindowsRetry(() => fs.renameSync(srcPath, destPath));
+}
+
+function unlinkWithWindowsRetry(filePath) {
+  try {
+    withWindowsRetry(() => fs.unlinkSync(filePath));
+  } catch {
+    // Already absent or still inaccessible. Keep the original write error.
+  }
+}
+
+function encodeBytes(content, bom) {
+  if (content instanceof Uint8Array || Buffer.isBuffer(content)) {
+    const bytes = Buffer.isBuffer(content) ? content : Buffer.from(content);
+    return bom && !bytes.subarray(0, bomBytes.length).equals(bomBytes)
+      ? Buffer.concat([bomBytes, bytes]) : bytes;
+  }
+  const text = String(content ?? "");
+  return Buffer.from(bom && !text.startsWith(UTF8_BOM) ? UTF8_BOM + text : text, "utf8");
 }
 
 /**
@@ -61,33 +80,43 @@ function renameWithWindowsRetry(srcPath, destPath) {
  * Optionally ensures a UTF-8 BOM prefix for text/CSV content.
  */
 function writeFileAtomic(filePath, content, { bom = false } = {}) {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    throw new TypeError("filePath must be a non-empty string");
+  }
   const targetPath = path.resolve(filePath);
-  const dir = path.dirname(targetPath);
-  ensureDir(dir);
-
-  const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}`;
-  const tmpPath = `${targetPath}.${suffix}.tmp`;
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const bytes = encodeBytes(content, bom === true);
+  let tmpPath;
+  let tmpCreated = false;
+  let fd = null;
 
   try {
-    if (Buffer.isBuffer(content)) {
-      fs.writeFileSync(tmpPath, content, { flag: "wx", flush: true });
-    } else {
-      let text = String(content ?? "");
-      if (bom && !text.startsWith(UTF8_BOM)) {
-        text = `${UTF8_BOM}${text}`;
+    for (let retries = 0; ; retries++) {
+      tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      try {
+        fd = fs.openSync(tmpPath, "wx");
+        tmpCreated = true;
+        break;
+      } catch (err) {
+        if (err.code !== "EEXIST" || retries === 3) throw err;
       }
-      fs.writeFileSync(tmpPath, text, { encoding: "utf8", flag: "wx", flush: true });
     }
+    let offset = 0;
+    while (offset < bytes.length) {
+      const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
+      if (written <= 0) throw Object.assign(new Error("Write made no progress"), { code: "EIO" });
+      offset += written;
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
     renameWithWindowsRetry(tmpPath, targetPath);
     return targetPath;
   } catch (err) {
-    try {
-      if (err.code !== "EEXIST" && fs.existsSync(tmpPath)) {
-        fs.unlinkSync(tmpPath);
-      }
-    } catch (_) {
-      // Ignore cleanup errors
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch { /* Preserve the original error. */ }
     }
+    if (tmpCreated) unlinkWithWindowsRetry(tmpPath);
     throw err;
   }
 }
@@ -101,10 +130,23 @@ function readOptional(filePath) {
   }
 }
 
+function pathPresent(filePath) {
+  try {
+    fs.lstatSync(filePath);
+    return true;
+  } catch (err) {
+    return err.code !== "ENOENT";
+  }
+}
+
+function hasCompanion(cacheDir) {
+  return [BACKUP_FILENAME, AUDIT_CSV_FILENAME].some(file => pathPresent(path.join(cacheDir, file)));
+}
+
 function readSnapshot(cacheDir) {
   const raw = readOptional(path.join(cacheDir, STATE_FILENAME));
   if (raw !== null) return { state: lottery.decode(raw), hash: lottery.digest(raw) };
-  if ([BACKUP_FILENAME, AUDIT_CSV_FILENAME].some(file => fs.existsSync(path.join(cacheDir, file)))) {
+  if (hasCompanion(cacheDir)) {
     throw new Error("抽獎主檔遺失，請先核對備份");
   }
   return { state: createDefaultState(), hash: null };
@@ -112,6 +154,22 @@ function readSnapshot(cacheDir) {
 
 function loadState(cacheDir) {
   return readSnapshot(cacheDir).state;
+}
+
+function isLegacyState(raw) {
+  return JSON.parse(raw.toString().replace(/^\uFEFF/, "")).schemaVersion === undefined;
+}
+
+function backupMatches(backupPath, oldHash) {
+  try {
+    const existingBak = readOptional(backupPath);
+    if (!existingBak?.length) return false;
+    lottery.decode(existingBak);
+    return lottery.digest(existingBak) === oldHash;
+  } catch {
+    // An unreadable or corrupt mirror cannot establish that the old bytes are safe.
+    return false;
+  }
 }
 
 // Check the file that was actually loaded before replacing it. Preserve an
@@ -126,11 +184,25 @@ function saveStateAtomic(cacheDir, state, expectedHash) {
     throw err;
   }
   const backupPath = path.join(cacheDir, BACKUP_FILENAME);
-  if (old) {
+  if (old === null) {
+    if (hasCompanion(cacheDir)) {
+      const err = new Error("抽獎主檔遺失，但仍存在備份或稽核檔，請先核對備份");
+      err.code = "STALE_FILE";
+      throw err;
+    }
+  } else {
     lottery.decode(old);
-    if (!fs.existsSync(backupPath)) writeFileAtomic(backupPath, old);
+    if (!backupMatches(backupPath, oldHash)) {
+      const legacy = isLegacyState(old);
+      try {
+        writeFileAtomic(backupPath, old);
+      } catch (err) {
+        if (legacy) throw err;
+        // For v2, retry the mirror with the committed bytes below.
+      }
+    }
   }
-  const payload = lottery.encode(state);
+  const payload = Buffer.from(lottery.encode(state), "utf8");
   const hash = lottery.digest(payload);
   writeFileAtomic(statePath, payload);
   // From this point on the draw is committed, even if the mirror is locked.
@@ -173,7 +245,6 @@ function buildAuditCsv(records = []) {
  * Rewrite cacheDir/lottery_results.csv atomically with UTF-8 BOM and all 13 audit columns.
  */
 function writeAuditCsv(cacheDir, records = []) {
-  ensureDir(cacheDir);
   const auditPath = path.join(cacheDir, AUDIT_CSV_FILENAME);
   const csvContent = buildAuditCsv(records);
   writeFileAtomic(auditPath, csvContent);
@@ -201,6 +272,7 @@ module.exports = {
   BACKUP_FILENAME,
   AUDIT_CSV_FILENAME,
   createDefaultState,
+  renameWithWindowsRetry,
   writeFileAtomic,
   loadState,
   readSnapshot,
