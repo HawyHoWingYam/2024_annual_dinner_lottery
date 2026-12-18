@@ -1,9 +1,16 @@
 """Local-only phrase mixing, timing and level matching for pilot or role packs."""
 
 import argparse
+from contextlib import ExitStack
+import errno
 import hashlib
 import json
+import os
 import re
+import shutil
+import sys
+import tempfile
+import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -157,62 +164,182 @@ def mix(base, parts, segments=None, adaptation=None):
     return np.concatenate(chunks)
 
 
+def _require_finite_1d(y, message):
+    y = np.asarray(y, dtype=float)
+    if y.ndim != 1 or not y.size or not np.isfinite(y).all():
+        raise ValueError(message)
+    return y
+
+
 def true_peak(y):
-    return float(20 * np.log10(np.max(np.abs(resample_poly(y, 4, 1)))))
+    message = "Silent or non-finite audio has no measurable true peak"
+    y = _require_finite_1d(y, message)
+    peak = float(np.max(np.abs(resample_poly(y, 4, 1))))
+    if not np.isfinite(peak) or peak <= 0.0:
+        raise ValueError(message)
+    return float(20.0 * np.log10(peak))
 
 
 def normalize(y):
-    return y * 10 ** ((TARGET - METER.integrated_loudness(y)) / 20)
+    y = _require_finite_1d(y, "Expected finite mono audio")
+    loudness = float(METER.integrated_loudness(y))
+    if not np.isfinite(loudness):
+        raise ValueError("Silent or unmeasurable loudness cannot be normalized")
+    try:
+        scaled = y * (10.0 ** ((TARGET - loudness) / 20.0))
+    except OverflowError as exc:
+        raise ValueError("Normalized audio contains non-finite samples") from exc
+    if not np.isfinite(scaled).all():
+        raise ValueError("Normalized audio contains non-finite samples")
+    return scaled
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (OSError, ValueError, TypeError):
+                pass
+
+
+def _safe_print(*args):
+    line = " ".join(map(str, args))
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        sys.stdout.write(line.encode(encoding, errors="backslashreplace").decode(encoding) + "\n")
+
+
+def _require_absent(dest):
+    if dest.exists() or dest.is_symlink():
+        raise FileExistsError(dest)
+
+
+def _replace_with_retry(src, dest, *, reject_existing=False):
+    dest = Path(dest)
+    for attempt in range(4):
+        if reject_existing:
+            _require_absent(dest)
+        try:
+            os.replace(src, dest)
+            return
+        except OSError as exc:
+            transient = (isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
+                         or getattr(exc, "winerror", None) in (5, 32))
+            if not transient or attempt == 3:
+                raise
+            time.sleep(.02 * (attempt + 1))
+
+
+def _stage_bytes(dest, payload):
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.name}.tmp-", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        with tmp.open("wb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        return tmp
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write_bytes_atomic(dest, payload, *, reject_existing=False):
+    tmp = _stage_bytes(dest, payload)
+    try:
+        _replace_with_retry(tmp, dest, reject_existing=reject_existing)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _measure(file):
+    result = read(file)
+    lufs = float(METER.integrated_loudness(result))
+    peak = true_peak(result)
+    if not np.isfinite(lufs) or not np.isfinite(peak):
+        raise ValueError("Non-finite WAV measurements")
+    return {"durationMs": round(1000 * len(result) / SR), "lufs": round(lufs, 3),
+            "estimatedTruePeakDb": round(peak, 2), "sha256": hashlib.sha256(file.read_bytes()).hexdigest()}
+
+
+def _stage_wav(dest_dir, y, *, prefix):
+    y = _require_finite_1d(y, "Expected finite mono audio")
+    with tempfile.NamedTemporaryFile(dir=dest_dir, prefix=prefix, suffix=".wav", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        with tmp.open("w+b") as out:
+            sf.write(out, y, SR, format="WAV", subtype="PCM_16")
+            out.flush()
+            os.fsync(out.fileno())
+        return tmp, _measure(tmp)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def save(file, y):
-    if file.exists():
-        raise FileExistsError(file)
-    sf.write(file, y, SR, subtype="PCM_16")
-    result = read(file)
-    return {
-        "durationMs": round(1000 * len(result) / SR),
-        "lufs": round(float(METER.integrated_loudness(result)), 3),
-        "estimatedTruePeakDb": round(true_peak(result), 2),
-        "sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
-    }
+    _require_absent(file)
+    tmp, meta = _stage_wav(file.parent, y, prefix=f".{file.stem}.tmp-")
+    try:
+        _replace_with_retry(tmp, file, reject_existing=True)
+        return meta
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _json_bytes(value):
+    return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+
+def _pack_take(base, folder, line, rollback):
+    take = line["takeId"]
+    if not re.fullmatch(r"[0-9a-f]{64}", take):
+        raise ValueError("Invalid take")
+    output = folder / (take + ".wav")
+    sidecar = folder / (take + ".segments.json")
+    reuse = output.exists() and sidecar.exists()
+    if not reuse:
+        _require_absent(output)
+        _require_absent(sidecar)
+    segments, adaptation = [], []
+    trial = normalize(mix(base, line["parts"], segments, adaptation))
+    attenuation = 10 ** (min(0, CEILING - true_peak(trial)) / 20)
+    if reuse:
+        existing = json.loads(sidecar.read_text(encoding="utf-8"))
+        meta = _measure(output)
+        if existing.get("sha256") != meta["sha256"] or existing.get("segments") != segments:
+            raise ValueError("Changed take or timing, start a new work folder")
+    else:
+        with ExitStack() as temps:
+            wav, meta = _stage_wav(folder, trial * attenuation, prefix=f".{take}.tmp-")
+            temps.callback(wav.unlink, missing_ok=True)
+            payload = _json_bytes({"timingSource": "measured", "sha256": meta["sha256"], "segments": segments})
+            timing = _stage_bytes(sidecar, payload)
+            temps.callback(timing.unlink, missing_ok=True)
+            for src, dest in ((wav, output), (timing, sidecar)):
+                _replace_with_retry(src, dest, reject_existing=True)
+                rollback.callback(dest.unlink, missing_ok=True)
+    if adaptation:
+        meta["localAdaptation"] = adaptation
+    return {"voiceId": line["voiceId"], "takeId": take, **meta}
 
 
 def pack(base):
+    _configure_utf8_stdio()
+    metrics_path = base / "metrics.json"
+    _require_absent(metrics_path)
     lines = json.loads((base / "phrases.json").read_text(encoding="utf-8"))
     folder = base / "takes"
     if not folder.is_dir() or folder.is_symlink():
         raise ValueError("Use a local takes folder")
-    report = []
-    for line in lines:
-        take = line["takeId"]
-        if not re.fullmatch(r"[0-9a-f]{64}", take):
-            raise ValueError("Invalid take")
-        output = folder / (take + ".wav")
-        sidecar = folder / (take + ".segments.json")
-        segments, adaptation = [], []
-        trial = normalize(mix(base, line["parts"], segments, adaptation))
-        attenuation = 10 ** (min(0, CEILING - true_peak(trial)) / 20)
-        if output.exists() and sidecar.exists():
-            existing = json.loads(sidecar.read_text(encoding="utf-8"))
-            if (existing.get("sha256") != hashlib.sha256(output.read_bytes()).hexdigest()
-                    or existing.get("segments") != segments):
-                raise ValueError("Changed take or timing, start a new work folder")
-            y = read(output)
-            meta = {"durationMs": round(1000 * len(y) / SR),
-                    "lufs": round(float(METER.integrated_loudness(y)), 3),
-                    "estimatedTruePeakDb": round(true_peak(y), 2), "sha256": existing["sha256"]}
-        else:
-            meta = save(output, trial * attenuation)
-            with sidecar.open("x", encoding="utf-8") as out:
-                json.dump({"timingSource": "measured", "sha256": meta["sha256"], "segments": segments},
-                          out, ensure_ascii=False)
-        if adaptation:
-            meta["localAdaptation"] = adaptation
-        report.append({"voiceId": line["voiceId"], "takeId": take, **meta})
-    with (base / "metrics.json").open("x", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
-    print("Mixed", len(report), "public takes. No approvals issued.")
+    with ExitStack() as rollback:
+        report = [_pack_take(base, folder, line, rollback) for line in lines]
+        _write_bytes_atomic(metrics_path, _json_bytes(report), reject_existing=True)
+        rollback.pop_all()
+    _safe_print("Mixed", len(report), "public takes. No approvals issued.")
 
 
 def prepared_trial(base, take):
@@ -220,14 +347,23 @@ def prepared_trial(base, take):
     if len(choices) != 1 or choices[0].is_symlink():
         raise ValueError("Expected exactly one local WAV or MP3 per pilot take")
     signal, rate = sf.read(choices[0])
-    if signal.ndim > 1:
+    if (rate <= 0 or signal.ndim not in (1, 2) or not signal.size or not np.isfinite(signal).all()):
+        raise ValueError("Silent or non-finite prepared trial audio")
+    if signal.ndim == 2:
         signal = np.mean(signal, axis=1)
     if rate != SR:
         signal = resample_poly(signal, SR, rate)
+    if not signal.size or not np.isfinite(signal).all() or np.max(np.abs(signal)) <= 0:
+        raise ValueError("Silent or non-finite prepared trial audio")
     return signal
 
 
 def run(base):
+    _configure_utf8_stdio()
+    folder = base / "matched"
+    metrics_path = base / "metrics.json"
+    _require_absent(folder)
+    _require_absent(metrics_path)
     generated = (base / "phrases.json").exists()
     if generated:
         lines = json.loads((base / "phrases.json").read_text(encoding="utf-8"))
@@ -239,33 +375,69 @@ def run(base):
         lines = [{"voiceId": row["voiceId"], "cue": row["key"], "takeId": row["takeId"]}
                  for row in jobs["entries"]]
         trial_folder = base / "matched-trial"
-        trial_folder.mkdir()
+        _require_absent(trial_folder)
     if len(lines) != 6:
         raise ValueError("Expected three public cues in each of two voices")
-    folder = base / "matched"
-    folder.mkdir()
-    report = []
+    names = []
     for line in lines:
         take = line["takeId"]
         if not re.fullmatch(r"[0-9a-f]{64}", take):
             raise ValueError("Invalid take")
+        names.append(take + ".wav")
+        if generated:
+            _require_absent(trial_folder / names[-1])
+
+    with ExitStack() as rollback, ExitStack() as staging:
+        def stage(parent, prefix):
+            path = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+            staging.callback(_remove_stage, path)
+            return path
+
+        stage_matched = stage(base, ".matched.stage-")
+        stage_trial = stage(trial_folder if generated else base, ".matched-trial.stage-")
+        report = _match_trials(base, lines, generated, stage_matched, stage_trial)
+        metrics_bytes = _json_bytes(report)
+        _replace_with_retry(stage_matched, folder, reject_existing=True)
+        rollback.callback(shutil.rmtree, folder)
+        if generated:
+            for name in names:
+                dest = trial_folder / name
+                _replace_with_retry(stage_trial / name, dest, reject_existing=True)
+                rollback.callback(dest.unlink, missing_ok=True)
+        else:
+            _replace_with_retry(stage_trial, trial_folder, reject_existing=True)
+            rollback.callback(shutil.rmtree, trial_folder)
+        staging.close()
+        _write_bytes_atomic(metrics_path, metrics_bytes, reject_existing=True)
+        rollback.pop_all()
+    for item in report:
+        _safe_print(item["voiceId"], item["cue"], item["baseline"]["durationMs"], item["trial"]["durationMs"],
+                    item["baseline"]["lufs"], item["trial"]["lufs"], item["trial"]["estimatedTruePeakDb"])
+
+
+def _remove_stage(path):
+    if path.exists():
+        shutil.rmtree(path)
+
+
+def _match_trials(base, lines, generated, stage_matched, stage_trial):
+    report = []
+    for line in lines:
+        take = line["takeId"]
         original = normalize(read(base / "baseline" / (take + ".mp3")))
         trial = normalize(mix(base, line["parts"]) if generated else prepared_trial(base, take))
         peak = max(true_peak(original), true_peak(trial))
         attenuation = 10 ** (min(0, CEILING - peak) / 20)
-        before = save(folder / (take + ".wav"), original * attenuation)
-        after = save(trial_folder / (take + ".wav"), trial * attenuation)
+        before = save(stage_matched / (take + ".wav"), original * attenuation)
+        after = save(stage_trial / (take + ".wav"), trial * attenuation)
         if abs(before["lufs"] - after["lufs"]) > 0.2:
             raise ValueError("Unmatched levels")
         report.append({"voiceId": line["voiceId"], "cue": line["cue"], "baseline": before, "trial": after})
-    with (base / "metrics.json").open("x", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2)
-    for item in report:
-        print(item["voiceId"], item["cue"], item["baseline"]["durationMs"], item["trial"]["durationMs"],
-              item["baseline"]["lufs"], item["trial"]["lufs"], item["trial"]["estimatedTruePeakDb"])
+    return report
 
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser()
     parser.add_argument("--work", required=True, type=Path)
     parser.add_argument("--pack", action="store_true")
