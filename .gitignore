@@ -15,6 +15,8 @@ server/data/audio_cache/
 .env.local
 server/data/videos/*
 !server/data/videos/.gitkeep
+server/data/recorded_clips/*
+!server/data/recorded_clips/.gitkeep
 
 # local MCP / tool caches & scratch screenshots
 .playwright-mcp/

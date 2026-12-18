@@ -243,6 +243,66 @@ test("a running context cannot play after a projector lease change until this ow
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 
+test("same-origin recordings use speech RMS and -8 dB ducking until pause", async () => {
+  const h = loadMcAudio();
+  h.mc.unlock();
+  const ctx = h.contexts[0];
+  await h.mc.playSfx("winner_reveal");
+  ctx.analysers[0].fillValue = 0.125;
+  ctx.analysers[1].fillValue = 0.95;
+  for (const ext of ["wav", "mp3", "ogg"]) {
+    const audioUrl = "/api/recorded-clips/files/sample-1234567890ab." + ext + "?v=abc";
+    await h.mc.play({ cueId: ext, audioUrl, segments: [], text: "" });
+    assert.equal(h.fetches.at(-1).url, "http://127.0.0.1:8090" + audioUrl);
+    assert.equal(h.reports.at(-1).event, "started");
+    assert.equal(h.frames.at(-1).level, 0.65);
+    assert.ok(Math.abs(ctx.gains[1].gain.value - 0.75 * 10 ** (-8 / 20)) < 1e-6);
+    h.mc.cut();
+    assert.equal(ctx.sources.at(-1).stopped, true);
+    assert.equal(ctx.gains[0].gain.value, 0);
+    assert.equal(ctx.gains[1].gain.value, 0.75);
+    assert.equal(h.mc.active(), null);
+  }
+  await h.mc.play({ cueId: "live", audioUrl: "/api/recorded-clips/files/clip_0123456789abcdef?v=abc" });
+  assert.equal(h.mc.active().cue.cueId, "live");
+  h.mc.panicCut();
+  assert.equal(ctx.gains[2].gain.value, 0);
+  assert.ok(ctx.sources.every(source => source.stopped));
+  assert.equal(h.mc.active(), null);
+});
+
+test("recordings reject non-file paths and foreign origins before fetch", async () => {
+  const h = loadMcAudio();
+  h.mc.unlock();
+  for (const audioUrl of ["/api/recorded-clips/other.wav", "/api/recorded-clips/files/../other.wav",
+    "https://example.org/api/recorded-clips/files/other.wav", "/api/sfx/other.wav"]) {
+    await h.mc.play({ cueId: "invalid", audioUrl });
+    assert.equal(h.reports.at(-1).event, "failed");
+    assert.equal(h.mc.active(), null);
+  }
+  assert.equal(h.fetches.length, 0);
+});
+
+test("panic aborts a recording during decode and ignores late completion", async () => {
+  const h = loadMcAudio();
+  h.mc.unlock();
+  let finish;
+  h.decodeQueue.push(() => new Promise(resolve => { finish = resolve; }));
+  const pending = h.mc.play({ cueId: "slow", audioUrl: "/api/recorded-clips/files/clip_0123456789abcdef" });
+  await nextTurn();
+  assert.equal(typeof finish, "function");
+  h.mc.panicCut();
+  assert.equal(h.fetches[0].signal.aborted, true);
+  assert.equal(h.mc.active(), null);
+  assert.equal(h.contexts[0].gains[2].gain.value, 0);
+  finish({ length: 12000, duration: 0.25 });
+  await pending;
+  await nextTurn();
+  assert.equal(h.contexts[0].sources.length, 0);
+  assert.deepEqual(h.reports, []);
+  assert.equal(h.mc.quiet(), true);
+});
+
 for (const initialState of ["running", "suspended"]) {
   test("unlock routes preselected PA once before early SFX from " + initialState, async () => {
     const calls = [];

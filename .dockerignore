@@ -17,6 +17,7 @@ server/*
 !server/mcDirector.js
 !server/mcPreferences.js
 !server/mediaStore.js
+!server/recordedClipsStore.js
 !server/server.js
 !server/sfxStore.js
 !server/showController.js

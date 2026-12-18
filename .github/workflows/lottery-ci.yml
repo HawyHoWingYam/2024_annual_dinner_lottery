@@ -92,6 +92,7 @@ jobs:
             /scripts/test_requirements_pins.py
             /scripts/onigiri_mc_manifest.json
             /scripts/onigiri_mc_v21_manifest.json
+            /scripts/onigiri_mc_v22_manifest.json
             /scripts/requirements-rig.txt
             /scripts/pa_latency.py
             /scripts/test_pa_latency.py

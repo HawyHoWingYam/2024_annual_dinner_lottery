@@ -1,4 +1,5 @@
 const { randomInt, randomUUID } = require("node:crypto");
+const { PassThrough } = require("node:stream");
 const express = require("express");
 const bodyParser = require("body-parser");
 const path = require("path");
@@ -19,6 +20,9 @@ const { LotteryStore } = require("./lotteryStore");
 const { digest, datasetDigest } = require("./lotteryState");
 const lotteryRounds = require("./lotteryRounds");
 const mediaStore = require("./mediaStore");
+const {
+  createRecordedClipsStore, ClipStoreError, parseClipByteRange, buildClipResponseHeaders, DEFAULT_MAX_FILE_BYTES
+} = require("./recordedClipsStore");
 const showController = require("./showController");
 const ttsModule = require("./ttsService");
 const avatarBridgeModule = require("./avatarBridge");
@@ -474,6 +478,31 @@ function asyncHandler(fn) {
 }
 
 const JSON_MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const CLIP_UPLOAD_PATH = /^\/recorded-clips\/*$/;
+const CLIP_UPLOAD_TYPES = new Set([
+  "application/octet-stream", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp3", "audio/ogg"
+]);
+
+function clipUploadField(req, header, key, code) {
+  const raw = req.headers[header];
+  if (raw === undefined) {
+    const value = req.query[key];
+    if (value === undefined || typeof value === "string") return value;
+  } else if (typeof raw === "string") {
+    try { return decodeURIComponent(raw); } catch (err) {
+      if (!(err instanceof URIError)) throw err;
+    }
+  }
+  throw new ClipStoreError(400, code, "Invalid " + key);
+}
+
+function clipError(res, err) {
+  if (!(err instanceof ClipStoreError)) throw err;
+  if (res.headersSent || res.writableEnded) return;
+  return res.set("X-Content-Type-Options", "nosniff").status(err.status).json({
+    ok: false, code: err.code, error: err.message, ...(err.details !== undefined && { details: err.details })
+  });
+}
 
 function isJsonContentType(header) {
   return typeof header === "string" && header.split(";", 1)[0].trim().toLowerCase() === "application/json";
@@ -607,7 +636,25 @@ function createApp({
     emit: broadcastSse, changed: broadcastStateChange, onLost: reason => director.lost(reason)
   });
   let presenterSteps = 0;
-  const director = createDirector({
+  let director;
+  const recordedClipsStore = createRecordedClipsStore({
+    dataDir: resolvedDataDir,
+    isProtected: clip => Boolean(director?.isRecordedClipProtected(clip.id))
+  });
+  let recordedClipsCache = null;
+  let recordedClipsRevision = 0;
+  function getRecordedClips({ rescan = false } = {}) {
+    if (rescan || recordedClipsCache === null) recordedClipsCache = recordedClipsStore.list();
+    return recordedClipsCache;
+  }
+  function clipsChanged(reason) {
+    const clips = getRecordedClips({ rescan: true });
+    recordedClipsRevision++;
+    broadcastStateChange(reason);
+    return clips;
+  }
+  director = createDirector({
+    recordedClips: recordedClipsStore,
     channel, service: activeTtsService, getShow: () => showState,
     setShow: next => {
       presenterSteps += next.showSeq - showState.showSeq;
@@ -918,6 +965,7 @@ function createApp({
       // Only the operator needs the prize associated with the unclosed
       // presentation. selectedPrizeId can already point to a future draw.
       currentRoundPrizeId: lotteryStore.active() ? lotteryStore.latest().prizeId : null,
+      recordedClips: getRecordedClips(), recordedClipsRevision,
       director: {
         ...director.view(), settingsWarning: settings.warning(), studioDisabled,
         offline: offlinePlayback, ...(rehearsal ? { rehearsal } : {}),
@@ -1146,20 +1194,25 @@ function createApp({
         return res.status(403).json({ ok: false, error: "不允許的跨來源請求" });
       }
       res.setHeader("Access-Control-Allow-Origin", origin);
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name, X-Stage-Id, X-Stage-Client, X-Client-Role");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Requested-With, X-File-Name, X-Clip-Label, X-Stage-Id, X-Stage-Client, X-Client-Role");
       res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
     }
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
     if (JSON_MUTATION_METHODS.has(req.method)) {
-      const isUpload = req.method === "POST" && req.path.replace(/\/+$/, "") === "/admin/videos/upload";
+      const videoUpload = req.method === "POST" && req.path.replace(/\/+$/, "") === "/admin/videos/upload";
+      const clipUpload = req.method === "POST" && CLIP_UPLOAD_PATH.test(req.path);
       const contentType = req.headers["content-type"];
-      if (!isUpload && (hasRequestBody(req) || contentType !== undefined) && !isJsonContentType(contentType)) {
+      const unsupported = clipUpload
+        ? contentType && !CLIP_UPLOAD_TYPES.has(contentType.split(";", 1)[0].trim().toLowerCase())
+        : !videoUpload && (hasRequestBody(req) || contentType !== undefined) && !isJsonContentType(contentType);
+      if (unsupported) {
         res.setHeader("X-Content-Type-Options", "nosniff");
         req.resume();
         return res.status(415).json({
-          ok: false, code: "UNSUPPORTED_MEDIA_TYPE", error: "請求須使用 application/json 格式"
+          ok: false, code: "UNSUPPORTED_MEDIA_TYPE",
+          error: clipUpload ? "請直接上傳 WAV、MP3 或 OGG 音檔" : "請求須使用 application/json 格式"
         });
       }
     }
@@ -1945,6 +1998,18 @@ function createApp({
   apiRouter.post("/admin/avatar/control", asyncHandler(async (req, res) => {
     const body = req.body || {};
     const command = String(body.action || "").trim().toLowerCase();
+    if (command === "play-recorded-clip") {
+      res.set("X-Content-Type-Options", "nosniff");
+      if (typeof body.clipId !== "string" || !body.clipId.trim()) {
+        return res.status(400).json({ ok: false, code: "INVALID_CLIP_ID", error: "請指定預錄聲音" });
+      }
+      if (Object.hasOwn(body, "expectedPlaybackRevision") && body.expectedPlaybackRevision !== director.view().playbackRevision) {
+        return res.status(409).json({ ok: false, code: "STALE_SPEECH", error: "播音狀態已改變，請核對後再播" });
+      }
+      const result = await director.playRecordedClip(body.clipId.trim());
+      if (!result.ok) return res.status(result.status || 400).json(result);
+      return res.json({ ...result, state: wantsStageView(req) ? buildStageState() : buildAdminState() });
+    }
     if (command === "set-draw-key-lock") {
       if (typeof body.locked !== "boolean") {
         return res.status(400).json({ ok: false, error: "請指定舞台鍵盤鎖定狀態。" });
@@ -2126,7 +2191,89 @@ function createApp({
     return res.sendFile(realTarget);
   });
 
-  // 15. Local CC0 SFX stinger endpoints (/api/sfx, /api/sfx/:name)
+  // 15. Operator recordings, scoped to this show's data directory.
+  apiRouter.get("/recorded-clips", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.json({ ok: true, clips: getRecordedClips({ rescan: true }), limits: recordedClipsStore.limits });
+  });
+
+  apiRouter.post(CLIP_UPLOAD_PATH, asyncHandler(async (req, res) => {
+    // The store destroys unfinished sources. Keep the HTTP socket alive for the error response.
+    const source = new PassThrough({ highWaterMark: 64 * 1024 });
+    const abort = err => source.destroy(err || new Error("Upload aborted"));
+    try {
+      const originalName = clipUploadField(req, "x-file-name", "filename", "INVALID_FILENAME");
+      const label = clipUploadField(req, "x-clip-label", "label", "INVALID_INPUT");
+      req.on("aborted", abort);
+      req.on("error", abort);
+      req.pipe(source);
+      const clip = await recordedClipsStore.saveUpload({
+        originalName, label, streamOrBuffer: source, maxBytes: DEFAULT_MAX_FILE_BYTES
+      });
+      res.status(201).json({ ok: true, clip, clips: clipsChanged("recorded-clip-upload") });
+    } catch (err) {
+      req.unpipe(source);
+      source.destroy();
+      req.resume();
+      clipError(res, err);
+    } finally {
+      req.off("aborted", abort);
+      req.off("error", abort);
+    }
+  }));
+
+  apiRouter.delete("/recorded-clips/:id", asyncHandler(async (req, res) => {
+    try {
+      const { id, filename } = await recordedClipsStore.deleteClip(req.params.id);
+      res.json({ ok: true, id, filename, clips: clipsChanged("recorded-clip-delete") });
+    } catch (err) {
+      clipError(res, err);
+    }
+  }));
+
+  apiRouter.get("/recorded-clips/files/:filename", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    res.set("X-Content-Type-Options", "nosniff");
+    const missing = () => res.status(404).json({ ok: false, code: "NOT_FOUND", error: "Clip not found" });
+    // Stage uses an opaque ID. Both paths go through the same file verification.
+    let { filename } = req.params;
+    if (/^clip_[a-f0-9]{16}$/.test(filename)) {
+      const clip = getRecordedClips().find(c => c.id === filename) || recordedClipsStore.getClip(filename);
+      if (!clip) return missing();
+      filename = clip.filename;
+    }
+    const resolved = recordedClipsStore.resolveFileForServing(filename);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({ ok: false, code: resolved.code, error: resolved.error });
+    }
+    const ifRange = req.headers["if-range"];
+    const effectiveRange = ifRange === undefined || ifRange.trim() === resolved.etag ? req.headers.range : undefined;
+    const range = parseClipByteRange(effectiveRange, resolved.sizeBytes);
+    if (!range.ok) return res.status(416).set(buildClipResponseHeaders({ contentRange: range.contentRange })).end();
+    const headers = buildClipResponseHeaders({
+      contentType: resolved.mime, contentLength: range.length, contentRange: range.contentRange, etag: resolved.etag
+    });
+    if (req.method === "HEAD") return res.status(range.status).set(headers).end();
+
+    let fd, stream;
+    try {
+      fd = fs.openSync(resolved.filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n || Number(stat.size) !== resolved.sizeBytes) {
+        throw new Error("Clip changed");
+      }
+      stream = fs.createReadStream(null, { fd, start: range.start, end: range.end, autoClose: true });
+    } catch {
+      if (fd !== undefined) fs.closeSync(fd);
+      return missing();
+    }
+    res.writeHead(range.status, headers);
+    res.once("close", () => stream.destroy());
+    stream.once("error", err => res.destroy(err));
+    stream.pipe(res);
+  });
+
+  // 16. Local CC0 SFX stinger endpoints (/api/sfx, /api/sfx/:name)
   mountSfxRoutes(apiRouter);
 
   // Unknown /api routes -> clean 404 JSON

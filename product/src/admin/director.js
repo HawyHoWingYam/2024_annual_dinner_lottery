@@ -98,6 +98,20 @@ function mount(root) {
           <small class="mc-sfx-note">播音時自動壓低 −8 dB</small>
         </div>
       </div>
+      <section class="mc-recorded-clips" id="mc-recorded-clips" aria-labelledby="mc-recorded-clips-title">
+        <div class="mc-recorded-heading">
+          <h3 id="mc-recorded-clips-title">自訂預錄聲音（手動觸發）</h3>
+          <button type="button" class="btn btn-secondary btn-sm" id="mc-recorded-rescan">重新掃描</button>
+        </div>
+        <div class="mc-recorded-upload">
+          <label for="mc-recorded-file">音檔（上限 20 MB、120 秒）</label>
+          <input id="mc-recorded-file" type="file" accept=".wav,.mp3,.ogg,audio/wav,audio/mpeg,audio/ogg">
+          <input id="mc-recorded-label" type="text" maxlength="80" placeholder="顯示名稱（可留空）" aria-label="預錄聲音顯示名稱">
+          <button type="button" class="btn btn-primary btn-sm" id="mc-recorded-upload">上傳</button>
+        </div>
+        <div id="mc-recorded-status" role="status" aria-live="polite"></div>
+        <div id="mc-recorded-list"></div>
+      </section>
       <section id="mc-camera-monitor" aria-labelledby="mc-camera-title" hidden>
         <div class="mc-camera-heading">
           <strong id="mc-camera-title">鏡頭監察 · 只限後台</strong>
@@ -191,8 +205,109 @@ function phaseLabel(s) {
   return "待命";
 }
 
+function setupRecordedClips({ state, request, refresh, confirm }) {
+  const endpoint = "/api/recorded-clips";
+  const list = $("mc-recorded-list");
+  const file = $("mc-recorded-file");
+  const label = $("mc-recorded-label");
+  const status = message => text("mc-recorded-status", message);
+  let signature, disabled;
+
+  function row(clip) {
+    const container = document.createElement("div");
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "btn btn-secondary btn-sm";
+    play.dataset.recordedPlay = clip.id;
+    play.textContent = "播放　" + clip.label + "　" + (clip.durationMs / 1000).toFixed(1) + "s";
+    const badge = document.createElement("small");
+    badge.textContent = clip.ext.replace(/^\./, "").toUpperCase();
+    play.append(badge);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "btn btn-secondary btn-sm";
+    remove.dataset.recordedDelete = clip.id;
+    remove.setAttribute("aria-label", "刪除 " + clip.label);
+    remove.textContent = "刪除";
+    container.append(play, remove);
+    return container;
+  }
+
+  function render(s, clips = s.recordedClips || []) {
+    const { director: d, avatar: a } = s;
+    const locked = Boolean(!a.enabled || d.panicked || !d.stage.connected || a.suppressedByVideo ||
+      s.videos?.active?.active || s.video?.active || a.slotOverride === "hidden" || ["audio", "video", "human"].includes(d.mode) ||
+      d.pendingMode || d.failed?.kind === "name");
+    const key = JSON.stringify(clips.map(c => [c.id, c.label, c.durationMs, c.ext]));
+    if (key !== signature) {
+      const focus = list.contains(document.activeElement) ? document.activeElement.dataset : null;
+      list.replaceChildren(...clips.map(row));
+      if (!clips.length) list.textContent = "尚未加入預錄聲音";
+      signature = key;
+      disabled = undefined;
+      if (focus) {
+        const field = focus.recordedPlay ? "recordedPlay" : "recordedDelete";
+        Array.from(list.querySelectorAll("button")).find(b => b.dataset[field] === focus[field])?.focus();
+      }
+    }
+    if (disabled !== locked) {
+      list.querySelectorAll("[data-recorded-play]").forEach(b => { b.disabled = locked; });
+      disabled = locked;
+    }
+  }
+
+  $("mc-recorded-clips").addEventListener("click", async event => {
+    const button = event.target.closest("button");
+    if (!button || button.disabled) return;
+    const { recordedPlay, recordedDelete } = button.dataset;
+    const upload = button.id === "mc-recorded-upload";
+    let url = endpoint, options, success;
+    if (button.id === "mc-recorded-rescan") {
+      options = { method: "GET" };
+      success = "已重新掃描";
+    } else if (upload) {
+      const audio = file.files[0];
+      if (!audio) return status("請先選擇 WAV、MP3 或 OGG 音檔");
+      const headers = { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(audio.name) };
+      if (label.value.trim()) headers["X-Clip-Label"] = encodeURIComponent(label.value.trim());
+      options = { method: "POST", headers, body: audio, timeoutMs: 60000 };
+      success = "預錄聲音已上傳";
+      status("正在上傳及驗證音檔…");
+    } else if (recordedPlay) {
+      url = "/api/admin/avatar/control";
+      options = { method: "POST", body: JSON.stringify({
+        action: "play-recorded-clip", clipId: recordedPlay, expectedPlaybackRevision: state().director.playbackRevision
+      }) };
+      success = "已送出播放指令";
+    } else if (recordedDelete) {
+      if (!await confirm({ title: "確認刪除預錄聲音", message: button.getAttribute("aria-label") + "？",
+        confirmLabel: "確認刪除", variant: "danger" })) return;
+      url += "/" + encodeURIComponent(recordedDelete);
+      options = { method: "DELETE" };
+      success = "已刪除預錄聲音";
+    } else return;
+    if (upload) button.disabled = file.disabled = label.disabled = true;
+    try {
+      const result = await request(url, options);
+      const { data } = result;
+      if (recordedDelete && result.status === 409) {
+        return status("此預錄聲音正在播放、排隊或等候重試，請先停聲或略過失敗插播再刪除");
+      }
+      if (!result.httpOk || !data?.ok) return status(data?.error || result.networkError || "操作失敗，請重試");
+      if (upload) file.value = label.value = "";
+      if (data.clips && state()?.director) render(state(), data.clips);
+      status(data.waiting ? "已排隊，等候插播" : success);
+      await refresh();
+    } finally {
+      if (upload) button.disabled = file.disabled = label.disabled = false;
+    }
+  });
+  return render;
+}
+
 export function setupDirector({ root, state, request, refresh, error, control, speak, blocked, confirm }) {
   mount(root);
+  const renderRecordedClips = setupRecordedClips({ state, request, refresh, confirm });
   function keyboardNotice(el) {
     const note = $("mc-keyboard-note");
     const hidden = String(!editingField(el));
@@ -330,6 +445,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const noSound = ["video", "human"].includes(d.mode);
     const disabled = !a.enabled;
     const panic = disabled || d.panicked;
+    renderRecordedClips(s);
     preview.syncContext({ cameraActive: !!st.cameraActive, panic, connected: st.connected });
     renderMonitor(d);
     previewOpen.disabled = panic || !st.connected;
@@ -438,7 +554,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const position = progress ? `位置 ${p.next + 1}` : "頁末";
     text("mc-step", p ? `本頁本次已完成 ${p.completed ?? 0} / ${p.total} · ${position}${p.displayOnly ? " · 只顯示" : ""}`
       : d.segment === "draw" ? "抽獎氣氛" : "播報");
-    text("mc-speech", d.active?.text || d.failed?.text ||
+    text("mc-speech", d.active?.kind === "recorded" ? "自訂預錄聲音" :
+      d.failed?.kind === "recorded" ? "自訂預錄聲音 · 待處理" : d.active?.text || d.failed?.text ||
       (progress ? "下一句　" + p.titles[p.next] : p ? "本頁完結" : "等候下一句"));
     text("mc-last", d.queued ? "等候插播　" + d.queued : d.lastEnded ? "最後播畢　" + d.lastEnded : "");
     display("mc-pick", !!p?.total);

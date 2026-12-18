@@ -365,7 +365,10 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
           return true;
         };
         const url = new URL(cue.audioUrl, location.href);
-        if (url.origin !== location.origin || !url.pathname.startsWith("/api/avatar/audio/")) throw new Error("音檔來源無效");
+        if (url.origin !== location.origin ||
+            !(url.pathname.startsWith("/api/avatar/audio/") || url.pathname.startsWith("/api/recorded-clips/files/"))) {
+          throw new Error("音檔來源無效");
+        }
         const response = await fetch(url, { signal: item.abort.signal, cache: "no-store" });
         if (!response.ok) throw new Error("讀取語音失敗，請核對音庫");
         if (!canDecode()) return;

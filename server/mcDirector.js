@@ -4,6 +4,7 @@ const bridge = require("./avatarBridge");
 const show = require("./showController");
 const tts = require("./ttsService");
 const { automaticPhrase } = require("./edgeScripts");
+const { buildClipUrl } = require("./recordedClipsStore");
 
 const MODES = ["auto", "manual", "face", "upper", "full", "audio", "video", "human"];
 const CAMERA = new Set(["face", "upper", "full"]);
@@ -20,7 +21,7 @@ const emotionFaces = {
 // acknowledgement can mark a name read or advance a queue.
 function createDirector({
   channel, service, getShow, setShow, getAwards, changed, initial, interruptedRoundId, demoVoices = false,
-  pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000, blankNameSpeechText = false
+  pauseMs = 420, startTimeout = 6500, synthesisTimeout = 10000, blankNameSpeechText = false, recordedClips = null
 }) {
   let mode = MODES.includes(initial?.mode) ? initial.mode : "auto";
   let personality = initial?.personality ?? "lively";
@@ -63,7 +64,7 @@ function createDirector({
     active: active ? { id: active.id, kind: active.item.kind, status: active.status, text: active.item.text } : null,
     failed: lastFailed ? { id: lastFailed.id, text: lastFailed.item.text,
       kind: lastFailed.item.kind, atPosition: failureAtPosition() } : null,
-    queued: pendingInsert?.text || "",
+    queued: pendingInsert?.kind === "recorded" ? "自訂預錄聲音" : pendingInsert?.text || "",
     progress: sequence ? {
       sectionId: sequence.sectionId, step: sequence.step, page: sequence.page,
       next: sequence.next, total: sequence.items.length,
@@ -234,6 +235,7 @@ function createDirector({
     return timer;
   }
   function rememberFailure(item) {
+    if (item.kind === "recorded" && lastFailed?.item.kind === "name") return;
     // The cursor does not move for an interjection. Two different failures
     // can therefore have the same page revision and next position.
     lastFailed = { id: randomUUID(), item, held: Boolean(sequence && (sequence.hold || paused || !automatic())) };
@@ -328,7 +330,42 @@ function createDirector({
         : []
     };
   }
+  function resolveRecordedClip(id) {
+    return typeof recordedClips === "function" ? recordedClips(id) : recordedClips?.getClip?.(id);
+  }
+  function isRecordedClipProtected(clipId) {
+    return typeof clipId === "string" && [active?.item, pendingInsert, lastFailed?.item]
+      .some(item => item?.kind === "recorded" && item.clipId === clipId);
+  }
+  function recordedBlock() {
+    if (lastFailed?.item.kind === "name") {
+      return { ...fail("請先處理未完成的讀名"), status: 409, code: "UNRESOLVED_NAME_FAILURE" };
+    }
+    if (closed) return { ...fail("主持服務已關閉"), status: 503 };
+    if (mode === "audio") return { ...fail("3A 核音備援只播已核對的 Edge 音檔，不能播放自訂預錄聲音"), status: 409 };
+    if (pendingMode) return { ...fail("演出模式即將切換，請稍後再插播"), status: 409 };
+    if (!enabled()) return { ...fail("請確認主持已啟用、可見且處於播音模式，並停止影片"), status: 409 };
+    return null;
+  }
+  async function playRecordedClip(clipId) {
+    const rejection = recordedBlock();
+    if (rejection) return rejection;
+    if (typeof clipId !== "string" || !/^clip_[a-f0-9]{16}$/.test(clipId)) {
+      return { ...fail("無效預錄聲音編號"), status: 400, code: "INVALID_CLIP_ID" };
+    }
+    const clip = resolveRecordedClip(clipId);
+    if (!clip || clip.id !== clipId) return { ...fail("找不到預錄聲音"), status: 404, code: "NOT_FOUND" };
+    return speak({
+      kind: "recorded", clipId, clipKey: "recorded:" + clipId, text: "",
+      expression: "happy", props: [], synthesizeIfMissing: false
+    });
+  }
   async function dispatch(item) {
+    const recorded = item.kind === "recorded";
+    if (recorded) {
+      const rejection = recordedBlock();
+      if (rejection) return rejection;
+    }
     const error = canServe();
     if (error) {
       rememberFailure(item);
@@ -351,19 +388,30 @@ function createDirector({
       playbackFailure(id, "準備語音逾時");
     }, synthesisTimeout);
     try {
-      const opts = { ...role(), text: item.text, clipKey: item.clipKey, winner: item.winner,
-        edgeOnly: mode === "audio", nameReading: item.kind === "name" };
-      let clip = item.silent ? null : service.resolveCachedClip(opts);
-      if (!clip && !item.silent && item.synthesizeIfMissing && !opts.edgeOnly) {
-        clip = await service.synthesizeToCache({ ...opts, timeoutMs: 4500 });
-      }
-      if (!current()) return fail("播報已取消");
-      if (!item.silent && (!clip || (opts.edgeOnly && !clip.verified))) {
-        throw new Error(opts.edgeOnly ? "未有符合本次名單及聲線嘅已核音備援" : "本機缺少對應語音，請核對名單及音庫");
+      let clip = null, recording = null;
+      if (recorded) {
+        // Recheck after queueing or retry. Never send the catalog's filename-bearing URL to Stage.
+        recording = resolveRecordedClip(item.clipId);
+        if (!recording || recording.id !== item.clipId || typeof recording.url !== "string" ||
+            !recording.url.startsWith("/api/recorded-clips/files/") ||
+            !Number.isFinite(recording.durationMs) || recording.durationMs <= 0) {
+          throw new Error("預錄聲音不可用，請重新掃描");
+        }
+      } else {
+        const opts = { ...role(), text: item.text, clipKey: item.clipKey, winner: item.winner,
+          edgeOnly: mode === "audio", nameReading: item.kind === "name" };
+        clip = item.silent ? null : service.resolveCachedClip(opts);
+        if (!clip && !item.silent && item.synthesizeIfMissing && !opts.edgeOnly) {
+          clip = await service.synthesizeToCache({ ...opts, timeoutMs: 4500 });
+        }
+        if (!current()) return fail("播報已取消");
+        if (!item.silent && (!clip || (opts.edgeOnly && !clip.verified))) {
+          throw new Error(opts.edgeOnly ? "未有符合本次名單及聲線嘅已核音備援" : "本機缺少對應語音，請核對名單及音庫");
+        }
       }
       const cues = visual(item, clip);
-      const durationMs = clip?.durationMs || Math.round((cues.keyframes.at(-1)?.t || 0.8) * 1000);
-      const audioUrl = clip && clipUrl(clip);
+      const durationMs = recording?.durationMs || clip?.durationMs || Math.round((cues.keyframes.at(-1)?.t || 0.8) * 1000);
+      const audioUrl = recorded ? buildClipUrl(item.clipId, recording.version) : clip && clipUrl(clip);
       if (!item.silent && !audioUrl) throw new Error("本地音訊不可用");
       if (!current()) return fail("播報已取消");
       clearTimeout(guard);
@@ -377,7 +425,8 @@ function createDirector({
           awardRevision: sequence.revision, page: sequence.page,
           awardSectionId: sequence.sectionId, awardStep: sequence.step
         } : {}),
-        cueId: id, ...cues, text: playText, durationMs, audioUrl, silent: !!item.silent,
+        cueId: id, ...cues, durationMs, audioUrl,
+        ...(recorded ? { kind: "recorded", text: "", segments: [], silent: false } : { text: playText, silent: !!item.silent }),
         noRig: NO_RIG.has(mode), ...role()
       });
       if (!current()) return fail("主投影已離線，請核對播報");
@@ -889,6 +938,7 @@ function createDirector({
   }
   const voidPromptPending = () => voidPrompt() !== null;
   return { view, role, control, report, round, page, exitAward, speak, handoffPending,
+    playRecordedClip, isRecordedClipProtected,
     voidPrompt, voidPromptPending, onVoid, lost, stop, close, reconcilePackRoles };
 }
 

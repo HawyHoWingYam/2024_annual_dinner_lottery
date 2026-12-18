@@ -53,6 +53,7 @@ function setup(t, options = {}) {
     synthesizeToCache: options.synthesize || (() => { throw new Error("unexpected synthesis"); })
   };
   const director = createDirector({
+    recordedClips: options.recordedClips,
     service, channel, initial: options.initial, demoVoices: options.demoVoices, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
     interruptedRoundId: options.interruptedRoundId, blankNameSpeechText: options.blankNameSpeechText,
     getShow: () => state, setShow: next => { state = next; }, getAwards: () => sections, changed() {}
@@ -96,6 +97,150 @@ function setup(t, options = {}) {
     tick: ms => t.mock.timers.tick(ms), age: ms => { now += ms; }
   };
 }
+
+const recording = {
+  id: "clip_0123456789abcdef", label: "Private label", filename: "internal.wav",
+  url: "/api/recorded-clips/files/internal.wav?v=123", version: "123", durationMs: 1500
+};
+const recordedClips = { getClip: id => id === recording.id ? recording : null };
+
+scenario("recordings bypass TTS, protect every playback phase and keep file metadata private", async t => {
+  const { id } = recording;
+  const synthesis = t.mock.fn();
+  const h = setup(t, {
+    synthesize: synthesis,
+    recordedClips(key) {
+      if (h.view().active?.status === "loading") assert.equal(h.director.isRecordedClipProtected(key), true);
+      return recordedClips.getClip(key);
+    }
+  });
+  const protectedNow = () => h.director.isRecordedClipProtected(id);
+  assert.equal(protectedNow(), false);
+  assert.equal((await h.director.playRecordedClip(id)).status, "sent");
+  const play = h.last();
+  assert.equal(h.view().active.kind, "recorded");
+  assert.equal(play.kind, "recorded");
+  assert.equal(play.text, "");
+  assert.deepEqual(play.segments, []);
+  assert.equal(play.durationMs, recording.durationMs);
+  assert.equal(play.audioUrl, "/api/recorded-clips/files/" + id + "?v=123");
+  assert.equal(play.silent, false);
+  assert.equal(play.noRig, false);
+  assert.doesNotMatch(JSON.stringify(play), /Private label|internal\.wav/);
+  assert.equal(protectedNow(), true);
+  h.ack("started");
+  assert.equal(protectedNow(), true);
+  h.control("pause");
+  assert.equal(h.last("stop").panic, false);
+  assert.equal(h.view().active, null);
+  assert.equal(h.view().failed.kind, "recorded");
+  assert.equal(protectedNow(), true);
+  h.control("retry");
+  h.ack("failed");
+  assert.equal(protectedNow(), true);
+  h.control("skip");
+  assert.equal(protectedNow(), false);
+  await h.director.playRecordedClip(id);
+  h.control("panic-hide");
+  assert.equal(h.last("stop").panic, true);
+  assert.equal(protectedNow(), false);
+  assert.deepEqual(h.lookups, []);
+  assert.equal(synthesis.mock.callCount(), 0);
+});
+
+scenario("queued recording remains protected through the gap and is rechecked before playback", async t => {
+  let clip = recording;
+  const h = setup(t, { recordedClips: () => clip });
+  const { id } = recording;
+  await h.director.speak(insert);
+  assert.equal((await h.director.playRecordedClip(id)).waiting, true);
+  assert.equal(h.director.isRecordedClipProtected(id), true);
+  h.finish();
+  h.tick(99);
+  assert.equal(h.director.isRecordedClipProtected(id), true);
+  clip = null;
+  h.tick(1);
+  assert.equal(h.events("play").length, 1);
+  assert.equal(h.view().failed.kind, "recorded");
+  assert.equal(h.director.isRecordedClipProtected(id), true);
+  clip = recording;
+  h.control("retry");
+  h.finish();
+  assert.equal(h.director.isRecordedClipProtected(id), false);
+  assert.equal(h.lookups.length, 1);
+});
+
+scenario("recordings with invalid metadata fail closed and retry cannot release a display-only list", async t => {
+  let clip;
+  const h = setup(t, { recordedClips: () => clip });
+  h.page({ displayOnly: true });
+  for (const change of [{ durationMs: 0 }, { durationMs: NaN }, { url: "https://example.org/sample.wav" }]) {
+    clip = { ...recording, ...change };
+    assert.equal((await h.director.playRecordedClip(clip.id)).ok, false);
+    assert.equal(h.director.isRecordedClipProtected(clip.id), true);
+    h.control("skip");
+  }
+  assert.equal(h.events("play").length, 0);
+  assert.deepEqual(h.lookups, []);
+  clip = recording;
+  await h.director.playRecordedClip(clip.id);
+  h.ack("failed");
+  h.control("retry");
+  h.finish();
+  h.tick(1000);
+  assert.equal(h.view().progress.displayOnly, true);
+  assert.equal(h.view().progress.next, 0);
+  assert.equal(h.view().active, null);
+  assert.equal(h.director.isRecordedClipProtected(clip.id), false);
+});
+
+scenario("recordings reject stale modes, hidden slots, video, panic, bad IDs and missing clips", async t => {
+  const h = setup(t, { recordedClips });
+  const play = () => h.director.playRecordedClip(recording.id);
+  for (const id of [null, 1, "file.wav", "clip_ABCD123456789012"]) {
+    assert.equal((await h.director.playRecordedClip(id)).code, "INVALID_CLIP_ID");
+  }
+  assert.equal((await h.director.playRecordedClip("clip_0000000000000000")).code, "NOT_FOUND");
+  for (const mode of ["audio", "human", "video"]) {
+    h.mode(mode);
+    const result = await play();
+    assert.equal(result.status, 409);
+    if (mode === "audio") assert.match(result.error, /3A/);
+  }
+  h.mode("auto");
+  h.video(true);
+  assert.equal((await play()).status, 409);
+  h.video(false);
+  h.control("set-slot", { slotOverride: "hidden" });
+  assert.equal((await play()).status, 409);
+  h.control("set-slot", { slotOverride: "auto" });
+  await h.director.speak(insert);
+  h.mode("face");
+  assert.equal((await play()).status, 409);
+  h.control("panic-hide");
+  assert.equal((await play()).status, 409);
+  assert.equal(h.events("play").length, 1);
+  h.director.close();
+  assert.equal((await play()).status, 503);
+});
+
+scenario("recording cannot replace an unresolved name failure or release the held page", async t => {
+  const h = setup(t, { recordedClips });
+  h.page();
+  h.ack("failed");
+  const before = h.view();
+  assert.equal(before.failed.kind, "name");
+  const result = await h.director.playRecordedClip(recording.id);
+  assert.equal(result.status, 409);
+  assert.equal(result.code, "UNRESOLVED_NAME_FAILURE");
+  assert.equal((await h.director.speak({ kind: "recorded", clipId: recording.id })).code, result.code);
+  h.tick(1000);
+  assert.deepEqual(h.view(), before);
+  assert.equal(h.events("play").length, 1);
+  h.control("retry", { expectedFailure: before.failed.id });
+  assert.equal(h.view().active.kind, "name");
+  assert.equal(h.view().progress.next, 0);
+});
 
 scenario("A02 a saved void prompt is protected until the exact ending, including the queued gap", async t=>{
   const h=setup(t);

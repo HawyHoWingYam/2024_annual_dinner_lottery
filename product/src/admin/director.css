@@ -117,13 +117,32 @@ html { scroll-padding-block:80px 150px; }
 }
 .mc-sfx-slider input[type=range] { width:96px; accent-color:var(--teal); }
 .mc-sfx-note { color:var(--ink-soft); font-size:12px; }
-#mc-camera-monitor {
+.mc-recorded-clips, #mc-camera-monitor {
   margin-top:12px;
   padding:10px 16px;
   border:1px solid var(--edge);
   border-radius:12px;
   background:#fffdf7;
 }
+.mc-recorded-heading, .mc-recorded-upload, #mc-recorded-list > div {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+}
+.mc-recorded-heading { justify-content:space-between; }
+.mc-recorded-heading h3 { margin:0; font-size:15px; }
+.mc-recorded-upload, #mc-recorded-list, #mc-recorded-status:not(:empty) {
+  margin-top:10px;
+  font-size:13px;
+  color:var(--ink-soft);
+}
+.mc-recorded-upload input { flex:1 1 180px; min-width:0; max-width:100%; }
+#mc-recorded-label { padding:8px; border:1px solid #787065; border-radius:6px; color:var(--ink); }
+#mc-recorded-label::placeholder { color:#645e56; }
+#mc-recorded-list { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); }
+#mc-recorded-list [data-recorded-play] { flex:1; min-width:0; white-space:normal; overflow-wrap:anywhere; }
+#mc-recorded-list small { padding:2px 5px; margin-left:6px; border-radius:4px; background:#e0f1ea; color:#174d42; }
 .mc-camera-heading, #mc-camera-regions {
   display:flex;
   align-items:center;

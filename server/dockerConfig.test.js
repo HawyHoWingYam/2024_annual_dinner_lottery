@@ -186,6 +186,7 @@ test("Docker context admits exactly the runtime dependency graph and assets", op
     "product/node_modules/webpack/index.js", "model.onnx", "nested/weights.pth",
     "nested/model.safetensors", "scratch/upload.tmp", "server/cache/state.json",
     "server/cache/state.json.bak", "server/cache/lottery_results.csv",
+    "server/data/recorded_clips/sample.wav",
     "server/data/participants.csv", "server/data/awards.csv", "server/server.test.js",
     "server/dockerConfig.test.js", ".env", ".env.local", "interaction/cloud/.dev.vars"
   ]) assert.equal(ignored(file), true, file);
@@ -203,4 +204,7 @@ test("Git ignores local tooling, models, secrets and event state", options, () =
     "interaction-data/", "server/data/videos/*"
   ]) assert.ok(rules.includes(rule), rule);
   assert.ok(rules.lastIndexOf("!server/data/videos/.gitkeep") > rules.lastIndexOf("server/data/videos/*"));
+  const clips = rules.indexOf("server/data/recorded_clips/*");
+  assert.ok(clips >= 0);
+  assert.equal(rules[clips + 1], "!server/data/recorded_clips/.gitkeep");
 });
