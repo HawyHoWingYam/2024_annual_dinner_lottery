@@ -90,7 +90,12 @@ function parseAllowedTiers(v) {
 }
 
 function parseSubItems(raw, totalCount) {
-  const trimmed = String(raw ?? "").trim();
+  let trimmed;
+  try {
+    trimmed = String(raw ?? "").trim();
+  } catch {
+    return { subItems: [], errors: ["sub_items 格式無效"] };
+  }
   if (!trimmed) {
     return { subItems: [], errors: [] };
   }
@@ -129,7 +134,7 @@ function parseSubItems(raw, totalCount) {
     const name = lastColonIdx === -1 ? seg : seg.slice(0, lastColonIdx).trim();
     const qtyRaw = lastColonIdx === -1 ? "1" : seg.slice(lastColonIdx + 1).trim();
 
-    if (!name) {
+    if (!/[^:：\s]/.test(name)) {
       errors.push(`sub_items 項目「${seg}」缺少獎品名稱`);
       continue;
     }
@@ -166,22 +171,24 @@ function parseStrictPositiveInt(v, max = MAX_PRIZE_COUNT) {
   return num;
 }
 
-function parseRawCsv(csvText, requiredHeaders, optionalHeaders = []) {
-  const text = Buffer.isBuffer(csvText) ? csvText.toString("utf8") : String(csvText ?? "");
-  if (!text.replace(/^\uFEFF/, "").trim()) {
-    return { headerIndexMap: null, dataRows: [], errors: ["CSV 內容為空"] };
-  }
-
+function parseRawCsv(csvText, requiredHeaders, optionalHeaders = [], blankError = "CSV 內容為空") {
   let rawRows;
   try {
+    const input = Buffer.isBuffer(csvText) ? csvText.toString("utf8") : String(csvText ?? "");
+    // Remove BOMs only in the empty prefix. Keep delimiters for record numbering.
+    const text = input.replace(/^[\s,]+/, prefix => prefix.replace(/\uFEFF/g, ""));
+    if (!text.trim()) {
+      return { headerIndexMap: null, dataRows: [], errors: [text ? blankError : "CSV 內容為空"] };
+    }
     rawRows = parse(text, {
-      bom: true,
+      record_delimiter: ["\r\n", "\n", "\r"],
       trim: true,
       skip_empty_lines: false,
       relax_column_count: true
     });
-  } catch (err) {
-    return { headerIndexMap: null, dataRows: [], errors: [`CSV 格式解析失敗：${err.message}`] };
+  } catch {
+    // Parser messages can include the contents of a private field.
+    return { headerIndexMap: null, dataRows: [], errors: ["CSV 格式解析失敗"] };
   }
 
   let headerRowIdx = -1;
@@ -193,9 +200,10 @@ function parseRawCsv(csvText, requiredHeaders, optionalHeaders = []) {
   }
 
   if (headerRowIdx === -1) {
-    return { headerIndexMap: null, dataRows: [], errors: ["CSV 內容為空"] };
+    return { headerIndexMap: null, dataRows: [], errors: [blankError] };
   }
 
+  // trim also removes stray U+FEFF characters inside quoted header cells.
   const headerCells = rawRows[headerRowIdx].map(cell => String(cell ?? "").trim().toLowerCase());
   const headerIndexMap = new Map();
   headerCells.forEach((name, idx) => {
@@ -222,7 +230,8 @@ function parseRawCsv(csvText, requiredHeaders, optionalHeaders = []) {
     const rowObj = {};
     for (const col of [...requiredHeaders, ...optionalHeaders]) {
       const colIdx = headerIndexMap.get(col);
-      rowObj[col] = colIdx !== undefined && colIdx < cells.length ? String(cells[colIdx] ?? "").trim() : "";
+      const value = colIdx === undefined ? "" : cells[colIdx] ?? "";
+      rowObj[col] = col === "video_file" ? value : value.trim();
     }
     dataRows.push({ raw: rowObj, rowNumber: i + 1 });
   }
@@ -411,14 +420,12 @@ function parsePoolQuotasCsv(csvText) {
 }
 
 function isSafeMediaFilename(name) {
-  if (!name) return true;
-  if (name === "." || name === "..") return false;
-  if (/[\\/\0]/.test(name) || name.includes("..")) return false;
-  return true;
+  return !/[\\/:*?"<>|\x00-\x1F\x7F]/.test(name) && !name.includes("..") && !name.trimEnd().endsWith(".");
 }
 
 function parseAwardsCsv(csvText) {
-  const parsed = parseRawCsv(csvText, REQUIRED_AWARD_HEADERS, OPTIONAL_AWARD_HEADERS);
+  const noWinners = "awards.csv 至少需包含一筆頒獎得獎人資料";
+  const parsed = parseRawCsv(csvText, REQUIRED_AWARD_HEADERS, OPTIONAL_AWARD_HEADERS, noWinners);
   if (parsed.errors.length > 0) {
     return { rows: [], sections: [], errors: parsed.errors };
   }
@@ -452,7 +459,7 @@ function parseAwardsCsv(csvText) {
         rowErrors.push(`第 ${rowNumber} 列：與第 ${first.rowNumber} 列在同一部分的公開部門及姓名相同，請為兩列分別填寫不同的 winner_id`);
       }
     }
-    if (raw.winner_id) {
+    if (sectionId && raw.winner_id) {
       const key = JSON.stringify([sectionId, raw.winner_id]);
       if (winnerIds.has(key)) {
         rowErrors.push(`第 ${rowNumber} 列：同一部分的 winner_id 與第 ${winnerIds.get(key)} 列重複，請為兩列分別填寫不同的 winner_id`);
@@ -474,7 +481,7 @@ function parseAwardsCsv(csvText) {
     if (!sectionId) rowErrors.push(`第 ${rowNumber} 列：section_id 不可為空`);
     if (!sectionTitle) rowErrors.push(`第 ${rowNumber} 列：section_title 不可為空`);
     if (!name) rowErrors.push(`第 ${rowNumber} 列：name 不可為空`);
-    if (videoFile && !isSafeMediaFilename(videoFile)) {
+    if (!isSafeMediaFilename(raw.video_file)) {
       rowErrors.push(`第 ${rowNumber} 列：video_file「${videoFile}」僅能填寫純檔名（不可包含路徑斜線或 ..）`);
     }
 
@@ -496,42 +503,24 @@ function parseAwardsCsv(csvText) {
       sectionsMap.set(sectionId, section);
       sections.push(section);
     } else {
-      if (section.title !== sectionTitle) {
-        errors.push(
-          `第 ${rowNumber} 列：section_id「${sectionId}」的 section_title（「${sectionTitle}」）與先前列（「${section.title}」）不一致`
-        );
+      const sectionErrors = [];
+      for (const [field, incoming, existing] of [
+        ["section_title", sectionTitle, section.title],
+        ["subtitle", subtitle, section.subtitle],
+        ["per_page", perPage, section.perPage],
+        ["video_file", videoFile, section.videoFile]
+      ]) {
+        if (incoming && existing && incoming !== existing) {
+          sectionErrors.push(`第 ${rowNumber} 列：section_id「${sectionId}」的 ${field}（「${incoming}」）與先前列（「${existing}」）不一致`);
+        }
+      }
+      if (sectionErrors.length) {
+        errors.push(...sectionErrors);
         continue;
       }
-      if (subtitle) {
-        if (!section.subtitle) {
-          section.subtitle = subtitle;
-        } else if (section.subtitle !== subtitle) {
-          errors.push(
-            `第 ${rowNumber} 列：section_id「${sectionId}」的 subtitle（「${subtitle}」）與先前列（「${section.subtitle}」）不一致`
-          );
-          continue;
-        }
-      }
-      if (perPage !== null) {
-        if (section.perPage === null) {
-          section.perPage = perPage;
-        } else if (section.perPage !== perPage) {
-          errors.push(
-            `第 ${rowNumber} 列：section_id「${sectionId}」的 per_page（${perPage}）與先前列（${section.perPage}）不一致`
-          );
-          continue;
-        }
-      }
-      if (videoFile) {
-        if (!section.videoFile) {
-          section.videoFile = videoFile;
-        } else if (section.videoFile !== videoFile) {
-          errors.push(
-            `第 ${rowNumber} 列：section_id「${sectionId}」的 video_file（「${videoFile}」）與先前列（「${section.videoFile}」）不一致`
-          );
-          continue;
-        }
-      }
+      section.subtitle ||= subtitle;
+      section.perPage ??= perPage;
+      section.videoFile ||= videoFile;
     }
 
     section.winners.push({
@@ -557,7 +546,7 @@ function parseAwardsCsv(csvText) {
   }
 
   if (rows.length === 0 && errors.length === 0) {
-    errors.push("awards.csv 至少需包含一筆頒獎得獎人資料");
+    errors.push(noWinners);
   }
 
   return { rows, sections, errors };
