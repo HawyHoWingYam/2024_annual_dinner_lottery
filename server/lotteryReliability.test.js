@@ -132,6 +132,7 @@ test("empty failover cache reports USB winners immediately and protects them on 
   const cache = path.join(f.cacheDir, "..", "fresh");
   fs.mkdirSync(cache);
   const store = f.open(cache);
+  await store.flushMirror();
   const status = store.getMirrorStatus();
   assert.equal(status.status, "error");
   assert.equal(status.consecutiveFailures, 1);

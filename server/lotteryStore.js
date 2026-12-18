@@ -2,10 +2,11 @@ const path = require("node:path");
 const fs = require("node:fs");
 const { randomUUID } = require("node:crypto");
 const help = require("./help");
-const { checkMirrorPath, assertSafeMirrorDestination } = require("./scripts/eventPaths.cjs");
+const { prepareMirrorPath, canonicalMirrorPathAsync, assertSafeMirrorDestination } = require("./scripts/eventPaths.cjs");
 const lottery = require("./lotteryState");
 const { findNextPrizeId } = require("../product/src/lottery/lotteryEngine.cjs");
 
+const MAX_MIRROR_STATE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MIRROR_RETRY_MS = 5000;
 
 function detectMirrorDivergence(existing, local) {
@@ -16,25 +17,100 @@ function detectMirrorDivergence(existing, local) {
   if (existing.datasetDigest && local.datasetDigest && existing.datasetDigest !== local.datasetDigest) {
     return prefix + "winner records belong to a different dataset";
   }
-  const ids = new Set(local.records.map(record => record.recordId));
-  return existing.records.some(record => !ids.has(record.recordId)) ?
-    prefix + "winner records missing from local state" : null;
+  const localById = new Map(local.records.map(r => [r.recordId, r]));
+  for (const prev of existing.records) {
+    const curr = localById.get(prev.recordId);
+    if (!curr) return prefix + "winner records missing from local state";
+    if (prev.participantId !== curr.participantId || prev.prizeId !== curr.prizeId ||
+        prev.ticketNo !== curr.ticketNo || (prev.slotIndex ?? null) !== (curr.slotIndex ?? null)) {
+      return prefix + "winner record fields diverged";
+    }
+    if (prev.status === "VOIDED") {
+      if (curr.status !== "VOIDED") return prefix + "voided winner record would be reverted to VALID";
+      if (prev.voidedAt !== curr.voidedAt) return prefix + "voided winner timestamp diverged";
+    } else if (prev.status !== curr.status || (prev.voidedAt ?? null) !== (curr.voidedAt ?? null)) {
+      if (!(prev.status === "VALID" && curr.status === "VOIDED" && local.version > existing.version)) {
+        return prefix + "winner record status diverged";
+      }
+    }
+  }
+  return null;
 }
 
 function decodeMirror(bytes) {
   try { return lottery.decode(bytes); } catch { return null; } // Allow repair of corrupt copies.
 }
 
+function hasDiskEntry(filePath) {
+  try {
+    return Boolean(fs.lstatSync(filePath, { throwIfNoEntry: false }));
+  } catch (err) {
+    return err.code !== "ENOENT";
+  }
+}
+
+async function readBoundedMirrorFile(fsp, destPath, maxBytes) {
+  const lstatFn = typeof fsp?.lstat === "function" ? fsp.lstat.bind(fsp) : fs.promises.lstat;
+  function checkSize(size) {
+    if (size > maxBytes) {
+      throw Object.assign(new Error("MIRROR_TOO_LARGE"), {
+        code: "MIRROR_TOO_LARGE", reason: `USB mirror state.json exceeds ${maxBytes} byte limit`
+      });
+    }
+  }
+  function checkFile(st) {
+    if (st.isSymbolicLink?.() || !st.isFile()) {
+      throw Object.assign(new Error("INVALID_MIRROR_PATH"), {
+        code: "INVALID_MIRROR_PATH", reason: "USB mirror state.json must be a regular file, not a link"
+      });
+    }
+    checkSize(st.size);
+  }
+
+  let entry;
+  try {
+    entry = await lstatFn(destPath);
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+  checkFile(entry);
+  if (fsp && fsp !== fs.promises && typeof fsp.readFile === "function" && fsp.readFile !== fs.promises.readFile) {
+    const bytes = await fsp.readFile(destPath);
+    checkSize(bytes.length);
+    return bytes;
+  }
+
+  const fh = await fs.promises.open(destPath, "r");
+  try {
+    checkFile(await fh.stat());
+    const chunks = [];
+    let total = 0;
+    // Probe one byte beyond the limit even if the file grows after stat.
+    while (true) {
+      const chunk = Buffer.allocUnsafe(Math.min(65536, maxBytes - total + 1));
+      const { bytesRead } = await fh.read(chunk);
+      if (!bytesRead) break;
+      total += bytesRead;
+      checkSize(total);
+      chunks.push(chunk.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await fh.close();
+  }
+}
+
 function sleepMs(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function renameAsyncWithRetry(fsp, srcPath, destPath, validate) {
+async function withMirrorRetry(validate, operation) {
   const maxAttempts = 4;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       await validate();
-      await fsp.rename(srcPath, destPath);
+      await operation();
       return;
     } catch (err) {
       const retryable = err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES");
@@ -46,11 +122,20 @@ async function renameAsyncWithRetry(fsp, srcPath, destPath, validate) {
   }
 }
 
+async function unlinkAsyncWithRetry(fsp, filePath, validate) {
+  try {
+    await withMirrorRetry(validate, () => fsp.unlink(filePath));
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+  }
+}
+
 // Single-writer, synchronous commit boundary. CSV, local .bak, and optional
 // async USB mirror are derived from authoritative committed bytes. No mirror
 // failure may ever block or undo a locally committed draw.
 class LotteryStore {
-  constructor(cacheDir, data, { mirrorDir = null, dataDir = data?.dataDir, mirrorRetryMs = DEFAULT_MIRROR_RETRY_MS, mirrorFs = null, onMirrorStatus = null } = {}) {
+  constructor(cacheDir, data, { mirrorDir = null, dataDir = data?.dataDir, mirrorRetryMs = DEFAULT_MIRROR_RETRY_MS, mirrorFs = null,
+    onMirrorStatus = null, maxMirrorStateBytes = MAX_MIRROR_STATE_BYTES } = {}) {
     this.cacheDir = cacheDir;
     this.error = null;
     this.auditPending = false;
@@ -59,15 +144,15 @@ class LotteryStore {
     this.commitSeq = 0;
     this.mirrorDir = null;
     if (mirrorDir) {
-      const checked = checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: mirrorDir });
+      const checked = prepareMirrorPath({ data: dataDir, cache: cacheDir, mirror: mirrorDir });
       this.mirrorDir = checked.mirror;
-      this.expectedMirrorDir = checked.mirror;
+      this.expectedMirrorDir = null;
       this.mirrorProtectedRoots = checked.protectedRoots;
-      const initialStat = fs.lstatSync(this.mirrorDir, { bigint: true, throwIfNoEntry: false });
-      this.mirrorIdentity = initialStat && !initialStat.isSymbolicLink() && initialStat.isDirectory()
-        ? { dev: initialStat.dev, ino: initialStat.ino }
-        : null;
     }
+    this.mirrorIdentity = null;
+    this._pendingStartupInspect = null;
+    this._maxMirrorStateBytes = Number.isSafeInteger(maxMirrorStateBytes) && maxMirrorStateBytes > 0
+      ? maxMirrorStateBytes : MAX_MIRROR_STATE_BYTES;
     this.mirrorRetryMs = Number.isFinite(mirrorRetryMs) && mirrorRetryMs > 0 ? mirrorRetryMs : DEFAULT_MIRROR_RETRY_MS;
     this._mirrorFs = mirrorFs || fs.promises;
     this._onMirrorStatus = typeof onMirrorStatus === "function" ? onMirrorStatus : null;
@@ -133,23 +218,8 @@ class LotteryStore {
     }
 
     if (!this.error && this.mirrorDir && !initialRawBytes) {
-      const dest = path.join(this.mirrorDir, help.STATE_FILENAME);
-      let reason;
-      try {
-        const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
-        if (stat?.isFile() && !stat.isSymbolicLink()) {
-          const existing = decodeMirror(fs.readFileSync(dest));
-          if (existing) reason = detectMirrorDivergence(existing, this.state);
-        }
-      } catch (err) {
-        if (err.code !== "ENOENT") reason = "Unable to inspect USB mirror";
-      }
-      if (reason) {
-        Object.assign(this.mirrorStatus, {
-          status: "error", error: reason, lastError: reason,
-          lastAttemptAt: new Date().toISOString(), consecutiveFailures: 1
-        });
-      }
+      this._pendingStartupInspect = { state: structuredClone(this.state) };
+      this._startMirrorPump();
     }
     if (!this.error && this.mirrorDir && initialRawBytes && this.hash) {
       this.commitSeq = 1;
@@ -194,7 +264,7 @@ class LotteryStore {
     if (this._mirrorClosed || !this.mirrorDir || !this._pendingMirror || this._mirrorRetryTimer) return;
     this._mirrorRetryTimer = setTimeout(() => {
       this._mirrorRetryTimer = null;
-      if (!this._mirrorClosed && this._pendingMirror && !this._mirrorInFlight) {
+      if (!this._mirrorClosed && (this._pendingMirror || this._pendingStartupInspect) && !this._mirrorInFlight) {
         this._startMirrorPump();
       }
     }, this.mirrorRetryMs);
@@ -217,31 +287,49 @@ class LotteryStore {
     }
   }
 
+  async _ensureExpectedMirrorDir() {
+    if (this.expectedMirrorDir) return this.expectedMirrorDir;
+    const canonical = await canonicalMirrorPathAsync(this.mirrorDir, this.mirrorProtectedRoots, this._mirrorFs);
+    this.mirrorDir = canonical;
+    this.expectedMirrorDir = canonical;
+    this.mirrorStatus.dir = canonical;
+    return canonical;
+  }
+
+  async _inspectMirrorStartup(localState) {
+    await this._ensureExpectedMirrorDir();
+    const identity = await assertSafeMirrorDestination(
+      this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, null, this._mirrorFs);
+    if (!identity) return;
+    this.mirrorIdentity = identity;
+    const bytes = await readBoundedMirrorFile(this._mirrorFs,
+      path.join(this.mirrorDir, help.STATE_FILENAME), this._maxMirrorStateBytes);
+    const existing = bytes && decodeMirror(bytes);
+    const reason = existing && detectMirrorDivergence(existing, localState);
+    if (reason) throw Object.assign(new Error("MIRROR_DIVERGENT"), { code: "MIRROR_DIVERGENT", reason });
+  }
+
   async _writeMirrorAtomic(job) {
+    await this._ensureExpectedMirrorDir();
     const fsp = this._mirrorFs;
     // Allow re-creation and dev/ino refresh across USB replugs or spare-stick
     // swaps on a verified safe mirror path, then pin identity across open->rename.
     let writeIdentity = await assertSafeMirrorDestination(
-      this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, null);
+      this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, null, fsp);
     if (!writeIdentity) {
       await fsp.mkdir(this.mirrorDir, { recursive: true });
       writeIdentity = await assertSafeMirrorDestination(
-        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, null);
+        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, null, fsp);
     }
     if (!writeIdentity) throw new Error("USB mirror directory disappeared");
     this.mirrorIdentity = writeIdentity;
     const validate = async () => {
       writeIdentity = await assertSafeMirrorDestination(
-        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, writeIdentity);
+        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, writeIdentity, fsp);
       this.mirrorIdentity = writeIdentity;
     };
     const destPath = path.join(this.mirrorDir, help.STATE_FILENAME);
-    let existingBytes;
-    try {
-      existingBytes = await (typeof fsp.readFile === "function" ? fsp : fs.promises).readFile(destPath);
-    } catch (err) {
-      if (err.code !== "ENOENT") throw err;
-    }
+    const existingBytes = await readBoundedMirrorFile(fsp, destPath, this._maxMirrorStateBytes);
     if (existingBytes) {
       const existingDigest = lottery.digest(existingBytes);
       // Only a known copy from this session may be cleared by a local reset.
@@ -251,7 +339,7 @@ class LotteryStore {
         if (reason) throw Object.assign(new Error("MIRROR_DIVERGENT"), { code: "MIRROR_DIVERGENT", reason });
       }
     }
-    const suffix = `${process.pid}.${job.seq}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
+    const suffix = `${process.pid}.${job.seq}.${randomUUID()}`;
     const tmpPath = path.join(this.mirrorDir, `.${help.STATE_FILENAME}.${suffix}.tmp`);
     let handle = null;
     let created = false;
@@ -265,26 +353,45 @@ class LotteryStore {
       }
       await handle.close();
       handle = null;
-      await renameAsyncWithRetry(fsp, tmpPath, destPath, validate);
+      await withMirrorRetry(validate, () => fsp.rename(tmpPath, destPath));
     } catch (err) {
       if (handle) {
         try { await handle.close(); } catch (_) {}
       }
       if (created) {
         try {
-          await validate();
-          await fsp.unlink(tmpPath);
+          await unlinkAsyncWithRetry(fsp, tmpPath, validate);
         } catch { /* Never clean up through a redirected path. */ }
       }
       throw err;
     }
   }
 
+  _recordMirrorFailure(err) {
+    const nowIso = new Date().toISOString();
+    const message = err?.reason || (err?.code ? `${err.code}: ${err.message}` : (err?.message || "USB 鏡像寫入失敗"));
+    this.mirrorStatus.lastAttemptAt = nowIso;
+    this.mirrorStatus.error = this.mirrorStatus.lastError = message;
+    this.mirrorStatus.consecutiveFailures += 1;
+    this.mirrorStatus.status = "error";
+  }
+
   _startMirrorPump() {
     if (this._mirrorInFlight || this._mirrorClosed || !this.mirrorDir) return;
     this._mirrorInFlight = (async () => {
       try {
-        while (this._pendingMirror && !this._mirrorClosed) {
+        while ((this._pendingMirror || this._pendingStartupInspect) && !this._mirrorClosed) {
+          const inspect = this._pendingStartupInspect;
+          this._pendingStartupInspect = null;
+          if (!this._pendingMirror) {
+            try {
+              await this._inspectMirrorStartup(inspect.state);
+            } catch (err) {
+              this._recordMirrorFailure(err);
+              this._notifyMirrorStatus();
+            }
+            continue;
+          }
           const job = this._pendingMirror;
           this._pendingMirror = null;
           if (job.seq <= this.mirrorStatus.syncedSeq) continue;
@@ -306,19 +413,15 @@ class LotteryStore {
             this.mirrorStatus.status = this._pendingMirror ? "syncing" : "synced";
             this._notifyMirrorStatus();
           } catch (err) {
-            const nowIso = new Date().toISOString();
-            const message = err?.reason || (err?.code ? `${err.code}: ${err.message}` : (err?.message || "USB 鏡像寫入失敗"));
-            this.mirrorStatus.lastAttemptAt = nowIso;
-            this.mirrorStatus.error = this.mirrorStatus.lastError = message;
-            this.mirrorStatus.consecutiveFailures += 1;
-            this.mirrorStatus.status = "error";
+            this._recordMirrorFailure(err);
             // Retain the failed snapshot if no newer commit superseded it so replug recovers automatically.
             if (!this._pendingMirror) {
               this._pendingMirror = job;
             }
             this.mirrorStatus.lagCommits = Math.max(0, this.commitSeq - this.mirrorStatus.syncedSeq);
             this._notifyMirrorStatus();
-            this._scheduleMirrorRetry();
+            if (err?.code !== "MIRROR_DIVERGENT") this._scheduleMirrorRetry();
+            else if (this._pendingMirror !== job) continue;
             break;
           }
         }
@@ -336,7 +439,7 @@ class LotteryStore {
       return { flushed: true, timedOut: false, status: this.getMirrorStatus() };
     }
     this._clearMirrorRetryTimer();
-    if (!this._mirrorClosed && this._pendingMirror && !this._mirrorInFlight) {
+    if (!this._mirrorClosed && (this._pendingMirror || this._pendingStartupInspect) && !this._mirrorInFlight) {
       this._startMirrorPump();
     }
     if (!this._mirrorInFlight) {
@@ -371,7 +474,7 @@ class LotteryStore {
   async closeMirror(timeoutMs = 2500) {
     const wasClosed = this._mirrorClosed;
     let timedOut = false;
-    if (this.mirrorDir && !wasClosed && (this._mirrorInFlight || (this._pendingMirror && this.mirrorStatus.status !== "error"))) {
+    if (this.mirrorDir && !wasClosed && (this._mirrorInFlight || this._pendingStartupInspect || (this._pendingMirror && this.mirrorStatus.status !== "error"))) {
       ({ timedOut } = await this.flushMirror(timeoutMs));
     }
     this._mirrorClosed = true;
@@ -396,20 +499,33 @@ class LotteryStore {
   }
 
   verifyDisk() {
-    const raw = help.readOptional(path.join(this.cacheDir, help.STATE_FILENAME));
-    const missingPrimary = raw === null && [help.BACKUP_FILENAME, help.AUDIT_CSV_FILENAME]
-      .some(file => fs.existsSync(path.join(this.cacheDir, file)));
-    if (missingPrimary || (raw === null ? null : lottery.digest(raw)) !== this.hash) {
+    const stale = () => {
       this.error = "抽獎主檔在服務執行期間有變更，請停止開抽並核對備份。";
-      throw new Error(this.error);
-    }
+      throw Object.assign(new Error(this.error), { code: "STALE_FILE" });
+    };
+    const statePath = path.join(this.cacheDir, help.STATE_FILENAME);
+    const entry = fs.lstatSync(statePath, { throwIfNoEntry: false });
+    if (entry && (entry.isSymbolicLink() || !entry.isFile())) stale();
+    const raw = help.readOptional(statePath);
+    const missingPrimary = raw === null && [help.BACKUP_FILENAME, help.AUDIT_CSV_FILENAME]
+      .some(file => hasDiskEntry(path.join(this.cacheDir, file)));
+    if (missingPrimary || (raw === null ? null : lottery.digest(raw)) !== this.hash) stale();
   }
 
-  repairAudit() {
-    if (this.error) return false;
+  repairAudit({ throwOnTamper = false } = {}) {
+    if (this.error) {
+      if (throwOnTamper) throw new Error(this.error);
+      return false;
+    }
     try {
       this.verifyDisk();
-      if (this.hash === null) return false;
+    } catch (err) {
+      this.auditPending = true;
+      if (throwOnTamper) throw err;
+      return false;
+    }
+    if (this.hash === null) return false;
+    try {
       help.writeAuditCsv(this.cacheDir, this.state.records);
       this.auditPending = false;
       return true;
@@ -468,9 +584,9 @@ class LotteryStore {
         committedAt: new Date().toISOString()
       });
     }
-    if (audit) this.repairAudit();
+    if (audit) this.repairAudit({ throwOnTamper: true });
     return next;
   }
 }
 
-module.exports = { LotteryStore };
+module.exports = { LotteryStore, detectMirrorDivergence, MAX_MIRROR_STATE_BYTES };
