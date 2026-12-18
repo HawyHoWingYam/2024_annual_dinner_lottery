@@ -120,9 +120,8 @@ function createDirector({
   function sameRoleTuple(a, b) {
     return a.voiceId === b.voiceId && a.personality === b.personality && a.emotion === b.emotion;
   }
-  function isRoleCovered(candidate, preset = false) {
+  function isRoleCovered(candidate) {
     if (mode === "audio") {
-      if (!preset) return true;
       const edgeVoices = activeEdgeVoices();
       return !edgeVoices || edgeVoices.has(candidate.voiceId);
     }
@@ -139,8 +138,9 @@ function createDirector({
       || roles[0];
   }
   function reconcilePackRoles({ notifyChange = true, sendConfig = true } = {}) {
-    if (mode === "audio") return false;
-    const roles = activePackRoles();
+    const edge = mode === "audio" ? activeEdgeVoices() : null;
+    if (mode === "audio" && !edge) return false;
+    const roles = edge ? Array.from(edge, voiceId => ({ voiceId, personality, emotion })) : activePackRoles();
     if (!roles) return false;
     let updated = false;
     if (pendingRole) {
@@ -149,7 +149,7 @@ function createDirector({
         personality: pendingRole.personality,
         emotion: pendingRole.emotion ?? emotion
       };
-      if (!roles.some(r => sameRoleTuple(r, queued))) {
+      if (edge ? !edge.has(queued.voiceId) : !roles.some(r => sameRoleTuple(r, queued))) {
         pendingRole = null;
         pendingRoleId = null;
         message = "音庫已更新，待切角色組合已不再支援，請重新選擇";
@@ -159,7 +159,7 @@ function createDirector({
     const current = role();
     const idle = !segment && !active && live === "off" && !pendingLive;
     if (idle && !roles.some(r => sameRoleTuple(r, current))) {
-      const fallback = pickSupportedRole(roles, current.voiceId);
+      const fallback = pickSupportedRole(roles, edge ? "female_lively" : current.voiceId);
       personality = fallback.personality;
       emotion = fallback.emotion;
       if (fallback.voiceId !== av().voiceId) {
@@ -195,7 +195,7 @@ function createDirector({
       voiceId: cmd.voiceId ?? base.voiceId,
       personality: cmd.personality ?? base.personality
     };
-    if (!Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
+    if (typeof next.voiceId !== "string" || !Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
         !tts.PERSONALITIES?.some(p => p.id === next.personality)) return fail("無效聲線或性格");
     const nextPending = pendingRole && Object.hasOwn(pendingRole, "emotion")
       ? { ...next, emotion: pendingRole.emotion }
@@ -220,12 +220,12 @@ function createDirector({
       personality: cmd.personality ?? base.personality,
       emotion: cmd.emotion ?? base.emotion
     };
-    if (!Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
+    if (typeof next.voiceId !== "string" || !Object.hasOwn(tts.VOICE_PROFILES, next.voiceId) ||
         !tts.PERSONALITIES?.some(p => p.id === next.personality) ||
         !tts.EMOTIONS?.some(e => e.id === next.emotion)) {
       return fail("無效聲線、性格或情緒預設");
     }
-    if (!isRoleCovered(next, true)) return unsupportedRole();
+    if (!isRoleCovered(next)) return unsupportedRole();
     pendingRole = next.voiceId === av().voiceId && next.personality === personality && next.emotion === emotion
       ? null
       : next;
@@ -381,6 +381,10 @@ function createDirector({
       const isName = item.kind === "name";
       const playText = isName && blankNameSpeechText ? "" : (clip?.spokenText || item.text);
       const sentSeq = channel.send("play", {
+        ...((isName || item.kind === "cover") && sequence ? {
+          awardRevision: sequence.revision, page: sequence.page,
+          awardSectionId: sequence.sectionId, awardStep: sequence.step
+        } : {}),
         cueId: id, ...cues, text: playText, durationMs, audioUrl, silent: !!item.silent,
         noRig: NO_RIG.has(mode), ...role()
       });
@@ -946,15 +950,19 @@ function createDirector({
         });
         return ok();
       case "set-sfx": {
+        let nextMuted = sfxMuted, nextVolume = sfxVolume;
         if (Object.hasOwn(cmd, "sfxMuted")) {
           if (typeof cmd.sfxMuted !== "boolean") return fail("無效音效靜音設定");
-          sfxMuted = cmd.sfxMuted;
+          nextMuted = cmd.sfxMuted;
         }
         if (Object.hasOwn(cmd, "sfxVolume")) {
-          const volume = Number(cmd.sfxVolume);
+          const raw = cmd.sfxVolume;
+          const volume = typeof raw === "number" || (typeof raw === "string" && raw.trim()) ? Number(raw) : NaN;
           if (!Number.isFinite(volume) || volume < 0 || volume > 1) return fail("音效音量須介乎 0% 至 100%");
-          sfxVolume = Math.round(volume * 100) / 100;
+          nextVolume = Math.round(volume * 100) / 100;
         }
+        sfxMuted = nextMuted;
+        sfxVolume = nextVolume;
         if (channel.view().connected) {
           channel.send("operator", { action: "set-sfx", sfxMuted, sfxVolume });
         }

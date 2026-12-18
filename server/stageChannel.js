@@ -9,6 +9,9 @@ function validTrim(db) {
 // This is a routing identifier, not a user credential.
 function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5200 }) {
   const instanceId = randomUUID();
+  leaseMs = Number.isFinite(leaseMs) && leaseMs > 0 ? leaseMs : 5200;
+  let nextLeaseId = 0;
+  let leaseId = null;
   let owner = null;
   let seq = 0;
   let lastSeen = 0;
@@ -24,6 +27,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
     if (!owner) return;
     const prev = owner;
     owner = null;
+    leaseId = null;
     connected = false;
     stats = {};
     lastSeen = 0;
@@ -34,7 +38,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
   }
 
   function expire() {
-    if (owner && now() - lastSeen > leaseMs) release("主投影心跳逾時，請核對最後播放位置");
+    if (owner && now() - lastSeen >= leaseMs) release("主投影心跳逾時，請核對最後播放位置");
   }
 
   const timer = setInterval(expire, 500);
@@ -46,6 +50,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
 
   function presence(input) {
     expire();
+    const receivedAt = now();
     const { stageId } = input;
     if (typeof stageId !== "string" || !/^[\w-]{1,90}$/.test(stageId)) return { ok: false, primary: false };
     if (input.release === true) {
@@ -55,11 +60,12 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
     const first = !owner && input.preview !== true && input.claim !== false;
     if (first) {
       owner = stageId;
+      leaseId = ++nextLeaseId;
       connected = true;
       revision++;
     }
     if (stageId !== owner) return { ok: true, primary: false, instanceId };
-    lastSeen = now();
+    lastSeen = receivedAt;
     const next = {};
     const data = input.stats || {};
     for (const key of LEASE_FIELDS) next[key] = data[key] === true;
@@ -107,7 +113,7 @@ function createStageChannel({ emit, changed, onLost, now = Date.now, leaseMs = 5
       revision++;
       changed("stage-status");
     }
-    return { ok: true, primary: true, instanceId, seq, leaseMs };
+    return { ok: true, primary: true, instanceId, seq, leaseMs, leaseId, leaseExpiresAt: receivedAt + leaseMs };
   }
 
   function send(type, payload = {}) {
