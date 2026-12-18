@@ -48,6 +48,41 @@ test('#16 template and team collisions are detected before lock', async () => {
   await render(blue);
 });
 
+test('#212 S12 configured URL collisions are reported once before lock and rejected on render', async () => {
+  const mentiJoinUrl = 'https://www.menti.com/abc';
+  const portalBaseUrl = 'https://example.workers.dev';
+  for (const [participantId, options] of [
+    ['10', { mentiJoinUrl: 'https://www.menti.com/10' }],
+    ['１０', { mentiJoinUrl: 'https://www.menti.com/10' }],
+    ['abc', { mentiJoinUrl }],
+    ['2F', { mentiJoinUrl }],
+    ['44', { portalBaseUrl: 'https://event-44.workers.dev' }],
+    ['workers', { portalBaseUrl }],
+    ['abc', { portalBaseUrl: 'https://abc.workers.dev', mentiJoinUrl }],
+    ['red', { mentiJoinUrl: 'https://www.menti.com/red' }],
+  ]) {
+    const p = { ...participant, participantId, seatNonce: '0123456789000def' };
+    assert.deepEqual(checkParticipantCardSafety(p, options), ['participantId'], participantId);
+    await assert.rejects(renderSingleCardHtml(p, { ...defaults, ...options }, 'test1788'), unsafe);
+  }
+});
+
+test('#212 S12 omitted URLs and generated percent escapes do not cause collisions', async () => {
+  for (const participantId of ['10', 'workers']) {
+    const p = { ...participant, participantId };
+    assert.deepEqual(checkParticipantCardSafety(p), []);
+    assert.deepEqual(checkParticipantCardSafety(p, undefined), []);
+    assert.deepEqual(checkParticipantCardSafety(p, null), []);
+  }
+  assert.deepEqual(checkParticipantCardSafety({ ...participant, participantId: '2F' }, defaults), []);
+  const config = { ...defaults, portalBaseUrl: 'https://example.workers.dev', mentiJoinUrl: 'https://www.menti.com/abc' };
+  for (const participantId of ['2', '3', 'FFT-001']) {
+    const p = { ...participant, participantId };
+    assert.deepEqual(checkParticipantCardSafety(p, config), []);
+    await renderSingleCardHtml(p, config, 'test1788');
+  }
+});
+
 test('#8 short numeric tokens and normalized IDs cannot hide in printed fields', async () => {
   for (const [participantId, field, value] of [
     ['123456', 'name', 'Sue (123456)'], ['123456', 'name', 'Sue (１２３４５６)'],
@@ -72,6 +107,9 @@ test('#8 only the badge, generated code, dates, clause numbers and opaque token 
   const url = 'https://example.org/#t=red.abcdef44abcdefab.1.a44b&c=583723';
   const p = { participantId: '44' };
   assertSafeCardOutput(url, p);
+  assertSafeCardOutput(url + '&m=bad%zz', p);
+  assert.throws(() => assertSafeCardOutput(url + '&m=bad%zz44', p), unsafe);
+  assert.throws(() => assertSafeCardOutput(url + '&m=%34%34', p), unsafe);
   for (const value of [url + '&m=abc44', url.replace('org/', 'org/44/'), url.replace('a44b', 'FT-x')]) {
     assert.throws(() => assertSafeCardOutput(value, p), unsafe);
   }

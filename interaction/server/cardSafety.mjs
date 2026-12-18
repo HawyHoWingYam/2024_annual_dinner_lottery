@@ -1,5 +1,5 @@
 import { TEAMS } from '../cloud/src/hmac.js';
-import { problem } from './store.mjs';
+import { defaults, problem } from './store.mjs';
 
 export const escapeHtml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
@@ -49,6 +49,11 @@ export function assertSafeCardOutput(output, participant = {}) {
     if (rendered) text = numericCardText(raw, participant);
     else if (/^https?:\/\/[^\s]*#t=/i.test(text)) {
       text = text.replace(/#t=([a-z]+)\.[a-f0-9]{16}\.\d+\.[A-Za-z0-9_%-]+(?:&c=\d{6})?/, '#t=$1.TOKEN');
+      // Check the original join URL without counting digits in percent escapes.
+      text = text.replace(/(#t=[^&]*(?:&c=\d{6})?&m=)([^&]*)/i, (match, prefix, value) => {
+        try { return prefix + normalize(decodeURIComponent(value)); }
+        catch { return match; }
+      });
     }
   }
   if (leaks(text, id)) throw problem('UNSAFE_CARD_OUTPUT', 422);
@@ -64,7 +69,16 @@ const literals = [
   '）。於 ', ' 清除本機、Menti 及 Cloudflare 的互動資料。',
 ].map(normalize);
 
-export function checkParticipantCardSafety(participant) {
+function configuredUrlLeaks({ portalBaseUrl, mentiJoinUrl }, id) {
+  if (typeof portalBaseUrl === 'string' && portalBaseUrl.trim() &&
+      leaks(normalize(portalBaseUrl.replace(/\/+$/, '')), id)) return true;
+  if (typeof mentiJoinUrl !== 'string' || !mentiJoinUrl.trim()) return false;
+  return leaks(normalize(mentiJoinUrl), id) ||
+    (mentiJoinUrl !== defaults.mentiJoinUrl && !shortNumber(id) &&
+      leaks(normalize('&m=' + encodeURIComponent(mentiJoinUrl)), id));
+}
+
+export function checkParticipantCardSafety(participant, options = {}) {
   const issues = [];
   const id = normalize(participant?.participantId);
   for (const field of ['name', 'department', 'tableNo']) {
@@ -76,6 +90,8 @@ export function checkParticipantCardSafety(participant) {
   }
   const team = TEAMS[participant?.teamId];
   const fixed = team ? [...literals, '/#t=' + participant.teamId + '.', team.name + ' · ' + team.mascot] : literals;
-  if (id && !shortNumber(id) && fixed.some(text => leaks(text, id))) issues.push('participantId');
+  if (id && ((!shortNumber(id) && fixed.some(text => leaks(text, id))) || configuredUrlLeaks(options ?? {}, id))) {
+    issues.push('participantId');
+  }
   return issues;
 }
