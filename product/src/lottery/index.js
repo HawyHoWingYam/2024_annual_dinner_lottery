@@ -1,6 +1,7 @@
 import "./index.css";
 import { createProjection } from "./projection";
 const { createRoundClient, cancelStageReveal } = require("./roundClient.cjs");
+const { stageAvatarHeaders, fetchJson, postJson } = require("./stageClientSeams.cjs");
 const { mcShortcut, cueAllowed } = require("./mcKeys.cjs");
 import { gsap } from "gsap";
 const { revealLayoutForCount, awardLayoutForCount, projectionLayout } = require("./revealLayout.cjs");
@@ -417,33 +418,8 @@ function isReducedMotion() {
   return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
 }
 
-async function fetchJson(url, options, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
-    const payload = await response.json().catch(() => null);
-    controller.signal.throwIfAborted();
-    if (!response.ok) throw Object.assign(new Error(payload?.error || `Request failed: ${url}`), { code: payload?.code });
-    return payload;
-  } catch (err) {
-    if (controller.signal.aborted) throw Object.assign(new Error("伺服器回應逾時"), { code: "REQUEST_TIMEOUT" });
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function getJson(url, { timeoutMs = 8000 } = {}) {
-  return fetchJson(url, { headers: { Accept: "application/json" }, cache: "no-store" }, timeoutMs);
-}
-
-async function postJson(url, data = {}, { timeoutMs = 10000 } = {}) {
-  return fetchJson(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(data)
-  }, timeoutMs);
+function getJson(url, { timeoutMs = 8000, signal } = {}) {
+  return fetchJson(url, { headers: { Accept: "application/json" }, cache: "no-store", signal }, timeoutMs);
 }
 
 
@@ -1999,7 +1975,7 @@ function bindEvents() {
         void postJson("/api/admin/avatar/speak", {
           presetId: shortcut.presetId,
           expectedLiveRevision: state.machine.stageState?.director?.liveRevision ?? null
-        }).catch(() => {});
+        }, { headers: stageAvatarHeaders(projection.stageId) }).catch(() => {});
         return;
       }
       if (shortcut.action === "draw") {
@@ -2008,7 +1984,9 @@ function bindEvents() {
       }
       if (shortcut.action === "dismiss") return dismissReveal();
       if (shortcut.action === "panic-hide") {
-        void projection.panic(() => postJson("/api/admin/avatar/control", shortcut, { timeoutMs: 6000 }));
+        void projection.panic(signal => postJson("/api/admin/avatar/control", shortcut, {
+          timeoutMs: 6000, signal, headers: stageAvatarHeaders(projection.stageId)
+        }));
         return;
       }
       const view = state.machine.stageState;
@@ -2023,7 +2001,9 @@ function bindEvents() {
       if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
         shortcut.expectedLive = view?.director?.live;
       }
-      void postJson("/api/admin/avatar/control", shortcut).catch(() => {});
+      void postJson("/api/admin/avatar/control", shortcut, {
+        headers: stageAvatarHeaders(projection.stageId)
+      }).catch(() => {});
       return;
     }
     if (event.shiftKey) return;

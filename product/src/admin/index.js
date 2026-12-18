@@ -3,6 +3,7 @@ import { setupDirector } from "./director";
 const { roundNotice, showContext } = require("./directorStatus.cjs");
 const { SPEECH_KEYS, REACTIONS } = require("../lottery/mcKeys.cjs");
 const { isOlderStageState } = require("../lottery/stageStateMachine.cjs");
+const { buildPlaylistSavePayload, reconcilePlaylistSaveFailure } = require("../lottery/stageClientSeams.cjs");
 let director;
 
 const POLL_INTERVAL_DISCONNECTED_MS = 2000;
@@ -4057,12 +4058,13 @@ async function handleAvatarCheckHealth() {
 }
 
 async function savePlaylistItems(nextItems) {
-  const { httpOk, data, networkError } = await apiRequest("/api/admin/videos/playlist", {
+  const { httpOk, status, data, networkError } = await apiRequest("/api/admin/videos/playlist", {
     method: "PUT",
-    body: JSON.stringify({ items: nextItems })
+    body: JSON.stringify(buildPlaylistSavePayload(nextItems, ui.state))
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "儲存播放清單設定失敗", "error");
+    await reconcilePlaylistSaveFailure({ status, data, networkError, applyAdminState, fetchAdminState });
     return;
   }
   if (data.state) {

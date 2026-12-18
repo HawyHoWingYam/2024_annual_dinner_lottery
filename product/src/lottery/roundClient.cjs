@@ -58,10 +58,14 @@ function createRoundClient({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const headers = {
+        Accept: "application/json",
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(stageId ? { "X-Stage-Id": stageId } : {})
+      };
       const response = await fetchImpl(url, {
         method: body === undefined ? "GET" : "POST",
-        headers: body === undefined ? { Accept: "application/json" } :
-          { "Content-Type": "application/json", Accept: "application/json" },
+        headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         cache: "no-store",
         signal: controller.signal
