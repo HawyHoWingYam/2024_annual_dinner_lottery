@@ -1,6 +1,7 @@
 const { isEditableTarget } = require("../lottery/mcKeys.cjs");
 const body = { frame:"新畫面", face:"面部", pose:"身體", leftHand:"左手", rightHand:"右手", leftFoot:"左腳", rightFoot:"右腳" };
 const alerts = {
+  "recalibrate-required": "鏡頭畫面比例已變更，請按「校正姿勢」重設正面基準",
   "calibration-unavailable": "未能校正，請先企回取景範圍",
   "low-fps": "鏡頭幀率低於 24 fps",
   "camera-start-timeout": "鏡頭啟動逾時，請檢查權限及手動重連",
@@ -14,6 +15,37 @@ const alerts = {
   OverconstrainedError: "鏡頭不支援此設定，請核對選擇",
   Error: "鏡頭或追蹤模型未就緒，請檢查裝置及本機資源"
 };
+
+const STUDIO_NOT_READY_DETAILS = {
+  "duplicate-primary": "偵測到重複主投影，已停用此角色實例，請關閉多餘分頁",
+  "registration-lost": "角色與 Studio 連線中斷，請檢查 Studio 服務並重載主投影",
+  "registration-failed": "角色無法向 Studio 註冊，請確認 Studio 服務正常執行",
+  "rig-timeout": "角色模型載入逾時，請檢查本機資源並重載主投影",
+  "render-failed": "角色畫面渲染異常，已自動停用，請核對顯示卡或重載主投影",
+  "rig-load-failed": "角色模型檔案載入失敗，請檢查本機模型資源",
+  "unknown-character": "找不到指定角色設定，請核對角色編號"
+};
+const STUDIO_STATUSES = {
+  "context-lost": "角色畫面中斷，等候首幀",
+  "unloading": "角色重新載入，等候首幀",
+  "registration-reconnecting": "角色連線中斷，正在自動重連"
+};
+
+function stageWarningNotice(warning, detail) {
+  if (warning && typeof warning === "object") {
+    ({ status: warning, detail } = warning);
+  }
+  const status = typeof warning === "string" ? warning.trim() : "";
+  if (status === "error") {
+    return typeof detail === "string" && Object.hasOwn(STUDIO_NOT_READY_DETAILS, detail)
+      ? STUDIO_NOT_READY_DETAILS[detail] : "角色載入失敗";
+  }
+  const match = status.match(/[（(]\s*([a-z-]+)\s*[）)]|[:：]\s*([a-z-]+)$/);
+  const code = match?.[1] || match?.[2] || status;
+  if (Object.hasOwn(STUDIO_STATUSES, code)) return STUDIO_STATUSES[code];
+  if (Object.hasOwn(STUDIO_NOT_READY_DETAILS, code)) return STUDIO_NOT_READY_DETAILS[code];
+  return status;
+}
 
 function cameraNotice(signal) {
   if (!signal) return "";
@@ -253,5 +285,5 @@ function liveVoiceGuide(state, draft = {}) {
 module.exports = {
   liveVoiceGuide, guideActionGuard, effectiveRole, formatPackInfo, voiceLatencyNotice,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
+  cameraNotice, stageWarningNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 };

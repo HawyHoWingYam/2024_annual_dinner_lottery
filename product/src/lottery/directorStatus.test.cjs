@@ -1,11 +1,136 @@
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
 const {
+  stageWarningNotice,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
   effectiveRole, guideActionGuard, formatPackInfo,
   liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 } = require("../admin/directorStatus.cjs");
 const {mcShortcut} = require("./mcKeys.cjs");
+
+test("Studio camera and stage codes give neutral operational notices", () => {
+  const forbidden = /tier|pool|FT|PT|Guest|ticket|small|medium|large|grand|頭獎|特等獎|[一二三]等獎|大獎|小獎|獎池|票|嘉賓/i;
+  const hint = "鏡頭畫面比例已變更，請按「校正姿勢」重設正面基準";
+  assert.equal(cameraNotice("recalibrate-required"), hint);
+  const composite = cameraNotice("recalibrate-required,face,low-fps");
+  assert.equal(composite, "未收到有效面部訊號。" + hint + "。鏡頭幀率低於 24 fps");
+  assert.doesNotMatch(composite, forbidden);
+  const statuses = {
+    "context-lost": "角色畫面中斷，等候首幀",
+    "unloading": "角色重新載入，等候首幀",
+    "registration-reconnecting": "角色連線中斷，正在自動重連"
+  };
+  const details = {
+    "duplicate-primary": "偵測到重複主投影，已停用此角色實例，請關閉多餘分頁",
+    "registration-lost": "角色與 Studio 連線中斷，請檢查 Studio 服務並重載主投影",
+    "registration-failed": "角色無法向 Studio 註冊，請確認 Studio 服務正常執行",
+    "rig-timeout": "角色模型載入逾時，請檢查本機資源並重載主投影",
+    "render-failed": "角色畫面渲染異常，已自動停用，請核對顯示卡或重載主投影",
+    "rig-load-failed": "角色模型檔案載入失敗，請檢查本機模型資源",
+    "unknown-character": "找不到指定角色設定，請核對角色編號"
+  };
+  for (const [status, notice] of Object.entries(statuses)) {
+    assert.equal(stageWarningNotice(status), notice);
+    assert.equal(stageWarningNotice({ status }), notice);
+    assert.doesNotMatch(notice, forbidden);
+  }
+  for (const [detail, notice] of Object.entries(details)) {
+    assert.equal(stageWarningNotice(detail), notice);
+    assert.equal(stageWarningNotice("error", detail), notice);
+    assert.equal(stageWarningNotice({ status: "error", detail }), notice);
+    assert.equal(stageWarningNotice("角色載入失敗（" + detail + "）"), notice);
+    assert.equal(stageWarningNotice("角色載入失敗: " + detail), notice);
+    assert.doesNotMatch(notice, forbidden);
+  }
+  for (const detail of [undefined, "<untrusted>", "constructor", "rig-timeout-extra"]) {
+    assert.equal(stageWarningNotice("error", detail), "角色載入失敗");
+  }
+  for (const warning of ["尚未收到飯糰首幀", "角色載入失敗", "角色載入失敗（rig-timeout-extra）"]) {
+    assert.equal(stageWarningNotice(" " + warning + " "), warning);
+  }
+  for (const empty of ["", null, undefined]) assert.equal(stageWarningNotice(empty), "");
+});
+
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+function deviceCheck(scenario) {
+  const source = fs.readFileSync(require.resolve("../admin/director.js"), "utf8");
+  const fn = source.slice(source.indexOf("async function applyAndCheck("), source.indexOf("function runGuide("));
+  const timers = new Map(), actions = [], errors = [], renders = [];
+  const deferred = Promise.withResolvers();
+  const draft = { input: "mic", output: "speaker", camera: "cam" };
+  const initial = { serverEpoch: 1, director: { stage: { selected: {} } }, avatar: {} };
+  const latest = structuredClone(initial);
+  if (scenario === "changed") latest.serverEpoch++;
+  const context = {
+    deviceEdit: 0, guideBusy: false, state: () => latest, deviceDraft: () => draft,
+    blocked: () => false, liveVoiceGuide: () => ({}), error: message => errors.push(message),
+    renderGuide: () => renders.push(context.guideBusy),
+    setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+    clearTimeout(id) { timers.delete(id); },
+    control({ action }) {
+      actions.push([action, timers.size]);
+      if (scenario === "control") return deferred.promise;
+      return scenario !== "false";
+    },
+    refresh() {
+      actions.push(["refresh", timers.size]);
+      return deferred.promise;
+    }
+  };
+  const done = vm.runInNewContext("(" + fn + ")", context)(initial, draft);
+  async function fire(ms) {
+    const callbacks = [...timers.keys()].filter(fn => timers.get(fn) === ms);
+    assert.equal(callbacks.length, 1);
+    timers.delete(callbacks[0]);
+    callbacks[0]();
+    await nextTurn();
+  }
+  async function finish(expectedErrors) {
+    await done;
+    assert.equal(timers.size, 0);
+    assert.equal(context.guideBusy, false);
+    assert.deepEqual(renders, [true, false]);
+    assert.deepEqual(errors, expectedErrors);
+  }
+  return { timers, actions, deferred, latest, draft, fire, finish };
+}
+
+test("applyAndCheck cancels polling and handles late rejections on every exit", async t => {
+  const unhandled = [];
+  const collect = reason => unhandled.push(reason);
+  process.on("unhandledRejection", collect);
+  t.after(() => process.off("unhandledRejection", collect));
+  for (const scenario of ["sleep", "control", "refresh"]) {
+    const check = deviceCheck(scenario);
+    await nextTurn();
+    if (scenario === "sleep") assert.deepEqual([...check.timers.values()], [3500, 100]);
+    if (scenario === "refresh") {
+      for (let tick = 0; tick < 5; tick++) await check.fire(100);
+      assert.deepEqual(check.actions.at(-1), ["refresh", 1]);
+    }
+    await check.fire(3500);
+    await check.finish(["主投影未確認裝置，請核對後再試"]);
+    if (scenario !== "sleep") check.deferred.reject(new Error("late " + scenario));
+    await nextTurn();
+    assert.deepEqual(unhandled, []);
+  }
+  const success = deviceCheck("success");
+  await nextTurn();
+  success.latest.director.stage.selected = success.draft;
+  await success.fire(100);
+  await success.finish([]);
+  assert.deepEqual(success.actions, [["set-devices", 1], ["sound-check", 0]]);
+  for (const scenario of ["false", "changed"]) {
+    const check = deviceCheck(scenario);
+    await check.finish([scenario === "false" ? "未能套用裝置，請核對後再試" : "狀態或裝置已變更，已取消自檢"]);
+    assert.deepEqual(check.actions, [["set-devices", 1]]);
+  }
+  await nextTurn();
+  assert.deepEqual(unhandled, []);
+});
 
 test("the dock warns on exactly the targets where transport keys are ignored", () => {
   for (const target of [null, {tagName:"INPUT"}, {tagName:"INPUT",type:"text"}, {tagName:"INPUT",type:"search"},

@@ -36,6 +36,28 @@ test("tracking distinguishes unused, missing, fresh and latched regions", () => 
   assert.ok(off.regions.every(r => r.state !== "ok"));
 });
 
+test("recalibration needs visible face, shoulders and full-mode feet, but not hands", () => {
+  const lowered = { leftHand: false, rightHand: false };
+  for (const signal of [{ recalibrateRequired: true }, { warning: "recalibrate-required" },
+    { warning: "recalibrate-required,low-fps" }]) {
+    for (const mode of ["face", "upper", "full"]) {
+      const result = classify(mode, { ...signal, ...lowered });
+      assert.equal(result.recalibrateRequired, true);
+      assert.equal(result.hint, "鏡頭畫面比例已變更，請按「校正姿勢」重設正面基準");
+    }
+  }
+  const missing = { ...lowered, recalibrateRequired: true, leftFoot: false, rightFoot: false };
+  const off = classifyTrackingRegions("full", { ...missing, rearm: ["frame"] }, false);
+  assert.equal(off.recalibrateRequired, false);
+  assert.match(off.hint, /鏡頭未啟動/);
+  assert.match(classify("full", { ...missing, face: false, rearm: ["pose"] }).hint, /追蹤已鎖定/);
+  assert.match(classify("full", { ...missing, face: false, pose: false }).hint, /未偵測到面部/);
+  assert.match(classify("full", { ...missing, pose: false }).hint, /未偵測到雙肩/);
+  assert.equal(classify("full", missing).hint, "未偵測到左腳／右腳，請稍微站遠一點讓雙腳入鏡");
+  assert.match(classify("full", { ...missing, recalibrateRequired: false }).hint, /左手／右手/);
+  assert.match(classify("full", { warning: "recalibrate-required-extra" }).hint, /追蹤正常/);
+});
+
 function monitor(decodeBitmap, channelOverrides = {}) {
   const messages = [], statuses = [], draws = [], clears = [], timers = new Map();
   let channel, time = 0, serial = 0, closed = 0;

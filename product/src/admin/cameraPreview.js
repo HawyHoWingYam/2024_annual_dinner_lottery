@@ -17,17 +17,25 @@ export function classifyTrackingRegions(mode, tracking, cameraActive) {
     regions.push({ id, label, state });
   }
   const latched = regions.some(r => r.state === "latched");
+  const recalibrateRequired = Boolean(
+    cameraActive && (
+      tracking?.recalibrateRequired === true ||
+      (typeof tracking?.warning === "string" && tracking.warning.split(",").includes("recalibrate-required"))
+    )
+  );
   const missing = regions.filter(r => r.state === "stale");
+  const feetMissing = missing.filter(r => r.id.endsWith("Foot"));
   const hands = missing.filter(r => r.id.endsWith("Hand")).map(r => r.label);
   let hint;
   if (!cameraActive) hint = "鏡頭未啟動，請先切到「面捕 / 上半身 / 全身」模式";
   else if (latched) hint = "追蹤已鎖定（離開鏡頭超過 1.5 秒），請按「重連鏡頭」恢復";
   else if (missing.some(r => r.id === "face")) hint = "未偵測到面部，請面向鏡頭並確保光線充足";
   else if (missing.some(r => r.id === "pose")) hint = "未偵測到雙肩，請稍微坐遠一點讓肩膀入鏡";
+  else if (feetMissing.length && (recalibrateRequired || !hands.length)) hint = "未偵測到" + feetMissing.map(r => r.label).join("／") + "，請稍微站遠一點讓雙腳入鏡";
+  else if (recalibrateRequired) hint = "鏡頭畫面比例已變更，請按「校正姿勢」重設正面基準";
   else if (hands.length) hint = "未偵測到" + hands.join("／") + "，揮手時請將手掌舉入鏡頭畫面內";
-  else if (missing.length) hint = "未偵測到" + missing.map(r => r.label).join("／") + "，請稍微站遠一點讓雙腳入鏡";
   else hint = "追蹤正常 · 可按「校正姿勢」設為正面基準";
-  return { regions, hint, latched };
+  return { regions, hint, latched, recalibrateRequired };
 }
 
 export function createCameraPreviewController({

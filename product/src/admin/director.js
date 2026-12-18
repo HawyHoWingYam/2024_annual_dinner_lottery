@@ -3,7 +3,7 @@ import { classifyTrackingRegions, createCameraPreviewController } from "./camera
 const {
   guideActionGuard, effectiveRole, formatPackInfo,
   QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, editingField, roleChoices
+  liveVoiceGuide, voiceLatencyNotice, cameraNotice, stageWarningNotice, roleNotice, roundNotice, editingField, roleChoices
 } = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
@@ -502,7 +502,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const warn = [
       d.message, d.settingsWarning, s.awards?.errors?.length && "頒獎名單待核對，請先修正或匯入", !st.connected && "請先開啟正式主投影",
       st.connected && !st.audioReady && !noSound && "請在主投影空白位置按一下啟用聲音",
-      st.warning, camera && (cameraNotice(st.cameraWarning) || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
+      stageWarningNotice(st.warning), camera && (cameraNotice(st.cameraWarning) || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
       d.pendingMode && "當句結束後切到" + modeName(d.pendingMode),
       st.rigReady && !st.cameraActive && d.mode === "live" && d.live === "off" && "請設定變聲後按接手",
       pack.error, pack.pendingRefresh && "待環節完成後核對新音庫",
@@ -723,13 +723,26 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const { input, output, camera } = draft;
     guideBusy = true;
     renderGuide(s);
-    let timer;
+    let timer, sleepTimer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("主投影未確認裝置，請核對後再試")), 3500);
     });
+    timeout.catch(() => {});
+    const race = promise => {
+      const pending = Promise.resolve(promise);
+      pending.catch(() => {});
+      return Promise.race([pending, timeout]);
+    };
+    const sleep = ms => new Promise(resolve => {
+      clearTimeout(sleepTimer);
+      sleepTimer = setTimeout(() => {
+        sleepTimer = undefined;
+        resolve();
+      }, ms);
+    });
     try {
       // The control response alone cannot confirm that Stage applied the route.
-      const result = await Promise.race([control({ action: "set-devices", input, output, camera }), timeout]);
+      const result = await race(control({ action: "set-devices", input, output, camera }));
       if (result === false || result?.ok === false) return error("未能套用裝置，請核對後再試");
       for (let tick = 1; ; tick++) {
         const latest = state();
@@ -751,13 +764,14 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         if ((selected.input || "") !== (previous.input || "") || (selected.output || "") !== (previous.output || "")) {
           return error("主投影裝置已變更，已取消自檢");
         }
-        await Promise.race([new Promise(resolve => setTimeout(resolve, 100)), timeout]);
-        if (tick % 5 === 0) await Promise.race([refresh(), timeout]);
+        await race(sleep(100));
+        if (tick % 5 === 0) await race(refresh());
       }
     } catch (err) {
       error(err.message || "未能套用裝置或執行自檢");
     } finally {
       clearTimeout(timer);
+      clearTimeout(sleepTimer);
       guideBusy = false;
       renderGuide(state());
     }
