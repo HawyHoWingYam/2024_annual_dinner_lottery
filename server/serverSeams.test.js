@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
+const { Writable } = require("node:stream");
 const os = require("node:os");
 const path = require("node:path");
 const { EventEmitter, once } = require("node:events");
@@ -361,7 +362,6 @@ test("EP-02 video and prebake errors keep filesystem details in server logs", as
   await expectApiError(video, { method: "DELETE" }, 500, "VIDEO_STAT_FAILED", "讀取影片資訊失敗");
   const upload = { method: "POST", headers: { "X-File-Name": "vid.mp4" }, body: "video" };
   await expectApiError(api + "/admin/videos/upload", upload, 500, "VIDEO_SAVE_FAILED", "儲存影片檔案失敗");
-  const { Writable } = require("node:stream");
   videoFs.createWriteStream = () => new Writable({
     write(chunk, encoding, callback) { callback(failure); }
   });
@@ -388,4 +388,145 @@ test("EP-07 / EP-08 status is uncached and API misses omit the request URL", asy
   assert.equal(res.headers.get("x-powered-by"), null);
   assert.equal((await res.json()).ok, true);
   await expectApiError(api + "/does-not-exist?secret=abc<tag>", {}, 404, "NOT_FOUND", "找不到 API 路徑");
+});
+
+function videoUpload(filename = "clip.mp4", body = Buffer.from("video")) {
+  return { method: "POST", headers: { "X-File-Name": filename }, body, signal: AbortSignal.timeout(10000) };
+}
+
+async function expectSuccess(url, options) {
+  const res = await fetch(url, options);
+  const body = await res.json();
+  assert.equal(res.status, 200, url + " " + body.error);
+  assert.equal(body.ok, true);
+  return body;
+}
+
+test("EP-03 rejects overlapping video uploads until the first write completes", { timeout: 15000 }, async t => {
+  const started = Promise.withResolvers();
+  const videoFs = {
+    ...fs,
+    createWriteStream(file) {
+      const chunks = [];
+      return new Writable({
+        write(chunk, encoding, callback) {
+          chunks.push(chunk);
+          callback();
+        },
+        final(callback) {
+          started.resolve(() => fs.writeFile(file, Buffer.concat(chunks), callback));
+        }
+      });
+    }
+  };
+  const { api } = await fixture(t, { videoFs });
+  const url = api + "/admin/videos/upload";
+  const first = expectSuccess(url, videoUpload());
+  const finish = await Promise.race([started.promise, first.then(() => assert.fail("write was not held"))]);
+  videoFs.createWriteStream = fs.createWriteStream;
+  try {
+    await expectApiError(url, videoUpload("other.mp4"), 409, "UPLOAD_IN_PROGRESS",
+      "目前已有影片正在上傳中，請稍候完成後再試。");
+  } finally {
+    finish();
+    await first;
+  }
+  const next = videoUpload("other.mp4");
+  next.headers["Content-Type"] = "application/octet-stream";
+  await expectSuccess(url + "/", next);
+});
+
+test("EP-03 upload failures allow an immediate retry after cleanup", async t => {
+  const videoFs = { ...fs };
+  const { api } = await fixture(t, { videoFs, maxVideoUploadBytes: 5, videoRenameRetryMs: 1 });
+  const url = api + "/admin/videos/upload";
+  const failure = new Error("simulated video failure");
+  const fail = () => { throw failure; };
+  t.mock.method(console, "error", () => {});
+  async function retryAfter(status, options = videoUpload(), code) {
+    const res = await fetch(url, options);
+    const body = await res.json();
+    assert.equal(res.status, status);
+    assert.equal(body.ok, false);
+    if (code) assert.equal(body.code, code);
+    Object.assign(videoFs, fs);
+    await expectSuccess(url, videoUpload());
+  }
+  await retryAfter(400, videoUpload("CON.mp4"));
+  await retryAfter(400, videoUpload("clip.mp4", null));
+  await retryAfter(413, videoUpload("clip.mp4", Buffer.alloc(6)));
+  for (const event of ["aborted", "close", "error"]) {
+    videoFs.createWriteStream = () => {
+      const stream = new Writable();
+      stream.once("pipe", req => req.emit(event, failure));
+      return stream;
+    };
+    await retryAfter(event === "error" ? 400 : 499);
+  }
+  videoFs.createWriteStream = () => new Writable({
+    write(chunk, encoding, callback) { callback(failure); }
+  });
+  await retryAfter(500, videoUpload(), "VIDEO_WRITE_FAILED");
+  for (const method of ["mkdirSync", "createWriteStream"]) {
+    videoFs[method] = fail;
+    await retryAfter(500, videoUpload(), "VIDEO_WRITE_FAILED");
+  }
+  videoFs.renameSync = fail;
+  await retryAfter(500, videoUpload(), "VIDEO_SAVE_FAILED");
+  t.mock.method(require("./mediaStore"), "saveMediaConfigAtomic", fail, { times: 1 });
+  await retryAfter(500, videoUpload(), "VIDEO_SAVE_FAILED");
+});
+
+test("EP-03 rejects non-JSON mutations before parsing and preserves state", async t => {
+  let prebakes = 0;
+  const { api } = await fixture(t, {
+    ttsService: {
+      inspectCacheCoverage: () => ({}),
+      async prebakeDataset() { prebakes++; return { ok: true }; }
+    }
+  });
+  const prebake = api + "/admin/avatar/prebake";
+  const clip = api + "/admin/videos/clip.mp4";
+  const upload = videoUpload();
+  upload.headers["Content-Type"] = "application/octet-stream";
+  await expectSuccess(api + "/admin/videos/upload", upload);
+  const showSeq = async () => (await (await fetch(api + "/state?view=stage")).json()).showSeq;
+  const before = await showSeq();
+  assert.ok(Number.isInteger(before));
+  for (const [method, url] of [
+    ["POST", prebake], ["PUT", api + "/admin/videos/playlist"], ["PATCH", prebake], ["DELETE", clip]
+  ]) {
+    for (const headers of [
+      { "Content-Type": "text/plain", "Content-Length": 2 },
+      { "Content-Type": "text/plain; charset=utf-8", "Content-Length": 2 },
+      { "Content-Type": "application/x-www-form-urlencoded", "Content-Length": 2 },
+      { "Content-Type": "multipart/form-data; boundary=x", "Content-Length": 2 },
+      { "Content-Length": 2 },
+      { "Transfer-Encoding": "chunked" }
+    ]) {
+      const req = http.request(url, { method, headers, signal: AbortSignal.timeout(10000) });
+      req.end("{}");
+      const [res] = await once(req, "response");
+      let body = "";
+      for await (const chunk of res.setEncoding("utf8")) body += chunk;
+      assert.equal(res.statusCode, 415, method + " " + JSON.stringify(headers));
+      assert.equal(res.headers["x-content-type-options"], "nosniff");
+      assert.deepEqual(JSON.parse(body), {
+        ok: false, code: "UNSUPPORTED_MEDIA_TYPE", error: "請求須使用 application/json 格式"
+      });
+    }
+  }
+  for (const [method, url] of [["POST", prebake], ["DELETE", clip]]) {
+    const headers = await expectApiError(url, { method, headers: { "Content-Type": "text/plain" } },
+      415, "UNSUPPORTED_MEDIA_TYPE", "請求須使用 application/json 格式");
+    assert.equal(headers.get("x-content-type-options"), "nosniff");
+  }
+  assert.equal(prebakes, 0);
+  assert.equal(await showSeq(), before);
+  for (const type of ["application/json", "application/json; charset=utf-8", "APPLICATION/JSON"]) {
+    await expectSuccess(prebake, { method: "POST", headers: { "Content-Type": type }, body: "{}" });
+  }
+  await expectSuccess(prebake, { method: "POST" });
+  assert.equal(prebakes, 4);
+  await expectSuccess(clip, { method: "DELETE" });
 });

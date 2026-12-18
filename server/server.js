@@ -468,6 +468,20 @@ function asyncHandler(fn) {
   };
 }
 
+const JSON_MUTATION_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function isJsonContentType(header) {
+  return typeof header === "string" && header.split(";", 1)[0].trim().toLowerCase() === "application/json";
+}
+
+function hasRequestBody(req) {
+  if (req.headers["transfer-encoding"] !== undefined) return true;
+  const length = req.headers["content-length"];
+  if (length === undefined || length === "") return false;
+  const parsed = Number(length);
+  return !Number.isFinite(parsed) || parsed > 0;
+}
+
 function createApp({
   sseMaxBufferedBytes = 256 * 1024,
   sseMaxBackpressureWrites = 3,
@@ -494,6 +508,7 @@ function createApp({
 } = {}) {
   const resolvedBindHost = resolveBindHost(bindHost);
   let prebakeInFlight = false;
+  let videoUploadInFlight = false;
   const resolvedDataDir = resolveCanonicalDir(dataDir);
   const resolvedCacheDir = resolveCanonicalDir(cacheDir);
   const resolvedMirrorDir =
@@ -1134,6 +1149,17 @@ function createApp({
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
+    if (JSON_MUTATION_METHODS.has(req.method)) {
+      const isUpload = req.method === "POST" && req.path.replace(/\/+$/, "") === "/admin/videos/upload";
+      const contentType = req.headers["content-type"];
+      if (!isUpload && (hasRequestBody(req) || contentType !== undefined) && !isJsonContentType(contentType)) {
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        req.resume();
+        return res.status(415).json({
+          ok: false, code: "UNSUPPORTED_MEDIA_TYPE", error: "請求須使用 application/json 格式"
+        });
+      }
+    }
     return next();
   });
 
@@ -1673,6 +1699,12 @@ function createApp({
   });
 
   apiRouter.post("/admin/videos/upload", (req, res) => {
+    if (videoUploadInFlight) {
+      req.resume();
+      return res.status(409).json({
+        ok: false, code: "UPLOAD_IN_PROGRESS", error: "目前已有影片正在上傳中，請稍候完成後再試。"
+      });
+    }
     const rawFilename = req.headers["x-file-name"] || req.query.filename || "";
     const sanitized = mediaStore.sanitizeVideoFilename(rawFilename);
     const targetPath = sanitized.ok && path.resolve(resolvedVideosDir, sanitized.filename);
@@ -1681,9 +1713,24 @@ function createApp({
       return res.status(400).json({ ok: false, error: sanitized.error || "無效的影片檔名" });
     }
 
-    activeVideoFs.mkdirSync(resolvedVideosDir, { recursive: true });
     const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
-    const writeStream = activeVideoFs.createWriteStream(tmpPath, { flags: "wx" });
+    videoUploadInFlight = true;
+    let lockReleased = false;
+    const releaseUploadLock = () => {
+      if (lockReleased) return;
+      lockReleased = true;
+      videoUploadInFlight = false;
+    };
+    let writeStream;
+    try {
+      activeVideoFs.mkdirSync(resolvedVideosDir, { recursive: true });
+      writeStream = activeVideoFs.createWriteStream(tmpPath, { flags: "wx" });
+    } catch (err) {
+      releaseUploadLock();
+      console.error("[video] 寫入影片檔案失敗", err);
+      req.resume();
+      return res.status(500).json({ ok: false, code: "VIDEO_WRITE_FAILED", error: "寫入影片檔案失敗" });
+    }
     let receivedBytes = 0;
     let failed = false;
     let finished = false;
@@ -1700,6 +1747,8 @@ function createApp({
           if (ownsTmpFile) await unlinkFileWithRetry(tmpPath, videoRetry);
         } catch (err) {
           console.error("[video] 清理暫存檔失敗", err);
+        } finally {
+          releaseUploadLock();
         }
         if (!res.headersSent && !res.writableEnded) {
           if (statusCode === 413) res.setHeader("Connection", "close");
@@ -1733,7 +1782,10 @@ function createApp({
     writeStream.once("finish", () => { finished = true; });
     writeStream.once("close", async () => {
       streamClosed = true;
-      if (failed || !finished) return;
+      if (failed || !finished) {
+        if (!failed) releaseUploadLock();
+        return;
+      }
       if (receivedBytes <= 0) return failUpload(400, "上傳的影片內容為空");
       try {
         await renameFileWithWindowsRetry(tmpPath, targetPath, videoRetry);
@@ -1742,27 +1794,31 @@ function createApp({
         return failUpload(500, "儲存影片檔案失敗", "VIDEO_SAVE_FAILED");
       }
 
-      invalidateVideoCache();
-      const currentPlaylist = getCurrentPlaylist();
-      mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
-        items: currentPlaylist.map(item => ({
-          filename: item.filename,
-          title: item.title,
-          defaultMode: item.defaultMode,
-          defaultLoop: item.defaultLoop,
-          defaultEndBehavior: item.defaultEndBehavior
-        }))
-      });
-      showState.showSeq += 1;
-      broadcastStateChange("video-upload");
-
-      if (!res.headersSent) {
-        res.json({
-          ok: true,
-          filename: sanitized.filename,
-          sizeBytes: receivedBytes,
-          state: buildAdminState()
+      try {
+        invalidateVideoCache();
+        const currentPlaylist = getCurrentPlaylist();
+        mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, {
+          items: currentPlaylist.map(item => ({
+            filename: item.filename,
+            title: item.title,
+            defaultMode: item.defaultMode,
+            defaultLoop: item.defaultLoop,
+            defaultEndBehavior: item.defaultEndBehavior
+          }))
         });
+        showState.showSeq += 1;
+        broadcastStateChange("video-upload");
+        const state = buildAdminState();
+        releaseUploadLock();
+        if (!res.headersSent) {
+          res.json({ ok: true, filename: sanitized.filename, sizeBytes: receivedBytes, state });
+        }
+      } catch (err) {
+        console.error("[video] 儲存影片檔案失敗", err);
+        releaseUploadLock();
+        if (!res.headersSent) {
+          res.status(500).json({ ok: false, code: "VIDEO_SAVE_FAILED", error: "儲存影片檔案失敗" });
+        }
       }
     });
 
