@@ -43,10 +43,16 @@ function buildPolyphaseBank(numPhases, tapsPerPhase, cutoffPerInputSample, beta 
   return bank;
 }
 
+function boundedSample(s, limit) {
+  return Number.isFinite(s) ? (s > limit ? limit : s < -limit ? -limit : s) : 0;
+}
+
 class OnigiriVoice extends AudioWorkletProcessor {
-  constructor({ processorOptions: options }) {
+  constructor({ processorOptions: options = {} } = {}) {
     super();
-    this.blockSize = options.blockSize;
+    const valid = Number.isInteger(options.blockSize) && options.blockSize >= 1 && options.blockSize <= 3200;
+    this.blockSize = valid ? options.blockSize : 1;
+    this.txTransfer = [null];
     this.sessionId = options.sessionId;
     // Freeze the trim at handover. Only converted samples sent to the
     // existing compressor are adjusted. The dry stream is never audible.
@@ -55,7 +61,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
     this.block = new Float32Array(this.blockSize);
     this.pos = 0;
     this.factor = sampleRate / 16000;
-    this.supportedRate = sampleRate === 48000 || sampleRate === 44100;
+    this.supportedRate = valid && (sampleRate === 48000 || sampleRate === 44100);
     // Exact integer rational ratios: 48 kHz -> 1/3 down, 3/1 up; 44.1 kHz -> 160/441 down, 441/160 up.
     if (sampleRate === 48000) {
       this.inUp = 1;
@@ -149,15 +155,17 @@ class OnigiriVoice extends AudioWorkletProcessor {
         const extra = this.firstPlayoutFrame === null ? 0 :
           Math.min(2, Math.ceil(this.excess / (this.blockSize * this.factor)));
         if (this.queue.length >= Math.max(4, Math.ceil(1600 / this.blockSize)) + extra) {
-          const droppedOut = Math.round((this.blockSize - this.outPos) * this.factor);
-          this.excessSub = Math.max(0, this.excessSub - droppedOut * this.outDown);
+          const droppedSub = (this.blockSize - this.outPos) * this.outUp;
+          this.excessSub = Math.max(0, this.excessSub - droppedSub);
           this.excess = Math.floor(this.excessSub / this.outDown);
           this.queue.shift();
           this.outPos = 0;
           this.underruns++;
           this.queueDrops++;
         }
-        this.queue.push(new Float32Array(event.data));
+        const wet = new Float32Array(event.data);
+        for (let i = 0; i < wet.length; i++) wet[i] = boundedSample(wet[i], 1.01);
+        this.queue.push(wet);
         this.starved = 0;
         if (!this.notified) {
           this.notified = true;
@@ -190,8 +198,9 @@ class OnigiriVoice extends AudioWorkletProcessor {
     return acc;
   }
 
-  counters(clockFrame) {
+  blockMessage(clockFrame, buffer) {
     return {
+      buffer, underruns: this.underruns,
       sessionId: this.sessionId, sampleRate, clockFrame,
       sentSeq: this.sentSeq, sentFrame: this.sentFrame,
       receivedSeq: this.receivedSeq, receivedFrame: this.receivedFrame,
@@ -208,8 +217,12 @@ class OnigiriVoice extends AudioWorkletProcessor {
   // These rare, metadata-only events do not require another microphone block
   // or WebSocket reply. In particular a cut may occur in the middle of a gap.
   notify(reason, frame) {
-    this.port.postMessage({ type: "playout", reason, final: reason === "final",
-      glitches: this.underruns, ...this.counters(frame) });
+    const { buffer, underruns, ...event } = this.blockMessage(frame);
+    event.type = "playout";
+    event.reason = reason;
+    event.final = reason === "final";
+    event.glitches = underruns;
+    this.port.postMessage(event);
   }
 
   stop() {
@@ -237,9 +250,13 @@ class OnigiriVoice extends AudioWorkletProcessor {
   process(inputs, outputs) {
     const source = inputs[0]?.[0];
     const dest = outputs[0]?.[0];
-    if (!this.running || !dest || !this.supportedRate) return false;
-    if (!this.link) return true;
+    if (!dest) return false;
+    if (!this.running || !this.supportedRate || !this.link) {
+      dest.fill(0);
+      return this.running && this.supportedRate;
+    }
     if ((this.starved += dest.length) > sampleRate * 0.6) {
+      dest.fill(0);
       this.port.postMessage("starved");
       this.stop();
       return false;
@@ -248,7 +265,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
     for (let i = 0; i < dest.length; i++) {
       if (source) {
         if (++this.inHead >= this.inTaps) this.inHead = 0;
-        this.inHist[this.inHead] = source[i];
+        this.inHist[this.inHead] = boundedSample(source[i], 1);
         this.inAcc += this.inUp;
         if (this.inAcc >= this.inDown) {
           this.inAcc -= this.inDown;
@@ -258,9 +275,14 @@ class OnigiriVoice extends AudioWorkletProcessor {
             const buffer = this.block.buffer;
             this.sentSeq++;
             this.sentFrame = start + i + 1;
+            if (this.inFlight.length >= 64) this.inFlight.shift();
             this.inFlight.push(this.sentFrame);
-            this.link.postMessage({ buffer, underruns: this.underruns,
-              ...this.counters(this.sentFrame) }, [buffer]);
+            this.txTransfer[0] = buffer;
+            try {
+              this.link.postMessage(this.blockMessage(this.sentFrame, buffer), this.txTransfer);
+            } finally {
+              this.txTransfer[0] = null;
+            }
             this.block = new Float32Array(this.blockSize);
             this.pos = 0;
           }
@@ -289,8 +311,12 @@ class OnigiriVoice extends AudioWorkletProcessor {
           this.quietSamples = 0;
           this.playing = false;
           this.last *= 0.9;
-          for (let k = 0; k < this.outTaps; k++) this.outHist[k] *= 0.9;
-          dest[i] = this.last * this.gain;
+          if (Math.abs(this.last) < 1e-24) this.last = 0;
+          for (let k = 0; k < this.outTaps; k++) {
+            this.outHist[k] *= 0.9;
+            if (Math.abs(this.outHist[k]) < 1e-24) this.outHist[k] = 0;
+          }
+          dest[i] = boundedSample(this.last * this.gain, 4);
           continue;
         }
         if (!this.playing) {
@@ -330,7 +356,7 @@ class OnigiriVoice extends AudioWorkletProcessor {
         this.outPhase = nextPhase;
       }
       const d = this.outUp - this.outPhase;
-      dest[i] = this.evalOutFir(d) * this.gain;
+      dest[i] = boundedSample(this.evalOutFir(d) * this.gain, 4);
     }
     this.renderedThrough = start + dest.length;
     return true;
