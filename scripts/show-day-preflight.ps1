@@ -10,13 +10,8 @@ param(
     [string]$MirrorDir = '',
     [string]$InteractionDataDir = '',
     [switch]$IncludeXiaomi,
-    [switch]$XiaomiWithMic,
     [string]$XiaomiSerial = '',
     [switch]$NoStudio,
-    [switch]$NoVoice,
-    [string]$VoiceEngine = '',
-    [string]$VoicePython = '',
-    [string]$Profiles = '',
     [string]$StudioDir = '',
     [ValidateRange(0, 100000)][double]$MinFreeDiskGb = 2
 )
@@ -136,11 +131,10 @@ $launcherFlags = @('-Offline', '-CheckOnly', '-Inference', $Inference, '-DistDir
 if ($env:SHOW_PREFLIGHT_REPO_ROOT -or $PSBoundParameters.ContainsKey('DataDir') -or $PSBoundParameters.ContainsKey('CacheDir')) {
     $launcherFlags += @('-DataDir', $DataDir, '-CacheDir', $CacheDir)
 }
-foreach ($key in 'MirrorDir','VoiceEngine','VoicePython','Profiles','StudioDir') {
+foreach ($key in 'MirrorDir','StudioDir') {
     if ($PSBoundParameters.ContainsKey($key)) { $launcherFlags += @("-$key", $PSBoundParameters[$key]) }
 }
 if ($NoStudio) { $launcherFlags += '-NoStudio' }
-if ($NoVoice) { $launcherFlags += '-NoVoice' }
 
 $checks.launcher = Invoke-Check 'Offline launcher check passed' {
     param($c)
@@ -154,7 +148,6 @@ $checks.launcher = Invoke-Check 'Offline launcher check passed' {
     if ($data.missingAwardVideoCount -gt 0) { $c.warnings += "Missing award videos: $($data.missingAwardVideoCount)" }
     if ($data.packs.rolesCoverage.allReady -eq $false) { $c.warnings += 'Roles coverage incomplete' }
     if ($data.packs.edgeCoverage.allReady -eq $false) { $c.warnings += 'Edge coverage incomplete' }
-    if ($j.voice.cudaProbeOk -eq $false) { $c.warnings += 'CUDA voice probe failed' }
     if ($j.disk.lowSpace -eq $true) { $c.warnings += 'Launcher reports low disk space' }
 }
 
@@ -222,9 +215,9 @@ $checks.voicePacks = Invoke-Check 'Voice packs ready' {
         $c.errors += 'Plan 3A edge voice pack index error (verify or rollback --edge pack)'
     }
     if (!$packsDirExists) {
-        $c.warnings += 'Missing voice packs directory (audio_cache/packs); Plan 3A Shift+7 edge fallback unavailable'
+        $c.warnings += 'Missing voice packs directory (audio_cache/packs); Plan 3A Shift+6 edge fallback unavailable'
     } elseif (!$details.edge.hasError -and [string]::IsNullOrWhiteSpace([string]$statusJson.edgeVersion)) {
-        $c.warnings += 'Missing active Plan 3A --edge voice pack; Shift+7 audio fallback unavailable'
+        $c.warnings += 'Missing active Plan 3A --edge voice pack; Shift+6 audio fallback unavailable'
     }
     if (!$details.primary.hasError -and [string]::IsNullOrWhiteSpace([string]$statusJson.activeVersion)) {
         $c.warnings += 'No active primary roles voice pack installed'
@@ -327,12 +320,10 @@ $checks.xiaomi = Invoke-Check 'Xiaomi bridge ready' {
         return
     }
     $flags = @('-CheckOnly')
-    if ($XiaomiWithMic) { $flags += '-WithMic' }
     if ($XiaomiSerial) { $flags += @('-Serial', $XiaomiSerial) }
     $j = Invoke-Status (Join-Path $RepoRoot 'scripts\start-xiaomi-bridge.ps1') $flags 45000 -PowerShell
     $c.details = $j
     if ($true -ne $j.ready -or $j.ready -isnot [bool]) { $c.errors += "Bridge not ready. $($j.issues -join ', ')" }
-    if ($j.audio.sampleRateMismatch) { $c.warnings += 'Audio sample rate mismatch' }
     if ($j.warnings.Count) { $c.warnings += $j.warnings }
 }
 
@@ -357,7 +348,7 @@ $checks.system = Invoke-Check 'GPU and disk OK' {
             }
         } catch { $gpu.gpus = @() }
     }
-    if (!$gpu.available) { $c.warnings += 'nvidia-smi unavailable or failed; verify GPU driver if using CUDA voice' }
+    if (!$gpu.available) { $c.warnings += 'nvidia-smi unavailable or failed; verify GPU driver' }
     try { $disk.drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($CacheDir)) }
     catch { $disk.drive = [IO.Path]::GetPathRoot($RepoRoot) }
     if ($env:SHOW_PREFLIGHT_FREE_GB) {

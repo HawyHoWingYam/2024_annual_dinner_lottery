@@ -10,7 +10,6 @@ const windowsOnly = { skip: process.platform !== 'win32' };
 const script = path.resolve(__dirname, '../scripts/qualify-xiaomi-a08.ps1');
 const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^XIAOMI_BRIDGE_/i.test(k)));
 const serial = 'MOCKSERIAL01';
-const cable = 'CABLE Input (VB-Audio Virtual Cable)';
 const soak = ['-SoakSeconds','2','-SampleIntervalSeconds','1'];
 function powershell(args, env = clean) {
   const p = spawnSync('powershell.exe', ['-NoProfile','-ExecutionPolicy','Bypass', ...args],
@@ -49,7 +48,7 @@ test('Windows PowerShell 5.1 AST and parameter contract', windowsOnly, () => {
     '$ast.ParamBlock.Parameters.Name.VariablePath.UserPath -join ","'
   ].join('; ')], {...clean, A08_SCRIPT:script});
   assert.equal(p.status, 0, p.stderr + p.stdout);
-  assert.equal(p.stdout.trim(), 'Serial,Resolution,Fps,MaxTempC,MinBatteryPct,SoakSeconds,SampleIntervalSeconds,AudioDevice,OutputFormat,JsonOut,MarkdownOut,CheckOnly');
+  assert.equal(p.stdout.trim(), 'Serial,Resolution,Fps,MaxTempC,MinBatteryPct,SoakSeconds,SampleIntervalSeconds,OutputFormat,JsonOut,MarkdownOut,CheckOnly');
 });
 
 test('Start-ProbeProcess rejects unsafe batch paths and arguments before launch', windowsOnly, () => {
@@ -129,8 +128,6 @@ function fixture(t, options = {}) {
     XIAOMI_BRIDGE_ADB_PATH:file('adb.cmd'), XIAOMI_BRIDGE_SCRCPY_PATH:file('scrcpy.cmd'),
     XIAOMI_BRIDGE_OBS_PATH:file('obs64.exe'), XIAOMI_BRIDGE_OBS_VCAM_DLL:file('obs-virtualcam-module64.dll'),
     XIAOMI_BRIDGE_OBS_VCAM_REGISTERED:'true', XIAOMI_BRIDGE_SOAK_SLEEP_MS:'10',
-    XIAOMI_BRIDGE_AUDIO_JSON:JSON.stringify([{name:cable,status:'OK'}]),
-    XIAOMI_BRIDGE_AUDIO_FORMATS_JSON:JSON.stringify({cableInput:{sampleRateHz:48000},cableOutput:{sampleRateHz:48000}})
   };
   return { env, file, log:() => fs.readFileSync(env.LOG,'utf8') };
 }
@@ -138,7 +135,7 @@ function fixture(t, options = {}) {
 test('full qualification and output formats', windowsOnly, t => {
   const {env} = fixture(t);
   const r = parse(run(['-CheckOnly'],env),0);
-  assert.equal(r.checks.length,6);
+  assert.equal(r.checks.length,5);
   assert.ok(r.checks.every(c => c.status === 'PASS'));
   assert.equal(r.device.model,'13 Ultra');
   assert.equal(r.battery.temperatureC,27.9);
@@ -152,15 +149,11 @@ test('full qualification and output formats', windowsOnly, t => {
   assert.deepEqual(r.cameras.frontCameraIds,['1']);
   assert.deepEqual(r.cameras.backCameraIds,['0']);
   assert.ok(r.cameras.entries.every(c => c.sizes.includes('1280x720') && c.fps.includes(30)));
-  assert.equal(r.audio.cableInputFormat.sampleRateHz,48000);
-  assert.equal(r.audio.cableOutputFormat.sampleRateHz,48000);
-  assert.equal(r.audio.sdlAudioDeviceSupported,false);
-  assert.equal(r.audio.routingMethod,'windows-volume-mixer');
   assert.equal(r.tools.obs.virtualCamRegistered,true);
   assert.equal(r.soak.status,'SKIPPED');
   assert.deepEqual(r.soak.samples,[]);
   assert.match(r.markdownReport,/^## A08 .*Issue #7 \/ #8/);
-  assert.equal(r.markdownReport.match(/- \[x\]/g).length,6);
+  assert.equal(r.markdownReport.match(/- \[x\]/g).length,5);
   for (const format of ['markdown','both']) {
     const p = run(['-OutputFormat',format],env);
     assert.equal(p.status,0,p.stderr);
@@ -180,7 +173,7 @@ test('invalid options and CheckOnly conflicts stop before discovery or writes', 
   for (const args of [
     ['-Resolution','720p'],['-Fps','241'],['-MaxTempC','24'],['-MinBatteryPct','101'],
     ['-SoakSeconds','7201'],['-SampleIntervalSeconds','0'],['-OutputFormat','xml'],
-    ['-Serial','a&b'],['-AudioDevice','  '],['-JsonOut',' '],['-MarkdownOut',' '],
+    ['-Serial','a&b'],['-JsonOut',' '],['-MarkdownOut',' '],
     ['-CheckOnly','-JsonOut',out],['-CheckOnly','-MarkdownOut',out],['-CheckOnly','-SoakSeconds','5']
   ]) {
     const p = run(args,env);
@@ -221,18 +214,10 @@ for (const [name,options,id,status='FAIL',args=[]] of [
   }
 });
 
-test('audio mismatch, unknown formats and missing COM registration', windowsOnly, t => {
+test('missing OBS COM registration blocks qualification', windowsOnly, t => {
   const {env} = fixture(t);
-  env.XIAOMI_BRIDGE_AUDIO_FORMATS_JSON = JSON.stringify({cableInput:{sampleRateHz:48000},cableOutput:{sampleRateHz:44100}});
-  const c = check(parse(run([],env),1),'vb_cable_48khz','FAIL');
-  assert.match(c.remediation,/48000 Hz, 24-bit/);
-  assert.match(c.remediation,/Volume mixer/);
-  env.XIAOMI_BRIDGE_AUDIO_FORMATS_JSON = '{}';
-  check(parse(run([],env),0),'vb_cable_48khz','WARN');
-  delete env.XIAOMI_BRIDGE_AUDIO_FORMATS_JSON;
   env.XIAOMI_BRIDGE_OBS_VCAM_REGISTERED = 'false';
   const r = parse(run([],env),1);
-  check(r,'vb_cable_48khz','WARN');
   assert.match(check(r,'obs_virtualcam','FAIL').remediation,/virtualcam-install\.bat/);
 });
 
@@ -267,7 +252,7 @@ test('live workstation read-only diagnostic terminates with consistent JSON', wi
   const r = parse(run(['-CheckOnly'],clean));
   assert.equal(r.readOnly,true);
   assert.equal(r.event,'a08-qualification');
-  assert.equal(r.checks.length,6);
+  assert.equal(r.checks.length,5);
   assert.match(r.markdownReport,/^## A08/);
   assert.doesNotMatch(r.markdownReport,/[^\x00-\x7f]/);
 });

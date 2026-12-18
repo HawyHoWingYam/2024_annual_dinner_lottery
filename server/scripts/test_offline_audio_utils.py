@@ -1,5 +1,6 @@
 """Offline speech fixtures use only temporary files and synthetic tones."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -30,14 +31,49 @@ def manifest():
                 whole=dict(baseVersion="demo-speech-v1", replacements=takes))
 
 
+class AsciiOutput(io.StringIO):
+    encoding = "ascii"
+
+    def write(self, value):
+        value.encode(self.encoding)
+        return super().write(value)
+
+
 class OfflineHelpers(unittest.TestCase):
+    def test_utf8_stdio_and_ascii_fallback(self):
+        for configurable in (True, False):
+            with self.subTest(configurable=configurable):
+                def stream():
+                    return io.TextIOWrapper(io.BytesIO(), encoding="ascii") if configurable else AsciiOutput()
+
+                with stream() as out, stream() as err, patch.multiple(sys, stdout=out, stderr=err):
+                    audio._configure_utf8_stdio()
+                    audio._safe_print("多謝晒", "🎤")
+                    if configurable:
+                        out.flush()
+                        self.assertEqual((out.encoding, err.encoding), ("utf-8", "utf-8"))
+                        self.assertEqual(out.buffer.getvalue().decode().strip(), "多謝晒 🎤")
+                    else:
+                        self.assertEqual(out.getvalue().strip(), r"\u591a\u8b1d\u6652 \U0001f3a4")
+
+    def test_transient_retries(self):
+        with patch.object(audio.time, "sleep"), patch.object(audio.os, "replace") as replace:
+            replace.side_effect = [PermissionError(), PermissionError(), PermissionError(), None]
+            audio._replace_with_retry("src", "dest")
+            self.assertEqual(replace.call_count, 4)
+            replace.reset_mock()
+            replace.side_effect = PermissionError()
+            with self.assertRaises(PermissionError):
+                audio._replace_with_retry("src", "dest")
+            self.assertEqual(replace.call_count, 4)
+
     def test_stdlib_only_callers(self):
         script = """
 import sys
 import cosy_pilot, delivery_lab, opening_compare, offline_audio_utils as audio
 from offline_audio_utils import read, normalize, save, CEILING, true_peak
 assert cosy_pilot.h is delivery_lab.base is opening_compare.offline_audio_utils is audio
-assert not {'numpy', 'pyloudnorm', 'scipy', 'soundfile', 'pilot_mix', 'whole_handoff'} & sys.modules.keys()
+assert not {'numpy', 'pyloudnorm', 'scipy', 'soundfile'} & sys.modules.keys()
 assert 'METER' not in vars(audio)
 assert not hasattr(audio, 'unknown')
 """
@@ -180,10 +216,32 @@ class OfflineDSP(unittest.TestCase):
         self.assertAlmostEqual(audio.true_peak(signal), -12.04, delta=.05)
         normalized = audio.normalize(signal)
         self.assertAlmostEqual(audio.METER.integrated_loudness(normalized), audio.TARGET, places=3)
-        for invalid in ([], [[1]], [float("nan")], self.np.zeros(audio.SR)):
+
+    def test_invalid_measurements(self):
+        np = self.np
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for invalid in ([], np.zeros(12000), np.zeros(audio.SR), [np.nan], [np.inf], [[1, 2]]):
             for function in (audio.normalize, audio.true_peak):
                 with self.subTest(function=function), self.assertRaises(ValueError):
                     function(invalid)
+        for target, method in ((audio.METER, "integrated_loudness"), (audio, "true_peak")):
+            with patch.object(target, method, return_value=np.inf), self.assertRaises(ValueError):
+                audio.save(root / "bad.wav", self.tone(audio.SR))
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_save_cleanup_retry_and_no_overwrite(self):
+        signal = self.tone(audio.SR)
+        for target, method, error in ((audio.sf, "write", OSError), (audio.os, "replace", KeyboardInterrupt)):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as folder:
+                dest = Path(folder) / "tone.wav"
+                with patch.object(target, method, side_effect=error), self.assertRaises(error):
+                    audio.save(dest, signal)
+                self.assertEqual(list(dest.parent.iterdir()), [])
+                meta = audio.save(dest, signal)
+                self.assertEqual(meta["sha256"], hashlib.sha256(dest.read_bytes()).hexdigest())
+                with self.assertRaises(FileExistsError):
+                    audio.save(dest, -signal)
+                self.assertEqual(meta["sha256"], hashlib.sha256(dest.read_bytes()).hexdigest())
 
     def test_pcm_roundtrip_and_overwrite_guard(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

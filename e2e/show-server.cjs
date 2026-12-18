@@ -193,8 +193,8 @@ async function prepareFixture(folder, {demoVoices = false, demoBackup = false, d
 }
 
 async function boot() {
-  const [folder, dist, port, studioPort, vcPort, inference = "cpu", suite] = process.argv.slice(2);
-  assert.equal(fs.existsSync(path.join(dist, "mc-voice-worklet.js")), true);
+  const [folder, dist, port, studioPort, inference = "cpu", suite] = process.argv.slice(2);
+  assert.equal(fs.existsSync(path.join(dist, "index.html")), true);
   const recordExtra = suite === "showcase-extra";
   const automatic = suite === "automatic";
   const whole = suite === "whole" || suite === "whole-extra" || recordExtra || automatic;
@@ -207,8 +207,6 @@ async function boot() {
   assert(["auto", "cpu"].includes(inference));
   process.env.MC_INFERENCE = inference;
   process.env.MC_NO_STUDIO = ["consistency","meter"].includes(suite) ? "1" : "0";
-  process.env.MC_NO_VOICE = "0";
-  process.env.MC_VOICE_PORT = String(Number(vcPort));
   const app = createApp({ dataDir, cacheDir, staticDir:dist, watchFiles:true,
     rehearsal,
     live2dStudioUrl: "http://127.0.0.1:" + Number(studioPort) });

@@ -26,7 +26,7 @@ test("Docker installs locked production dependencies and checks assets as node",
   const env = steps.filter(step => /^ENV /i.test(step));
   assert.deepEqual(env, [steps[1]]);
   assert.deepEqual(env[0].slice(4).split(/\s+/).sort(), [
-    "HOST=0.0.0.0", "MC_NO_STUDIO=1", "MC_NO_VOICE=1", "NODE_ENV=production",
+    "HOST=0.0.0.0", "MC_NO_STUDIO=1", "NODE_ENV=production",
     "NO_OPEN=1", "PORT=18888"
   ]);
 
@@ -78,7 +78,7 @@ test("lottery has a read-only root, loopback port and isolated rehearsal mounts"
   assert.equal(fields.get("read_only"), "true");
   assert.equal(fields.get("cap_drop"), "      - ALL");
   assert.equal(fields.get("security_opt"), "      - no-new-privileges:true");
-  assert.equal(fields.get("environment"), '      MC_NO_STUDIO: "1"\n      MC_NO_VOICE: "1"');
+  assert.equal(fields.get("environment"), '      MC_NO_STUDIO: "1"');
   assert.equal(fields.get("ports"), '      - "127.0.0.1:${LOTTERY_REHEARSAL_PORT:-18888}:18888"');
   assert.equal(fields.get("healthcheck"), [
     '      test: ["CMD", "node", "../../server/scripts/container-health.js"]',

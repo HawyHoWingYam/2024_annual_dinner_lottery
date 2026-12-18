@@ -11,31 +11,24 @@ param(
     [switch]$Offline,
     [switch]$CheckOnly,
     [switch]$NoStudio,
-    [switch]$NoVoice,
+    [switch]$NoOpen,
     [Alias('RebuildFrontend')][switch]$Rebuild,
     [switch]$NoBuild,
     [Alias('Port')][int]$LotteryPort = 18888,
     [Alias('Live2dPort')][int]$StudioPort = 5173,
-    [int]$VoicePort = 19982,
     [Alias('Live2dDir')][string]$StudioDir,
-    [string]$VoicePython,
-    [Alias('Profile', 'VoiceProfiles')][string]$Profiles,
     [string]$DataDir,
     [string]$CacheDir,
     [string]$MirrorDir,
     [string]$RehearsalDir,
     [string]$DistDir,
-    [ValidateSet('auto', 'cpu')][string]$Inference,
-    [string]$MeanvcModels,
-    [string]$MeanvcAnchors,
-    [string]$MeanvcSteps,
-    [string]$VoiceEngine
+    [ValidateSet('auto', 'cpu')][string]$Inference
 )
 
 $ErrorActionPreference = 'Stop'
 $launcher = Join-Path $PSScriptRoot 'server\scripts\startShow.cjs'
 $node = (Get-Command -Name node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-$cli = @('--lottery-port', "$LotteryPort", '--studio-port', "$StudioPort", '--voice-port', "$VoicePort")
+$cli = @('--lottery-port', "$LotteryPort", '--studio-port', "$StudioPort")
 if ($Rehearsal) { $cli += '--rehearsal' }
 if ($DemoVoices) { $cli += '--demo-voices' }
 if ($DemoWhole) { $cli += '--demo-whole' }
@@ -47,28 +40,14 @@ if ($EnableDevices) { $cli += '--enable-devices' }
 if ($Offline) { $cli += '--offline' }
 if ($CheckOnly) { $cli += '--check-only' }
 if ($NoStudio) { $cli += '--no-studio' }
-if ($NoVoice) { $cli += '--no-voice' }
+if ($NoOpen) { $cli += '--no-open' }
 if ($Rebuild) { $cli += '--rebuild' }
 if ($NoBuild) { $cli += '--no-build' }
 if ($PSBoundParameters.ContainsKey('Inference')) {
     $cli += @('--inference', $Inference)
 }
-if ($PSBoundParameters.ContainsKey('VoiceEngine')) {
-    if ([string]::IsNullOrWhiteSpace($VoiceEngine)) { throw "Empty VoiceEngine" }
-    if ($VoiceEngine.Contains('"')) { throw "Invalid VoiceEngine (embedded quote)" }
-    $cli += @('--voice-engine', $VoiceEngine)
-}
-if ($PSBoundParameters.ContainsKey('MeanvcSteps')) {
-    if ([string]::IsNullOrWhiteSpace($MeanvcSteps)) { throw "Empty MeanvcSteps" }
-    if ($MeanvcSteps.Contains('"')) { throw "Invalid MeanvcSteps (embedded quote)" }
-    $cli += @('--meanvc-steps', $MeanvcSteps)
-}
 $paths = @{
-    MeanvcModels = '--meanvc-models'
-    MeanvcAnchors = '--meanvc-anchors'
     StudioDir = '--studio-dir'
-    VoicePython = '--voice-python'
-    Profiles = '--profiles'
     DataDir = '--data-dir'
     CacheDir = '--cache-dir'
     MirrorDir = '--mirror-dir'

@@ -107,9 +107,9 @@ for (const name of ["show-server.cjs", "console_load_server.cjs"]) {
   for (const input of ["", "stop\n"]) {
     test(name + (input ? " stop plus EOF" : " stdin EOF"), async t => {
       const root = temp(t), dist = temp(t);
-      fs.writeFileSync(path.join(dist, "mc-voice-worklet.js"), "");
+      fs.writeFileSync(path.join(dist, "index.html"), "");
       const args = [path.join(__dirname, name), root, dist, "0", "5173",
-        name === "show-server.cjs" ? "5001" : "stage"];
+        name === "show-server.cjs" ? "cpu" : "stage"];
       const child = spawn(process.execPath, args, { windowsHide:true });
       const closed = once(child, "close");
       let output = "", ready = false;

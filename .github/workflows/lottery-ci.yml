@@ -43,7 +43,6 @@ jobs:
             /.dockerignore
             /.gitignore
             /scripts/requirements-rig.txt
-            /server/scripts/requirements-voice*.txt
             /server/scripts/requirements-offline-tts-gpu.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -83,8 +82,6 @@ jobs:
             /server/scripts/eventBackup.cjs
             /server/scripts/recover-lottery.js
             /server/scripts/startShow.cjs
-            /server/scripts/requirements-voice.txt
-            /server/scripts/requirements-voice-gpu.txt
             /server/scripts/requirements-offline-tts-gpu.txt
             /start-show.ps1
             /start-with-aimc.ps1
@@ -92,6 +89,7 @@ jobs:
             /scripts/build_onigiri_mc_rig.py
             /scripts/build_worker_sprites.py
             /scripts/test_onigiri_mc_rig.py
+            /scripts/test_requirements_pins.py
             /scripts/onigiri_mc_manifest.json
             /scripts/onigiri_mc_v21_manifest.json
             /scripts/requirements-rig.txt
@@ -106,13 +104,9 @@ jobs:
             /scripts/test_pose_panel.py
             /scripts/test_rehearsal_helpers.py
             /scripts/test_rig_verify_hardening.py
-            /server/scripts/host_*.py
-            /server/scripts/host_*.js
-            /server/scripts/host_*.cjs
-            /server/scripts/host_*.html
-            /e2e/host_*.test.cjs
             /server/scripts/offline_audio_utils.py
             /server/scripts/test_offline_audio_utils.py
+            /server/scripts/test_voice_audition_hardening.py
             /server/scripts/cosy_pilot.py
             /server/scripts/delivery_lab.py
             /server/scripts/delivery_lab.html
@@ -123,22 +117,6 @@ jobs:
             /server/scripts/expressive_pilot.py
             /server/scripts/expressive_compare.py
             /server/scripts/demo_listening.py
-            /server/scripts/timbre_probe.py
-            /server/scripts/test_timbre_probe.py
-            /server/scripts/llvc_blocks.py
-            /server/scripts/llvc_state.py
-            /server/scripts/test_llvc_state.py
-            /server/scripts/live_voice.py
-            /server/scripts/rvc_engine.py
-            /server/scripts/test_gpu_live_voice.py
-            /server/scripts/test_live_voice_revision.py
-            /server/scripts/whole_handoff.py
-            /server/scripts/whole_handoff.html
-            /server/scripts/test_whole_handoff.py
-            /server/scripts/meanvc*.py
-            /server/scripts/meanvc_compare.html
-            /server/scripts/test_meanvc*.py
-            /server/scripts/pilot_mix.py
             /server/scripts/requirements-audition.txt
             /server/scripts/render_voice.py
             /server/scripts/test_render_voice.py
@@ -173,21 +151,17 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ffmpeg
           npm --prefix server ci --ignore-scripts --no-audit --no-fund
           npm --prefix product ci --ignore-scripts --no-audit --no-fund
-          python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt Pillow==12.2.0 websockets==15.0.1 onnxruntime==1.23.2
+          python -m pip install playwright==1.58.0 -r server/scripts/requirements-audition.txt Pillow==12.2.0
           python -m playwright install --with-deps chromium
       - run: npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
-      - name: Launch isolated synthetic show without Studio or voice models
+      - name: Launch isolated synthetic show without Studio
         run: |
-          node --test e2e/host_*.test.cjs
           node --test e2e/launcher.test.cjs
           node --test e2e/harness_hardening.test.cjs
-          ONIGIRI_HOST_PAIRS_DSP=1 python -B -m unittest discover -s e2e -p "*test*.py"
-          python -B -m unittest discover -s server/scripts -p "test_meanvc*.py"
-          python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
-          python -B server/scripts/test_timbre_probe.py
-          python -B server/scripts/test_llvc_state.py
-          python -B server/scripts/test_offline_audio_utils.py
-          python -B server/scripts/test_whole_handoff.py
+          python -B -m unittest discover -s e2e -p "*test*.py"
+          python -B -X utf8 scripts/test_requirements_pins.py
+          python -B -X utf8 server/scripts/test_offline_audio_utils.py
+          python -B -X utf8 server/scripts/test_voice_audition_hardening.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 -m unittest server/scripts/test_render_voice_gpu.py server/scripts/test_align_visemes.py
           python -B scripts/test_onigiri_mc_rig.py
@@ -195,7 +169,6 @@ jobs:
           python -B scripts/test_pose_panel.py
           python -B -X utf8 -m unittest scripts/test_rehearsal_helpers.py scripts/test_rig_verify_hardening.py
           python -B e2e/listening_test.py
-          python -B -X utf8 e2e/host_panel_smoke.py
           python -B -X utf8 e2e/machine_report_browser.py
           python -B -X utf8 e2e/review_browser.py
           python e2e/rehearsal.py --suite stage --out artifacts/ci

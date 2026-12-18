@@ -119,11 +119,10 @@ async function boot() {
   assert(!fs.lstatSync(folder).isSymbolicLink());
   assert.deepEqual(fs.readdirSync(root), []);
   assert(["stage", "studio"].includes(role));
-  assert(fs.existsSync(path.join(dist, "mc-voice-worklet.js")));
+  assert(fs.existsSync(path.join(dist, "index.html")));
   const { dataDir, cacheDir } = await prepareFixture(root);
   const cache = await spreadTones(root, dataDir);
   process.env.MC_NO_STUDIO = role === "stage" ? "1" : "0";
-  process.env.MC_NO_VOICE = "1";
   // The temporary parent can use a Windows 8.3 alias. Match the same
   // canonical parent that createApp uses for audioPacks.
   const observedCache = path.join(fs.realpathSync.native(dataDir), "audio_cache");
