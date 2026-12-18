@@ -914,6 +914,105 @@ async function consoleFixture(sourceUrl = new URL('../web/console.js', import.me
   return { context, get, fallback };
 }
 
+test('A3 translates API and watcher codes without exposing unknown or inherited keys', async () => {
+  const { context, get } = await consoleFixture();
+  const codes = [
+    'INVALID_CREDENTIAL', 'INVALID_WALKIN', 'WALKIN_ID_CONFLICT', 'INVALID_ROUND',
+    'INVALID_SNAPSHOT', 'QUIZ_IMPORT_REQUIRED', 'QUIZ_RANKING_NOT_LOCKED', 'QUIZ_DRAW_COUNT_INVALID',
+    'REISSUE_NOT_ACKED', 'OP_ID_CONFLICT', 'PARTICIPANT_NOT_FOUND', 'AMBIGUOUS_PARTICIPANT',
+    'INVALID_CODE', 'WINNER_NOT_FOUND', 'PATH_INSIDE_REPO', 'UNSAFE_LINK',
+    'NO_CARDS', 'UNKNOWN_CUE', 'WATCH_READ_FAILED', 'WATCH_SCAN_FAILED',
+    'WATCH_NOT_RUNNING', 'EACCES', 'EPERM', 'EBUSY',
+    'INTERNAL_ERROR', 'INVALID_REQUEST', 'JSON_REQUIRED', 'LOCAL_ONLY',
+    'CLIP_NOT_RECORDED', 'CLIP_NOT_FOUND', 'TOO_MANY_CLIENTS', 'CLOUD_REVOKE_FAILED',
+    'MISSING_IDENTIFIER', 'INVALID_OP', 'CODE_CAPACITY', 'INVALID_TEAM',
+    'INVALID_COUNT', 'INVALID_PAGE_SIZE', 'INVALID_SOURCE_MODE', 'INVALID_FALLBACK',
+    'RACE_CLOSED',
+  ];
+  const rejected = '伺服器拒絕此操作，請核對狀態後重試。';
+  for (const code of codes) {
+    context.showWatcher({ running: true, lastError: code });
+    const message = get('watchError').textContent;
+    assert.match(message, /\p{Script=Han}/u, code);
+    assert.doesNotMatch(message, /[A-Z]/, code);
+    assert.notEqual(message, '監看下載資料夾時發生異常，請確認資料夾狀態。', code);
+    for (const body of [{ reason: code, error: 'INVALID_REQUEST' }, { reason: 'toString', error: code }]) {
+      context.fetch = async () => Response.json(body, { status: 400 });
+      await assert.rejects(context.api('/test'), { message });
+    }
+  }
+  for (const code of ['UNKNOWN_ERROR', 'toString', 'constructor', 'Failed to fetch', '']) {
+    context.fetch = async () => Response.json({ error: code }, { status: 400 });
+    await assert.rejects(context.api('/test'), { message: rejected });
+    context.showWatcher({ running: true, lastError: code });
+    assert.equal(get('watchError').textContent, code ? '監看下載資料夾時發生異常，請確認資料夾狀態。' : '');
+  }
+});
+
+test('A3 renders localised quarantine reasons and import warnings', async () => {
+  const { context, get } = await consoleFixture();
+  const reasons = [
+    ['EMPTY', '代號留空'], ['NON_DIGITS', '包含非數字字元'], ['BAD_LENGTH', '非六位數代號'],
+    ['LEADING_ZERO', '首位為 0'], ['BAD_CHECK_DIGIT', '校驗碼錯誤'], ['DUPLICATE_CODE', '重複提交代號'],
+    ['UNPAIRED_CODE', '代號不在名單內'], ['GUEST_EXCLUDED', '嘉賓不設領獎'],
+    ['INELIGIBLE_EXCLUDED', '非抽獎資格人員'], ['BELOW_MIN_CORRECT', '答對題數未達下限'],
+    ['OUT_OF_RANGE_SCORE', '分數超出有效範圍'], ['UNKNOWN_REASON', '格式或資格未符'],
+    ['toString', '格式或資格未符'], [undefined, '格式或資格未符'],
+  ];
+  context.previewRules = () => {};
+  context.api = async () => ({
+    settings: {}, winners: [], ranked: [], qualifiedTopN: [], watcherStatus: {},
+    quarantined: reasons.map(([reason]) => ({ reason })),
+    lastImport: { fileName: 'quiz.xlsx', importedAt: 0, parseMs: 1, sha256: 'abc',
+      warnings: ['numericLeadingZeroRisk: short numeric nickname', 'INVALID_CODE', '請核對', 'UNKNOWN_WARNING'] },
+  });
+  await context.refreshQuiz();
+  assert.deepEqual(get('exceptions').children.map(row => row.children[1].children[0]), reasons.map(r => r[1]));
+  assert.equal(get('receipt').textContent.split('\n').at(-1),
+    '部分數字暱稱少於六位，可能因缺少前導零而無法配對、代號無效，請重新核對。、請核對、匯入過程出現提示，請核對成績紀錄');
+});
+
+test('A3 hides browser diagnostics in API errors, notices and alerts', async () => {
+  const { context, get } = await consoleFixture();
+  context.document.querySelector = () => null;
+  get('notice').scrollIntoView = () => {};
+  for (const [status, message] of [
+    [0, '無法連線至本機工作站，請確認服務是否運作中。'],
+    [502, '本機工作站暫時無回應，請稍候重試。'],
+    [200, '工作站回傳資料格式異常，請重新整理後再試。'],
+  ]) {
+    context.fetch = async () => {
+      if (!status) throw new TypeError('Failed to fetch');
+      return new Response('<html>', { status });
+    };
+    const request = () => context.api('/test');
+    await assert.rejects(request(), err =>
+      err.message === message && err.cause?.name === (status ? 'SyntaxError' : 'TypeError'));
+    await context.action(request)();
+    assert.equal(get('notice').textContent, message);
+  }
+  const rules = get('quizRules');
+  rules.elements.namedItem = get;
+  context.previewRules = () => {};
+  context.api = async () => ({
+    settings: { mapping: {}, answerKey: [] }, watcherStatus: {}, winners: [], ranked: [], qualifiedTopN: [], quarantined: [],
+  });
+  for (const [key, label] of [['mapping', '欄位對照'], ['answerKey', '答案']]) {
+    await context.refreshQuiz();
+    Object.assign(get(key), { type: 'textarea', value: '{bad' });
+    await rules.onsubmit({ preventDefault() {} });
+    assert.equal(get('notice').textContent, label + ' JSON 格式有誤，請檢查括號及引號。');
+  }
+  const fail = context.action(() => { throw new DOMException('Unexpected token'); });
+  await fail();
+  assert.equal(get('notice').textContent, '系統發生未預期錯誤，請稍候重試。');
+  context.document.querySelector = () => ({});
+  const alerts = [];
+  context.window = { alert: message => alerts.push(message) };
+  await fail();
+  assert.deepEqual(alerts, ['系統發生未預期錯誤，請稍候重試。']);
+});
+
 async function renderTimestamps(sourceUrl, iso) {
   const { context, get } = await consoleFixture(sourceUrl);
   context.refresh = context.previewRules = context.showWatcher = () => {};
@@ -993,7 +1092,7 @@ test('A3 serializes slow race polls and discards a response superseded by a muta
 
   const failed = context.refreshRace();
   polls[2].reject(new Error('offline'));
-  await assert.rejects(failed, /offline/);
+  await assert.rejects(failed, /無法連線至本機工作站/);
   const retry = context.refreshRace();
   polls[3].resolve(response(state));
   await retry;

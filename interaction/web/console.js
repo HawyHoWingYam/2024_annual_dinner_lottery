@@ -6,6 +6,47 @@ const teams = {
   green: ['綠隊', '#309c72'], blue: ['藍隊', '#418ad4'], purple: ['紫隊', '#905eca'],
 };
 const messages = {
+  INVALID_CREDENTIAL: '憑證無效，請重新核對。',
+  INVALID_WALKIN: '即場登記資料有誤，請重新核對。',
+  WALKIN_ID_CONFLICT: '此即場登記編號已有人使用。',
+  INVALID_ROUND: '回合資料有誤，請重新核對。',
+  INVALID_SNAPSHOT: '狀態快照無效，請重新整理。',
+  QUIZ_IMPORT_REQUIRED: '請先匯入問答成績。',
+  QUIZ_RANKING_NOT_LOCKED: '請先鎖定問答排名。',
+  QUIZ_DRAW_COUNT_INVALID: '抽籤人數無效，請核對入圍人數。',
+  REISSUE_NOT_ACKED: '補發尚未獲確認，請稍候重試。',
+  OP_ID_CONFLICT: '操作編號與另一項操作重複，請重新整理。',
+  PARTICIPANT_NOT_FOUND: '找不到參加者，請核對搜尋資料。',
+  AMBIGUOUS_PARTICIPANT: '找到多名參加者，請提供更詳細的資料。',
+  INVALID_CODE: '代號無效，請重新核對。',
+  WINNER_NOT_FOUND: '找不到得獎者，請核對代號。',
+  PATH_INSIDE_REPO: '請選擇專案以外的資料夾。',
+  UNSAFE_LINK: '連結不安全，請核對連結目標。',
+  NO_CARDS: '沒有可供列印的卡片。',
+  UNKNOWN_CUE: '找不到指定的提示。',
+  WATCH_READ_FAILED: '無法讀取監看中的檔案，請核對讀取權限。',
+  WATCH_SCAN_FAILED: '無法掃描下載資料夾，請核對路徑及權限。',
+  WATCH_NOT_RUNNING: '請先啟動資料夾監看。',
+  EACCES: '存取遭拒，請核對檔案及資料夾權限。',
+  EPERM: '系統不允許此操作，請核對權限。',
+  EBUSY: '檔案或資料夾正在使用中，請稍候重試。',
+  INTERNAL_ERROR: '伺服器內部錯誤，請稍候重試。',
+  INVALID_REQUEST: '請求資料有誤，請核對輸入內容。',
+  JSON_REQUIRED: '請使用符合規定的資料格式提交。',
+  LOCAL_ONLY: '此操作只限在本機執行。',
+  CLIP_NOT_RECORDED: '尚未錄製此語音片段。',
+  CLIP_NOT_FOUND: '找不到指定的語音片段。',
+  TOO_MANY_CLIENTS: '連線數目已達上限，請稍候重試。',
+  CLOUD_REVOKE_FAILED: '雲端撤銷失敗，請檢查網絡連線後重試。',
+  MISSING_IDENTIFIER: '請填寫識別資料。',
+  INVALID_OP: '操作無效，請重新核對。',
+  CODE_CAPACITY: '可用代號已用盡，請核對名單人數。',
+  INVALID_TEAM: '隊伍無效，請重新選擇。',
+  INVALID_COUNT: '數量有誤，請重新輸入。',
+  INVALID_PAGE_SIZE: '每頁顯示數目無效，請重新設定。',
+  INVALID_SOURCE_MODE: '資料來源模式無效，請重新選擇。',
+  INVALID_FALLBACK: '後備畫面設定有誤，請重新選擇。',
+  RACE_CLOSED: '比賽已關閉，暫時無法操作。',
   AUDIO_DISABLED: '請先開啟 B3 遊戲語音。', INVALID_AUDIO_SINK: '請核對 PA 裝置 ID。',
   ZERO_TEAM_BLOCKED: '有隊伍未就緒，請先核對人數。',
   INVALID_CLOUD_URL: '請填寫 HTTPS 網站根網址。本機測試可使用 http://localhost 或 http://127.0.0.1。',
@@ -38,6 +79,25 @@ const messages = {
   QUIZ_ALREADY_DRAWN: '已完成抽籤。', ALREADY_CLAIMED: '得獎者已簽領。',
   NO_QUALIFIED_ENTRANTS: '沒有符合資格的入圍參加者，無法抽籤。',
 };
+const quarantineReasons = {
+  EMPTY: '代號留空', NON_DIGITS: '包含非數字字元', BAD_LENGTH: '非六位數代號',
+  LEADING_ZERO: '首位為 0', BAD_CHECK_DIGIT: '校驗碼錯誤', DUPLICATE_CODE: '重複提交代號',
+  UNPAIRED_CODE: '代號不在名單內', GUEST_EXCLUDED: '嘉賓不設領獎',
+  INELIGIBLE_EXCLUDED: '非抽獎資格人員', BELOW_MIN_CORRECT: '答對題數未達下限',
+  OUT_OF_RANGE_SCORE: '分數超出有效範圍',
+};
+function translateCode(code) {
+  return typeof code === 'string' && Object.hasOwn(messages, code) ? messages[code] : undefined;
+}
+function hasChinese(text) {
+  return typeof text === 'string' && /\p{Script=Han}/u.test(text);
+}
+function formatImportWarning(warning) {
+  if (typeof warning === 'string' && warning.includes('numericLeadingZeroRisk')) {
+    return '部分數字暱稱少於六位，可能因缺少前導零而無法配對';
+  }
+  return translateCode(warning) || (hasChinese(warning) ? warning : '匯入過程出現提示，請核對成績紀錄');
+}
 function element(tag, text, className = '') {
   const node = document.createElement(tag);
   node.className = className;
@@ -54,12 +114,24 @@ function notify(message, warn = false) {
   box.className = warn ? 'warn' : '';
 }
 async function api(path, body, method = 'POST') {
-  const response = await fetch(base + path, body ? {
+  const options = body ? {
     method, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...body, actor: $('actor').value || 'A3' }),
-  } : {});
-  const data = await response.json();
-  if (!response.ok) throw new Error(messages[data.reason] || messages[data.error] || data.error);
+  } : {};
+  let response, data;
+  try {
+    response = await fetch(base + path, options);
+  } catch (cause) {
+    throw new Error('無法連線至本機工作站，請確認服務是否運作中。', { cause });
+  }
+  try {
+    data = await response.json();
+  } catch (cause) {
+    throw new Error(response.ok ? '工作站回傳資料格式異常，請重新整理後再試。' :
+      '本機工作站暫時無回應，請稍候重試。', { cause });
+  }
+  if (!response.ok) throw new Error(translateCode(data?.reason) || translateCode(data?.error) ||
+    '伺服器拒絕此操作，請核對狀態後重試。');
   return data;
 }
 function action(fn) {
@@ -70,7 +142,7 @@ function action(fn) {
     notify('');
     try { await fn(); }
     catch (err) {
-      const message = '操作未完成，請核對後重試。' + err.message;
+      const message = hasChinese(err?.message) ? err.message : '系統發生未預期錯誤，請稍候重試。';
       if (document.querySelector('dialog[open]')) window.alert(message);
       else { notify(message, true); $('notice').scrollIntoView({ block: 'nearest' }); }
     } finally {
@@ -265,7 +337,8 @@ function previewRules() {
 function showWatcher(status) {
   $('watchStatus').textContent = status.running ? '● 監看中' : '○ 已停止';
   $('watchStatus').title = status.dirPath;
-  setText($('watchError'), messages[status.lastError] || status.lastError || '');
+  setText($('watchError'), status.lastError ?
+    translateCode(status.lastError) || '監看下載資料夾時發生異常，請確認資料夾狀態。' : '');
   disable('watchStart', status.running || quizState.rankingLocked);
   disable('watchStop', !status.running);
   disable('watchScan', !status.running);
@@ -301,7 +374,7 @@ async function refreshQuiz() {
   $('receipt').textContent = lastImport ?
     lastImport.fileName + ' · ' + new Date(lastImport.importedAt).toLocaleString('zh-HK', HKT) +
     '\n解析 ' + lastImport.parseMs.toFixed(1) + ' ms · SHA-256\n' + lastImport.sha256 +
-    (lastImport.warnings.length ? '\n' + lastImport.warnings.join('、') : '') : '尚未匯入成績';
+    (lastImport.warnings.length ? '\n' + lastImport.warnings.map(formatImportWarning).join('、') : '') : '尚未匯入成績';
   $('rankStatus').textContent = rankingLocked ? '已鎖榜' : '尚未鎖榜';
   $('quizStats').textContent = '有效 ' + ranked.length + ' 人　入圍 ' + qualifiedTopN.length +
     ' 人　截止名次 ' + (state.cutoffRank ?? '—') + '　入圍分數 ' + (state.cutoffScoreDisplay ?? '—');
@@ -309,7 +382,8 @@ async function refreshQuiz() {
   disable('lockRanking', rankingLocked || !lastImport);
   disable('drawQuiz', !rankingLocked || winners.length > 0 || !qualifiedTopN.length);
   $('quarantineTitle').textContent = '隔離紀錄（' + quarantined.length + '）';
-  $('exceptions').replaceChildren(...quarantined.map(r => staffRow(r.rawCode, r.reason, r.sourceRow)));
+  $('exceptions').replaceChildren(...quarantined.map(r => staffRow(r.rawCode,
+    Object.hasOwn(quarantineReasons, r.reason) ? quarantineReasons[r.reason] : '格式或資格未符', r.sourceRow)));
   $('staffRanks').replaceChildren(...ranked.slice(0, 50).map(r =>
     staffRow(r.rank, ...identity(r), r.correctCount, r.rawScore, r.displayScore)));
   $('staffWinners').replaceChildren(...winners.map(w => staffRow(w.order, ...identity(w),
@@ -341,8 +415,15 @@ rules.onsubmit = event => {
     for (const key of Object.keys(quizState.settings)) {
       const input = rules.elements.namedItem(key);
       if (input.type === 'checkbox') patch[key] = input.checked;
-      else if (input.type === 'textarea') patch[key] = input.value.trim() ? JSON.parse(input.value) : null;
-      else if (input.type === 'number' || key === 'sessionBlocks') patch[key] = Number(input.value);
+      else if (input.type === 'textarea') {
+        try {
+          patch[key] = input.value.trim() ? JSON.parse(input.value) : null;
+        } catch (cause) {
+          if (!(cause instanceof SyntaxError)) throw cause;
+          throw new Error(key === 'mapping' ? '欄位對照 JSON 格式有誤，請檢查括號及引號。' :
+            '答案 JSON 格式有誤，請檢查括號及引號。', { cause });
+        }
+      } else if (input.type === 'number' || key === 'sessionBlocks') patch[key] = Number(input.value);
       else patch[key] = input.value.trim();
     }
     await api('/quiz/settings', patch, 'PUT');
