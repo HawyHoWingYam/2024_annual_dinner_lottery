@@ -158,6 +158,7 @@ class ComparisonTests(unittest.TestCase):
         self.source.mkdir(parents=True)
         self.manifest = self.source / "groups.json"
         for mock in (patch.object(compare, "ARTIFACTS", self.root),
+                     patch.object(compare.pilot, "ARTIFACTS", self.root),
                      patch.object(compare.pilot, "public_lines", return_value=LINES)):
             mock.start()
             self.addCleanup(mock.stop)
