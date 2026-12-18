@@ -71,7 +71,7 @@ async function locked(cache, check) {
   finally { await new Promise(resolve => server.close(resolve)); }
 }
 
-test("all tracked PowerShell scripts parse under Windows PowerShell 5.1 without PS7 features", () => {
+test("all tracked PowerShell scripts parse under Windows PowerShell 5.1 without PS7 features", { skip: process.platform !== "win32" }, () => {
   const files = run("git", ["ls-files", "-z", "*.ps1"]).split("\0").filter(Boolean);
   for (const file of ["start-show.ps1", "start-with-aimc.ps1", "scripts/start-xiaomi-bridge.ps1"]) {
     assert.ok(files.includes(file), file);
