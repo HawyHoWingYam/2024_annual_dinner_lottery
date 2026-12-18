@@ -6,7 +6,10 @@ https://github.com/ASLP-lab/MeanVC2
 """
 import argparse
 import hashlib
+import inspect
 import json
+import math
+from numbers import Real
 import os
 from pathlib import Path
 import re
@@ -31,6 +34,11 @@ PINS = {
 }
 RATE = 16000
 BLOCK = 640
+GATE_OPEN_RMS = 0.004
+GATE_CLOSE_RMS = 0.002
+GATE_HOLD_MS = 320.0
+GATE_ATTACK_MS = 10.0
+GATE_RELEASE_MS = 80.0
 FLOW = "dit_40ms.onnx"
 ENCODER = "content_80ms.onnx"
 SYNTH = "vocoder.onnx"
@@ -101,8 +109,12 @@ def verify_runtime_models(folder):
 def check_file(path):
     path = Path(path)
     size, sha = PINS[path.name]
-    if path.is_symlink() or not path.is_file() or path.stat().st_size != size or digest(path) != sha:
+    if path.is_symlink() or not path.is_file() or path.stat().st_size != size:
         raise ValueError(f"Missing or incorrect MeanVC2 model: {path.name}")
+    raw = path.read_bytes()
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
+        raise ValueError(f"Missing or incorrect MeanVC2 model: {path.name}")
+    return raw
 
 
 _DLL_DIR_HANDLES = []
@@ -123,11 +135,21 @@ def _ensure_cuda_dlls(ort):
                 for folder in bin_dirs:
                     _DLL_DIR_HANDLES.append(os.add_dll_directory(folder))
             existing = os.environ.get("PATH", "")
-            prefix = os.pathsep.join(d for d in bin_dirs if d not in existing)
+            entries = {os.path.normcase(os.path.normpath(entry.strip().strip('"')))
+                       for entry in existing.split(os.pathsep) if entry.strip().strip('"')}
+            prefix = os.pathsep.join(d for d in bin_dirs
+                                     if os.path.normcase(os.path.normpath(d)) not in entries)
             if prefix:
                 os.environ["PATH"] = prefix + (os.pathsep + existing if existing else "")
     if hasattr(ort, "preload_dlls"):
-        ort.preload_dlls(cuda=True, cudnn=True)
+        try:
+            params = inspect.signature(ort.preload_dlls).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "directory" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            ort.preload_dlls(cuda=True, cudnn=True, directory="")
+        else:
+            ort.preload_dlls(cuda=True, cudnn=True)
     _PRELOADED = True
 
 
@@ -143,7 +165,7 @@ def query_gpu_used_mb():
                 val = line.strip()
                 if val:
                     return round(float(val), 2)
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     return None
 
@@ -169,7 +191,7 @@ def query_vram_mb(pid=None, baseline_used_mb=None):
                         pass
             if found:
                 return round(total, 2)
-    except OSError:
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     if baseline_used_mb is not None:
         after = query_gpu_used_mb()
@@ -183,7 +205,7 @@ def session(root, name, threads, provider="cpu"):
     if provider not in PROVIDERS:
         raise ValueError("Choose cpu or cuda provider")
     path = local_file(Path(root) / name)
-    check_file(path)
+    raw = check_file(path)
     if not 1 <= threads <= 8:
         raise ValueError("Choose 1 to 8 CPU threads")
     expected = PROVIDERS[provider]
@@ -202,7 +224,7 @@ def session(root, name, threads, provider="cpu"):
     if name == SPEAKER:
         opts.enable_cpu_mem_arena = False
         opts.enable_mem_pattern = False
-    sess = ort.InferenceSession(os.fspath(path), sess_options=opts, providers=[expected])
+    sess = ort.InferenceSession(raw, sess_options=opts, providers=[expected])
     active = list(sess.get_providers())
     if not active or active[0] != expected:
         raise RuntimeError(f"Requested {expected}, got active providers {active}")
@@ -214,7 +236,10 @@ def session(root, name, threads, provider="cpu"):
 
 def timbre(value):
     value = np.asarray(value, dtype=np.float32)
-    if value.shape != (1, 256) or not np.isfinite(value).all() or np.linalg.norm(value) < 1e-6:
+    if value.shape != (1, 256) or not np.isfinite(value).all():
+        raise ValueError("Unusable reference embedding")
+    norm = float(np.linalg.norm(value.astype(np.float64)))
+    if not math.isfinite(norm) or not 1e-6 <= norm <= 1e4:
         raise ValueError("Unusable reference embedding")
     return value.copy()
 
@@ -330,9 +355,22 @@ class Voice:
     """
     n = BLOCK
 
-    def __init__(self, models, speaker, steps=2, seed=77, dual=True, history=128):
+    def __init__(self, models, speaker, steps=2, seed=77, dual=True, history=128, *,
+                 gate_open_rms=GATE_OPEN_RMS, gate_close_rms=GATE_CLOSE_RMS,
+                 gate_hold_ms=GATE_HOLD_MS, gate_attack_ms=GATE_ATTACK_MS,
+                 gate_release_ms=GATE_RELEASE_MS):
         if steps not in (1, 2, 3) or history not in (32, 64, 128, 256, 512):
             raise ValueError("Unsupported flow or cache settings")
+        settings = (gate_open_rms, gate_close_rms, gate_hold_ms, gate_attack_ms, gate_release_ms)
+        if (any(isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v) or v < 0
+                for v in settings) or gate_close_rms > gate_open_rms):
+            raise ValueError("Invalid silence gate settings")
+        self._open_rms, self._close_rms = gate_open_rms, gate_close_rms
+        self._hold_samples, self._attack_samples, self._release_samples = (
+            int(round(float(ms) * RATE / 1000.0)) for ms in settings[2:])
+        self._gate_open = gate_open_rms == 0
+        self._hold_remaining = 0
+        self._gate_gain = float(self._gate_open)
         self.models = models
         self.speaker = timbre(speaker)
         self.rng = np.random.default_rng(seed)
@@ -400,11 +438,41 @@ class Voice:
         self.tail[:] = y[-160:]
         return y[:self.n]
 
+    def _gate(self, audio, rms):
+        if self._gate_open:
+            if rms >= self._close_rms:
+                self._hold_remaining = self._hold_samples
+            elif self._hold_remaining:
+                self._hold_remaining = max(0, self._hold_remaining - self.n)
+            else:
+                self._gate_open = False
+        elif rms >= self._open_rms:
+            self._gate_open = True
+            self._hold_remaining = self._hold_samples
+
+        start, target = self._gate_gain, float(self._gate_open)
+        if start == target == 0:
+            return np.zeros(self.n, dtype="<f4")
+        if start != target:
+            samples = self._attack_samples if self._gate_open else self._release_samples
+            if samples:
+                step = (1 if self._gate_open else -1) / samples
+                env = np.clip(start + step * np.arange(1, self.n + 1), 0, 1)
+                env[np.abs(env - target) <= 1e-6] = target
+                self._gate_gain = float(env[-1])
+                audio = audio * env
+            else:
+                self._gate_gain = target
+                if not self._gate_open:
+                    return np.zeros(self.n, dtype="<f4")
+        return np.clip(audio, -.97, .97).astype("<f4", copy=False)
+
     def convert(self, pcm):
         if pcm.shape != (self.n,) or not np.isfinite(pcm).all():
             raise ValueError("Invalid microphone frame")
         self.window[:-self.n] = self.window[self.n:]
-        self.window[-self.n:] = np.clip(pcm, -1, 1)
+        clipped = np.clip(pcm, -1, 1)
+        self.window[-self.n:] = clipped
         try:
             audio = self._wave(self._mel(self._features()))
         except Exception as exc:
@@ -413,7 +481,9 @@ class Voice:
                 or (np.any(pcm) and np.allclose(audio, pcm, rtol=1e-5, atol=1e-9))
                 or matches_dry_window(audio, self.window)):
             raise RuntimeError("Invalid converted samples")
-        return np.clip(audio, -.97, .97).astype("<f4", copy=False)
+        # Even muted blocks advance all neural state and undergo dry-bypass checks.
+        rms = math.sqrt(np.mean(np.square(clipped, dtype=np.float64)))
+        return self._gate(audio, rms)
 
 
 def _main():

@@ -8,8 +8,10 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -35,6 +37,7 @@ PINS = {
     (ROLES[1], "bonus_hype"): "79407b4562380bcc992f570f1f1ec8d6b36b59d6526464db053dab91d1e443eb",
 }
 BLOCK = 416
+CONVERT_TIMEOUT = 300
 RATE = 16000
 STAGE = 48000
 TRIMS = dict(zip(ROLES, (0.9, 3.3)))
@@ -152,9 +155,13 @@ def other(role):
 def infer(similarity):
     """Private subprocess in mc-onnx. Input is six in-memory arrays, never paths."""
     import numpy as np
-    import live_voice as live
+    if __package__:
+        from . import live_voice as live, llvc_state
+    else:
+        import live_voice as live
+        import llvc_state
     check(live.REFERENCE_BLOCK == BLOCK and live.RATE == RATE, "LLVC 正式預設已更改。")
-    session = live.load_session(physical(live.REFERENCE_MODEL), live.REFERENCE_SHA)
+    session = live.load_session(physical(live.REFERENCE_MODEL), live.REFERENCE_SHA, merge_state=True)
     timing, packets, all_signals = {}, {}, {}
     with np.load(io.BytesIO(sys.stdin.buffer.read()), allow_pickle=False) as inputs:
         for (source, scene) in PINS:
@@ -178,9 +185,12 @@ def infer(similarity):
                 packets[name] = all_signals[name] = np.concatenate(frames)
                 timing[name] = live.timings(costs, BLOCK)
     meta = dict(block=BLOCK, rate=RATE, graphSha256=live.REFERENCE_SHA, trimDb=TRIMS,
-                pitch={r: live.PITCH[r] for r in ROLES}, timing=timing)
+                mergedGraphSha256=llvc_state.STATE_SHA, pitch={r: live.PITCH[r] for r in ROLES}, timing=timing)
     if similarity:
-        import meanvc_engine as vc
+        if __package__:
+            from . import meanvc_engine as vc
+        else:
+            import meanvc_engine as vc
         encoder = vc.session(physical(vc.DEFAULT), vc.SPEAKER, 1)
         vectors = {}
         for name, samples in all_signals.items():
@@ -199,13 +209,13 @@ def inputs_names():
     return [key_for(*key) for key in PINS]
 
 
-def convert(signals, similarity):
+def convert(signals, similarity, timeout=CONVERT_TIMEOUT):
     buf = io.BytesIO()
     np.savez(buf, **signals)
     command = [str(physical(PYTHON)), "-B", "-X", "utf8", "-c",
                f"import whole_handoff as h; h.infer({bool(similarity)})"]
     result = subprocess.run(command, cwd=Path(__file__).parent, input=buf.getvalue(),
-                            stdout=subprocess.PIPE, check=True)
+                            stdout=subprocess.PIPE, check=True, timeout=timeout)
     with np.load(io.BytesIO(result.stdout), allow_pickle=False) as output:
         meta = json.loads(str(output["metadata"]))
         waves = {name: output[name] for name in meta["timing"]}
@@ -392,6 +402,13 @@ def page(report, audio):
     return template.replace("__WHOLE_DATA__", encoded)
 
 
+def _atomic_write(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        stream.write(data)
+    os.replace(temp, path)
+
+
 def build(out, similarity):
     out = destination(out)
     stage = stage_settings()
@@ -405,16 +422,21 @@ def build(out, similarity):
                   compensation=dict(targetsDb=FIXED_DB, comparisonOnly=True, forcedCompressor=True),
                   lines=LINES, matchedLufs=target, stage=stage, llvc=model, clips=clips)
     html = page(report, audio)
-    out.mkdir()
-    for folder, files in (("stage48", audio), ("wet16", originals)):
-        (out / folder).mkdir()
-        for name, content in files.items():
-            with (out / folder / (name + ".wav")).open("xb") as f:
-                f.write(content)
-    with (out / "metrics.json").open("x", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False, allow_nan=False)
-    with (out / "review.html").open("x", encoding="utf-8") as f:
-        f.write(html)
+    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp-", dir=out.parent))
+    try:
+        for folder, files in (("stage48", audio), ("wet16", originals)):
+            (staging / folder).mkdir()
+            for name, content in files.items():
+                _atomic_write(staging / folder / (name + ".wav"), content)
+        metrics = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False)
+        _atomic_write(staging / "metrics.json", metrics.encode("utf-8"))
+        _atomic_write(staging / "review.html", html.encode("utf-8"))
+        if out.exists():
+            raise FileExistsError(out)
+        os.replace(staging, out)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     for role in ROLES:
         ref = report["references"]["roles"][role]
         print(role, "shared:", ref["shared"], "anchor:", ref["anchorScene"])
@@ -431,5 +453,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         build(args.out, args.similarity)
-    except (ValueError, TypeError, OSError, KeyError, ImportError, subprocess.CalledProcessError) as error:
+    except (ValueError, TypeError, OSError, KeyError, ImportError,
+            subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         parser.exit(1, f"未能製作試聽頁 · {error}\n")
