@@ -66,6 +66,10 @@ const ui = {
   isMutating: false,
   pollTimer: null,
   eventSource: null,
+  tornDown: false,
+  lastSyncAnnounceKey: null,
+  clearPresentedSubmitting: false,
+  voidPreviousFocus: null,
   isSeeking: false,
   uploadingVideos: false,
   uploadProgressText: "",
@@ -291,6 +295,7 @@ function showToast(message, type = "info", durationMs = 4200) {
   const toast = document.createElement("div");
   toast.className = `toast is-${type}`;
   toast.textContent = message;
+  while (stack.children.length >= 6) stack.firstElementChild?.remove();
   stack.appendChild(toast);
   window.setTimeout(() => {
     toast.style.transition = "opacity 0.2s, transform 0.2s";
@@ -452,7 +457,7 @@ function mountShell() {
 
         <div class="header-controls">
           <span id="show-context" data-kind="unknown" role="status">場次待核對</span>
-          <div id="sync-pill" class="sync-pill" aria-live="polite">
+          <div id="sync-pill" class="sync-pill">
             <span class="sync-dot" aria-hidden="true"></span>
             <span id="sync-text">連線中…</span>
             <button
@@ -463,6 +468,7 @@ function mountShell() {
               aria-label="立即同步最新狀態"
             >↻</button>
           </div>
+          <span id="sync-live-status" class="sr-only" role="status" aria-live="polite" style="position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0"></span>
           <a class="btn btn-secondary btn-sm" href="/api/admin/export/csv" download>
             匯出稽核 CSV
           </a>
@@ -1212,6 +1218,19 @@ function bindEvents() {
   }
 
   document.addEventListener("keydown", event => {
+    if (event.key === "Tab") {
+      const activeModal = getActiveModal();
+      if (!activeModal) return;
+      const elements = getModalFocusableElements(activeModal);
+      const first = elements[0];
+      const last = elements.at(-1);
+      const current = document.activeElement;
+      if (!elements.includes(current) || current === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+      return;
+    }
     if (event.key === "Escape") {
       if (ui.confirmModal) {
         closeConfirmModal(false);
@@ -1246,6 +1265,25 @@ function applyDeskView(viewId) {
       ? "目前顯示：全覽（所有控台區塊）"
       : `目前工作視圖：${view.label}（點擊頁首導覽可隨時切回全覽）`;
   }
+}
+
+function setAdminBackgroundInert(active) {
+  if (!active && (ui.confirmModal || ui.voidModalRecord)) return;
+  for (const el of document.querySelectorAll("header.admin-header, main.admin-shell, #live-dock")) {
+    el.inert = Boolean(active);
+  }
+}
+
+function getActiveModal() {
+  const confirm = ui.confirmModal && document.getElementById("confirm-modal");
+  if (confirm && !confirm.hidden) return confirm;
+  const voidModal = ui.voidModalRecord && document.getElementById("void-modal");
+  return voidModal && !voidModal.hidden ? voidModal : null;
+}
+
+function getModalFocusableElements(modal) {
+  return Array.from(modal.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'))
+    .filter(el => !el.disabled && !el.hidden && !el.closest("[hidden]"));
 }
 
 function renderConfirmModalStep() {
@@ -1304,6 +1342,7 @@ function openConfirmModal(options = {}) {
       previousFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
       resolve
     };
+    setAdminBackgroundInert(true);
     renderConfirmModalStep();
   });
 }
@@ -1329,7 +1368,8 @@ function closeConfirmModal(result) {
     delete modal.dataset.confirmKind;
     delete modal.dataset.confirmStep;
   }
-  if (ctx.previousFocus && ctx.previousFocus.isConnected && !result) {
+  setAdminBackgroundInert(false);
+  if (ctx.previousFocus?.isConnected && !ctx.previousFocus.disabled) {
     try { ctx.previousFocus.focus(); } catch (_) {}
   }
   ctx.resolve(Boolean(result));
@@ -1346,22 +1386,30 @@ function updateSyncPill() {
     tag.textContent = context.label;
   }
 
+  let announceKey;
+  let announceText;
+  pill.classList.toggle("is-error", Boolean(ui.connectionError));
   if (ui.connectionError) {
-    pill.classList.add("is-error");
-    textEl.textContent = ui.state
+    announceKey = `error:${ui.state ? "v" + (ui.state.version ?? "?") : ui.connectionError}`;
+    announceText = ui.state
       ? `同步中斷（上次 v${ui.state.version ?? "?"}）· 自動重試中`
       : `連線中斷：${ui.connectionError}`;
-    return;
+    textEl.textContent = announceText;
+  } else if (!ui.state) {
+    announceKey = "connecting";
+    announceText = "連線中…";
+    textEl.textContent = announceText;
+  } else {
+    const ver = ui.state.version ?? 0;
+    textEl.textContent = `即時同步 v${ver} · ${formatClock(ui.lastSyncAt)}`;
+    announceKey = `synced-v${ver}`;
+    announceText = `已同步至第 ${ver} 版`;
   }
-
-  pill.classList.remove("is-error");
-  if (!ui.state) {
-    textEl.textContent = "連線中…";
-    return;
+  if (announceKey !== ui.lastSyncAnnounceKey) {
+    const status = document.getElementById("sync-live-status");
+    if (status) status.textContent = announceText;
+    ui.lastSyncAnnounceKey = announceKey;
   }
-
-  const ver = ui.state.version ?? 0;
-  textEl.textContent = `即時同步 v${ver} · ${formatClock(ui.lastSyncAt)}`;
 }
 
 function renderNavCounts() {
@@ -3516,7 +3564,16 @@ function currentPollIntervalMs() {
   return sseOpen && !ui.connectionError ? POLL_INTERVAL_SSE_OPEN_MS : POLL_INTERVAL_DISCONNECTED_MS;
 }
 
+function teardownAdminResources() {
+  ui.tornDown = true;
+  ui.eventSource?.close();
+  ui.eventSource = null;
+  window.clearTimeout(ui.pollTimer);
+  ui.pollTimer = null;
+}
+
 function scheduleNextPoll() {
+  if (ui.tornDown) return;
   if (ui.pollTimer) window.clearTimeout(ui.pollTimer);
   ui.pollTimer = window.setTimeout(async () => {
     await refreshAdminEvents();
@@ -3573,6 +3630,7 @@ function openVoidModal(recordId) {
     return;
   }
 
+  ui.voidPreviousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   ui.voidModalRecord = { ...rec, expected: editExpectation(ui.state) };
   ui.voidSubmitting = false;
 
@@ -3618,15 +3676,23 @@ function openVoidModal(recordId) {
   }
   if (modal) {
     modal.hidden = false;
-    if (confirmBtn) confirmBtn.focus();
+    setAdminBackgroundInert(true);
+    (document.getElementById("void-modal-cancel") || confirmBtn)?.focus();
   }
 }
 
 function closeVoidModal() {
   if (ui.voidSubmitting) return;
+  const prevFocus = ui.voidPreviousFocus;
+  ui.voidPreviousFocus = null;
   ui.voidModalRecord = null;
   const modal = document.getElementById("void-modal");
   if (modal) modal.hidden = true;
+  setAdminBackgroundInert(false);
+  try {
+    const target = prevFocus?.isConnected && !prevFocus.disabled ? prevFocus : document.getElementById("record-search");
+    target?.focus();
+  } catch (_) {}
 }
 
 async function handleConfirmVoid() {
@@ -3936,18 +4002,44 @@ async function handleExitAward({ stopVideo = false } = {}) {
 }
 
 async function handleClearPresentedAwards() {
-  const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/clear-presented", {
-    method: "POST",
-    body: JSON.stringify({})
-  });
-  if (networkError || !httpOk || !data?.ok) {
-    showToast(data?.error || networkError || "清除標記失敗", "error");
+  if (ui.clearPresentedSubmitting || ui.isMutating || ui.confirmModal) return;
+  const presented = ui.state?.awards?.presentedSectionIds ?? ui.state?.awards?.presentedIds ?? [];
+  if (!Array.isArray(presented) || presented.length === 0) {
+    showToast("目前沒有「已頒發」標記", "info", 2200);
     return;
   }
-  if (data.state) {
-    applyAdminState(data.state, true);
+  const confirmed = await openConfirmModal({
+    kind: "clear-presented",
+    title: "確認清除所有「已頒發」標記",
+    message: `確定要清除目前 ${presented.length} 個頒獎部分的「已頒發」標記嗎？\n\n此操作只清除控台勾選標記，不會影響抽獎紀錄。`,
+    confirmLabel: "確認清除",
+    cancelLabel: "取消",
+    variant: "danger"
+  });
+  if (!confirmed) return;
+  if (ui.clearPresentedSubmitting || ui.isMutating) return;
+
+  const btn = document.getElementById("btn-clear-presented");
+  if (btn) btn.disabled = true;
+  ui.clearPresentedSubmitting = true;
+  ui.isMutating = true;
+  try {
+    const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/clear-presented", {
+      method: "POST",
+      body: JSON.stringify({})
+    });
+    if (networkError || !httpOk || !data?.ok) {
+      showToast(data?.error || networkError || "清除標記失敗", "error");
+      if (networkError) void fetchAdminState();
+      return;
+    }
+    if (data.state) applyAdminState(data.state, true);
+    showToast("已清除所有「已頒發」標記", "info", 2200);
+  } finally {
+    ui.clearPresentedSubmitting = false;
+    ui.isMutating = false;
+    if (btn) btn.disabled = false;
   }
-  showToast("已清除所有「已頒發」標記", "info", 2200);
 }
 
 async function handleVideoControl(payload, { silent = false } = {}) {
@@ -4198,8 +4290,10 @@ async function handleUploadVideos(files) {
 }
 
 async function init() {
+  window.addEventListener("pagehide", teardownAdminResources);
   mountShell();
   await fetchAdminState({ forceRender: true });
+  if (ui.tornDown) return;
   handleAvatarCheckHealth().catch(() => {});
   connectAdminEvents();
   scheduleNextPoll();
