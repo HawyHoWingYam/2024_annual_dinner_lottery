@@ -31,20 +31,43 @@ const input = { participantsCsvText: fixture.participantsCsv, seatingCsvText: fi
 
 async function setup(t, cloudAdminClient) {
   const dir = await mkdtemp(path.join(tmpdir(), 'interaction-u5-'));
-  t.after(() => {
-    t.mock.reset();
-    return rm(dir, { recursive: true, force: true });
+  const cleanups = [];
+  t.after(async () => {
+    let firstError;
+    try {
+      for (const fn of cleanups.reverse()) {
+        try {
+          await fn();
+        } catch (err) {
+          firstError ??= err;
+        }
+      }
+    } finally {
+      t.mock.reset();
+      await rm(dir, { recursive: true, force: true });
+    }
+    if (firstError) throw firstError;
   });
   const store = createStore(path.join(dir, 'data'));
   await store.ready;
-  return { dir, store, service: createRosterService({ store, cloudAdminClient }) };
+  return { dir, store, service: createRosterService({ store, cloudAdminClient }), onCleanup: fn => cleanups.push(fn) };
 }
 
-async function http(t, options) {
+async function http(t, options, onCleanup) {
   const app = createInteractionApp(options);
   const server = app.listen(0, '127.0.0.1');
+  const teardown = async () => {
+    await Promise.all([
+      new Promise(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
+      app.locals.close?.(),
+    ]);
+  };
+  if (onCleanup) onCleanup(teardown);
+  else t.after(teardown);
   await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
   const origin = 'http://127.0.0.1:' + server.address().port;
   return async (url, body, status = 200, method = 'POST', headers = {}) => {
     const res = await fetch(origin + (url.startsWith('/') ? url : '/api/interaction/' + url),
@@ -126,8 +149,8 @@ test('anomalies survive restart, invalid imports are rejected and force is audit
 });
 
 test('formal snapshot assigns distinct Damm codes and nonces without retaining tickets or changing source', async t => {
-  const { store } = await setup(t);
-  const api = await http(t, { store });
+  const { store, onCleanup } = await setup(t);
+  const api = await http(t, { store }, onCleanup);
   const source = await readFile(formal);
   const ids = parse(source, { columns: true, bom: true, skip_empty_lines: true }).map(r => r.participant_id);
   const result = await api('roster/import', { useFormalSnapshot: true, teamMapCsv: fixture.teamMapCsv,
@@ -150,8 +173,8 @@ test('formal snapshot assigns distinct Damm codes and nonces without retaining t
 });
 
 test('HTTP console, config allowlist, local origins, lock, check-in, search and walk-in', async t => {
-  const { store } = await setup(t);
-  const api = await http(t, { store, registerRoutes(router) { router.get('/future', (req, res) => res.json({ ok: true })); } });
+  const { store, onCleanup } = await setup(t);
+  const api = await http(t, { store, registerRoutes(router) { router.get('/future', (req, res) => res.json({ ok: true })); } }, onCleanup);
   assert.match(await api('/'), /名單與製卡.*報到與補發/);
   assert.match(await api('/console.js'), /重試撤銷/);
   assert.match(await api('/console.css'), /@media/);
@@ -234,12 +257,12 @@ function pauseRevoke(t) {
 
 test('a stalled cloud revoke leaves the store available and duplicate reissues share one fetch', async t => {
   const gate = pauseRevoke(t);
-  const { store, service } = await setup(t);
+  const { store, service, onCleanup } = await setup(t);
   await service.importRoster(input);
   const cloudBaseUrl = 'https://worker.example';
   await store.write('secrets', { ...await store.read('secrets'), cloudBaseUrl, adminBearerSecret: 'test' });
   const race = createRaceService({ store, onProjection: () => {} });
-  t.after(() => race.close());
+  onCleanup(() => race.close());
   await race.ready;
   let fetchCalls = 0;
   const fetchMock = t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -401,14 +424,14 @@ test('incomplete or invalid HTTP revoke ACKs leave the same intent pending until
 });
 
 test('lost ACK persists intent, blocks QR handoff, replays on restart and validates the new signed token', async t => {
-  const { store, service } = await setup(t);
+  const { store, service, onCleanup } = await setup(t);
   await service.importRoster(input);
   const p = (await store.read('roster')).participants[0];
   const requests = [];
   const offline = await http(t, { store, cloudAdminClient: { async revokeSeat(body) {
     requests.push(body);
     throw Error('do not expose internal error');
-  } } });
+  } } }, onCleanup);
   const pending = await offline('reissue', { gameCode: p.gameCode });
   assert.equal(pending.status, 'PENDING_CLOUD_REVOKE');
   assert.equal(pending.backupMentiUrl, defaults.mentiJoinUrl);
@@ -422,7 +445,7 @@ test('lost ACK persists intent, blocks QR handoff, replays on restart and valida
   const api = await http(t, { dataDir: store.dir, cloudAdminClient: { async revokeSeat(body) {
     requests.push(body);
     return { ok: true, opId: body.opId, minVer: body.minVer };
-  } } });
+  } } }, onCleanup);
   const ack = await api('reissue', { participantId: p.participantId });
   assert.equal(ack.status, 'ACKED');
   assert.deepEqual(requests[0], requests[1]);
@@ -505,9 +528,9 @@ test('accidental tier-like MAC text round trips without weakening card privacy c
 });
 
 test('duplex cards mirror backs, contain only the two expected QR payloads, and guard private data', async t => {
-  const { store, service } = await setup(t);
+  const { store, service, onCleanup } = await setup(t);
   await service.importRoster(input);
-  const api = await http(t, { store });
+  const api = await http(t, { store }, onCleanup);
   const config = await api('config', { mentiJoinUrl: 'https://www.menti.com/abc', picsContact: '陳小姐',
     picsAddress: '香港九龍', purgeDate: '2027-01-15', eventTitle: '<安全>' }, 200, 'PUT');
   const [p, second] = (await store.read('roster')).participants;

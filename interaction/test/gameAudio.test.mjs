@@ -15,12 +15,27 @@ import { createGameAudioController } from '../web/gameAudio.js';
 
 async function setup(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'interaction-audio-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const cleanups = [];
+  t.after(async () => {
+    let firstError;
+    try {
+      for (const fn of cleanups.reverse()) {
+        try {
+          await fn();
+        } catch (err) {
+          firstError ??= err;
+        }
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+    if (firstError) throw firstError;
+  });
   const store = createStore(path.join(root, 'data'));
   const events = [];
   const service = createAudioService({ store, now: () => 123, onProjection: event => events.push(event) });
   await service.ready;
-  return { root, store, service, events };
+  return { root, store, service, events, onCleanup: fn => cleanups.push(fn) };
 }
 
 function wav() {
@@ -160,13 +175,21 @@ test('backup verifies clips and settings, purge signs all removed files and remo
 });
 
 test('HTTP clip bytes, CSP, invalid commands, sanitized initial and live SSE for audio, quiz and race', async t => {
-  const { store } = await setup(t);
+  const { store, onCleanup } = await setup(t);
   await mkdir(store.audioDir());
   await writeFile(path.join(store.audioDir(), 'start.wav'), wav());
   const app = createInteractionApp({ store });
   const server = app.listen(0, '127.0.0.1');
+  onCleanup(async () => {
+    await Promise.all([
+      new Promise(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      }),
+      app.locals.close?.(),
+    ]);
+  });
   await once(server, 'listening');
-  t.after(() => new Promise(resolve => server.close(resolve)));
   const url = 'http://127.0.0.1:' + server.address().port + '/api/interaction/';
   const request = async (route, body, status = 200) => {
     const response = await fetch(url + route, body && {
