@@ -1,12 +1,53 @@
 """Run from the repository root with python -B scripts/test_onigiri_mc_rig.py."""
 import json
+import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
-import build_onigiri_mc_rig as rig
+import numpy as np
+from PIL import Image
+
+if __package__:
+    from . import build_onigiri_mc_rig as rig
+else:
+    import build_onigiri_mc_rig as rig
+
+
+def _source_archive():
+    local = rig.REPO_ROOT / "aimc"
+    if local.exists():
+        return local
+    mounted = os.environ.get("ONIGIRI_RIG_SOURCE_DIR")
+    return Path(mounted) if mounted and Path(mounted).exists() else None
+
+
+def _synthetic_pack(root):
+    folder = root / rig.PACK_REL
+    (folder / "parts").mkdir(parents=True)
+    descriptor = root / rig.DESCRIPTOR_REL
+    descriptor.parent.mkdir(parents=True)
+    parts = [{"id": f"p{i}", "bounds": {"w": 8, "h": 6}} for i in range(65)]
+    data = {"schema": 2, "canvasWidth": 64, "canvasHeight": 64, "parts": parts}
+    pack = {"id": "onigiri_mc", "props": [{"id": p["id"]} for p in parts[:15]]}
+    (folder / "rig.json").write_text(json.dumps(data), encoding="utf-8")
+    descriptor.write_text(json.dumps(pack), encoding="utf-8")
+    for part in parts:
+        Image.new("RGBA", (8, 6), "white").save(folder / "parts" / f"{part['id']}.png")
+    Image.new("RGBA", (64, 64), "white").save(folder / "avatar.png", compress_level=9)
+    return folder
+
+
+def _change_pixel(path, delta):
+    with Image.open(path) as image:
+        edited = image.copy()
+    red, green, blue, alpha = edited.getpixel((0, 0))
+    edited.putpixel((0, 0), (red ^ delta, green, blue, alpha))
+    edited.save(path)
+
 
 
 class RehearsalBuild(unittest.TestCase):
@@ -39,8 +80,8 @@ class RehearsalBuild(unittest.TestCase):
         self.assertFalse(output.exists())
 
     def test_independent_private_kit(self):
-        source = rig.REPO_ROOT / "aimc"
-        if not source.exists():
+        source = _source_archive()
+        if source is None:
             self.skipTest("private source archive not mounted")
         output = self.tmp / "first"
         verified = rig.build(source, output, backup_sources=True)
@@ -64,6 +105,7 @@ class RehearsalBuild(unittest.TestCase):
     def test_v21_candidate_manifest_and_profile_guardrails(self):
         v2 = json.loads(rig.SOURCE_PROFILE.read_text(encoding="utf-8"))
         v21 = json.loads(rig.V21_PROFILE.read_text(encoding="utf-8"))
+        self.assertEqual(v21["productDigestMode"], "rgba-sha256-v1")
         self.assertEqual(v21["profile"], "v2.1")
         self.assertEqual(v21["sources"], v2["sources"])
         self.assertEqual(len(v21["sources"]), 35)
@@ -74,8 +116,8 @@ class RehearsalBuild(unittest.TestCase):
             rig.build(self.tmp, self.tmp / "bad-profile", profile="v99")
 
     def test_v21_candidate_arm_normalization_build(self):
-        source = rig.REPO_ROOT / "aimc"
-        if not source.exists():
+        source = _source_archive()
+        if source is None:
             self.skipTest("private source archive not mounted")
         out = self.tmp / "candidate-v21"
         report = rig.build(source, out, profile="v2.1")
@@ -101,6 +143,114 @@ class RehearsalBuild(unittest.TestCase):
         for arm_id in ("arm_L", "arm_L_cheer", "arm_R_cheer"):
             self.assertIn("gripAnchor", parts[arm_id])
             self.assertEqual(len(parts[arm_id]["gripAnchor"]), 2)
+
+        self.assertEqual(report["productDigestMode"], "rgba-sha256-v1")
+        self.assertEqual(report["pngVerification"], "rgba-sha256-v1")
+        avatar = out / rig.PACK_REL / "avatar.png"
+        with Image.open(avatar) as image:
+            original = image.copy()
+        original.save(avatar, compress_level=1)
+        rebuilt = self.tmp / "rebuilt"
+        subprocess.run([sys.executable, "-B", rig.__file__, "--profile", "v2.1",
+                        "--input-root", str(source), "--output-root", str(rebuilt),
+                        "--reference-root", str(out)], check=True)
+        verified = json.loads((rebuilt / "verified-rig.json").read_text(encoding="utf-8"))
+        self.assertTrue(verified["referenceChecked"])
+        self.assertEqual(verified["products"], report["products"])
+        compressed = avatar.read_bytes()
+        _change_pixel(avatar, 1)
+        with self.assertRaisesRegex(ValueError, "avatar.png"):
+            rig.build(source, self.tmp / "edited", out, profile="v2.1")
+        avatar.write_bytes(compressed + b"changed")
+        with self.assertRaisesRegex(ValueError, "avatar.png"):
+            rig.build(source, self.tmp / "appended", out, profile="v2.1")
+
+    def test_resize_lanczos_uses_deterministic_hv_pass_order(self):
+        pixels = np.random.default_rng(42).integers(256, size=(101, 29, 4), dtype=np.uint8)
+        image = Image.fromarray(pixels)
+        horizontal = image.convert("RGBa").resize((17, 101), Image.Resampling.LANCZOS)
+        expected = horizontal.resize((17, 23), Image.Resampling.LANCZOS).convert("RGBA")
+        actual = rig.resize_lanczos(image, (17, 23))
+        np.testing.assert_array_equal(np.asarray(expected), np.asarray(actual))
+
+    def test_rgba_digest_mode_ignores_png_recompression_and_catches_tampering(self):
+        folder = _synthetic_pack(self.tmp)
+        avatar = folder / "avatar.png"
+        layer = folder / "parts/p0.png"
+        rig_path = folder / "rig.json"
+        pack_path = self.tmp / rig.DESCRIPTOR_REL
+
+        def fingerprints():
+            return rig.product_fingerprints(self.tmp, mode=rig.PRODUCT_DIGEST_RGBA)
+
+        raw = rig.product_fingerprints(self.tmp)
+        expected = fingerprints()
+        Image.new("RGBA", (64, 64), "white").save(avatar, compress_level=1)
+        self.assertNotEqual(raw["avatar.png"], rig.product_fingerprints(self.tmp)["avatar.png"])
+        self.assertEqual(expected, fingerprints())
+        data = json.loads(rig_path.read_text(encoding="utf-8"))
+        rig_path.write_text(json.dumps(data, indent=4, sort_keys=True), encoding="utf-8")
+        self.assertEqual(expected, fingerprints())
+        rig_path.write_text(json.dumps(dict(data, version="changed")), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "rig.json"):
+            rig.compare(expected, fingerprints(), "Pack")
+        rig_path.write_text(json.dumps(data), encoding="utf-8")
+        original = avatar.read_bytes()
+        _change_pixel(avatar, 1)
+        with self.assertRaisesRegex(ValueError, "avatar.png"):
+            rig.compare(expected, fingerprints(), "Pack")
+        for bad in (original + b"changed", original[:-1] + bytes([original[-1] ^ 1]),
+                    original[:-12], original[:-2], original[1:]):
+            avatar.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, "avatar.png"):
+                fingerprints()
+        for path, mode, size, color in ((avatar, "RGBA", (63, 64), "white"),
+                                        (layer, "RGBA", (8, 7), "white"),
+                                        (layer, "RGB", (8, 6), "white"),
+                                        (layer, "RGBA", (8, 6), 0)):
+            saved = original if path == avatar else path.read_bytes()
+            Image.new(mode, size, color).save(path)
+            with self.assertRaisesRegex(ValueError, path.name):
+                fingerprints()
+            path.write_bytes(saved)
+        with self.assertRaises(ValueError):
+            rig.product_fingerprints(self.tmp, mode="unknown")
+        for path, key, value in ((rig_path, "schema", 3), (pack_path, "id", "other"),
+                                 (rig_path, "canvasWidth", True)):
+            saved = path.read_bytes()
+            changed = json.loads(saved)
+            changed[key] = value
+            path.write_text(json.dumps(changed), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                fingerprints()
+            path.write_bytes(saved)
+
+    def test_compare_png_rgba_strict_and_tolerant_bounds(self):
+        expected = self.tmp / "expected"
+        actual = self.tmp / "actual"
+        _synthetic_pack(expected)
+        shutil.copytree(expected, actual)
+        avatar = actual / rig.PACK_REL / "avatar.png"
+        Image.new("RGBA", (64, 64), "white").save(avatar, compress_level=1)
+
+        def compare(limit=0):
+            return rig.compare_png_rgba(expected, actual, "Pack", max_abs_diff=limit)
+
+        self.assertEqual(list(compare().values()), [0] * 66)
+        with self.assertRaises(ValueError):
+            compare(-1)
+        _change_pixel(avatar, 1)
+        with self.assertRaisesRegex(ValueError, "avatar.png"):
+            compare()
+        self.assertEqual(compare(2)["avatar.png"], 1)
+        _change_pixel(avatar, 2)
+        with self.assertRaisesRegex(ValueError, "avatar.png"):
+            compare(2)
+        path = actual / rig.DESCRIPTOR_REL
+        data = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(dict(data, version="changed")), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "pack.json"):
+            compare(255)
 
 
 if __name__ == "__main__":

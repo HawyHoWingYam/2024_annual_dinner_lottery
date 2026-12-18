@@ -1,12 +1,15 @@
 """Rebuild the private, numbered source layers into a *new* rehearsal directory."""
 import argparse
 import hashlib
+import io
 import json
 import math
 import pathlib
 import platform
 import shutil
+import struct
 import sys
+import zlib
 from collections import deque
 import numpy as np
 import PIL
@@ -22,6 +25,11 @@ PROFILES = {
 PACK_REL = pathlib.Path("public/characters/onigiri_mc")
 DESCRIPTOR_REL = pathlib.Path("src/characters/onigiri_mc/pack.json")
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PRODUCT_DIGEST_RAW = "raw-sha256"
+PRODUCT_DIGEST_RGBA = "rgba-sha256-v1"
+PRODUCT_DIGEST_MODES = {PRODUCT_DIGEST_RAW, PRODUCT_DIGEST_RGBA}
+
 CANVAS_W = 864
 CANVAS_H = 1152
 
@@ -34,6 +42,19 @@ SRC_HAT_TOP_Y = 123.0
 STAGE_SCALE = 0.44
 DST_CENTER_X = 432.0
 DST_HAT_TOP_Y = 264.0
+
+
+def resize_lanczos(im: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """Pin pass order across Pillow versions and premultiply only once."""
+    if im.size == size:
+        return im.copy()
+    tw, th = size
+    pm = im.convert("RGBa") if im.mode == "RGBA" else im
+    if pm.width != tw:
+        pm = pm.resize((tw, pm.height), Image.Resampling.LANCZOS)
+    if pm.height != th:
+        pm = pm.resize((tw, th), Image.Resampling.LANCZOS)
+    return pm.convert("RGBA") if im.mode == "RGBA" else pm
 
 
 def read_layer(p: pathlib.Path) -> Image.Image:
@@ -49,7 +70,7 @@ def read_layer(p: pathlib.Path) -> Image.Image:
     if zero_ratio < 0.05:
         raise ValueError(f"{p} appears opaque (alpha==0 ratio {zero_ratio:.3f}); check for fake checkerboard")
     if im.size != (SRC_W, SRC_H):
-        im = im.resize((SRC_W, SRC_H), Image.Resampling.LANCZOS)
+        im = resize_lanczos(im, (SRC_W, SRC_H))
     return im
 
 
@@ -84,7 +105,7 @@ def crop_and_scale_canvas_layer(
     eff_scale = STAGE_SCALE * extra_scale
     tw = max(1, int(round(bw * eff_scale)))
     th = max(1, int(round(bh * eff_scale)))
-    resized = crop.resize((tw, th), Image.Resampling.LANCZOS)
+    resized = resize_lanczos(crop, (tw, th))
 
     if anchor_src is not None and target_src is not None:
         ax, ay = anchor_src
@@ -508,7 +529,7 @@ def expand_back_shoulder_cap(
 def fit_prop_to_max(im: Image.Image, max_w: int, max_h: int) -> Image.Image:
     w, h = im.size
     scale = min(max_w / max(1, w), max_h / max(1, h))
-    return im.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
+    return resize_lanczos(im, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))))
 
 
 def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: bool, profile_name: str = "v2") -> dict:
@@ -853,8 +874,8 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
     # Match exact master mouth dimensions (with slight +6% expressiveness)
     target_mw = max(1, int(round(mouth_w_src * 1.06 * STAGE_SCALE)))
     target_mh = max(1, int(round(mouth_h_src * 1.06 * STAGE_SCALE)))
-    cav_img = cav_raw.resize((target_mw, target_mh), Image.Resampling.LANCZOS)
-    tongue_scaled_full = tongue_raw.resize((target_mw, target_mh), Image.Resampling.LANCZOS)
+    cav_img = resize_lanczos(cav_raw, (target_mw, target_mh))
+    tongue_scaled_full = resize_lanczos(tongue_raw, (target_mw, target_mh))
     t_bb = tight_bbox(tongue_scaled_full, 10)
     cav_x = int(round(dst_mouth[0] - target_mw * 0.5))
     cav_y = int(round(dst_mouth[1] - target_mh * 0.5))
@@ -1184,7 +1205,7 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
         draw = ImageDraw.Draw(qa)
         for idx, (title, pids) in enumerate(scenarios):
             r, c = divmod(idx, 4)
-            comp = render_pose(pids).crop((0, 120, CANVAS_W, 1080)).resize((tw, th), Image.Resampling.LANCZOS)
+            comp = resize_lanczos(render_pose(pids).crop((0, 120, CANVAS_W, 1080)), (tw, th))
             bg_col = (24, 28, 38, 255) if idx % 2 == 0 else (243, 234, 215, 255)
             bg = Image.new("RGBA", (tw, th), bg_col)
             bg.alpha_composite(comp)
@@ -1247,25 +1268,128 @@ def input_files(root: pathlib.Path, expected: dict[str, str]) -> dict[str, pathl
     return found
 
 
-def product_fingerprints(root: pathlib.Path) -> dict[str, str]:
-    """Compare portable JSON values and exact PNG bytes, including the avatar."""
+def validate_png_bytes(raw: bytes, label: str) -> None:
+    if not raw.startswith(PNG_SIGNATURE):
+        raise ValueError(f"Invalid PNG signature for {label}")
+    offset = len(PNG_SIGNATURE)
+    while offset < len(raw):
+        if offset + 12 > len(raw):
+            raise ValueError(f"Truncated PNG chunk in {label}")
+        length, kind = struct.unpack_from(">I4s", raw, offset)
+        end = offset + 8 + length
+        if end + 4 > len(raw):
+            raise ValueError(f"Truncated {kind!r} in {label}")
+        crc, = struct.unpack_from(">I", raw, end)
+        if zlib.crc32(raw[offset + 4:end]) & 0xFFFFFFFF != crc:
+            raise ValueError(f"Bad {kind!r} CRC in {label}")
+        offset = end + 4
+        if kind == b"IEND":
+            if length or offset != len(raw):
+                raise ValueError(f"Invalid IEND or trailing bytes in {label}")
+            return
+    raise ValueError(f"Missing IEND in {label}")
+
+
+def inspect_png_asset(path: pathlib.Path, label: str, expected_size: tuple[int, int] | None = None
+                      ) -> tuple[bytes, tuple[int, int], bytes]:
+    try:
+        raw = path.read_bytes()
+    except OSError as err:
+        raise ValueError(f"Cannot read {label}: {err}") from err
+    validate_png_bytes(raw, label)
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.format != "PNG" or im.mode != "RGBA":
+                raise ValueError("expected an RGBA PNG")
+            size = im.size
+            if expected_size is not None and size != expected_size:
+                raise ValueError(f"expected {expected_size}, got {size}")
+            rgba_bytes = im.tobytes()
+            if not np.frombuffer(rgba_bytes, dtype=np.uint8)[3::4].any():
+                raise ValueError("empty alpha")
+    except (OSError, SyntaxError, ValueError) as err:
+        raise ValueError(f"Invalid PNG {label}: {err}") from err
+    return raw, size, rgba_bytes
+
+
+def png_rgba_digest(size: tuple[int, int], rgba_bytes: bytes) -> str:
+    return hashlib.sha256(f"RGBA:{size[0]}x{size[1]}\n".encode("ascii") + rgba_bytes).hexdigest()
+
+
+def _dimensions(data: dict, width: str, height: str, label: str) -> tuple[int, int]:
+    if not isinstance(data, dict) or any(type(data.get(k)) is not int or data[k] <= 0 for k in (width, height)):
+        raise ValueError(f"Invalid dimensions for {label}")
+    return data[width], data[height]
+
+
+def _product_metadata(root: pathlib.Path) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
     folder = root / PACK_REL
     rig = json.loads((folder / "rig.json").read_text(encoding="utf-8"))
     pack = json.loads((root / DESCRIPTOR_REL).read_text(encoding="utf-8"))
-    parts = {p["id"] for p in rig["parts"]}
-    if len(parts) != 65 or len(rig["parts"]) != 65 or len(pack["props"]) != 15:
-        raise ValueError("Incomplete v2 pack, expected 65 parts and 15 props")
+    if not isinstance(rig, dict) or rig.get("schema") != 2:
+        raise ValueError("Expected rig.json schema 2")
+    if not isinstance(pack, dict) or pack.get("id") != "onigiri_mc":
+        raise ValueError("Expected pack.json id onigiri_mc")
+
+    def ids(entries, count):
+        if not isinstance(entries, list) or len(entries) != count:
+            raise ValueError("Incomplete v2 pack, expected 65 parts and 15 props")
+        names = {p["id"] for p in entries if isinstance(p, dict) and isinstance(p.get("id"), str)}
+        if len(names) != count or "" in names:
+            raise ValueError("Missing or duplicate part or prop id")
+        return names
+
+    parts = ids(rig.get("parts"), 65)
+    if not ids(pack.get("props"), 15) <= parts:
+        raise ValueError("Pack props missing from the rig")
     if {p.stem for p in (folder / "parts").glob("*.png")} != parts:
         raise ValueError("Layer files do not correspond to the rig")
-    if any(p["id"] not in parts for p in pack["props"]):
-        raise ValueError("Pack props missing from the rig")
+    sizes = {"avatar.png": _dimensions(rig, "canvasWidth", "canvasHeight", "avatar.png")}
+    for part in sorted(rig["parts"], key=lambda p: p["id"]):
+        rel = f"parts/{part['id']}.png"
+        sizes[rel] = _dimensions(part.get("bounds"), "w", "h", rel)
     result = {}
     for key, data in (("rig.json", rig), ("pack.json", pack)):
         normalized = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         result[key] = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-    for item in [folder / "avatar.png", *sorted((folder / "parts").glob("*.png"))]:
-        result[item.relative_to(folder).as_posix()] = digest(item)
+    return result, sizes
+
+
+def product_fingerprints(root: pathlib.Path, *, mode: str = PRODUCT_DIGEST_RAW) -> dict[str, str]:
+    if not isinstance(mode, str) or mode not in PRODUCT_DIGEST_MODES:
+        raise ValueError(f"Unknown product digest mode {mode!r}")
+    result, sizes = _product_metadata(root)
+    for rel, expected_size in sizes.items():
+        raw, size, pixels = inspect_png_asset(root / PACK_REL / rel, rel, expected_size)
+        result[rel] = hashlib.sha256(raw).hexdigest() if mode == PRODUCT_DIGEST_RAW else png_rgba_digest(size, pixels)
     return result
+
+
+def compare_png_rgba(expected_root: pathlib.Path, actual_root: pathlib.Path, what: str, *,
+                     max_abs_diff: int = 0) -> dict[str, int]:
+    if not max_abs_diff >= 0:
+        raise ValueError("max_abs_diff must be nonnegative")
+    expected, sizes = _product_metadata(expected_root)
+    actual, actual_sizes = _product_metadata(actual_root)
+    compare(expected, actual, what)
+    if sizes.keys() != actual_sizes.keys():
+        raise ValueError(f"{what} mismatch: {sorted(sizes.keys() ^ actual_sizes.keys())}")
+    differences = {}
+    problems = []
+    for rel, size in sizes.items():
+        try:
+            _, _, left = inspect_png_asset(expected_root / PACK_REL / rel, rel, size)
+            _, _, right = inspect_png_asset(actual_root / PACK_REL / rel, rel, size)
+        except ValueError as err:
+            problems.append(str(err))
+            continue
+        delta = np.frombuffer(left, dtype=np.uint8).astype(np.int16) - np.frombuffer(right, dtype=np.uint8)
+        differences[rel] = int(np.abs(delta).max())
+        if differences[rel] > max_abs_diff:
+            problems.append(f"{rel} max_abs_diff={differences[rel]}")
+    if problems:
+        raise ValueError(f"{what} mismatch: {', '.join(problems)}")
+    return differences
 
 
 def compare(expected: dict[str, str], actual: dict[str, str], what: str) -> None:
@@ -1294,9 +1418,12 @@ def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | 
     profile_path = PROFILES[profile]
     validate_destination(output, source, reference)
     manifest_data = json.loads(profile_path.read_text(encoding="utf-8"))
+    digest_mode = manifest_data.get("productDigestMode", PRODUCT_DIGEST_RAW)
+    if not isinstance(digest_mode, str) or digest_mode not in PRODUCT_DIGEST_MODES:
+        raise ValueError(f"Unknown product digest mode {digest_mode!r}")
     files = input_files(source, manifest_data["sources"])
     if reference:
-        compare(manifest_data["products"], product_fingerprints(reference), "Reference Studio")
+        compare(manifest_data["products"], product_fingerprints(reference, mode=digest_mode), "Reference Studio")
     output.mkdir(parents=True, exist_ok=False)
     if backup_sources:
         backup = output / "private-backup"
@@ -1312,13 +1439,26 @@ def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | 
     geometry = json.loads(json.dumps(build_layers(files, output, qa, profile_name=profile), allow_nan=False))
     if geometry != manifest_data["geometry"]:
         raise ValueError("Source anchors or exported part pivots differ from the reference")
-    products = product_fingerprints(output)
-    compare(manifest_data["products"], products, "Rebuilt character")
+    products = product_fingerprints(output, mode=digest_mode)
+    expected = manifest_data["products"]
+    png_verification = digest_mode
+    if digest_mode == PRODUCT_DIGEST_RAW and reference is not None and products != expected:
+        if products.keys() != expected.keys() or any(
+            products[k] != expected[k] for k in products if not k.endswith(".png")
+        ):
+            compare(expected, products, "Rebuilt character")
+        # Only the manifest-verified reference can stand in for platform-specific PNG bytes.
+        compare_png_rgba(reference, output, "Rebuilt character", max_abs_diff=0)
+        png_verification = "rgba-exact-vs-reference"
+    else:
+        compare(expected, products, "Rebuilt character")
     compare(manifest_data["sources"], {name: digest(src) for name, src in files.items()}, "Input after rebuild")
     report = {
         "schema": 1,
         "profile": profile,
         "verified": True,
+        "productDigestMode": digest_mode,
+        "pngVerification": png_verification,
         "referenceStudio": manifest_data["referenceStudio"],
         "referenceChecked": bool(reference),
         "toolchain": {"python": platform.python_version(), "numpy": np.__version__, "Pillow": PIL.__version__},
