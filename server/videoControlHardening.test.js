@@ -131,11 +131,11 @@ test("frontend entry points parse as modules", () => {
 test("capture ignores modifiers, shortcuts and takeover keys but unlocks silently during panic", () => {
   let unlocks = 0;
   const state = { videoVisible: true, latestVideoState: { muted: false } };
-  const dom = { stageUnlockBtn: {}, stageVideo: { muted: true }, lineStatus: { textContent: "" } };
+  const dom = { stageUnlockBtn: { blur() {} }, stageVideo: { muted: true }, lineStatus: { textContent: "" } };
   const projection = { owns: () => true, panicked: () => false, unlock: () => unlocks++ };
-  const functions = ["videoAudioAllowed", "setAutoplayMuted", "unlockStageAudio", "handleAudioUnlockGesture"];
+  const functions = ["setButtonHidden", "videoAudioAllowed", "setAutoplayMuted", "unlockStageAudio", "handleAudioUnlockGesture"];
   const gesture = vm.runInNewContext(functions.map(name => fn(stage, name)).join("\n") + "\nhandleAudioUnlockGesture", {
-    state, projection, dom, mcShortcut: e => e.key === "x", pendingUnlockUntil: 0, sendVideoTelemetry() {}
+    state, projection, dom, document: { activeElement: null }, mcShortcut: e => e.key === "x", pendingUnlockUntil: 0, sendVideoTelemetry() {}
   });
   const key = extra => gesture({ type: "keydown", isTrusted: true, ...extra });
   for (const event of [{ key: "Shift" }, { code: "MetaLeft" }, { key: "x", shiftKey: true },
@@ -282,7 +282,8 @@ test("deadlines stay active while a response body stalls", async () => {
       json: () => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
     })
   };
-  const get = vm.runInNewContext(fn(stage, "fetchJson") + "\n(" + fn(stage, "getJson") + ")", sandbox);
+  const stageClientSeams = fs.readFileSync(path.join(__dirname, "../product/src/lottery/stageClientSeams.cjs"), "utf8");
+  const get = vm.runInNewContext(fn(stageClientSeams, "fetchJson") + "\n(" + fn(stage, "getJson") + ")", sandbox);
   await assert.rejects(get("/", { timeoutMs: 5 }), { code: "REQUEST_TIMEOUT" });
   const request = vm.runInNewContext("(" + fn(admin, "apiRequest") + ")", sandbox);
   const result = await request("/", { timeoutMs: 5 });
@@ -290,7 +291,7 @@ test("deadlines stay active while a response body stalls", async () => {
   assert.equal(result.status, 0);
   assert.match(fn(admin, "handleAvatarPrebake"), /timeoutMs: 180000/);
   assert.match(fn(stage, "sendVideoTelemetry"), /6000/);
-  assert.match(stage, /projection\.panic\(.*timeoutMs: 6000/);
+  assert.match(stage, /projection\.panic\([\s\S]*?timeoutMs: 6000/);
 });
 
 test("reveal SFX respect effective stage and video suppression", () => {

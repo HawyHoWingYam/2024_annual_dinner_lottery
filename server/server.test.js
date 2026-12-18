@@ -276,7 +276,8 @@ test("static routes return text/html, /admin redirects, and /api handles CORS cl
     fixture,
     dataDir: fixture.dataDir,
     cacheDir: fixture.cacheDir,
-    staticDir: fixture.staticDir
+    staticDir: fixture.staticDir,
+    avatarBridge: { ...createStubAvatarBridge(), studioUrl: "http://127.0.0.1:5173" }
   });
 
   const indexRes = await fetch(`${srv.baseUrl}/`);

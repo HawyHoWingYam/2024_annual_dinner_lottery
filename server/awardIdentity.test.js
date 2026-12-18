@@ -112,7 +112,7 @@ test("legacy cache cannot count the same ambiguous speech key twice", async t =>
 
 const { buildAwardStageView } = require("./showController");
 const { publicAward } = require("./lotteryRounds");
-const { buildAwardCoverScript, buildAwardWinnerScript } = require("./speechPlan");
+const { buildAwardCoverScript, buildAwardWinnerScript, sanitizeWinnerName } = require("./speechPlan");
 
 test("CSV identities stay private and map to the same speech keys across page sizes", () => {
   const names = ["陳 Ａｌｉｃｅ", "山田かな", "陳 Ａｌｉｃｅ", "李 Ken カナ", "王"];
@@ -148,8 +148,8 @@ test("CSV identities stay private and map to the same speech keys across page si
         const index = stage.globalStartIndex + localIndex;
         const original = section.winners[index];
         assert.equal(index, keys.length);
-        assert.deepEqual(row, { name: original.name, department: "", note: "" });
-        assert.deepEqual(view.winners[localIndex], row);
+        assert.deepEqual(row, { name: sanitizeWinnerName(original.name), department: "", note: "" });
+        assert.deepEqual(view.winners[localIndex], { name: original.name, department: "", note: "" });
         keys.push(buildAwardWinnerKey(stage.sectionId, index, original));
       });
     }

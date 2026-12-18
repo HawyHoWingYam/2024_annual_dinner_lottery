@@ -318,6 +318,7 @@ test("legacy I/O failures are transient and healthy coverage is memoized", t => 
   const dir = temporary(t);
   seed(dir);
   const svc = service(t, dir, mp3);
+  fs.mkdirSync(path.join(svc.overridesDir, cue.voiceId), { recursive: true });
   const original = fs.lstatSync;
   for (const code of ["EACCES", "EPERM", "EIO"]) {
     try {
@@ -352,8 +353,14 @@ test("corrupt WAV falls through to hash MP3 and invalidates coverage", t => {
   fs.mkdirSync(folder, { recursive: true });
   fs.writeFileSync(path.join(folder, cue.clipKey + ".wav"), "broken");
   const before = svc.inspectCacheCoverage();
-  assert.equal(svc.resolveCachedClip(cue).source, "cache");
-  assert.notStrictEqual(svc.inspectCacheCoverage(), before);
+  const cached = svc.resolveCachedClip(cue);
+  assert.equal(cached.source, "cache");
+  assert.strictEqual(svc.inspectCacheCoverage(), before);
+  fs.writeFileSync(cached.filePath, "broken");
+  assert.equal(svc.resolveCachedClip(cue), null);
+  const after = svc.inspectCacheCoverage();
+  assert.notStrictEqual(after, before);
+  assert.equal(after.readyTotal, 0);
 });
 
 test("pack misses invalidate coverage and quarantine never admits legacy audio", async t => {
@@ -388,7 +395,7 @@ test("partial write is removed and cleanup cannot mask rename error", async t =>
     const rename = t.mock.method(fs, "renameSync", () => { throw Object.assign(new Error("rename"), { code: "EPERM" }); });
     t.mock.method(fs, "rmSync", () => { throw new Error("cleanup"); });
     await assert.rejects(svc.synthesizeToCache(cue), /rename/);
-    assert.equal(rename.mock.callCount(), 3);
+    assert.equal(rename.mock.callCount(), 4);
   } finally {
     t.mock.reset();
   }
@@ -413,7 +420,7 @@ test("watch callbacks contain exceptions and close prevents late synthesis from 
     const count = watch.mock.callCount();
     const pending = svc.synthesizeToCache(cue);
     svc.close();
-    await pending;
+    await assert.rejects(pending, /已關閉/);
     trigger();
     svc.refreshPacks();
     assert.equal(watch.mock.callCount(), count);
@@ -455,14 +462,18 @@ test("NaN concurrency still runs all jobs and synthesis shares clip limits", asy
   assert.equal(result.synthesizedCount + result.cachedCount, result.totalJobs);
   const text = "你好！[JA]こんにちは[/JA]";
   let now = 1000;
-  t.mock.method(Date, "now", () => now);
-  const slow = service(t, dir, ({ timeoutMs }) => {
-    assert.equal(timeoutMs, 8000);
-    now += 8001;
-    return mp3();
-  });
-  await assert.rejects(slow.synthesizeToCache({ text, force: true, timeoutMs: NaN }), /逾時/);
-  const large = service(t, dir, () => Buffer.alloc(9 * 1024 * 1024));
+  try {
+    t.mock.method(Date, "now", () => now);
+    const slow = service(t, dir, ({ timeoutMs }) => {
+      assert.equal(timeoutMs, 8000);
+      now += 8001;
+      return mp3();
+    });
+    await assert.rejects(slow.synthesizeToCache({ text, force: true, timeoutMs: NaN }), /逾時/);
+  } finally {
+    t.mock.reset();
+  }
+  const large = service(t, dir, () => Buffer.alloc(17 * 1024 * 1024));
   await assert.rejects(large.synthesizeToCache({ text, force: true }), /過大/);
 });
 
