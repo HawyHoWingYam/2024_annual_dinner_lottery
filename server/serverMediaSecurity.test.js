@@ -7,7 +7,12 @@ const { EventEmitter, once } = require("node:events");
 const http = require("node:http");
 const { Writable } = require("node:stream");
 const ttsModule = require("./ttsService");
+const { parse } = require("csv-parse/sync");
+const csvData = require("./csvData");
+const help = require("./help");
+const showController = require("./showController");
 const {
+  neutralizeCsvFormulaCell,
   createApp, createSseHub, isWindowsReservedFilename, validateExactVideoFilename, unlinkFileWithRetry,
   isAllowedHostHeader, isAllowedCorsOrigin, cryptoRandomFloat
 } = require("./server");
@@ -51,6 +56,92 @@ async function fixture(t, options = {}) {
   }
   return { app, api, videos, dataDir, cacheDir, staticDir, upload, uploadUrl, remove };
 }
+
+async function postJson(url, body, status = 200) {
+  const response = await fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  });
+  const result = await response.json();
+  assert.equal(response.status, status, result.error);
+  return result;
+}
+
+test("video control passes the current live revision and preserves rejection details", async t => {
+  const { api } = await fixture(t);
+  const url = api + "/admin/videos/control";
+  const avatar = api + "/admin/avatar/control";
+  const stale = { ok: false, code: "STALE_VIDEO_COMMAND", error: "stale command" };
+  const control = t.mock.method(showController, "applyVideoControl", () => ({ ...stale, status: 409 }));
+  async function checkConflict(director) {
+    const { state, ...failure } = await postJson(url, { action: "stop" }, 409);
+    assert.deepEqual(failure, stale);
+    assert.ok(director.liveRevision);
+    assert.deepEqual(control.mock.calls.at(-1).arguments[3], { liveRevision: director.liveRevision });
+    assert.equal(state.director.liveRevision, director.liveRevision);
+    assert.equal(state.director.panicRevision, director.panicRevision);
+  }
+  const initial = await (await fetch(api + "/admin/state")).json();
+  await checkConflict(initial.director);
+  const panic = await postJson(avatar, { action: "panic-hide" });
+  const restored = await postJson(avatar, {
+    action: "restore", panicRevision: panic.state.director.panicRevision
+  });
+  assert.notEqual(restored.state.director.liveRevision, initial.director.liveRevision);
+  control.mock.mockImplementation(() => stale);
+  await checkConflict(restored.state.director);
+
+  control.mock.mockImplementation(() => ({ ...stale, status: 422 }));
+  assert.deepEqual(await postJson(url, {}, 422), stale);
+  const plain = { ok: false, error: "invalid command" };
+  control.mock.mockImplementation(() => plain);
+  assert.deepEqual(await postJson(url, {}, 400), plain);
+});
+
+test("SEC-15 escapes only formula-leading CSV cells", () => {
+  for (const prefix of ["=", "+", "-", "@", "\t", "\r"]) {
+    for (const spaces of ["", " ", "   "]) {
+      const value = spaces + prefix + "1+1";
+      assert.equal(neutralizeCsvFormulaCell(value), "'" + value);
+    }
+  }
+  for (const value of ["TKT-0001", "2026-12-18T00:00:00Z", "P01", "王小明", "Alice", "", null, undefined, 0]) {
+    assert.equal(neutralizeCsvFormulaCell(value), String(value ?? ""));
+  }
+});
+
+test("SEC-15 escapes drawn names only in the HTTP audit download", async t => {
+  const names = ['=HYPERLINK("http://evil","x")', "+cmd|' /C calc'!A0", "-2+3", "@SUM(1,2)", "\t=1+1", "\r=1+1"];
+  // Inject after parsing so roster whitespace trimming cannot remove the tab or CR.
+  const load = csvData.loadDataFiles;
+  t.mock.method(csvData, "loadDataFiles", dir => {
+    const data = load(dir);
+    names.forEach((name, i) => { data.participants[i].name = name; });
+    return data;
+  });
+  const { api, cacheDir } = await fixture(t, { random: () => 0 });
+  await postJson(api + "/stage/presence", { stageId: "csv-test" });
+  const state = await (await fetch(api + "/state")).json();
+  await postJson(api + "/draw", {
+    prizeId: state.selectedPrizeId, requestId: "csv-test", expectedVersion: state.version, roundId: state.nextRoundId
+  });
+  const { records } = help.loadState(cacheDir);
+  for (const name of names) assert.ok(records.some(record => record.name === name), name);
+  const response = await fetch(api + "/admin/export/csv");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "text/csv; charset=utf-8");
+  assert.equal(response.headers.get("content-disposition"), 'attachment; filename="lottery_audit_results.csv"');
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  const bytes = Buffer.from(await response.arrayBuffer());
+  assert.deepEqual(bytes.subarray(0, 3), Buffer.from([0xef, 0xbb, 0xbf]));
+  const [headers, ...rows] = parse(bytes, { bom: true });
+  assert.equal(headers.length, 13);
+  assert.deepEqual(headers, help.AUDIT_HEADERS);
+  const raw = records.map(help.recordToAuditRow);
+  assert.deepEqual(rows, raw.map(row => row.map(cell => names.includes(cell) ? "'" + cell : cell)));
+  const disk = fs.readFileSync(path.join(cacheDir, "lottery_results.csv"));
+  assert.deepEqual(disk, Buffer.from(help.buildAuditCsv(records)));
+  assert.deepEqual(parse(disk, { bom: true }), [headers, ...raw]);
+});
 
 test("SEC-01 Host requires a canonical loopback or bound address", () => {
   for (const host of ["127.0.0.1:8090", "localhost:8090", "[::1]:8090"]) {

@@ -53,6 +53,17 @@ function resolveBindHost(rawHost = process.env.HOST) {
 
 const MAX_SPEAK_RAW_TEXT_LENGTH = 2000;
 
+function neutralizeCsvFormulaCell(value) {
+  const str = String(value ?? "");
+  return /^[ ]*[=+\-@\t\r]/.test(str) ? "'" + str : str;
+}
+
+// Keep the recovery audit byte-for-byte intact. Only downloads get spreadsheet escaping.
+function buildDownloadAuditCsv(records = []) {
+  const rows = records.map(rec => help.recordToAuditRow(rec).map(neutralizeCsvFormulaCell));
+  return csvData.formatCsv(help.AUDIT_HEADERS, rows, { bom: true });
+}
+
 function cryptoRandomFloat() {
   return randomInt(0, 0x100000000) / 0x100000000;
 }
@@ -1450,7 +1461,8 @@ function createApp({
   // 10. GET /api/admin/export/csv
   apiRouter.get("/admin/export/csv", (req, res) => {
     if (lotteryStore.error) return res.status(503).json({ ok: false, error: lotteryStore.error });
-    const csvContent = help.buildAuditCsv(state.records);
+    const csvContent = buildDownloadAuditCsv(state.records);
+    res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader("Content-Disposition", 'attachment; filename="lottery_audit_results.csv"');
     return res.send(Buffer.from(csvContent, "utf8"));
@@ -1599,9 +1611,21 @@ function createApp({
   // 13. Seamless Video Deck & Playlist Endpoints
   apiRouter.post("/admin/videos/control", (req, res) => {
     const playlist = getCurrentPlaylist();
-    const result = showController.applyVideoControl(showState, playlist, req.body || {});
+    const result = showController.applyVideoControl(
+      showState,
+      playlist,
+      req.body || {},
+      { liveRevision: director.view().liveRevision }
+    );
     if (!result.ok) {
-      return res.status(400).json({ ok: false, error: result.error });
+      const stale = typeof result.code === "string" && /^STALE_/i.test(result.code);
+      const status = Number.isInteger(result.status) ? result.status : stale ? 409 : 400;
+      return res.status(status).json({
+        ok: false,
+        ...(result.code ? { code: result.code } : {}),
+        error: result.error,
+        ...(status === 409 ? { state: buildAdminState() } : {})
+      });
     }
     // Check the resolved mode, including playlist defaults and next/prev.
     if (lotteryStore.active() && result.showState.video.active && result.showState.video.mode === "fullscreen") {
@@ -2268,6 +2292,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  neutralizeCsvFormulaCell,
+  buildDownloadAuditCsv,
   createSseHub,
   isWindowsReservedFilename,
   validateExactVideoFilename,
