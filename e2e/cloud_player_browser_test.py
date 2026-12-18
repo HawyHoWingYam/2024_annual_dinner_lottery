@@ -8,9 +8,11 @@ import json
 import os
 from pathlib import Path
 import struct
+import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -37,6 +39,13 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headed", action="store_true")
     return parser.parse_args(argv)
+
+
+def _headers_absent_in_sparse_checkout(public_dir=None):
+    directory = PUBLIC_DIR if public_dir is None else Path(public_dir)
+    if (directory / "_headers").exists():
+        return False
+    return not directory.exists() or not any(directory.iterdir())
 
 
 def parse_headers_file(path):
@@ -427,10 +436,47 @@ class CloudPlayerUnitTest(unittest.TestCase):
     def test_configuration(self):
         self.assertEqual(ROOT, Path(__file__).resolve().parents[1])
         self.assertFalse(parse_args([]).headed)
-        headers = dict(parse_headers_file(PUBLIC_DIR / "_headers"))
+        headers_path = PUBLIC_DIR / "_headers"
+        if _headers_absent_in_sparse_checkout(PUBLIC_DIR):
+            self.skipTest("sparse checkout omits interaction/cloud/public/_headers")
+        headers = dict(parse_headers_file(headers_path))
         for name in ("Content-Security-Policy", "X-Content-Type-Options",
                      "X-Frame-Options", "Referrer-Policy"):
             self.assertTrue(headers[name])
+
+    def test_sparse_checkout_headers_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            public_dir = Path(tmp) / "public"
+            with patch(f"{__name__}.PUBLIC_DIR", public_dir):
+                with self.assertRaises(unittest.SkipTest):
+                    self.test_configuration()
+
+                public_dir.mkdir()
+                with self.assertRaises(unittest.SkipTest):
+                    self.test_configuration()
+
+                index = public_dir / "index.html"
+                index.touch()
+                with self.assertRaises(FileNotFoundError):
+                    self.test_configuration()
+                index.unlink()
+
+                headers_path = public_dir / "_headers"
+                headers = (
+                    "/*\n"
+                    "  X-Content-Type-Options: nosniff\n"
+                    "  X-Frame-Options: DENY\n"
+                    "  Referrer-Policy: no-referrer\n"
+                )
+                headers_path.write_text(headers, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Content-Security-Policy"):
+                    self.test_configuration()
+
+                headers_path.write_text(
+                    headers + "  Content-Security-Policy: default-src 'self'\n",
+                    encoding="utf-8",
+                )
+                self.test_configuration()
 
     def test_damm(self):
         # app.js validCode reaches state 9 after 12345, then 0 after the final 9.
