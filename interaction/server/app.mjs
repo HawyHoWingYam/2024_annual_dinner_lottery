@@ -10,6 +10,12 @@ import { createRosterService, findParticipant, hasCloudConfig } from './rosterSe
 import { renderBlankSparesHtml, renderPrintSheetHtml, renderSingleCardHtml, validateConfig } from './cardRenderer.mjs';
 
 const configFields = Object.keys(defaults);
+let gsapUrl;
+try {
+  gsapUrl = import.meta.resolve('gsap/dist/gsap.min.js');
+} catch {
+  gsapUrl = new URL('../node_modules/gsap/dist/gsap.min.js', import.meta.url);
+}
 const selectConfig = obj => Object.fromEntries(configFields.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
 
 export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions } = {}) {
@@ -34,24 +40,24 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     for (const client of clients) send(client, message);
   }
   const event = snapshot => 'event: projection\ndata: ' + JSON.stringify(snapshot) + '\n\n';
-  function snapshotWithLiveState(snapshot) {
-    return { ...snapshot, race: race.getPublicRaceView(), audio: audio.getPublicAudioView() };
+  function snapshotWithLiveState(snapshot, { raceView, audioView } = {}) {
+    return { ...snapshot, race: raceView ?? race.getPublicRaceView(), audio: audioView ?? audio.getPublicAudioView() };
   }
-  const projection = async () => snapshotWithLiveState(await quiz.getPublicProjectionState());
-  async function broadcastProjection() {
-    if (clients.size) broadcast(event(await projection()));
+  const projection = async overrides => snapshotWithLiveState(await quiz.getPublicProjectionState(), overrides);
+  async function broadcastProjection(overrides) {
+    if (clients.size) broadcast(event(await projection(overrides)));
   }
-  const audio = createAudioService({ store, onProjection: broadcastProjection });
+  const audio = createAudioService({ store, onProjection: audioView => broadcastProjection({ audioView }) });
   app.locals.audioService = audio;
   const quiz = createQuizService({
     store, watcherStatus: () => watcher.status(),
     onProjection(snapshot) {
-      broadcast(event(snapshotWithLiveState(snapshot)));
+      if (clients.size) broadcast(event(snapshotWithLiveState(snapshot)));
     },
   });
   const race = createRaceService({
     ...raceOptions, store,
-    onProjection: broadcastProjection,
+    onProjection: raceView => broadcastProjection({ raceView }),
   });
   app.locals.raceService = race;
   const watcher = createDownloadsWatcher({
@@ -183,7 +189,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.post('/quiz/watcher/scan', async (req, res) => res.json(await watcher.scanNow()));
   app.get('/vendor/gsap.min.js', (req, res) => {
     res.set('Content-Type', 'application/javascript; charset=utf-8');
-    res.sendFile(fileURLToPath(new URL('../node_modules/gsap/dist/gsap.min.js', import.meta.url)));
+    res.sendFile(fileURLToPath(gsapUrl));
   });
   api.get('/audio/state', (req, res) => res.json(audio.getAdminState()));
   api.put('/audio/settings', async (req, res) => res.json(await audio.updateSettings(req.body)));

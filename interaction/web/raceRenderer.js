@@ -72,9 +72,18 @@ export function createRaceRenderer(stage) {
   }
   setInterval(clock, 80);
 
-  return (race, show) => {
+  const validSeq = seq => Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
+  function resetBaseline(seq = 0) {
+    lastSeq = validSeq(seq);
+  }
+  window.addEventListener?.('interaction:race-baseline', event => resetBaseline(event?.detail?.seq));
+
+  function render(race, show, baseline = false) {
+    if (baseline) resetBaseline(race?.lastCue?.seq);
     if (!race) return;
-    if (race.lastCue?.seq > lastSeq) {
+    if (!race.lastCue) {
+      lastSeq = 0;
+    } else if (!baseline && race.lastCue.seq > lastSeq) {
       lastSeq = race.lastCue.seq;
       window.dispatchEvent(new CustomEvent('interaction:race-cue', { detail: race.lastCue }));
     }
@@ -88,6 +97,8 @@ export function createRaceRenderer(stage) {
     const published = race.state === 'PUBLISHED';
     const ranking = published ? race.sealedResult?.ranking ?? [] : [];
     const charge = race.mode === 'charge';
+    const batchIntervalSec = Number.isFinite(race.batchIntervalMs) && race.batchIntervalMs > 0
+      ? race.batchIntervalMs / 1000 : 5;
     stage.classList.toggle('charge', charge);
     $('raceMode').textContent = modes[race.mode];
     const winner = ranking.some(r => r.rank === 1);
@@ -110,11 +121,14 @@ export function createRaceRenderer(stage) {
       move(runner, 'left', fraction * 100 + '%', immediate);
       metric.textContent = '人均 ' + team.avgDisplay;
       target.textContent = charge ? '目標 ' + race.chargeTarget : '';
-      const checkpoint = charge && team.reachedSeq ? team.reachedSeq * 5 + 's' : '';
+      const elapsedSec = team.reachedSeq ? Math.round(team.reachedSeq * batchIntervalSec * 1000) / 1000 : 0;
+      const checkpoint = charge && team.reachedSeq ? elapsedSec + 's' : '';
       badge.textContent = race.state === 'LOBBY' ? team.activeCount + ' 人就緒' :
         [rank === 1 ? '🥇' : rank ? '#' + rank : '', checkpoint].filter(Boolean).join(' ');
     }
     $('coopCount').textContent = race.coopTotal.toLocaleString() + ' / ' + race.coopTarget.toLocaleString();
     move($('coopFill'), 'scaleX', Math.min(1, race.coopTotal / race.coopTarget), immediate);
-  };
+  }
+  render.resetBaseline = resetBaseline;
+  return render;
 }

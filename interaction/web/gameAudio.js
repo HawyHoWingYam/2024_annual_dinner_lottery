@@ -179,8 +179,17 @@ export function createGameAudioController({
     enqueue(cue.id === 'leader_change' ? 'leader_' + cue.teamId : cue.id);
   }
 
+  const validSeq = seq => Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
   function sync(audio, baseline = false, raceCueSeq = 0) {
-    if (baseline) lastRaceCueSeq = raceCueSeq;
+    const cue = audio?.manualCue;
+    if (baseline) {
+      const seq = validSeq(raceCueSeq);
+      lastRaceCueSeq = seq;
+      lastManualCueSeq = validSeq(cue?.seq);
+      if (typeof CustomEvent === 'function') {
+        windowObj.dispatchEvent?.(new CustomEvent('interaction:race-baseline', { detail: { seq } }));
+      }
+    }
     enabled = audio?.enabled === true;
     const stopped = !enabled || audio.stopSeq > lastStopSeq;
     if (stopped) stopNow();
@@ -190,10 +199,9 @@ export function createGameAudioController({
     route(audio.sinkId);
     unlockBtn.hidden = !enabled || unlocked;
     if (!enabled || !routed) status();
-    const cue = audio.manualCue;
-    if (cue?.seq > lastManualCueSeq) {
+    if (!baseline && cue?.seq > lastManualCueSeq) {
       lastManualCueSeq = cue.seq;
-      if (!baseline && !stopped) enqueue(cue.id);
+      if (!stopped) enqueue(cue.id);
     }
   }
 

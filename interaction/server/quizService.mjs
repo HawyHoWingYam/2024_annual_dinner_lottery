@@ -50,6 +50,12 @@ function projection(state) {
 }
 
 export function createQuizService({ store, onProjection = () => {}, watcherStatus = () => ({ running: false }) }) {
+  let cachedProjection = null;
+  let cacheVersion = 0;
+  function invalidateProjectionCache() {
+    cachedProjection = null;
+    cacheVersion++;
+  }
   const read = async () => {
     await store.ready;
     return store.read('quiz');
@@ -57,9 +63,16 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
   const change = fn => store.withLock(async () => fn(await read()));
   async function commit(state, action, actor, details) {
     const snapshot = projection(state);
-    await store.write('quiz', state);
+    invalidateProjectionCache();
+    try {
+      await store.write('quiz', state);
+    } finally {
+      // A cold read started during the write may still hold the previous file.
+      invalidateProjectionCache();
+    }
+    cachedProjection = snapshot;
     await store.audit(action, actor, details);
-    onProjection(snapshot);
+    onProjection(structuredClone(snapshot));
   }
   async function rosterByCode() {
     const { participants } = await store.read('roster');
@@ -98,7 +111,14 @@ export function createQuizService({ store, onProjection = () => {}, watcherStatu
 
   return {
     async getAdminState() { return admin(await read()); },
-    async getPublicProjectionState() { return projection(await read()); },
+    invalidateProjectionCache,
+    async getPublicProjectionState() {
+      if (cachedProjection !== null) return structuredClone(cachedProjection);
+      const version = cacheVersion;
+      const snapshot = projection(await read());
+      if (version === cacheVersion) cachedProjection = snapshot;
+      return structuredClone(snapshot);
+    },
 
     updateSettings(patch, actor) {
       return change(async state => {

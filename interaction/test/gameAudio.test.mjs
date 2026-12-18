@@ -254,8 +254,28 @@ function player() {
   const race = (seq, id, teamId) => windowObj.dispatchEvent(
     new CustomEvent('interaction:race-cue', { detail: { seq, id, teamId } }));
   const sync = (patch, ...args) => controller.sync({ ...defaults, enabled: true, ...patch }, ...args);
-  return { ...nodes, sync, race, audioEl, tones, sinks, plays, stream };
+  return { ...nodes, sync, race, audioEl, tones, sinks, plays, stream, windowObj };
 }
+
+test('reconnect quietly lowers both cue sequences and announces the race baseline', async () => {
+  const { windowObj, sync, race, audioUnlockBtn, audioEl, plays } = player();
+  const baselines = [];
+  windowObj.addEventListener('interaction:race-baseline', e => baselines.push(e.detail.seq));
+  const manual = seq => ({ manualCue: { id: 'prize_poll_intro', seq } });
+  sync(manual(100), true, 200);
+  await audioUnlockBtn.onclick();
+  plays.length = 0;
+  sync(manual(3), true, 5);
+  sync(manual(3));
+  race(5, 'countdown');
+  assert.deepEqual(plays, []);
+  race(6, 'start');
+  audioEl.onended();
+  sync(manual(4));
+  assert.deepEqual(plays, ['/api/interaction/audio/clip/start', '/api/interaction/audio/clip/prize_poll_intro']);
+  sync({}, true, -1);
+  assert.deepEqual(baselines, [200, 5, 0]);
+});
 
 test('B3 drops locked, replayed and displaced cues, routes once per sink and clears synchronously', async () => {
   const { audioUnlockBtn, race, sync, audioEl, plays, sinks } = player();

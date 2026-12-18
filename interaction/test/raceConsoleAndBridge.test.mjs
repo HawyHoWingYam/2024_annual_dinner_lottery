@@ -13,6 +13,7 @@ import { RaceCore } from '../cloud/src/raceCore.js';
 import { createStore } from '../server/store.mjs';
 import { createRaceService } from '../server/raceService.mjs';
 import { createInteractionApp } from '../server/app.mjs';
+import { createGameAudioController } from '../web/gameAudio.js';
 import { createBackup, verifyBackup, purgeData } from '../scripts/interactionBackup.mjs';
 
 async function fixture(t) {
@@ -161,6 +162,76 @@ async function http(t) {
   }
   return { ...f, url, base, app, request };
 }
+
+test('SSE race ticks and HTTP projections share the sanitized quiz cache', async t => {
+  const { app, store, request, base, tick } = await http(t);
+  const { quizService: quiz, raceService: race } = app.locals;
+  const { read, write } = store;
+  let reads = 0;
+  store.read = key => {
+    if (key === 'quiz') reads++;
+    return read(key);
+  };
+  const events = await fetch(base + 'events', { signal: AbortSignal.timeout(8000) });
+  try {
+    assert.equal(events.status, 200);
+    await request('public/projection');
+    assert.equal(reads, 1);
+    await race.createRound({ allowEmptyTeams: true });
+    await race.startCountdown();
+    for (let i = 0; i < 12; i++) {
+      tick(500);
+      await race.refresh();
+      await request('public/projection');
+    }
+    assert.equal(reads, 1);
+    await quiz.setStageView('race', 'staff');
+    assert.equal((await request('public/projection')).stageView, 'race');
+    assert.equal(reads, 2);
+    await quiz.updateSettings({ prizeCount: 4 }, 'staff');
+    const snapshot = await quiz.getPublicProjectionState();
+    assert.equal(snapshot.settingsSummary.prizeCount, 4);
+    snapshot.settingsSummary.prizeCount = 999;
+    assert.equal((await request('public/projection')).settingsSummary.prizeCount, 4);
+    assert.equal(reads, 3);
+    await quiz.lockSettings('staff');
+    await request('public/projection');
+    assert.equal(reads, 4);
+    quiz.invalidateProjectionCache();
+    await request('public/projection');
+    assert.equal(reads, 5);
+    store.write = (key, state) => {
+      if (key === 'quiz') throw new Error('write failed');
+      return write(key, state);
+    };
+    await assert.rejects(quiz.setStageView('draw', 'staff'), /write failed/);
+    assert.equal((await request('public/projection')).stageView, 'race');
+    assert.equal(reads, 7);
+  } finally {
+    store.write = write;
+    await events.body.cancel();
+  }
+});
+
+test('a delayed cold read during a quiz write cannot replace the committed projection', async t => {
+  const { app, store } = await http(t);
+  const quiz = app.locals.quizService;
+  const { read, write } = store;
+  const gate = Promise.withResolvers();
+  let pending;
+  store.write = async (key, state) => {
+    if (key === 'quiz') {
+      const previous = await read(key);
+      store.read = name => name === 'quiz' ? gate.promise.then(() => previous) : read(name);
+      pending = quiz.getPublicProjectionState();
+    }
+    return write(key, state);
+  };
+  await quiz.setStageView('race', 'staff');
+  gate.resolve();
+  assert.equal((await pending).stageView, 'standby');
+  assert.equal((await quiz.getPublicProjectionState()).stageView, 'race');
+});
 
 test('HTTP controls validate options and credentials, GSAP serves locally, projection and SSE share a safe view', async t => {
   const { request, url, base, store, app } = await http(t);
@@ -405,9 +476,7 @@ test('A3 disables countdown for empty teams and only permits publication after s
   assert.ok(get('publish').disabled);
 });
 
-test('B3 keeps six lanes, gates medals and unlocks, and delivers each cue once', async t => {
-  const { service, tick } = await fixture(t);
-  const race = await service();
+async function rendererFixture() {
   const nodes = new Map(), events = [], tweens = [];
   const node = () => ({
     dataset: {}, children: [], classList: { toggle() {} }, style: {}, textContent: '',
@@ -419,13 +488,59 @@ test('B3 keeps six lanes, gates medals and unlocks, and delivers each cue once',
   }
   get('mascot').content = { firstElementChild: { cloneNode: node } };
   const source = await readFile(new URL('../web/raceRenderer.js', import.meta.url), 'utf8');
+  const windowObj = Object.assign(new EventTarget(), {
+    matchMedia: () => ({ matches: false }),
+    gsap: { to: (el, props) => tweens.push([el, props]), fromTo() {} },
+  });
+  windowObj.addEventListener('interaction:race-cue', e => events.push(e));
   const render = runInNewContext(source.replace('export function', 'function') +
     '\ncreateRaceRenderer(document.getElementById("raceStage"))', {
     document: { getElementById: get, createElement: node },
-    window: { matchMedia: () => ({ matches: false }), dispatchEvent: e => events.push(e),
-      gsap: { to: (el, props) => tweens.push([el, props]), fromTo() {} } },
+    window: windowObj,
     CustomEvent, performance: { now: () => 0 }, setInterval() {},
   });
+  return { get, render, events, tweens, windowObj };
+}
+
+test('B3 resumes lower race sequences after explicit, audio and cleared baselines', async () => {
+  const { render, events, windowObj, get } = await rendererFixture();
+  const audio = createGameAudioController({ windowObj, documentObj: { getElementById: get },
+    audioEl: { pause() {} } });
+  const cue = (seq, baseline) => render({ lastCue: { seq, id: 'start' } }, false, baseline);
+  cue(100);
+  cue(50, true);
+  cue(50);
+  cue(51);
+  audio.sync({ enabled: false, sinkId: '', stopSeq: 0 }, true, 10);
+  cue(10);
+  cue(11);
+  render({ lastCue: null }, false);
+  cue(2);
+  render.resetBaseline();
+  cue(1);
+  assert.deepEqual(events.map(e => e.detail.seq), [100, 51, 11, 2, 1]);
+});
+
+test('charge labels use the batch interval in seconds with a five-second fallback', async t => {
+  const { service } = await fixture(t);
+  const race = await service();
+  await race.createRound({ mode: 'charge' });
+  const view = race.getPublicRaceView();
+  const { render, get } = await rendererFixture();
+  for (const [batchIntervalMs, reachedSeq, expected] of [
+    [10000, 2, '20s'], [2500, 1, '2.5s'], [2500, 2, '5s'], [300, 3, '0.9s'],
+    ...[undefined, 0, -1000, NaN, Infinity, '300'].map(ms => [ms, 2, '10s']),
+  ]) {
+    view.teams[0].reachedSeq = reachedSeq;
+    render({ ...view, state: 'RUNNING', batchIntervalMs }, true);
+    assert.equal(get('lanes').children[0].children[3].textContent, expected);
+  }
+});
+
+test('B3 keeps six lanes, gates medals and unlocks, and delivers each cue once', async t => {
+  const { service, tick } = await fixture(t);
+  const race = await service();
+  const { render, get, events, tweens } = await rendererFixture();
   const update = () => render(race.getPublicRaceView(), true);
   await race.createRound({ mode: 'charge', chargeTarget: 1, coopTarget: 1 });
   await race.populate({ perTeam: 1 });
