@@ -67,7 +67,7 @@ def local_file(value, base=Path()):
     if (str(path).startswith(("//", "\\\\")) or
             any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
                 for p in (*reversed(path.parents), path)) or not path.is_file()):
-        raise ValueError("Missing or linked local file")
+        raise ValueError(f"Missing or linked local file: {path.name}" if path.name else "Missing or linked local file")
     return path
 
 
