@@ -127,9 +127,9 @@ function simulateRoundTraffic(core, now, autoTap) {
   }
 }
 
-export function createRaceService({ store, onProjection = () => {}, now = Date.now, fetchImpl = fetch }) {
+export function createRaceService({ store, onProjection = () => {}, now = Date.now, fetchImpl = fetch, cloudTimeoutMs = 4000 }) {
   let data, credentials, config = {}, core = new RaceCore(), autoTap = true;
-  let view, telemetry, timer, closed = false, polling = false;
+  let view, telemetry, timer, immediate, bgAbort, closed = false;
   let lastLeader, lastChange, sprint, seq = now() * 1000;
   const stop = new AbortController();
   const operations = new Map();
@@ -143,28 +143,51 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     return structuredClone({ ...view, telemetry, history: data.history, hasCloudConfig: configured(),
       cloudBaseUrl: credentials.url, allowEmptyTeams: config.allowEmptyTeams === true,
       minTeamDenom: count(config.minTeamDenom, 1),
+      pendingCloudAbortUrl: data.pendingCloudAbortUrl ?? null,
+      pendingCloudRoundId: data.pendingCloudRound?.roundId ?? null,
+      pendingCloudRoundUrl: data.pendingCloudRound?.cloudBaseUrl ?? null,
       pendingCloudAbortRoundId: data.pendingCloudAbortRoundId ?? null });
   }
 
-  async function cloud(path, body) {
+  async function cloud(path, body, { signal, baseUrl } = {}) {
     if (!configured()) throw problem('CLOUD_NOT_CONFIGURED', 409);
+    const combined = AbortSignal.any([stop.signal, AbortSignal.timeout(cloudTimeoutMs), ...(signal ? [signal] : [])]);
+    const { promise, reject } = Promise.withResolvers();
+    // A custom transport or body reader may ignore the signal. Promise.race
+    // also observes a late rejection after the abort wins.
+    const abort = () => reject(combined.reason);
+    let response, reply;
     try {
-      const response = await fetchImpl(credentials.url + '/api/admin/' + path, {
-        method: body ? 'POST' : 'GET', redirect: 'error',
+      combined.throwIfAborted();
+      combined.addEventListener('abort', abort);
+      response = await Promise.race([promise, fetchImpl((baseUrl ?? credentials.url) + '/api/admin/' + path, {
+        method: body ? 'POST' : 'GET', redirect: 'error', signal: combined,
         headers: { Authorization: 'Bearer ' + credentials.bearer, 'Content-Type': 'application/json' },
-        body: body && JSON.stringify(body), signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4000)]),
-      });
-      const reply = await response.json();
-      if (!response.ok || reply?.ok === false) {
-        const known = ['INVALID_STATE', 'ROUND_MISMATCH', 'ZERO_TEAM_BLOCKED', 'OP_ID_REUSED', 'UNAUTHORIZED'];
-        throw problem(known.includes(reply?.code) ? reply.code : 'CLOUD_REJECTED', 409);
+        body: body && JSON.stringify(body),
+      })]);
+      combined.throwIfAborted();
+      if (![401, 403].includes(response.status)) {
+        reply = await Promise.race([promise, response.json()]);
+        combined.throwIfAborted();
       }
-      if (body && (reply.ok !== true || reply.opId !== body.opId)) throw problem('INVALID_ACK', 502);
-      return reply;
-    } catch (err) {
-      if (err.status === 409) throw err;
+    } catch {
+      throw problem('CLOUD_UNAVAILABLE', 502);
+    } finally {
+      combined.removeEventListener('abort', abort);
+    }
+    const { status } = response;
+    if (status === 401 || status === 403) throw problem('UNAUTHORIZED', 401);
+    if (status >= 500 || status === 408 || status === 429 ||
+        (!response.ok && !(status >= 400 && reply && typeof reply === 'object' && !Array.isArray(reply)))) {
       throw problem('CLOUD_UNAVAILABLE', 502);
     }
+    if (!response.ok || reply?.ok === false) {
+      const known = ['INVALID_STATE', 'ROUND_MISMATCH', 'ZERO_TEAM_BLOCKED', 'OP_ID_REUSED'];
+      throw problem(known.includes(reply?.code) ? reply.code : 'CLOUD_REJECTED', 409);
+    }
+    if (body && (reply?.ok !== true || reply.opId !== body.opId ||
+        (baseUrl && status !== 200))) throw problem('INVALID_ACK', 502);
+    return reply;
   }
 
   function detect(previous, next) {
@@ -204,44 +227,58 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     if (timer || closed || (!reconcile && !active(view.state))) return;
     const simInterval = Math.max(5, Math.min(250, Math.floor(
       Math.min(core.countdownMs, core.batchIntervalMs, core.graceMs) / 5)));
-    const current = setInterval(() => {
-      if (polling) return;
-      polling = true;
-      run(() => current === timer && refresh()).catch(() => {}).finally(() => { polling = false; });
-    }, data.sourceMode === 'cloud' ? 500 : simInterval);
+    const current = setInterval(backgroundRefresh, data.sourceMode === 'cloud' ? 500 : simInterval);
     timer = current;
     timer.unref();
   }
+  function backgroundRefresh() {
+    if (bgAbort || closed) return;
+    const controller = bgAbort = new AbortController();
+    run(() => !controller.signal.aborted && refresh(undefined, false, { signal: controller.signal }))
+      .catch(() => {}).finally(() => { if (bgAbort === controller) bgAbort = null; });
+  }
   function cancel() {
+    bgAbort?.abort();
+    clearTimeout(immediate);
     clearInterval(timer);
     timer = null;
   }
 
-  async function accept(raw, actor, { persist = true, silent = false } = {}) {
+  async function accept(raw, actor, { persist = true, silent = false, clearFallback = false,
+    nextData = clearFallback ? { ...data, fallbackMode: 'none' } : data,
+    nextConfig = config, nextCore = core, nextTap = autoTap } = {}) {
     if (closed) return;
     const previous = view;
-    const roundConfig = raw?.roundId === previous?.roundId || raw?.roundId === config.roundId ? config : {};
+    const roundConfig = raw?.roundId === nextConfig.roundId ? nextConfig : {};
     const snapshot = sanitize(raw, roundConfig);
-    config = roundConfig;
     const changed = previous?.roundId !== snapshot.roundId || previous?.state !== snapshot.state;
-    const next = { sourceMode: data.sourceMode, fallbackMode: data.fallbackMode, connected: true, ...snapshot,
+    const matchedPendingCreate = nextData.sourceMode === 'cloud' &&
+      Boolean(nextData.pendingCloudRound && snapshot.roundId === nextData.pendingCloudRound.roundId);
+    const fallbackMode = matchedPendingCreate ? 'none' : nextData.fallbackMode;
+    const next = { sourceMode: nextData.sourceMode, fallbackMode, connected: true, ...snapshot,
       lastCue: previous?.roundId === snapshot.roundId && unfinished(snapshot.state) ? previous.lastCue : null };
-    const cues = silent ? [] : detect(previous, next);
     const record = terminal(next.state) && !data.history.some(h =>
       h.sourceMode === next.sourceMode && h.roundId === next.roundId && h.state === next.state) ? summary(next) : null;
     await store.withLock(async () => {
-      if (persist || changed) {
+      const switching = nextData.sourceMode !== data.sourceMode;
+      if (persist || changed || nextData.pendingCloudRound || nextData !== data || next.fallbackMode !== data.fallbackMode) {
         // Persist only a whitelist, with team keys in the engine's format.
         const lastSnapshot = { ...snapshot, countdownStartAt: count(raw.countdownStartAt, null),
           teams: Object.fromEntries(snapshot.teams.map(t => [t.teamId, t])),
-          allowEmptyTeams: config.allowEmptyTeams === true, minTeamDenom: count(config.minTeamDenom, 1) };
-        const saved = { ...data, lastSnapshot, history: record ? [...data.history, record] : data.history };
+          allowEmptyTeams: roundConfig.allowEmptyTeams === true, minTeamDenom: count(roundConfig.minTeamDenom, 1) };
+        const saved = { ...nextData, fallbackMode, lastSnapshot, history: record ? [...data.history, record] : data.history };
+        if (next.sourceMode === 'cloud') delete saved.pendingCloudRound;
         await store.write('race', saved);
         data = saved;
-        if (record) await store.audit('RACE_' + next.state, actor, record);
       }
+      if (switching) cancel();
+      core = nextCore;
+      autoTap = nextTap;
+      config = roundConfig;
+      const cues = silent ? [] : detect(previous, next);
       telemetry = Object.fromEntries(Object.keys(defaults.telemetry).map(k => [k, count(raw.telemetry?.[k])]));
       view = next;
+      if (record) await store.audit('RACE_' + next.state, actor, record);
       if (!silent) {
         for (const cue of cues.length ? cues : [next.lastCue]) {
           view = { ...next, lastCue: cue };
@@ -254,30 +291,47 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     } else cancel();
   }
 
-  async function clearPendingCloudAbort(roundId, actor, reason) {
-    await store.withLock(async () => {
-      if (data.pendingCloudAbortRoundId !== roundId) return;
-      const saved = { ...data };
+  // Caller holds the store lock. Keep the marker and its origin inseparable.
+  async function clearPending(actor, reason, clearAbort = true) {
+    const saved = { ...data };
+    const aborting = clearAbort && data.pendingCloudAbortRoundId;
+    const roundId = aborting ? data.pendingCloudAbortRoundId : data.pendingCloudRound.roundId;
+    const cloudBaseUrl = aborting ? data.pendingCloudAbortUrl || credentials.url : data.pendingCloudRound.cloudBaseUrl;
+    if (clearAbort) {
       delete saved.pendingCloudAbortRoundId;
+      delete saved.pendingCloudAbortUrl;
+    }
+    if (reason === 'operator_cleared') delete saved.pendingCloudRound;
+    await store.write('race', saved);
+    data = saved;
+    await store.audit('RACE_CLOUD_ABORT_RECONCILED', actor, { roundId, cloudBaseUrl, reason });
+  }
+
+  async function persistPendingCloudRound(pending) {
+    await store.withLock(async () => {
+      const saved = { ...data };
+      if (pending) saved.pendingCloudRound = pending;
+      else delete saved.pendingCloudRound;
       await store.write('race', saved);
       data = saved;
-      await store.audit('RACE_CLOUD_ABORT_RECONCILED', actor, { roundId, reason });
     });
   }
 
-  async function reconcilePendingCloudAbort(actor) {
+  async function reconcilePendingCloudAbort(actor, { signal } = {}) {
     const roundId = data.pendingCloudAbortRoundId;
     if (!roundId) return;
+    const targetUrl = data.pendingCloudAbortUrl || credentials.url;
+    if (!targetUrl || targetUrl !== credentials.url) throw problem('PENDING_CLOUD_ABORT', 409);
+    let reason = 'aborted';
     try {
-      await cloud('abort', { opId: 'fallback-abort-' + roundId, roundId });
-      await clearPendingCloudAbort(roundId, actor, 'aborted');
+      await cloud('abort', { opId: 'fallback-abort-' + roundId, roundId }, { signal, baseUrl: targetUrl });
     } catch (err) {
-      if (err.status === 409 && ['INVALID_STATE', 'ROUND_MISMATCH'].includes(err.code)) {
-        await clearPendingCloudAbort(roundId, actor, err.code);
-        return;
-      }
-      throw err;
+      if (err.status !== 409 || !['INVALID_STATE', 'ROUND_MISMATCH'].includes(err.code)) throw err;
+      reason = err.code;
     }
+    await store.withLock(() => {
+      if (data.pendingCloudAbortRoundId === roundId) return clearPending(actor, reason);
+    });
   }
 
   async function disconnected(reconcile = false) {
@@ -291,34 +345,51 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     schedule(reconcile);
   }
 
-  async function refresh(actor, persist = false) {
+  function copyCore() {
+    return Object.assign(new RaceCore(), structuredClone(core));
+  }
+
+  async function refresh(actor, persist = false, options = {}) {
     if (closed) return;
     if (data.sourceMode === 'local-sim') {
       const time = now();
-      simulateRoundTraffic(core, time, autoTap);
-      if (terminal(core.state)) core.telemetry.connectedSockets = 0;
-      return accept(core.getAdminSnapshot(time), actor, { persist });
+      const nextCore = options.nextCore ?? copyCore();
+      simulateRoundTraffic(nextCore, time, options.nextTap ?? autoTap);
+      if (terminal(nextCore.state)) nextCore.telemetry.connectedSockets = 0;
+      return accept(nextCore.getAdminSnapshot(time), actor, { ...options, nextCore, persist });
     }
-    const hadPendingAbort = Boolean(data.pendingCloudAbortRoundId);
+    const { signal } = options;
+    const reconcile = persist || Boolean(data.pendingCloudAbortRoundId || data.pendingCloudRound);
     try {
-      if (hadPendingAbort) await reconcilePendingCloudAbort(actor);
-      const raw = await cloud('snapshot');
-      await accept(raw, actor, { persist: persist || hadPendingAbort });
+      if (data.pendingCloudRound && data.pendingCloudRound.cloudBaseUrl !== credentials.url) {
+        throw problem('PENDING_CLOUD_ROUND', 409);
+      }
+      await reconcilePendingCloudAbort(actor, { signal });
+      const raw = await cloud('snapshot', undefined, { signal });
+      await accept(raw, actor, { ...options, persist: reconcile });
     } catch (error) {
-      await disconnected(persist || hadPendingAbort || Boolean(data.pendingCloudAbortRoundId));
+      if (!signal?.aborted && error.status) await disconnected(reconcile);
       throw error;
     }
   }
 
   const ready = store.ready.then(async () => {
     data = await store.read('race');
-    if (!['local-sim', 'cloud'].includes(data.sourceMode) || !fallbacks.includes(data.fallbackMode) ||
+    const pending = data.pendingCloudRound;
+    if ((data.pendingCloudAbortUrl !== undefined && (!data.pendingCloudAbortRoundId || !cloudUrl(data.pendingCloudAbortUrl))) ||
+        (pending !== undefined && (!validRound(pending?.roundId) || !cloudUrl(pending.cloudBaseUrl) ||
+          typeof pending.opId !== 'string' || !/^[\w.:-]{1,128}$/.test(pending.opId))) ||
+        !['local-sim', 'cloud'].includes(data.sourceMode) || !fallbacks.includes(data.fallbackMode) ||
         (data.pendingCloudAbortRoundId !== undefined && data.pendingCloudAbortRoundId !== null &&
           !validRound(data.pendingCloudAbortRoundId))) {
       throw problem('INVALID_RACE_STORE', 500);
     }
     data.history = readHistory(data.history);
     configure(await store.read('secrets'));
+    if (pending) pending.cloudBaseUrl = cloudUrl(pending.cloudBaseUrl);
+    if (data.pendingCloudAbortRoundId) {
+      data.pendingCloudAbortUrl = cloudUrl(data.pendingCloudAbortUrl) || credentials.url || undefined;
+    }
     if (closed) return;
     const saved = data.lastSnapshot;
     config = saved ?? {};
@@ -327,8 +398,10 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       ...sanitize(raw, config), lastCue: null };
     telemetry = { ...defaults.telemetry };
     if (data.sourceMode === 'cloud') {
-      schedule(Boolean(data.pendingCloudAbortRoundId));
-      await refresh().catch(() => {});
+      schedule(Boolean(data.pendingCloudAbortRoundId || pending));
+      bgAbort = new AbortController();
+      await refresh(undefined, false, { signal: bgAbort.signal }).catch(() => {});
+      bgAbort = null;
     } else if (saved && unfinished(saved.state)) {
       // An interrupted rehearsal has no surviving seat engine. Never invent a result.
       await accept({ ...saved, state: 'ABORTED', serverNow: now() }, 'restart', { silent: true });
@@ -354,19 +427,56 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     }
     for (const key of ['adminBearerSecret', 'playerHmacSecret']) {
       if (!Object.hasOwn(body, key)) continue;
-      if (typeof body[key] !== 'string' || !/^[!-~]{1,4096}$/.test(body[key])) throw problem('INVALID_CREDENTIAL');
+      if (typeof body[key] !== 'string' || !/^[!-~]{6,4096}$/.test(body[key]) || new Set(body[key]).size < 3) {
+        throw problem('INVALID_CREDENTIAL');
+      }
       patch[key] = body[key];
     }
-    if (unfinished(view.state) && data.sourceMode === 'cloud' && patch.cloudBaseUrl &&
-        patch.cloudBaseUrl !== credentials.url) throw problem('ROUND_ACTIVE', 409);
+    const originChanged = Boolean(patch.cloudBaseUrl && credentials.url && patch.cloudBaseUrl !== credentials.url);
+    const clearedBearer = originChanged && !Object.hasOwn(patch, 'adminBearerSecret');
+    if (clearedBearer) patch.adminBearerSecret = '';
+    const clearAbort = body.clearPendingCloudAbort === true;
+    const clearRound = clearAbort || body.clearPendingCloudRound === true;
+    const url = patch.cloudBaseUrl;
+    const target = data.pendingCloudAbortUrl || credentials.url;
+    if (url && data.pendingCloudAbortRoundId && url !== target && !clearAbort) {
+      throw problem('PENDING_CLOUD_ABORT', 409);
+    }
+    if (url && data.pendingCloudRound && url !== data.pendingCloudRound.cloudBaseUrl && !clearRound) {
+      throw problem('PENDING_CLOUD_ROUND', 409);
+    }
+    if (unfinished(view.state) && data.sourceMode === 'cloud' && url && url !== credentials.url &&
+        !(data.pendingCloudAbortRoundId && url === target) &&
+        !(clearAbort && !view.connected && data.pendingCloudAbortRoundId === view.roundId)) {
+      throw problem('ROUND_ACTIVE', 409);
+    }
     await store.withLock(async () => {
+      if ((clearAbort && data.pendingCloudAbortRoundId) || (clearRound && data.pendingCloudRound)) {
+        await clearPending(body.actor, 'operator_cleared', clearAbort);
+      }
       const secrets = { ...await store.read('secrets'), ...patch };
       await store.write('secrets', secrets);
       configure(secrets);
-      await store.audit('RACE_CLOUD_CONFIG', body.actor, { updated: Object.keys(patch).length });
+      await store.audit('RACE_CLOUD_CONFIG', body.actor, {
+        updated: Object.keys(patch).length, ...(clearedBearer && { clearedBearer: true }),
+      });
     });
-    if (data.sourceMode === 'cloud') await refresh(body.actor, true);
+    if (data.sourceMode === 'cloud') {
+      if (configured()) await refresh(body.actor, true);
+      else await disconnected(false);
+    }
     return getAdminState();
+  }
+
+  function markAbort(saved) {
+    if (unfinished(view.state)) {
+      saved.pendingCloudAbortRoundId = view.roundId;
+      saved.pendingCloudAbortUrl = (data.pendingCloudAbortRoundId === view.roundId && data.pendingCloudAbortUrl) || credentials.url;
+    } else {
+      saved.pendingCloudAbortRoundId = data.pendingCloudRound.roundId;
+      saved.pendingCloudAbortUrl = data.pendingCloudRound.cloudBaseUrl;
+    }
+    delete saved.pendingCloudRound;
   }
 
   async function source(sourceMode, actor, force = false) {
@@ -375,22 +485,22 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       if (sourceMode === 'cloud') await refresh(actor, true);
       return getAdminState();
     }
-    const forced = force === true && data.sourceMode === 'cloud' && sourceMode === 'local-sim' &&
-      unfinished(view.state) && !view.connected;
+    const forced = force === true && data.sourceMode === 'cloud' && !view.connected &&
+      (unfinished(view.state) || Boolean(data.pendingCloudRound));
+    if (!forced && data.sourceMode === 'cloud' && data.pendingCloudRound) await refresh(actor, true);
     if (unfinished(view.state) && !forced) throw problem('ROUND_ACTIVE', 409);
-    const abandonedRoundId = forced ? view.roundId : null;
-    if (sourceMode === 'cloud' && data.pendingCloudAbortRoundId) {
+    if (sourceMode === 'cloud') {
+      if (data.pendingCloudRound && data.pendingCloudRound.cloudBaseUrl !== credentials.url) {
+        throw problem('PENDING_CLOUD_ROUND', 409);
+      }
       await reconcilePendingCloudAbort(actor);
     }
-    const raw = sourceMode === 'cloud' ? await cloud('snapshot') : new RaceCore().getAdminSnapshot(now());
-    sanitize(raw);
-    cancel();
-    config = {};
-    core = new RaceCore();
-    data.sourceMode = sourceMode;
-    data.fallbackMode = 'none';
-    if (abandonedRoundId) data.pendingCloudAbortRoundId = abandonedRoundId;
-    await accept(raw, actor);
+    const nextData = { ...data, sourceMode, fallbackMode: 'none' };
+    if (forced) markAbort(nextData);
+    const abandonedRoundId = nextData.pendingCloudAbortRoundId;
+    const nextCore = new RaceCore();
+    const raw = sourceMode === 'cloud' ? await cloud('snapshot') : nextCore.getAdminSnapshot(now());
+    await accept(raw, actor, { nextData, nextCore, nextConfig: {} });
     await store.audit('RACE_SOURCE', actor, { sourceMode, ...(forced && { forced: true, abandonedRoundId }) });
     return getAdminState();
   }
@@ -398,19 +508,19 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   async function populate({ perTeam = 20, autoTap: tap = true, actor }) {
     if (data.sourceMode !== 'local-sim' || core.state !== 'LOBBY') throw problem('INVALID_STATE', 409);
     if (!count(perTeam) || perTeam > 1000 || typeof tap !== 'boolean') throw problem('INVALID_CONFIG');
-    core.seats.clear();
-    autoTap = tap;
+    const nextCore = copyCore();
+    nextCore.seats.clear();
     const time = now();
     for (const team of TEAM_IDS) {
       for (let i = 0; i < perTeam; i++) {
         const nonce = 'sim_' + team + '_' + i;
-        core.claimSeat(nonce, team, 1, time);
-        core.seats.get(nonce).jitter = Math.random();
+        nextCore.claimSeat(nonce, team, 1, time);
+        nextCore.seats.get(nonce).jitter = Math.random();
       }
     }
-    core.telemetry.wsAccepted += core.seats.size;
-    core.telemetry.connectedSockets = core.seats.size;
-    await refresh(actor, true);
+    nextCore.telemetry.wsAccepted += nextCore.seats.size;
+    nextCore.telemetry.connectedSockets = nextCore.seats.size;
+    await refresh(actor, true, { nextCore, nextTap: tap });
     return getAdminState();
   }
 
@@ -418,97 +528,106 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     const { actor, opId = randomUUID() } = body;
     if (typeof opId !== 'string' || !/^[\w.:-]{1,128}$/.test(opId)) throw problem('INVALID_OP');
     const saved = operations.get(opId);
-    const args = name === 'round' ? roundOptions(body, opId) :
+    const isCloud = data.sourceMode === 'cloud';
+    const creating = name === 'round';
+    const options = creating ? roundOptions(body, opId) : null;
+    if (isCloud && !saved && (data.pendingCloudRound || (creating && data.pendingCloudAbortRoundId))) {
+      await refresh(actor, true);
+    }
+    const args = options ??
       { roundId: body.roundId === undefined ? (saved ? saved.roundId : view.roundId) : body.roundId };
     const key = JSON.stringify([data.sourceMode, name, args]);
     if (saved) {
       if (saved.key !== key) throw problem('OP_ID_REUSED', 409);
       return { ...getAdminState(), opId, replayed: true };
     }
-    if (name !== 'round' && args.roundId !== view.roundId) throw problem('ROUND_MISMATCH', 409);
-    if (name === 'publish' && data.sourceMode === 'cloud' && data.pendingCloudAbortRoundId &&
+    if (['publish', 'countdown'].includes(name) && isCloud && data.pendingCloudAbortRoundId &&
         args.roundId === data.pendingCloudAbortRoundId) {
       throw problem('INVALID_STATE', 409);
     }
+    if (!creating && args.roundId !== view.roundId) throw problem('ROUND_MISMATCH', 409);
     if (name === 'round' && data.history.some(h => h.roundId === args.roundId && h.sourceMode === data.sourceMode)) {
       throw problem('ROUND_ID_REUSED', 409);
     }
-    if (data.sourceMode === 'cloud') {
+    const changesConfig = creating || name === 'reset';
+    const staged = changesConfig ? { clearFallback: true, nextConfig: args } : {};
+    if (isCloud) {
+      if (!configured()) throw problem('CLOUD_NOT_CONFIGURED', 409);
+      if (creating) await persistPendingCloudRound({ roundId: args.roundId, opId, cloudBaseUrl: credentials.url });
       const payload = { opId, ...args };
-      try {
-        await cloud(name, payload);
-      } catch (err) {
-        if (closed || err.status !== 502) throw err;
-        // Retry an ambiguous write with exactly the same RaceRoom operation key.
-        try { await cloud(name, payload); }
-        catch (retryError) {
-          await disconnected(true);
-          throw retryError;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await cloud(name, payload);
+          break;
+        } catch (err) {
+          if (!closed && attempt === 1 && err.status === 502) continue;
+          if (!closed && (err.status === 409 || (attempt === 1 && err.status === 401))) {
+            if (creating) await persistPendingCloudRound(null);
+          } else await disconnected(true);
+          throw err;
         }
       }
     } else {
       const time = now();
-      simulateRoundTraffic(core, time, autoTap);
+      const nextCore = copyCore();
+      staged.nextCore = nextCore;
+      simulateRoundTraffic(nextCore, time, autoTap);
       const result = {
-        round: () => core.createRound(args),
-        countdown: () => core.startCountdown(time), publish: () => core.publish(),
-        abort: () => core.abort(), reset: () => core.reset(),
+        round: () => nextCore.createRound(args),
+        countdown: () => nextCore.startCountdown(time), publish: () => nextCore.publish(),
+        abort: () => nextCore.abort(), reset: () => nextCore.reset(),
       }[name]();
       if (!result.ok) throw problem(result.code, 409);
     }
-    if (name === 'round' || name === 'reset') {
-      config = args;
-      data.fallbackMode = 'none';
-    }
-    await refresh(actor, true);
+    await refresh(actor, true, staged);
     operations.set(opId, { key, roundId: args.roundId });
     return { ...getAdminState(), opId };
   }
 
   async function fallback(mode, actor, abortActive) {
     if (!fallbacks.includes(mode)) throw problem('INVALID_FALLBACK');
-    let pendingCloudAbort = null;
-    if (mode !== 'none' && unfinished(view.state)) {
-      if (abortActive !== true) throw problem('ROUND_ACTIVE', 409);
-      if (data.sourceMode === 'cloud' && data.pendingCloudAbortRoundId === view.roundId) {
-        pendingCloudAbort = view.roundId;
-      } else {
-        try {
-          await command('abort', { actor });
-          if (view.state !== 'ABORTED') throw problem('ROUND_ACTIVE', 409);
-        } catch (err) {
-          if (data.sourceMode !== 'cloud' || err.status !== 502) throw err;
-          pendingCloudAbort = view.roundId;
-        }
-      }
-    }
+    const needsAbort = mode !== 'none' && (unfinished(view.state) || Boolean(data.pendingCloudRound));
+    if (needsAbort && abortActive !== true) throw problem('ROUND_ACTIVE', 409);
+    if (needsAbort && data.sourceMode === 'local-sim') await command('abort', { actor });
+    const saved = { ...data, fallbackMode: mode };
+    if (needsAbort && data.sourceMode === 'cloud') markAbort(saved);
+    const pending = data.sourceMode === 'cloud' && saved.pendingCloudAbortRoundId;
     await store.withLock(async () => {
-      data.fallbackMode = mode;
-      if (pendingCloudAbort) data.pendingCloudAbortRoundId = pendingCloudAbort;
-      await store.write('race', data);
+      await store.write('race', saved);
+      data = saved;
+      view = { ...view, fallbackMode: mode, ...(pending && { connected: false }), lastCue: null };
       await store.audit('RACE_FALLBACK', actor, {
-        fallbackMode: mode, roundId: view.roundId,
-        ...(pendingCloudAbort && { pendingCloudAbortRoundId: pendingCloudAbort }),
+        fallbackMode: mode, roundId: pending || view.roundId,
+        ...(pending && { pendingCloudAbortRoundId: pending,
+          ...(saved.pendingCloudAbortUrl && { pendingCloudAbortUrl: saved.pendingCloudAbortUrl }) }),
       });
-      view = { ...view, fallbackMode: mode, ...(pendingCloudAbort && { connected: false }), lastCue: null };
       await onProjection(getPublicRaceView());
     });
-    if (pendingCloudAbort) schedule(true);
+    if (pending) {
+      schedule(true);
+      clearTimeout(immediate);
+      immediate = setTimeout(backgroundRefresh, 0).unref();
+    }
     return getAdminState();
+  }
+
+  function operate(fn) {
+    bgAbort?.abort();
+    return run(fn);
   }
 
   return {
     ready, getPublicRaceView, getAdminState,
-    updateCloudConfig: body => run(() => updateCloudConfig(body)),
-    setSourceMode: (mode, actor, force = false) => run(() => source(mode, actor, force)),
-    createRound: (body = {}) => run(() => command('round', body)),
-    populate: (body = {}) => run(() => populate(body)),
-    startCountdown: (body = {}) => run(() => command('countdown', body)),
-    publish: (body = {}) => run(() => command('publish', body)),
-    abort: (body = {}) => run(() => command('abort', body)),
-    reset: (body = {}) => run(() => command('reset', body)),
-    setFallbackMode: (mode, actor, abortActive = false) => run(() => fallback(mode, actor, abortActive)),
-    refresh: () => run(refresh),
+    updateCloudConfig: body => operate(() => updateCloudConfig(body)),
+    setSourceMode: (mode, actor, force = false) => operate(() => source(mode, actor, force)),
+    createRound: (body = {}) => operate(() => command('round', body)),
+    populate: (body = {}) => operate(() => populate(body)),
+    startCountdown: (body = {}) => operate(() => command('countdown', body)),
+    publish: (body = {}) => operate(() => command('publish', body)),
+    abort: (body = {}) => operate(() => command('abort', body)),
+    reset: (body = {}) => operate(() => command('reset', body)),
+    setFallbackMode: (mode, actor, abortActive = false) => operate(() => fallback(mode, actor, abortActive)),
+    refresh: () => operate(refresh),
     close() {
       closed = true;
       cancel();
