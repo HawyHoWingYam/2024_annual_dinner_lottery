@@ -1,6 +1,6 @@
 # Annual dinner lottery and Cantonese MC
 
-[简体中文](README-ZH_CN.MD) · [繁中現場操作卡](docs/operator-card.md) · [Windows launcher](docs/start-show.md) · [CI](docs/ci.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) · [GLOSSARY](GLOSSARY.md)
+[简体中文](README-ZH_CN.MD) · [Docs index](docs/INDEX.md) · [繁中現場操作卡](docs/operator-card.md) · [Windows launcher](docs/start-show.md) · [CI](docs/ci.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [GLOSSARY](GLOSSARY.md)
 
 Run the draw, fixed award lists, video and the MC from one Windows computer. The projection owns the MC audio and the character. One or two control windows can operate the same show. Start with an isolated rehearsal to keep test draws away from event records.
 
@@ -48,7 +48,16 @@ The demo has two voices, five personalities and seven emotions. [Cantonese perfo
 
 ### Optional live conversion on the same computer
 
-Install 64-bit Python 3.12 with the Windows launcher. Check model permissions first. On Blackwell (`sm_120`, e.g. RTX 5060 Ti 16GB), isolate live ONNX from offline rendering. In `artifacts\mc-onnx` choose **one** live runtime. The CPU file pins `onnxruntime==1.23.2`. For MeanVC2 or RVC, substitute the GPU file (`onnxruntime-gpu==1.23.2` plus CUDA 12 / cuDNN 9 DLLs). `--install` only downloads if needed, verifies and prepares the LLVC reference model.
+Install 64-bit Python 3.12 with the Windows launcher and check model permissions first. The workstation uses four isolated Python 3.12 environments under the gitignored `artifacts\` directory. Create only the ones you need.
+
+| Environment | Purpose and dependencies |
+| --- | --- |
+| `artifacts\mc-onnx` | Live ONNX conversion. Choose **one** runtime from `requirements-voice.txt` (CPU, `onnxruntime==1.23.2`) or `requirements-voice-gpu.txt` (GPU, `onnxruntime-gpu==1.23.2` plus CUDA 12 / cuDNN 9 DLLs). Never install PyTorch here. |
+| `artifacts\voice-gpu-py312` | Non-Qwen offline GPU TTS (`render_voice_gpu.py`), Cantonese viseme alignment (`align_visemes.py --backend ctc`), Python unit tests and PyTorch `rvc-pth-v2`. For Blackwell (`sm_120`), install PyTorch 2.7+ (`cu128`) fresh. Never copy a CUDA 12.4 environment. |
+| `artifacts\qwen-tts-py312` | PyTorch `cu128` and `qwen-tts` for offline CC0 Cantonese MC packs and 13 B3 PA cues. This keeps the pinned `transformers` version separate from `artifacts\voice-gpu-py312`. |
+| `artifacts\e2e-pw` | Install `playwright==1.58.0` and `server\scripts\requirements-audition.txt` for local `e2e/` browser suites. Use installed Windows Edge or Chrome without downloading Chromium or modifying `artifacts\mc-onnx`. |
+
+The commands below set up live ONNX and create the separate PyTorch environment. Run `live_voice.py --install` only to download, verify and prepare the LLVC reference model.
 
 ```powershell
 py -3.12 -m venv .\artifacts\mc-onnx
@@ -62,13 +71,13 @@ py -3.12 -m venv .\artifacts\voice-gpu-py312
 $gpu = (Resolve-Path .\artifacts\voice-gpu-py312\Scripts\python.exe).Path
 ```
 
-Reserve `artifacts\voice-gpu-py312` for non-Qwen offline GPU TTS (`render_voice_gpu.py`), Cantonese CTC mouth timing (`align_visemes.py`) and PyTorch `rvc-pth-v2`. Install PyTorch 2.7+ (`cu128`) and backend packages separately. Neither requirements file installs PyTorch. Keep it out of `mc-onnx` and build fresh on Blackwell instead of copying a CUDA 12.4 environment. For live PyTorch RVC, also install the GPU requirements and RVC runner there and append `-VoicePython $gpu` to the RVC command. See the [production guide](docs/voice-production.md).
+Install PyTorch and the required backend packages separately in `artifacts\voice-gpu-py312`. For live PyTorch RVC, also install the GPU requirements and RVC runner there and append `-VoicePython $gpu` to the RVC command. See the [production guide](docs/voice-production.md).
 
-LLVC always uses `CPUExecutionProvider`. `-Inference` accepts only `auto` or `cpu`. The CUDA probe allows 90 seconds for Blackwell PTX JIT (about 30 seconds cold, under a second warm with NVIDIA ComputeCache).
+**RTX 5060 Ti 16GB (`sm_120` / `cu128`) qualification**
 
-On RTX 5060 Ti (`sm_120`), `-VoiceEngine meanvc2-cuda` defaults to [hybrid execution](server/scripts/meanvc_engine.py). The dynamic-INT8 `content_80ms.onnx` encoder uses `CPUExecutionProvider` (up to four threads). `dit_40ms.onnx` and `vocoder.onnx` use `CUDAExecutionProvider`. An RMS gate suppresses silence. Each model loads from the same bytes read once for SHA-256 verification, closing the check-to-load race.
-
-Hybrid inference took about 14 ms mean and 16 ms P95 per 40 ms frame (0.36× RTF, ~281 MiB VRAM). Estimated end-to-end PA delay is still ~230 ms. **Use MeanVC2 backstage without monitoring your converted voice** and [measure latency at the venue](docs/pa-latency.md).
+- **Preflight** passed `-Offline -CheckOnly` with both `-Inference auto` and `-Inference cpu`. The CUDA probe allows 90 s for cold PTX JIT and took under 1 s with a warm NVIDIA ComputeCache. LLVC always uses `CPUExecutionProvider`.
+- **Live conversion** qualified for real-time use with the default [hybrid execution](server/scripts/meanvc_engine.py) of `-VoiceEngine meanvc2-cuda`. The CPU runs `content_80ms.onnx` on up to four threads. CUDA runs `dit_40ms.onnx` and `vocoder.onnx`. An RMS gate suppresses silence. Each model loads from the same bytes read once for SHA-256 verification.
+- **Latency** averaged 14 ms per 40 ms frame (16 ms P95, 0.36× RTF, about 281 MiB VRAM). Estimated end-to-end PA delay is still about 230 ms. **Use MeanVC2 backstage without monitoring your converted voice** and [measure latency at the venue](docs/pa-latency.md).
 
 The default live profiles share a reference voice. See [Voice configuration](docs/start-show.md) for a separate `-Profiles` file. To try the computer's camera or microphone, stop the previous rehearsal and run `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices`. Omit `-DemoVoices` if the demo library is unavailable. Access still needs manual activation.
 
@@ -84,9 +93,12 @@ Use headphones, unlock the projection audio, select and apply the input and outp
 
 ### Offline CC0 Cantonese voice packs
 
-Use a dedicated Python 3.12 venv (`artifacts\qwen-tts-py312`, PyTorch `cu128`) for `render_voice_gpu.py --backend hk-qwen3-tts` or `--backend qwen3-tts`. This keeps the `transformers` version pinned by `qwen-tts` separate from `artifacts\voice-gpu-py312`, where `align_visemes.py --backend ctc` uses local Cantonese wav2vec2 CTC.
+Stage models locally and set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` (`local_files_only=True`). The RTX 5060 Ti 16GB passed both offline checks.
 
-With models staged locally, use `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` (`local_files_only=True`). Render CC0 Cantonese material as mono 24 kHz PCM16 WAVs targeting `-16.0 LUFS` / `-1.0 dBTP`. Retain `render-origin.json` and `render-receipts/` for both MC packs (`voice_pack.js`) and all 13 offline B3 PA cues in the [interaction manifest](interaction/audio/manifest.json).
+- **Rendering** with `render_voice_gpu.py --backend hk-qwen3-tts` in `artifacts\qwen-tts-py312` (`cu128`) produced mono 24 kHz PCM16 WAVs targeting `-16.0 LUFS` / `-1.0 dBTP`, including all 13 B3 PA cues in the [interaction manifest](interaction/audio/manifest.json). **Operator listening sign-off is still required before show use.** The same environment supports `--backend qwen3-tts`.
+- **Cantonese CTC viseme alignment** with `scottykwok/wav2vec2-large-xlsr-cantonese` on CUDA in `artifacts\voice-gpu-py312` used about 1.4 GiB peak VRAM and took 43–74 ms per clip in steady state.
+
+Retain `render-origin.json` and `render-receipts/` for both MC packs (`voice_pack.js`) and B3 cues.
 
 ## Event operation with offline speech
 
@@ -119,7 +131,7 @@ Confirm **語音 · 限本機** and the expected event details. The rehearsal ba
 
 ## Isolated interaction and cloud race
 
-`interaction/` runs Express 5 on Node.js ≥ 22, bound only to `127.0.0.1:18890`. Data stays outside Git in `%LOCALAPPDATA%\HanaMusubiInteractionData` or `$env:INTERACTION_DATA_DIR`. It never reads or writes `server/cache/state.json`. Operators can explicitly import `server/data/participants.csv` read-only.
+`interaction/` runs Express 5 on Node.js ≥ 22, bound only to `127.0.0.1:18890`. Data stays outside Git in `%LOCALAPPDATA%\HanaMusubiInteractionData` or `$env:INTERACTION_DATA_DIR`. It never reads or writes `server/cache/state.json`. Operators can explicitly import `server/data/participants.csv` read-only. See [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) for the isolation design.
 
 - [A3 console](http://127.0.0.1:18890/) scores Mentimeter `.xlsx` quizzes with integer `Score500` and prepares printable double-sided HTML cards with SVG QR codes and six-digit Damm codes. `cardSafety.mjs` enforces ADR-0001.
 - [B3 projection](http://127.0.0.1:18890/projection.html) follows SSE updates independently. Unlock audio there, then toggle game audio and select the PA output (`setSinkId`) from A3.
@@ -159,7 +171,9 @@ node interaction/scripts/interactionBackup.mjs verify --from "$env:LOCALAPPDATA\
 
 [Rehearsal matrix](docs/e2e-matrix.md) · [Computer comparison](docs/machine-report.md) · [Voice comparison](docs/meanvc-trial.md) · [Shortcut tests](docs/shortcut-tests.md) · [Character recovery](docs/rig-recovery.md) · [Full rehearsal](docs/dress.md) · [Isolated CI checks](docs/ci.md) · [Container rehearsal](docs/container-rehearsal.md)
 
-[ADR-0001](docs/adr/0001-separate-display-label-from-eligibility-tier.md) · [ADR-0002](docs/adr/0002-uniform-ticket-draw-with-quota-caps-and-void-redraw.md) · [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) · [GLOSSARY](GLOSSARY.md)
+[Docs index](docs/INDEX.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [GLOSSARY](GLOSSARY.md)
+
+[ADR-0001](docs/adr/0001-separate-display-label-from-eligibility-tier.md) · [ADR-0002](docs/adr/0002-uniform-ticket-draw-with-quota-caps-and-void-redraw.md) · [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md)
 
 ## Origin and license
 
