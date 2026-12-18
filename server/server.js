@@ -140,6 +140,11 @@ function setHtmlHeaders(res, filePath) {
   if (!/\.html?$/i.test(filePath)) return;
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+}
+
+function setStaticMediaHeaders(res) {
+  res.setHeader("X-Content-Type-Options", "nosniff");
 }
 
 function sortRecordsNewestFirst(records = []) {
@@ -1165,7 +1170,6 @@ function createApp({
 
   // Body parsers (5MB limit for CSV uploads)
   app.use(bodyParser.json({ limit: "5mb" }));
-  app.use(bodyParser.urlencoded({ extended: true, limit: "5mb" }));
 
   const apiRouter = express.Router();
 
@@ -2144,8 +2148,8 @@ function createApp({
   app.use("/api", apiRouter);
 
   // Serve prize/static images and streamed videos explicitly from dataDir
-  app.use("/server/data/img", express.static(path.join(resolvedDataDir, "img")));
-  app.use("/server/data/videos", express.static(resolvedVideosDir));
+  app.use("/server/data/img", express.static(path.join(resolvedDataDir, "img"), { setHeaders: setStaticMediaHeaders }));
+  app.use("/server/data/videos", express.static(resolvedVideosDir, { setHeaders: setStaticMediaHeaders }));
 
   // Admin shortcut redirect
   app.get("/admin", (req, res) => {

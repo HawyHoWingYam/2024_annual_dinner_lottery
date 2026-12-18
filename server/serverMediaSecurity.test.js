@@ -239,7 +239,7 @@ test("SEC-17 Stage and Admin HTML retain iframe support", async t => {
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
-    assert.equal(res.headers.get("x-frame-options"), null);
+    assert.equal(res.headers.get("x-frame-options"), "SAMEORIGIN");
     assert.equal(res.headers.get("content-security-policy"), null);
   }
 });
