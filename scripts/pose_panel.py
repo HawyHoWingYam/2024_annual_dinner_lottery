@@ -4,6 +4,7 @@ import base64
 from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
 import random
 import re
@@ -38,9 +39,18 @@ def require(ok, message):
 
 
 def local(path):
+    unc = ("\\\\", "//")
+    require(not str(path).startswith(unc), "請用本機實體路徑")
     path = Path(path)
-    require(not path.drive.startswith("\\\\") and not path.is_symlink(), "請用本機實體路徑")
+    require(not path.is_symlink() and not str(path.resolve(strict=False)).startswith(unc), "請用本機實體路徑")
     return path.absolute()
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        return child.resolve().is_relative_to(parent.resolve())
+    except ValueError:
+        return False
 
 
 def digest(data):
@@ -48,7 +58,8 @@ def digest(data):
 
 
 def checksum(value):
-    return digest(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    return digest(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                             allow_nan=False).encode("utf-8"))
 
 
 def hex_id(value, size=32):
@@ -65,9 +76,9 @@ def read_json(path):
 
 
 def write_new(path, value):
-    with path.open("x", encoding="utf-8") as stream:
-        json.dump(value, stream, ensure_ascii=False, indent=2)
-        stream.write("\n")
+    text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
+    with path.open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(text + "\n")
 
 
 # A bounded ISO BMFF header check. Media bytes remain unchanged. Decodability
@@ -117,12 +128,13 @@ def video_info(raw):
         rate, length = struct.unpack_from(">IQ", mdhd, 20)
     else:
         rate, length = struct.unpack_from(">II", mdhd, 12)
-    require(rate and 0 < length/rate < 3600, "影片時長不符")
+    require(rate > 0 and 0 < length < 3600 * rate, "影片時長不符")
     return dict(sha256=digest(raw), durationMs=round(1000 * length / rate))
 
 
 def sources(folder, include_media):
     folder = local(folder)
+    require(folder.is_dir(), "找不到影片資料夾")
     expected = {f"{layout}-{action}.mp4" for layout, action in SCENES}
     actual = {f.name for f in folder.iterdir() if f.suffix.lower() == ".mp4"}
     require(actual == expected, "請提供指定的九個 MP4，不可缺片或混用其他片段")
@@ -142,27 +154,38 @@ def sources(folder, include_media):
 
 
 def check_control(layout, action, item):
+    require(isinstance(item, dict) and (layout, action) in SCENES, "控台姿勢不符")
     preset, expression = BUTTONS[action]
     count, slot = SLOTS[layout]
-    require(item["layout"] == layout and item["button"] == preset and item["slot"] == slot and item["people"] == count and
-            item["request"] == dict(action="set-expression", expression=expression, props=[], motionPreset=preset),
+    require(item.get("layout") == layout and item.get("button") == preset and item.get("slot") == slot and
+            type(item.get("people")) is int and item["people"] == count and
+            item.get("request") == dict(action="set-expression", expression=expression, props=[], motionPreset=preset),
             "控台姿勢、畫面或清空道具指令不符，請重新錄製")
-    event = item["event"]
-    require(event["mode"] == "manual" and event["motion"] == preset and event["expression"] == expression and
-            event["keys"] >= 3 and 0 < event["duration"] <= 3200 and event["parts"] == BASE_PARTS and
-            item["visible"] == BASE_PARTS, "角色動作或可見部件不符，請檢查手臂、帽子與額外道具")
+    event = item.get("event")
+    require(isinstance(event, dict), "角色動作格式不符")
+    duration = event.get("duration")
+    require(event.get("mode") == "manual" and event.get("motion") == preset and event.get("expression") == expression and
+            type(event.get("keys")) is int and event["keys"] >= 3 and
+            type(duration) in (int, float) and 0 < duration <= 3200 and math.isfinite(duration) and
+            event.get("parts") == BASE_PARTS and item.get("visible") == BASE_PARTS,
+            "角色動作或可見部件不符，請檢查手臂、帽子與額外道具")
 
 
 def capture_source(entries, evidence):
     """Tie each recorded control to its final MP4 without changing the blind payload."""
     if evidence is None:
         return {"kind": "unverified"}
-    require(evidence["format"] == CONTROLS and evidence["synthetic"] is True and
-            hex_id(evidence["run"]) and set(evidence["clips"]) == {"-".join(k) for k in SCENES},
+    require(isinstance(entries, dict) and isinstance(evidence, dict) and
+            evidence.get("format") == CONTROLS and evidence.get("synthetic") is True and
+            hex_id(evidence.get("run")) and isinstance(evidence.get("clips"), dict) and
+            set(evidence["clips"]) == {"-".join(k) for k in SCENES},
             "請使用同一輪無額外道具的控台錄影")
     for key in SCENES:
         item = evidence["clips"]["-".join(key)]
-        require(item["sha256"] == entries[key]["sha256"] and entries[key]["durationMs"] == 4000,
+        entry = entries.get(key)
+        require(isinstance(item, dict) and isinstance(entry, dict) and hex_id(entry.get("sha256"), 64) and
+                item.get("sha256") == entry["sha256"] and type(entry.get("durationMs")) is int and
+                entry["durationMs"] == 4000,
                 "來源影片與本次控台錄影摘要不符")
         check_control(*key, item)
     return {"kind": CONTROLS, "run": evidence["run"], "manifestSha256": checksum(evidence)}
@@ -174,6 +197,7 @@ def source_for(clips, entries):
 
 
 def require_source(source, strict):
+    require(isinstance(source, dict) and isinstance(source.get("kind"), str), "錄影來源格式不符")
     if strict:
         require(source.get("kind") == CONTROLS and hex_id(source.get("run")) and
                 hex_id(source.get("manifestSha256"), 64),
@@ -215,9 +239,9 @@ def build(clips, out, *, require_controls=False):
                 playlist.append(dict(id=ident, sha256=row["sha256"], video=media[row["layout"],row["action"]]))
             data = dict(batchId=panel["batchId"], seat=seat["seat"], ticket=seat["ticket"],
                         format=BALLOT, clips=playlist)
-            with (dest / f"seat-{seat['seat']}.html").open("x", encoding="utf-8") as page:
+            with (dest / f"seat-{seat['seat']}.html").open("x", encoding="utf-8", newline="\n") as page:
                 page.write(before)
-                json.dump(data, page, separators=(",", ":"))
+                json.dump(data, page, separators=(",", ":"), allow_nan=False)
                 page.write(after)
         require(not out.exists() and not out.is_symlink(), "輸出目錄已存在")
         dest.rename(out)
@@ -226,16 +250,23 @@ def build(clips, out, *, require_controls=False):
 
 
 def check_panel(panel, clips=None, *, require_controls=False):
-    batch = panel["batchId"]
-    require(panel["format"] == PANEL and hex_id(batch, 64) and
+    require(isinstance(panel, dict), "批次格式不符")
+    batch = panel.get("batchId")
+    require(panel.get("format") == PANEL and hex_id(batch, 64) and
             batch == checksum({k:v for k,v in panel.items() if k != "batchId"}), "批次或答案對照表已改動")
-    bank, seats = panel["clips"], panel["seats"]
-    require(len(bank) == 9 and {(v["layout"],v["action"]) for v in bank.values()} == set(SCENES)
-            and all(hex_id(k) and hex_id(v["sha256"],64) for k,v in bank.items()) and
-            len({v["sha256"] for v in bank.values()}) == 9, "片段編號或摘要不完整")
-    require([r["seat"] for r in seats] == list(SEATS) and len({r["ticket"] for r in seats}) == 5
-            and len({tuple(r["order"]) for r in seats}) == 5 and all(
-                hex_id(r["ticket"]) and len(r["order"]) == 9 and set(r["order"]) == set(bank) for r in seats),
+    bank, seats = panel.get("clips"), panel.get("seats")
+    require(isinstance(bank, dict) and len(bank) == len(SCENES) and all(
+                hex_id(k) and isinstance(v, dict) and hex_id(v.get("sha256"), 64) and
+                (v.get("layout"), v.get("action")) in SCENES for k, v in bank.items()) and
+            len({(v["layout"], v["action"]) for v in bank.values()}) == len(SCENES) and
+            len({v["sha256"] for v in bank.values()}) == len(SCENES), "片段編號或摘要不完整")
+    require(isinstance(seats, list) and len(seats) == len(SEATS) and all(
+                isinstance(r, dict) and type(r.get("seat")) is int and r["seat"] == n and
+                hex_id(r.get("ticket")) and isinstance(r.get("order"), list) and
+                len(r["order"]) == len(bank) and all(hex_id(k) for k in r["order"]) and
+                set(r["order"]) == set(bank) for n, r in zip(SEATS, seats)) and
+            len({r["ticket"] for r in seats}) == len(SEATS) and
+            len({tuple(r["order"]) for r in seats}) == len(SEATS),
             "匿名席位或次序不完整")
     source = panel.get("source", {"kind": "unverified"})
     require_source(source, require_controls)
@@ -254,7 +285,8 @@ def seal(vote):
 
 
 def check_vote(panel, vote):
-    require(set(vote) == {"format","batchId","seat","ticket","answers","seal"}
+    check_panel(panel)
+    require(isinstance(vote, dict) and set(vote) == {"format","batchId","seat","ticket","answers","seal"}
             and vote["format"] == BALLOT and vote["batchId"] == panel["batchId"], "選票格式或來源批次不符")
     number = vote["seat"]
     require(type(number) is int and number in SEATS, "匿名席號不符")
@@ -263,7 +295,7 @@ def check_vote(panel, vote):
     answers = vote["answers"]
     require(isinstance(answers,list) and len(answers) == len(SCENES), "請完整觀看及回答九段影片")
     for ident, row in zip(seat["order"], answers):
-        require(set(row) == {"id","sha256","choice","plays"} and row["id"] == ident
+        require(isinstance(row, dict) and set(row) == {"id","sha256","choice","plays"} and row["id"] == ident
                 and row["sha256"] == panel["clips"][ident]["sha256"], "片段次序或影片摘要不符")
         require(row["choice"] in CHOICES and type(row["plays"]) is int and row["plays"] > 0,
                 "欠缺完整播放紀錄或答案不符")
@@ -306,7 +338,7 @@ def report(folder, ballots, out=None, clips=None, *, require_controls=False):
     if out:
         out = local(out)
         require(out.suffix.lower()==".json" and out.parent.is_dir() and not out.exists() and
-                not out.resolve().is_relative_to(received.resolve()),
+                not _is_within(out, received),
                 "請在收票目錄以外另選未使用的 JSON 輸出檔")
     panel = read_json(folder / "panel.json")
     check_panel(panel, clips, require_controls=require_controls)
@@ -335,7 +367,18 @@ def report(folder, ballots, out=None, clips=None, *, require_controls=False):
     return result
 
 
+def _configure_utf8_streams():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            configure = getattr(stream, "reconfigure", None)
+            if callable(configure):
+                configure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     create = commands.add_parser("build")
@@ -353,7 +396,7 @@ def main(argv=None):
     try:
         value = (build(args.clips, args.out, require_controls=args.require_controls) if args.action == "build" else
                  report(args.panel, args.ballots, args.out, args.clips, require_controls=args.require_controls))
-        print(json.dumps(value, ensure_ascii=False, indent=2))
+        print(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False))
         return 0
     except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error) as error:
         print(f"動作盲測 · {error}", file=sys.stderr)
@@ -361,5 +404,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
     raise SystemExit(main())

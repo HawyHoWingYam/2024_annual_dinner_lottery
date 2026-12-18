@@ -2,9 +2,14 @@
 from contextlib import redirect_stderr
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import struct
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import wave
 
 import numpy as np
@@ -26,7 +31,7 @@ def synthetic(delays, rate=8000):
         start = (i + 1) * rate
         audio[start:start + len(t), 0] = source
         if delay is not None:
-            out = start + rate * delay // 1000
+            out = start + int(rate * delay // 1000)
             audio[out:out + len(t), 1] = converted
     return audio
 
@@ -45,6 +50,101 @@ class LatencyTests(unittest.TestCase):
             stream.setframerate(rate)
             stream.writeframes(audio.tobytes())
         return path
+
+    def test_mixed_rates_and_half_bin_delays(self):
+        for delay in (102.5, 108):
+            paths = [self.save(synthetic([delay] * 26, hz), f"{hz}.wav", hz) for hz in (48000, 44100)]
+            report = pa.compare(*paths)
+            json.dumps(report, allow_nan=False)
+            self.assertEqual(report["status"], "within_limit")
+            for voice, hz in (("female", 48000), ("male", 44100)):
+                self.assertEqual(report[voice]["rateHz"], hz)
+                stats = report[voice]["steadyMs"]
+                for value in (delay, stats["p50"], stats["p95"]):
+                    self.assertLessEqual(stats["p95Low"], value)
+                    self.assertLessEqual(value, stats["p95High"])
+
+    def test_last_sample_in_partial_bins(self):
+        for hz in (44100, 48000):
+            for tail in (1, 220, 221, 239, 240, 241):
+                with self.subTest(hz=hz, tail=tail), np.errstate(all="raise"):
+                    audio = np.zeros((hz + tail, 2), dtype="<i2")
+                    audio[-1, 0] = -32768
+                    path = self.save(audio, rate=hz)
+                    levels = pa._read_envelope(path)[0]
+                    width = hz * pa.STEP // 1000
+                    self.assertEqual(len(levels), 201 + int(tail > width))
+                    self.assertAlmostEqual(levels[-1, 0], 1 / np.sqrt(tail if tail <= width else tail-width))
+                    self.assertTrue(np.isfinite(levels).all())
+                    json.dumps(pa.analyze(path), allow_nan=False)
+
+    def test_invalid_durations_counts_and_empty_percentile(self):
+        for count in (True, 24.0, 23, None):
+            with self.assertRaisesRegex(ValueError, "too_few_planned"):
+                pa.analyze(self.folder / "unused", count)
+        with self.assertRaisesRegex(ValueError, "empty_values"):
+            pa._p95([])
+        for left, right in ((0, 100), (-1, 100), (100, 0), (100, -1), (-1, -1)):
+            ref = dict(onsetMs=0, endMs=left, faults=[], thresholdShiftMs=0)
+            out = dict(ref, onsetMs=100, endMs=100+right)
+            rows, _ = pa._match([ref], [out], 48000)
+            self.assertIn("duration_mismatch", rows[0]["faults"])
+
+    def test_silence_dc_and_negative_full_scale(self):
+        audio = synthetic([100] * 26)
+        for pcm, fault in ((audio * np.array([0, 1], dtype="<i2"), "left_no_onsets"),
+                           (audio * np.array([1, 0], dtype="<i2"), "right_no_onsets"),
+                           (np.zeros_like(audio), "right_no_onsets"),
+                           (np.full_like(audio, 1000), "left_high_noise"),
+                           (np.full_like(audio, -32768), "right_possible_clipping")):
+            report = pa.analyze(self.save(pcm))
+            json.dumps(report, allow_nan=False)
+            self.assertIn(fault, report["faults"])
+            self.assertEqual(report["status"], "invalid")
+            self.assertIsNone(report["steadyMs"])
+        self.assertEqual(report["right"]["clipSamples"], len(audio))
+
+    def test_empty_zero_rate_and_malformed_header(self):
+        path = self.save(np.empty((0, 2), dtype="<i2"))
+        with self.assertRaisesRegex(ValueError, "too_short"):
+            pa.analyze(path)
+        raw = bytearray(path.read_bytes())
+        struct.pack_into("<I", raw, 24, 0)
+        path.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "unsupported_rate"):
+            pa.analyze(path)
+        path.write_bytes(raw[:23])
+        self.assertEqual(pa.compare(path, path)["female"]["faults"], ["unreadable_pcm16_wave"])
+        with patch.object(pa.wave, "open", side_effect=struct.error):
+            self.assertEqual(pa.compare(path, path)["male"]["faults"], ["unreadable_pcm16_wave"])
+
+    def test_unicode_cli_and_exclusive_lf_output(self):
+        female = self.save(synthetic([95]*26, 48000), "女聲_48k.wav", 48000)
+        male = self.save(synthetic([120]*26, 44100), "男聲_44k1.wav", 44100)
+        out = self.folder / "延遲報告.json"
+        args = ["--female", str(female), "--male", str(male)]
+        target = ["--out", str(out)]
+        with patch.object(Path, "is_symlink", return_value=True), redirect_stderr(StringIO()) as err:
+            with self.assertRaises(SystemExit) as caught:
+                pa.main(args + target)
+            self.assertEqual(caught.exception.code, 2)
+            self.assertIn("symlink", err.getvalue())
+        self.assertEqual(pa.main(args + target), 0)
+        raw = out.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        report = json.loads(raw.decode("utf-8"))
+        self.assertEqual(report["status"], "within_limit")
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        env.pop("PYTHONUTF8", None)
+        cmd = [sys.executable, "-B", pa.__file__, *args]
+        ok = subprocess.run(cmd, env=env, capture_output=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(json.loads(ok.stdout.decode("utf-8")), report)
+        failed = subprocess.run(cmd + target, env=env, capture_output=True)
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn(out.name, failed.stderr.decode("utf-8"))
+        self.assertEqual(out.read_bytes(), raw)
 
     def test_keep_warmups_and_outlier_but_only_score_steady_pairs(self):
         delays = [400, 300] + [110] * 23 + [365]

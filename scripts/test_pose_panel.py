@@ -5,8 +5,11 @@ import copy
 import hashlib
 import io
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,13 +25,16 @@ def box(kind, *parts):
     return struct.pack(">I4s", len(body)+8, kind) + body
 
 
-def mock_movie(number, *, codec=b"avc1", width=1440, height=810, audio=False, ms=1800):
+def mock_movie(number, *, codec=b"avc1", width=1440, height=810, audio=False, ms=1800,
+               rate=1000, version=0):
     # Minimal structural fixture. Never passed to a browser, codec or device.
     entry = bytearray(78)
     struct.pack_into(">HH", entry, 24, width, height)
     entry = box(codec, bytes(entry), box(b"avcC", b"\1" + bytes(7)))
     stsd = box(b"stsd", struct.pack(">II", 0, 1), entry)
-    mdhd = box(b"mdhd", bytes(12), struct.pack(">II", 1000, ms), bytes(4))
+    timing = (b"\1" + bytes(19) + struct.pack(">IQ", rate, ms) if version else
+              bytes(12) + struct.pack(">II", rate, ms))
+    mdhd = box(b"mdhd", timing, bytes(4))
     hdlr = box(b"hdlr", bytes(8), b"vide", bytes(12))
     track = box(b"trak", box(b"mdia", mdhd, hdlr, box(b"minf", box(b"stbl", stsd))))
     sound = box(b"trak", box(b"mdia", box(b"hdlr", bytes(8), b"soun"))) if audio else b""
@@ -54,6 +60,24 @@ def capture_fixture():
 
 
 class CaptureSourceTest(unittest.TestCase):
+    def test_invalid_capture_shapes_and_numbers(self):
+        entries, data = capture_fixture()
+        for bad in ([], {}, dict(data, clips=list(data["clips"]))):
+            with self.assertRaises(ValueError):
+                panel.capture_source(entries, bad)
+        for field, value in (("duration", True), ("duration", float("inf")), ("duration", float("nan")),
+                             ("duration", "1"), ("duration", 10**400), ("keys", 3.0), ("keys", [])):
+            changed = copy.deepcopy(data)
+            changed["clips"]["single-look"]["event"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                panel.capture_source(entries, changed)
+        for bad in ([], {}, {"event": []}, {"people": True}):
+            changed = copy.deepcopy(data)
+            clips = changed["clips"]
+            clips["single-look"] = dict(clips["single-look"], **bad) if bad else bad
+            with self.assertRaises(ValueError):
+                panel.capture_source(entries, changed)
+
     def test_only_matching_current_controls_qualify(self):
         entries, data = capture_fixture()
         source = panel.capture_source(entries, data)
@@ -128,13 +152,114 @@ class PosePanelTest(unittest.TestCase):
         panel.write_new(path, vote)
         return path
 
+    def test_cp1252_cli_streams(self):
+        env = dict(os.environ, PYTHONIOENCODING="cp1252")
+        env.pop("PYTHONUTF8", None)
+        cmd = [sys.executable, "-B", panel.__file__]
+        report = cmd + ["report", "--panel", str(self.out)]
+        failed = subprocess.run(report, env=env, capture_output=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("動作盲測", failed.stderr.decode("utf-8"))
+        # Build in the same CLI environment so the format markers match.
+        build = subprocess.run(cmd + ["build", "--clips", str(self.clips), "--out", str(self.out)],
+                               env=env, capture_output=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        ok = subprocess.run(report, env=env, capture_output=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        text = ok.stdout.decode("utf-8")
+        self.assertIn("未測", text)
+        self.assertEqual(json.loads(text)["label"], "未測")
+
+    def test_utf8_bom_lf_and_finite_json(self):
+        path = self.root / "報告.json"
+        panel.write_new(path, {"label": "未測"})
+        raw = path.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        path.write_bytes(b"\xef\xbb\xbf" + raw)
+        self.assertEqual(panel.read_json(path), {"label": "未測"})
+        for bad in (b'{"a":"\xff"}', b"[]", b"null"):
+            path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                panel.read_json(path)
+        for value in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                panel.checksum(value)
+            with self.assertRaises(ValueError):
+                self.store({"bad": value})
+            entries, media = panel.sources(self.clips, True)
+            media[panel.SCENES[0]] = value
+            with patch.object(panel, "sources", return_value=(entries, media)), self.assertRaises(ValueError):
+                panel.build(self.clips, self.out)
+            self.assertFalse(self.out.exists())
+
+    def test_local_paths_and_cross_drive_report(self):
+        for path in (r"\\server\share\clips", "//server/share/clips"):
+            with self.assertRaises(ValueError):
+                panel.local(path)
+        with patch.object(Path, "is_symlink", return_value=True), self.assertRaises(ValueError):
+            panel.local(self.root / "broken")
+        with patch.object(Path, "resolve", return_value=PureWindowsPath("//server/share/clips")):
+            with self.assertRaises(ValueError):
+                panel.local(self.clips)
+        with self.assertRaisesRegex(ValueError, "找不到影片資料夾"):
+            panel.sources(self.files[0], False)
+        self.prepare()
+        received = self.out / "received"
+        target = self.root / "報告.json"
+        with self.assertRaises(ValueError):
+            panel.report(self.out, [], received / target.name)
+        with patch.object(Path, "resolve", side_effect=ValueError):
+            self.assertFalse(panel._is_within(target, received))
+        def windows_path(path, **kwargs):
+            if path == target:
+                return PureWindowsPath("C:/tmp/out.json")
+            return PureWindowsPath("D:/panel") / path.name
+
+        with patch.object(Path, "resolve", windows_path):
+            self.assertFalse(panel._is_within(target, received))
+            panel.report(self.out, [], out=target)
+        self.assertTrue(panel._is_within(received / "seat-1.json", received))
+        self.assertEqual(panel.read_json(target)["status"], "untested")
+
+    def test_mdhd_timing(self):
+        for version in (0, 1):
+            for rate, ticks in ((0, 1000), (1000, 0)):
+                with self.assertRaisesRegex(ValueError, "影片時長"):
+                    panel.video_info(mock_movie(0, version=version, rate=rate, ms=ticks))
+        movie = mock_movie(0, version=1, rate=2_000_000_000, ms=8_000_000_000)
+        self.assertEqual(panel.video_info(movie)["durationMs"], 4000)
+
+    def test_malformed_panel_and_vote_shapes(self):
+        self.prepare()
+        for field, value in (("source", []), ("source", {}), ("clips", []), ("seats", {})):
+            bad = dict(self.key, **{field: value})
+            del bad["batchId"]
+            bad["batchId"] = panel.checksum(bad)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                panel.check_panel(bad)
+        for field, value in (("seat", True), ("ticket", []), ("order", [[]]*9)):
+            bad = copy.deepcopy(self.key)
+            bad["seats"][0][field] = value
+            del bad["batchId"]
+            bad["batchId"] = panel.checksum(bad)
+            with self.assertRaises(ValueError):
+                panel.check_panel(bad)
+        for row in (["id", "sha256", "choice", "plays"], None, {}):
+            vote = self.vote(1)
+            vote["answers"][0] = row
+            with self.assertRaises(ValueError):
+                panel.check_vote(self.key, vote)
+
     def test_five_independent_playlists_have_no_answer_key_or_other_seats(self):
         self.prepare()
         self.assertEqual(self.info["status"], "untested")
         self.assertFalse(list((self.out / "received").iterdir()))
         orders = set()
         for seat in self.key["seats"]:
-            html = (self.out / f"seat-{seat['seat']}.html").read_text(encoding="utf-8")
+            raw = (self.out / f"seat-{seat['seat']}.html").read_bytes()
+            self.assertNotIn(b"\r", raw)
+            html = raw.decode("utf-8")
             payload = json.loads(html.split('id="payload" type="application/json">',1)[1].split("</script>",1)[0])
             self.assertEqual(set(payload), {"format","batchId","ticket","seat","clips"})
             self.assertEqual(payload["batchId"], self.info["batchId"])

@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 from statistics import median
+import struct
 import sys
 import wave
 
@@ -45,11 +46,15 @@ def _read_envelope(path):
             for side in range(2):
                 x = pcm[:, side]
                 clipped[side] += int(np.count_nonzero((x == -32768) | (x == 32767)))
-            count = math.ceil(1000 * n / (rate * STEP))
-            bounds = np.arange(count + 1, dtype=np.int64) * (STEP * rate) // 1000
+            step_samples = rate * STEP
+            count = (1000 * n + step_samples - 1) // step_samples
+            bounds = np.arange(count + 1, dtype=np.int64) * step_samples // 1000
             bounds[-1] = n
+            widths = np.diff(bounds)
+            if np.any(widths <= 0):
+                raise ValueError("invalid_envelope_bins")
             square = np.square(pcm.astype(np.float64) / 32768)
-            power = np.add.reduceat(square, bounds[:-1], axis=0) / np.diff(bounds)[:, None]
+            power = np.add.reduceat(square, bounds[:-1], axis=0) / widths[:, None]
             levels.append(np.sqrt(power))
     return np.concatenate(levels), rate, length, clipped, identical, digest.hexdigest()
 
@@ -153,8 +158,9 @@ def _match(left, right, rate):
         row.update(outputMs=out["onsetMs"], delayMs=delay)
         if out["endMs"] + 100 > stop:
             errors.append("overlap_next_input")
-        ratio = (out["endMs"] - out["onsetMs"]) / (ref["endMs"] - start)
-        if not 0.5 <= ratio <= 2:
+        ref_duration = ref["endMs"] - start
+        out_duration = out["endMs"] - out["onsetMs"]
+        if ref_duration <= 0 or out_duration <= 0 or not 0.5 <= out_duration / ref_duration <= 2:
             errors.append("duration_mismatch")
         shifts = (ref["thresholdShiftMs"], out["thresholdShiftMs"])
         if None not in shifts:
@@ -166,12 +172,14 @@ def _match(left, right, rate):
 
 
 def _p95(values):
+    if not values:
+        raise ValueError("empty_values")
     return sorted(values)[math.ceil(0.95 * len(values)) - 1]
 
 
 def analyze(path, count=MIN_COUNT):
     """Analyze one voice. Invalid or incomplete runs retain their event evidence."""
-    if count < MIN_COUNT:
+    if type(count) is not int or count < MIN_COUNT:
         raise ValueError("too_few_planned")
     levels, rate, length, clips, same, fingerprint = _read_envelope(path)
     duration = length * 1000 / rate
@@ -193,7 +201,7 @@ def analyze(path, count=MIN_COUNT):
                   countPlanned=count, warmup=WARMUP, validPairsAfterWarmup=len(steady),
                   left=left, right=right, earlyOutputs=early, attempts=rows,
                   faults=errors, status="invalid", steadyMs=None)
-    if errors:
+    if errors or not steady:
         return report
     delay = [row["delayMs"] for row in steady]
     lower = _p95([row["delayMs"] - row["uncertaintyMs"] for row in steady])
@@ -210,7 +218,7 @@ def compare(female, male, count=MIN_COUNT):
     for voice, path in (("female", female), ("male", male)):
         try:
             result[voice] = analyze(path, count)
-        except (OSError, wave.Error, EOFError, ValueError) as err:
+        except (OSError, wave.Error, EOFError, ValueError, struct.error) as err:
             code = str(err) if isinstance(err, ValueError) else "unreadable_pcm16_wave"
             result[voice] = dict(status="invalid", faults=[code], steadyMs=None)
     fingerprint = result["female"].get("pcmSha256")
@@ -225,7 +233,18 @@ def compare(female, male, count=MIN_COUNT):
     return result
 
 
+def _configure_utf8_streams():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            configure = getattr(stream, "reconfigure", None)
+            if callable(configure):
+                configure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 def main(argv=None):
+    _configure_utf8_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--female", type=Path, required=True)
     parser.add_argument("--male", type=Path, required=True)
@@ -238,7 +257,9 @@ def main(argv=None):
     text = json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2)
     if args.out:
         try:
-            with args.out.open("x", encoding="utf-8") as target:
+            if args.out.is_symlink():
+                parser.error("--out cannot be a symlink")
+            with args.out.open("x", encoding="utf-8", newline="\n") as target:
                 target.write(text + "\n")
         except OSError as error:
             parser.error(str(error))
