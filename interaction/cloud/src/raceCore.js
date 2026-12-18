@@ -82,6 +82,7 @@ export class RaceCore {
     this.lastConflict = null;
     this.recoveryThrough = 0;
     this.lastCheckpointAt = null;
+    this.recoveryWatermark = null;
     return { ok: true };
   }
 

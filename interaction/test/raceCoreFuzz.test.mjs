@@ -88,6 +88,48 @@ test('C-01: fresh, reset and newly created rounds have no checkpoint timestamp',
   assert.equal(core.lastCheckpointAt, null);
 });
 
+test('recovery watermark stays private, survives reload and clears on successful reset', () => {
+  const core = new RaceCore();
+  assert.equal(core.recoveryWatermark, null);
+  success(core.createRound({ roundId: 'first' }));
+  const watermark = { roundId: 'first', maxSeenBatch: 3, lastWallMs: 1700000000000 };
+  core.recoveryWatermark = { ...watermark };
+  const copy = reload(core);
+  assert.deepEqual(copy.recoveryWatermark, watermark);
+  for (const race of [core, copy]) {
+    for (const view of [race.clock(0), race.getPublicSnapshot(0), race.getAdminSnapshot(0)]) {
+      assert.equal(Object.hasOwn(view, 'recoveryWatermark'), false);
+    }
+  }
+  const legacy = JSON.parse(core.toCheckpointJson());
+  delete legacy.recoveryWatermark;
+  assert.equal(RaceCore.fromCheckpointJson(JSON.stringify(legacy)).recoveryWatermark, null);
+
+  assert.equal(core.reset().code, 'INVALID_STATE');
+  assert.deepEqual(core.recoveryWatermark, watermark);
+  assert.equal(core.createRound({ roundId: 'second' }).code, 'INVALID_STATE');
+  assert.deepEqual(core.recoveryWatermark, watermark);
+  success(core.abort());
+  assert.deepEqual(core.recoveryWatermark, watermark);
+  success(core.createRound({ roundId: 'second' }));
+  assert.equal(core.recoveryWatermark, null);
+
+  core.recoveryWatermark = { ...watermark, roundId: 'second' };
+  success(core.abort());
+  assert.ok(core.recoveryWatermark);
+  success(core.reset());
+  assert.equal(core.recoveryWatermark, null);
+
+  success(core.createRound({ roundId: 'third', allowEmptyTeams: true }));
+  core.recoveryWatermark = { ...watermark, roundId: 'third' };
+  success(core.startCountdown(0));
+  core.advanceClock(core.sealAt);
+  success(core.publish());
+  assert.ok(core.recoveryWatermark);
+  success(core.reset());
+  assert.equal(core.recoveryWatermark, null);
+});
+
 test('C-16: team settings stay admin-only across round transitions, reload and reset', () => {
   let core = new RaceCore();
   const publicKeys = [
