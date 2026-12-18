@@ -16,7 +16,10 @@ const { normalizeSfxName, resolveSfxFile, readVerifiedSfxFile, listSfxFiles, ver
 
 function temp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prefs-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    t.mock.reset();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
 }
 
@@ -330,29 +333,37 @@ test("SFX reads check descriptor identity, bounded length, magic and close on fa
   const open = t.mock.method(fs, "openSync");
   const close = t.mock.method(fs, "closeSync");
   const read = t.mock.method(fs, "readSync");
-  const meta = resolveSfxFile("ok", dir);
-  assert.ok(meta.ok && !Object.hasOwn(meta, "buffer"));
-  assert.equal(read.mock.calls[0].arguments[3], 12);
-  const result = readVerifiedSfxFile("ok", dir);
-  assert.deepEqual(result.buffer, wav);
-  assert.equal(open.mock.callCount(), 2);
-  assert.equal(close.mock.callCount(), 2);
-  const original = fs.fstatSync;
-  const stat = t.mock.method(fs, "fstatSync");
-  stat.mock.mockImplementationOnce(fd => {
-    const value = original(fd);
-    value.ino += 1024;
-    return value;
-  });
-  assert.equal(readVerifiedSfxFile("ok", dir).status, 404);
-  read.mock.mockImplementationOnce(() => 0);
-  assert.equal(readVerifiedSfxFile("ok", dir).status, 404);
-  read.mock.mockImplementationOnce(() => { throw Error("private path"); });
-  assert.deepEqual(readVerifiedSfxFile("ok", dir), { ok: false, status: 404, error: "找不到指定音效檔" });
-  assert.equal(close.mock.callCount(), 5);
-  fs.writeFileSync(file, "<html>spoof</html>");
-  assert.equal(readVerifiedSfxFile("ok", dir).status, 404);
-  assert.deepEqual(result.buffer, wav);
+  let stat;
+  try {
+    const meta = resolveSfxFile("ok", dir);
+    assert.ok(meta.ok && !Object.hasOwn(meta, "buffer"));
+    assert.equal(read.mock.calls[0].arguments[3], 12);
+    const result = readVerifiedSfxFile("ok", dir);
+    assert.deepEqual(result.buffer, wav);
+    assert.equal(open.mock.callCount(), 2);
+    assert.equal(close.mock.callCount(), 2);
+    const original = fs.fstatSync;
+    stat = t.mock.method(fs, "fstatSync");
+    stat.mock.mockImplementationOnce(fd => {
+      const value = original(fd);
+      value.ino += 1024;
+      return value;
+    });
+    assert.equal(readVerifiedSfxFile("ok", dir).status, 404);
+    read.mock.mockImplementationOnce(() => 0);
+    assert.equal(readVerifiedSfxFile("ok", dir).status, 404);
+    read.mock.mockImplementationOnce(() => { throw Error("private path"); });
+    assert.deepEqual(readVerifiedSfxFile("ok", dir), { ok: false, status: 404, error: "找不到指定音效檔" });
+    assert.equal(close.mock.callCount(), 5);
+    fs.writeFileSync(file, "<html>spoof</html>");
+    assert.equal(readVerifiedSfxFile("ok", dir).status, 404);
+    assert.deepEqual(result.buffer, wav);
+  } finally {
+    stat?.mock.restore();
+    read.mock.restore();
+    close.mock.restore();
+    open.mock.restore();
+  }
 });
 
 test("mixed-case SFX retain disk spelling and ambiguous fallback fails closed", t => {
@@ -367,9 +378,13 @@ test("mixed-case SFX retain disk spelling and ambiguous fallback fails closed", 
     assert.equal(readVerifiedSfxFile(input, dir).filename, name);
   }
   // Simulate a case-sensitive directory even on Windows.
-  t.mock.method(fs, "readdirSync", () => [name, "MIXED_CHIME.wav"]);
-  assert.equal(resolveSfxFile(name, dir).filename, name);
-  assert.equal(readVerifiedSfxFile("mixed_chime.wav", dir).status, 404);
+  const readdir = t.mock.method(fs, "readdirSync", () => [name, "MIXED_CHIME.wav"]);
+  try {
+    assert.equal(resolveSfxFile(name, dir).filename, name);
+    assert.equal(readVerifiedSfxFile("mixed_chime.wav", dir).status, 404);
+  } finally {
+    readdir.mock.restore();
+  }
 });
 
 function sfxApp(t) {
