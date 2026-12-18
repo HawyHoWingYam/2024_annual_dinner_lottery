@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import fs, { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -56,6 +57,103 @@ async function inject(t, method, replacement, operation) {
     syncBuiltinESMExports();
   }
 }
+
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+test('A-F03 interrupted purge binds the original owner, paths and bytes before any further deletion', async t => {
+  const { dir, receipt, names } = await fixture(t);
+  let removed = 0;
+  await inject(t, 'unlink', unlink => async file => {
+    if (removed) throw new Error('interrupted');
+    await unlink(file);
+    removed++;
+  }, () => assert.rejects(purgeData(dir, 'Owner A', receipt), /interrupted/));
+  assert.equal(removed, 1);
+  assert.equal(existsSync(join(dir, names[0])), false);
+  const pending = await readJson(receipt);
+  assert.equal(pending.status, 'PENDING');
+  assert.equal(pending.owner, 'Owner A');
+  assert.deepEqual(pending.plannedFiles, names);
+  assert.deepEqual(Object.keys(pending.plannedDigests).sort(), names);
+  const cue = join(dir, 'audio/cue.wav');
+  const bytes = await readFile(cue);
+  assert.deepEqual(pending.plannedDigests['audio/cue.wav'], { size: bytes.length, sha256: sha(bytes) });
+
+  async function refused(owner, code, extra = []) {
+    const files = [receipt, ...names.slice(1).map(name => join(dir, name)), ...extra];
+    const snapshot = () => Promise.all(files.map(file => readFile(file)));
+    const before = await snapshot();
+    for (const dryRun of [true, false]) {
+      await assert.rejects(purgeData(dir, owner, receipt, { dryRun }), { code, status: 409 });
+      assert.deepEqual(await snapshot(), before);
+    }
+  }
+  await refused('Owner B', 'PURGE_OWNER_MISMATCH');
+  const added = join(dir, 'new.pdf');
+  await writeFile(added, 'new');
+  await refused('Owner A', 'PURGE_PLAN_CHANGED', [added]);
+  await fs.unlink(added);
+  await writeFile(cue, Buffer.from(bytes).reverse());
+  await refused('Owner A', 'PURGE_PLAN_CHANGED');
+  await writeFile(cue, bytes);
+
+  const digests = pending.plannedDigests;
+  const { [names[0]]: first, ...missing } = digests;
+  for (const changes of [
+    { plannedFiles: [...names, names[0]] },
+    { plannedDigests: missing },
+    { plannedDigests: { ...digests, 'extra.pdf': first } },
+    { plannedDigests: { ...digests, [names[0]]: { ...first, size: -1 } } },
+    { plannedDigests: { ...digests, [names[0]]: { ...first, sha256: 'bad' } } },
+  ]) {
+    await save(receipt, { ...pending, ...changes });
+    await assert.rejects(purgeData(dir, 'Owner A', receipt), { code: 'RECEIPT_EXISTS' });
+  }
+  await save(receipt, pending);
+  await writeFile(join(dir, 'notes.txt'), 'keep');
+  await purgeData(dir, ' Owner A ', receipt);
+  assert.deepEqual(await readdir(dir), ['notes.txt']);
+  const verified = await verifyPurgeReceipt(receipt);
+  assert.equal(verified.owner, 'Owner A');
+  assert.deepEqual(verified.deletedFiles, names);
+  await assert.rejects(purgeData(dir, 'Owner A', receipt), { code: 'RECEIPT_EXISTS' });
+});
+
+test('A-F16 quiz state and import hashes are checked independently of manifest integrity', async t => {
+  const { dir, backup, target } = await fixture(t);
+  const quiz = await readJson(join(dir, 'quiz.json'));
+  const original = quiz.lastImport.savedFile;
+  const bytes = await readFile(join(dir, 'imports', original));
+  const sha256 = sha(bytes);
+  const savedFile = sha256.slice(0, 12) + '-results.xlsx';
+  await writeFile(join(dir, 'imports', savedFile), bytes);
+  quiz.lastImport = { savedFile, sha256 };
+  quiz.importedHashes = [sha256];
+  await save(join(dir, 'quiz.json'), quiz);
+  const manifest = await createBackup(dir, backup);
+  assert.ok((await verifyBackup(backup)).ok);
+  assert.ok((await restoreBackup(backup, target)).verified);
+
+  async function rejects(changes, code) {
+    const data = Buffer.from(JSON.stringify({ ...quiz, ...changes }));
+    await writeFile(join(dir, 'quiz.json'), data);
+    await assert.rejects(createBackup(dir, backup + '-bad'), { code: code ?? 'INVALID_DATA_DIRECTORY' });
+    await writeFile(join(backup, 'quiz.json'), data);
+    const entry = manifest.files.find(f => f.name === 'quiz.json');
+    Object.assign(entry, { size: data.length, sha256: sha(data) });
+    await save(join(backup, 'manifest.json'), manifest);
+    await assert.rejects(verifyBackup(backup), { code: code ?? 'INCOMPLETE_BACKUP' });
+    await assert.rejects(restoreBackup(backup, target + '-bad'), { code: code ?? 'INCOMPLETE_BACKUP' });
+  }
+  for (const qualifiedTopN of [undefined, {}, [{}]]) await rejects({ ranked: [], qualifiedTopN });
+  await rejects({ lastImport: [] });
+  await rejects({ importedHashes: ['invalid'] });
+  for (const invalid of ['', 'not-a-hash']) await rejects({ lastImport: { savedFile, sha256: invalid } });
+  await rejects({ lastImport: { sha256 } }, 'MISSING_IMPORT_FILE');
+  await rejects({ lastImport: { savedFile: original, sha256 } }, 'IMPORT_CHECKSUM_MISMATCH');
+  const wrong = sha256.slice(0, -1) + (sha256.endsWith('0') ? '1' : '0');
+  await rejects({ lastImport: { savedFile, sha256: wrong } }, 'IMPORT_CHECKSUM_MISMATCH');
+});
 
 test('failed promotion recreates empty output and removes the populated stage', async t => {
   const { root, dir, backup } = await fixture(t);

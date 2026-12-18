@@ -235,11 +235,11 @@ test('#23 quiz import must exist in both live inventory and verified manifest', 
   await assert.rejects(verifyBackup(backup), { code: 'MISSING_IMPORT_FILE' });
 });
 
-test('#10 pending plans bind to the directory, resume partial deletion and sign the merged inventory', async t => {
+test('#10 pending plans bind to the directory, resume partial deletion and sign only the original plan', async t => {
   const { dir, receipt, backup } = await fixture(t);
   const pending = { schemaVersion: 1, status: 'PENDING', owner: 'A', dataDir: dir,
-    plannedFiles: ['roster.json', 'removed.pdf'] };
-  const run = () => purgeData(dir, 'B', receipt);
+    plannedFiles: [...CORE_STATE_FILES.map(k => k + '.json'), 'audit.ndjson', 'removed.pdf'].sort() };
+  const run = () => purgeData(dir, 'A', receipt);
   for (const changes of [{ dataDir: backup }, { signature: 'signed' }, { owner: '  ' }, { plannedFiles: ['a.pdf'] },
     { plannedFiles: ['roster.json', 'audio/../notes.txt'] }, { plannedFiles: ['roster.json', 'notes.txt'] }]) {
     await save(receipt, { ...pending, ...changes });
@@ -256,11 +256,13 @@ test('#10 pending plans bind to the directory, resume partial deletion and sign 
   await assert.rejects(run(), { code: 'RECEIPT_EXISTS' });
   await writeFile(config, original);
   await seed(dir, ['new.pdf']);
+  await assert.rejects(purgeData(dir, 'B', receipt), { code: 'PURGE_OWNER_MISMATCH', status: 409 });
+  await assert.rejects(run(), { code: 'PURGE_PLAN_CHANGED', status: 409 });
+  await unlink(join(dir, 'new.pdf'));
   await run();
   const { signature, ...record } = await json(receipt);
   assert.ok(verify(null, Buffer.from(JSON.stringify(record)), record.publicKey, Buffer.from(signature, 'base64')));
-  assert.deepEqual(record.deletedFiles, [...CORE_STATE_FILES.map(k => k + '.json'),
-    'audit.ndjson', 'removed.pdf', 'new.pdf'].sort());
+  assert.deepEqual(record.deletedFiles, pending.plannedFiles);
   assert.deepEqual(await readdir(dir), []);
   await assert.rejects(run(), { code: 'RECEIPT_EXISTS' });
 });
@@ -268,13 +270,17 @@ test('#10 pending plans bind to the directory, resume partial deletion and sign 
 test('#10 default pending receipt survives resumed purge inside the data directory', async t => {
   const { dir } = await fixture(t);
   const receipt = join(dir, 'purge-receipt.json');
-  await save(receipt, { schemaVersion: 1, status: 'PENDING', owner: 'Operator', dataDir: dir,
-    plannedFiles: ['roster.json', 'quiz.json'] });
+  const plannedFiles = [...CORE_STATE_FILES.map(k => k + '.json'), 'audit.ndjson'].sort();
+  await save(receipt, { schemaVersion: 1, status: 'PENDING', owner: 'Operator', dataDir: dir, plannedFiles });
   await unlink(join(dir, 'roster.json'));
+  await assert.rejects(purgeData(dir, 'B'), { code: 'PURGE_OWNER_MISMATCH', status: 409 });
+  await seed(dir, ['new.pdf']);
+  await assert.rejects(purgeData(dir, 'Operator'), { code: 'PURGE_PLAN_CHANGED', status: 409 });
+  await unlink(join(dir, 'new.pdf'));
   await purgeData(dir, 'Operator');
   assert.deepEqual(await readdir(dir), ['purge-receipt.json']);
   const { signature, ...record } = await json(receipt);
-  assert.ok(record.deletedFiles.includes('roster.json'));
+  assert.deepEqual(record.deletedFiles, plannedFiles);
   assert.ok(verify(null, Buffer.from(JSON.stringify(record)), record.publicKey, Buffer.from(signature, 'base64')));
 });
 

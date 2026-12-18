@@ -70,12 +70,16 @@ async function describe(dir, name) {
 }
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const isSha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const schemas = {
   roster: v => v.schemaVersion === 1 && typeof v.locked === 'boolean' && Array.isArray(v.participants),
   config: v => ['eventTitle', 'portalBaseUrl', 'mentiJoinUrl'].every(key => typeof v[key] === 'string'),
   audio: v => v.schemaVersion === 1 && typeof v.enabled === 'boolean' && typeof v.volume === 'number',
   race: v => v.schemaVersion === 1 && typeof v.sourceMode === 'string' && Array.isArray(v.history),
-  quiz: v => v.schemaVersion === 1 && object(v.settings) && Array.isArray(v.ranked) && Array.isArray(v.winners),
+  quiz: v => v.schemaVersion === 1 && object(v.settings) && Array.isArray(v.ranked) && Array.isArray(v.winners) &&
+    Array.isArray(v.qualifiedTopN) && v.qualifiedTopN.length <= v.ranked.length &&
+    (v.lastImport === null || v.lastImport === undefined || object(v.lastImport)) &&
+    (v.importedHashes === undefined || (Array.isArray(v.importedHashes) && v.importedHashes.every(isSha256))),
   secrets: v => typeof v.playerHmacSecret === 'string' && v.playerHmacSecret.trim().length > 0,
 };
 const isCore = name => CORE_STATE_FILES.some(key => name.toLowerCase() === key + '.json');
@@ -89,7 +93,7 @@ async function validateState(dir, names, { partial = false, backup = false } = {
     files.set(key, name);
   }
   if (files.has('manifest.json') || (!partial && !files.has('audit.ndjson'))) throw problem(error);
-  let saved;
+  let lastImport;
   for (const key of CORE_STATE_FILES) {
     const name = files.get(key + '.json');
     if (!name && partial) continue;
@@ -99,13 +103,24 @@ async function validateState(dir, names, { partial = false, backup = false } = {
     try { value = JSON.parse(await readFile(file, 'utf8')); }
     catch { throw problem(error); }
     if (!object(value) || !schemas[key](value)) throw problem(error);
-    if (key === 'quiz') saved = value.lastImport?.savedFile;
+    if (key === 'quiz') lastImport = value.lastImport;
   }
-  if (!partial && typeof saved === 'string' && saved) {
+  if (!partial && object(lastImport)) {
+    const { savedFile: saved, sha256: expectedSha } = lastImport;
+    if (expectedSha !== undefined) {
+      if (!isSha256(expectedSha)) throw problem(error);
+      if (typeof saved !== 'string' || !saved) throw problem('MISSING_IMPORT_FILE');
+    }
+    if (typeof saved !== 'string' || !saved) return;
+    if (/[/\\]/.test(saved) || saved === '.' || saved === '..') throw problem('MISSING_IMPORT_FILE');
     const target = 'imports/' + saved;
-    if (/[/\\]/.test(saved) || saved === '.' || saved === '..' ||
-        !(process.platform === 'win32' ? files.has(target.toLowerCase()) : names.includes(target))) {
-      throw problem('MISSING_IMPORT_FILE');
+    const importName = process.platform === 'win32' ? files.get(target.toLowerCase()) :
+      (names.includes(target) ? target : null);
+    if (!importName) throw problem('MISSING_IMPORT_FILE');
+    if (expectedSha !== undefined) {
+      const prefix = /^([a-f0-9]{12})-/.exec(saved);
+      if (prefix && !expectedSha.startsWith(prefix[1])) throw problem('IMPORT_CHECKSUM_MISMATCH');
+      if ((await describe(dir, importName)).sha256 !== expectedSha) throw problem('IMPORT_CHECKSUM_MISMATCH');
     }
   }
 }
@@ -117,7 +132,7 @@ function isOwnedPurgeFile(name) {
     /^exports\/[^/]+\.(?:xlsx|pdf)(?:\.bak)?$/i.test(name) || /^audio\//i.test(name);
 }
 
-async function pendingReceipt(receipt, dir) {
+async function pendingReceipt(receipt, dir, expectedOwner) {
   let existing;
   try { existing = JSON.parse(await readFile(receipt, 'utf8')); }
   catch (error) {
@@ -127,9 +142,19 @@ async function pendingReceipt(receipt, dir) {
   const plan = existing?.plannedFiles;
   if (existing?.schemaVersion !== 1 || existing.status !== 'PENDING' || existing.signature ||
       existing.dataDir !== dir || typeof existing.owner !== 'string' || !existing.owner.trim() ||
-      !Array.isArray(plan) ||
+      !Array.isArray(plan) || new Set(plan).size !== plan.length ||
       !plan.every(name => safeName(name) && isOwnedPurgeFile(name)) ||
       !plan.some(isCore)) throw problem('RECEIPT_EXISTS');
+  const digests = existing.plannedDigests;
+  if (digests !== undefined) {
+    if (!object(digests) || Object.keys(digests).length !== plan.length) throw problem('RECEIPT_EXISTS');
+    for (const name of plan) {
+      const entry = digests[name];
+      if (!object(entry) || !Number.isSafeInteger(entry.size) || entry.size < 0 ||
+          !isSha256(entry.sha256)) throw problem('RECEIPT_EXISTS');
+    }
+  }
+  if (existing.owner !== expectedOwner) throw problem('PURGE_OWNER_MISMATCH', 409);
   return existing;
 }
 
@@ -289,12 +314,25 @@ export async function purgeData(dataDir, owner, outReceipt, { dryRun = false } =
       isCore(base) || /^audit\.ndjson$/i.test(base) || /^manifest\.json$/i.test(relative)) {
     throw problem('INVALID_RECEIPT_PATH');
   }
-  const existing = await pendingReceipt(receipt, dir);
+  const existing = await pendingReceipt(receipt, dir, owner.trim());
   const directories = [];
   const names = await inventory(dir, '', directories);
-  await validateState(dir, names, { partial: Boolean(existing) });
   const remainingFiles = names.filter(isOwnedPurgeFile);
-  const deletedFiles = [...new Set([...(existing?.plannedFiles ?? []), ...remainingFiles])].sort();
+  if (existing) {
+    const plannedSet = new Set(existing.plannedFiles);
+    if (remainingFiles.some(name => !plannedSet.has(name))) throw problem('PURGE_PLAN_CHANGED', 409);
+    if (existing.plannedDigests) {
+      for (const name of remainingFiles) {
+        const expected = existing.plannedDigests[name];
+        const actual = await describe(dir, name);
+        if (actual.size !== expected.size || actual.sha256 !== expected.sha256) {
+          throw problem('PURGE_PLAN_CHANGED', 409);
+        }
+      }
+    }
+  }
+  await validateState(dir, names, { partial: Boolean(existing) });
+  const deletedFiles = existing ? [...existing.plannedFiles].sort() : remainingFiles;
   const manualChecklist = tasks.map(task => ({ task, confirmed: false }));
   if (dryRun) return {
     ok: true, dryRun: true, owner: owner.trim(), count: deletedFiles.length,
@@ -311,13 +349,13 @@ export async function purgeData(dataDir, owner, outReceipt, { dryRun = false } =
   };
   // Reserve the destination and flush the unsigned plan before deleting anything.
   // Publish the signed record only after every unlink succeeds.
-  const pending = {
-    schemaVersion: 1, status: 'PENDING', dataDir: dir, owner: record.owner,
-    startedAt: existing?.startedAt || record.utc, plannedFiles: deletedFiles,
-  };
-  if (existing) {
-    await writeJsonAtomic(receipt, pending, { keepBackup: false });
-  } else {
+  if (!existing) {
+    const entries = await Promise.all(deletedFiles.map(name => describe(dir, name)));
+    const pending = {
+      schemaVersion: 1, status: 'PENDING', dataDir: dir, owner: record.owner,
+      startedAt: record.utc, plannedFiles: deletedFiles,
+      plannedDigests: Object.fromEntries(entries.map(({ name, size, sha256 }) => [name, { size, sha256 }])),
+    };
     const reservation = await open(receipt, 'wx', 0o600).catch(e => {
       if (e.code === 'EEXIST') throw problem('RECEIPT_EXISTS');
       throw e;
