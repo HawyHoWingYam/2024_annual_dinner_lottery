@@ -1,15 +1,19 @@
 """Offline voice conversion for the projection. Never records microphone audio."""
 import argparse
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+import gc
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
+import stat
 import struct
+import threading
 import sys
 import time
 from urllib.request import urlopen
@@ -250,20 +254,23 @@ class Stream:
         self.state = {i.name: np.zeros(i.shape, np.float32) for i in session.get_inputs()[1:]}
         self.context = np.zeros(32, np.float32)
 
+    def close(self):
+        self.state.clear()
+        self.session = None
+
     def convert(self, pcm):
         if pcm.shape != (self.n,) or not np.isfinite(pcm).all():
             raise ValueError("Invalid microphone frame.")
         # One millisecond of left context plus one millisecond of lookahead.
         block = np.concatenate((self.context, np.clip(pcm, -1, 1)))
-        self.context[:] = block[-32:]
         try:
             result = self.session.run(None, {"pcm": block[None, None, :], **self.state})
         except Exception as exc:
             raise RuntimeError("Neural conversion unavailable.") from exc
-        for name, value in zip(self.state, result[1:]):
-            self.state[name] = value
+        if len(result) != len(self.state) + 1 or not all(np.isfinite(v).all() for v in result):
+            raise ValueError("Neural conversion failed.")
         neural = result[0].reshape(-1)
-        if neural.shape != pcm.shape or not np.isfinite(neural).all():
+        if neural.shape != pcm.shape:
             raise ValueError("Neural conversion failed.")
         for dry in (pcm, block[32:], block[16:-16], block[:-32]):
             if np.any(dry) and np.allclose(dry, neural, rtol=1e-5, atol=1e-9):
@@ -273,7 +280,9 @@ class Stream:
             converted = self.timbre.process(neural, converted)
         if not np.isfinite(converted).all():
             raise ValueError("Invalid converted audio.")
-        return np.clip(converted, -0.97, 0.97).astype("<f4", copy=False)
+        self.context[:] = block[-32:]
+        self.state.update(zip(self.state, result[1:]))
+        return np.ascontiguousarray(np.clip(converted, -0.97, 0.97), dtype="<f4")
 
 
 def profile_revision(model_sha, ratio, reference_role):
@@ -327,11 +336,38 @@ class VoiceProfile:
     factory: Callable
     steps: int | None = None
     tuning: dict | None = None
+    cleanup: Callable | None = None
+    encoder_provider: str | None = None
+    encoder_threads: int | None = None
+    active_providers: dict | None = None
 
     def open_stream(self):
         stream = self.factory()
         stream.profile_revision = self.profile_revision
         return stream
+
+
+def _cleanup_all(callbacks):
+    seen = set()
+    for callback in callbacks:
+        if callable(callback):
+            key = (id(getattr(callback, "__self__", None)), id(getattr(callback, "__func__", callback)))
+            if key not in seen:
+                seen.add(key)
+                with suppress(Exception):
+                    callback()
+
+
+def close_profiles(profiles):
+    _cleanup_all(getattr(entry[0], "close", None) if isinstance(entry, tuple) else entry.cleanup
+                 for entry in profiles.values())
+    if isinstance(profiles, dict):
+        profiles.clear()
+    gc.collect()
+    torch = sys.modules.get("torch")
+    with suppress(Exception):
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def _normalize_profile(entry, reference=False):
@@ -342,16 +378,38 @@ def _normalize_profile(entry, reference=False):
                         entry[3] if len(entry) > 3 else "", partial(Stream, *entry))
 
 
-def _probe(profile):
+def _probe(profile, *, max_p95_ms=None, blocks=5):
     stream = profile.open_stream()
-    tone = (.12 * np.sin(2 * np.pi * np.arange(stream.n) * 181 / RATE)).astype(np.float32)
-    results = [stream.convert(tone) for _ in range(3)]
-    if not any(np.max(np.abs(x)) > 1e-7 for x in results):
-        raise ValueError("No neural output.")
+    try:
+        t = 2 * np.pi * np.arange(blocks * stream.n) / RATE
+        dry = (.06 * np.sin(181*t) + .04 * np.sin(419*t) + .03 * np.sin(962*t)).astype(np.float32)
+        results, costs = [], []
+        for end in range(stream.n, len(dry) + 1, stream.n):
+            pcm = dry[end-stream.n:end].copy()
+            start = time.perf_counter()
+            out = stream.convert(pcm)
+            costs.append((time.perf_counter() - start) * 1000)
+            results.append(meanvc_engine.clamp_finite_frame(out, stream.n, limit=0.97))
+            if meanvc_engine.matches_scaled_dry_window(out, dry[:end]):
+                raise ValueError("Scaled model bypass detected.")
+        if not any(np.max(np.abs(x)) > 1e-7 for x in results):
+            raise ValueError("No neural output.")
+        p95 = np.percentile(costs[1:] or costs, 95)
+        frame_ms = 1000.0 * stream.n / RATE
+        budget_ms = frame_ms if max_p95_ms is None else max_p95_ms
+        if budget_ms > 0 and p95 > budget_ms:
+            raise RuntimeError(f"{profile.engine} readiness latency exceeded frame budget "
+                               f"({p95:.1f} ms > {budget_ms:.1f} ms)")
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
 
 
-def meanvc_revision(steps, models_sha, embedding_sha):
+def meanvc_revision(steps, models_sha, embedding_sha, *, encoder_provider=None):
     params = ["MeanVC2", PROTOCOL, RATE, rvc_engine.CUDA, steps, models_sha, embedding_sha]
+    if isinstance(encoder_provider, str):
+        params.append(encoder_provider)
     return hashlib.sha256(json.dumps(params, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -366,24 +424,44 @@ def meanvc_specs(models_dir, anchors_dir, profiles_path, steps):
                  for key, value in meanvc_engine.load_anchors(anchors_dir).items()}
     for spec in specs.values():
         spec["steps"] = spec.get("steps") or steps
+        spec["models_sha"] = models_sha
         spec["profile_revision"] = meanvc_revision(spec["steps"], models_sha, spec["sha256"])
     return specs
 
 
 def load_meanvc2_profiles(models_dir=meanvc_engine.DEFAULT, anchors_dir=ROOT / "artifacts/mc-two-01",
-                          profiles_path=None, steps=2):
+                          profiles_path=None, steps=2, *, probe_budget_ms=None):
     specs = meanvc_specs(models_dir, anchors_dir, profiles_path, steps)
     models = meanvc_engine.Models(models_dir, threads=1, provider="cuda")
-    for count in sorted({row["steps"] for row in specs.values()}):
-        meanvc_engine.warmup(models, steps=count, dual=True, blocks=6)
-    profiles = {}
-    for key, spec in specs.items():
-        factory = partial(meanvc_engine.Voice, models, spec["embedding"], steps=spec["steps"], dual=True)
-        profiles[key] = VoiceProfile("MeanVC2", rvc_engine.CUDA, meanvc_engine.BLOCK,
-                                     "CUDA · 限後台無返聽 (~230 ms)", spec["profile_revision"],
-                                     factory, steps=spec["steps"])
-        _probe(profiles[key])
-    return profiles
+    try:
+        enc_provider = getattr(models, "encoder_provider", None)
+        enc_threads = getattr(models, "encoder_threads", None)
+        active_eps = getattr(models, "active_providers", None)
+        if not isinstance(enc_provider, str):
+            enc_provider = None
+        if not isinstance(enc_threads, int) or isinstance(enc_threads, bool):
+            enc_threads = None
+        if not isinstance(active_eps, dict):
+            active_eps = None
+        for count in sorted({row["steps"] for row in specs.values()}):
+            meanvc_engine.warmup(models, steps=count, dual=True, blocks=6)
+        profiles = {}
+        for key, spec in specs.items():
+            revision = spec["profile_revision"]
+            if enc_provider is not None:
+                revision = meanvc_revision(spec["steps"], spec["models_sha"], spec["sha256"],
+                                           encoder_provider=enc_provider)
+            factory = partial(meanvc_engine.Voice, models, spec["embedding"], steps=spec["steps"], dual=True)
+            profiles[key] = VoiceProfile("MeanVC2", rvc_engine.CUDA, meanvc_engine.BLOCK,
+                                         "CUDA · 限後台無返聽 (~230 ms)", revision,
+                                         factory, steps=spec["steps"], cleanup=models.close,
+                                         encoder_provider=enc_provider, encoder_threads=enc_threads,
+                                         active_providers=active_eps)
+            _probe(profiles[key], max_p95_ms=probe_budget_ms)
+        return profiles
+    except BaseException:
+        models.close()
+        raise
 
 
 def rvc_tuning(spec, formant_applied=None):
@@ -393,27 +471,40 @@ def rvc_tuning(spec, formant_applied=None):
     return tuning
 
 
-def load_rvc_profiles(profiles_path):
+def load_rvc_profiles(profiles_path, *, probe_budget_ms=None):
     if not profiles_path:
         raise ValueError("RVC CUDA requires --profiles")
     profiles = {}
     sessions = {}  # One load only. Each open_stream still creates fresh audio state.
-    for key, spec in rvc_engine.validate_profiles_manifest(profiles_path, PITCH.keys()).items():
-        if spec["format"] == "rvc-onnx-v1":
-            model = rvc_engine.RvcOnnxModel(spec, sessions=sessions)
-            factory = model.open_stream
-            applied = model.formant_applied
-        else:
-            factory = rvc_engine.load_pth_profile(spec)
-            applied = getattr(factory, "formant_applied", None)
-        tuning = rvc_tuning(spec, formant_applied=applied if isinstance(applied, bool) else None)
-        label = f"CUDA · {spec['f0Method'].upper()} ({spec['pitchShift']:+.1f}st)"
-        profile = VoiceProfile("RVC", rvc_engine.CUDA, spec["blockSize"], label,
-                               spec["profile_revision"], factory, tuning=tuning)
-        rvc_engine.warmup(profile.open_stream)
-        _probe(profile)
-        profiles[key] = profile
-    return profiles
+    callbacks = []
+
+    def cleanup():
+        callbacks.extend(getattr(session, "close", None) for session in sessions.values())
+        _cleanup_all(callbacks)
+        callbacks.clear()
+        sessions.clear()
+
+    try:
+        for key, spec in rvc_engine.validate_profiles_manifest(profiles_path, PITCH.keys()).items():
+            if spec["format"] == "rvc-onnx-v1":
+                model = rvc_engine.RvcOnnxModel(spec, sessions=sessions)
+                factory = model.open_stream
+                applied = model.formant_applied
+            else:
+                factory = rvc_engine.load_pth_profile(spec)
+                applied = getattr(factory, "formant_applied", None)
+            callbacks.append(getattr(factory, "close", None))
+            tuning = rvc_tuning(spec, formant_applied=applied if isinstance(applied, bool) else None)
+            label = f"CUDA · {spec['f0Method'].upper()} ({spec['pitchShift']:+.1f}st)"
+            profile = VoiceProfile("RVC", rvc_engine.CUDA, spec["blockSize"], label,
+                                   spec["profile_revision"], factory, tuning=tuning, cleanup=cleanup)
+            rvc_engine.warmup(profile.open_stream)
+            _probe(profile, max_p95_ms=probe_budget_ms)
+            profiles[key] = profile
+        return profiles
+    except BaseException:
+        cleanup()
+        raise
 
 
 def health_status(profiles, reference):
@@ -429,6 +520,15 @@ def health_status(profiles, reference):
         steps = {k: p.steps for k, p in rows.items()}
         extra = dict(backstageLatencyWarning=True, estimatedPaLatencyMs=230,
                      steps=first.steps if len(set(steps.values())) == 1 else steps)
+        if isinstance(first.encoder_provider, str):
+            extra["encoderProvider"] = first.encoder_provider
+            extra["hybrid"] = first.encoder_provider == "cpu" and first.provider == rvc_engine.CUDA
+            if first.encoder_provider in meanvc_engine.PROVIDERS:
+                extra["encoderEp"] = meanvc_engine.PROVIDERS[first.encoder_provider]
+        if isinstance(first.encoder_threads, int) and not isinstance(first.encoder_threads, bool):
+            extra["encoderThreads"] = first.encoder_threads
+        if isinstance(first.active_providers, dict):
+            extra["activeProviders"] = first.active_providers
     elif first.engine == "RVC":
         tuning = {k: p.tuning for k, p in rows.items()}
         extra = dict(tuning=tuning)
@@ -451,7 +551,60 @@ def health_status(profiles, reference):
     }
 
 
-async def run_service(profiles, port, stage_port, reference):
+def _is_stdin_pipe(stream):
+    try:
+        return stream is not None and not stream.closed and stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _request_stop(loop, stop_event):
+    with suppress(RuntimeError):
+        loop.call_soon_threadsafe(stop_event.set)
+
+
+def _start_stdin_eof_watcher(loop, stop_event, stdin_stream=None):
+    if stdin_stream is None:
+        if not _is_stdin_pipe(sys.stdin):
+            return None
+        # Avoid holding the buffered stdin lock during interpreter shutdown.
+        read = partial(os.read, sys.stdin.fileno())
+    else:
+        read = stdin_stream.read
+
+    def watch():
+        with suppress(OSError, ValueError):
+            while read(64):
+                pass
+        _request_stop(loop, stop_event)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    return watcher
+
+
+@contextmanager
+def _shutdown_signals(loop, stop_event):
+    previous = {}
+
+    def shutdown(*_):
+        _request_stop(loop, stop_event)
+
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    previous[sig] = signal.signal(sig, shutdown)
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+async def run_service(profiles, port, stage_port, reference, *, stop_event=None,
+                      watch_stdin=False, stdin_stream=None, install_signals=False,
+                      frame_deadline_ms=None, max_sustained_lag_ms=None, max_consecutive_overruns=6):
     origins = [f"http://{name}:{stage_port}" for name in ("127.0.0.1", "localhost", "[::1]")]
     status = health_status(profiles, reference)
     ready = json.dumps(status)
@@ -477,6 +630,7 @@ async def run_service(profiles, port, stage_port, reference):
 
     async def connection(socket):
         nonlocal active
+        stream = None
         if socket.request.path != "/convert" or socket.subprotocol != PROTOCOL:
             return await socket.close(1008)
         try:
@@ -505,6 +659,11 @@ async def run_service(profiles, port, stage_port, reference):
                 return
             with live_audio_task():
                 expected = 1
+                frame_ms = 1000.0 * stream.n / RATE
+                single_limit = max(frame_ms * 8.0, 250.0) if frame_deadline_ms is None else frame_deadline_ms
+                lag_limit = max(frame_ms * 4.0, 160.0) if max_sustained_lag_ms is None else max_sustained_lag_ms
+                lag_ms = 0.0
+                overruns = 0
                 while True:
                     data = await asyncio.wait_for(socket.recv(), timeout=9)
                     if not isinstance(data, bytes) or len(data) != 4 + 4 * stream.n:
@@ -512,7 +671,16 @@ async def run_service(profiles, port, stage_port, reference):
                     if struct.unpack_from("<I", data)[0] != expected:
                         return await socket.close(1008)
                     pcm = np.frombuffer(data, dtype="<f4", offset=4)
+                    t0 = time.perf_counter()
                     processed = stream.convert(pcm)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    lag_ms = max(0.0, lag_ms + elapsed_ms - frame_ms)
+                    overruns = overruns + 1 if elapsed_ms > frame_ms else 0
+                    if ((single_limit > 0 and elapsed_ms > single_limit)
+                            or (max_consecutive_overruns > 0 and overruns >= max_consecutive_overruns
+                                and lag_ms > lag_limit)):
+                        raise RuntimeError("Conversion frame deadline exceeded")
+                    processed = meanvc_engine.clamp_finite_frame(processed, stream.n, limit=0.97)
                     await socket.send(struct.pack("<I", expected) + processed.tobytes())
                     expected += 1
         except (ConnectionClosed, TimeoutError):
@@ -522,14 +690,24 @@ async def run_service(profiles, port, stage_port, reference):
         except (ValueError, KeyError, TypeError, AttributeError):
             await socket.close(1008)
         finally:
+            if stream is not None:
+                _cleanup_all([getattr(stream, "close", None)])
             if active is socket:
                 active = None
 
-    async with serve(connection, "127.0.0.1", port, origins=origins, subprotocols=[PROTOCOL],
-                     process_request=health, compression=None, max_size=16384, max_queue=4, close_timeout=1):
-        print(json.dumps({"ready": True, "port": port, "engine": status["engine"],
-                          "provider": status["provider"], "voices": list(profiles)}), flush=True)
-        await asyncio.Future()
+    loop = asyncio.get_running_loop()
+    stop = stop_event if stop_event is not None else asyncio.Event()
+    with _shutdown_signals(loop, stop) if install_signals else nullcontext():
+        if watch_stdin:
+            _start_stdin_eof_watcher(loop, stop, stdin_stream)
+        async with serve(connection, "127.0.0.1", port, origins=origins, subprotocols=[PROTOCOL],
+                         process_request=health, compression=None, max_size=16384, max_queue=4, close_timeout=1):
+            print(json.dumps({"ready": True, "port": port, "engine": status["engine"],
+                              "provider": status["provider"], "voices": list(profiles)}), flush=True)
+            await stop.wait()
+            if active is not None:
+                with suppress(ConnectionClosed, OSError, TimeoutError):
+                    await asyncio.wait_for(active.close(1001, "Server shutting down"), timeout=1)
 
 
 def render(profile, src, dst):
@@ -548,7 +726,8 @@ def render(profile, src, dst):
     blocks, costs = [], []
     for i in range(0, len(padded), n):
         start = time.perf_counter()
-        blocks.append(stream.convert(padded[i:i + n]))
+        processed = stream.convert(padded[i:i + n])
+        blocks.append(meanvc_engine.clamp_finite_frame(processed, stream.n, limit=0.97))
         costs.append((time.perf_counter() - start) * 1000)
     dst.parent.mkdir(parents=True, exist_ok=True)
     sf.write(dst, np.concatenate(blocks), RATE, subtype="PCM_16")
@@ -567,7 +746,8 @@ def benchmark(profile):
     costs = []
     for i in range(110):
         start = time.perf_counter()
-        audio = stream.convert(signal)
+        processed = stream.convert(signal)
+        audio = meanvc_engine.clamp_finite_frame(processed, stream.n, limit=0.97)
         elapsed = (time.perf_counter() - start) * 1000
         if not np.isfinite(audio).all() or np.array_equal(audio, signal):
             raise ValueError("Failed conversion self-test")
@@ -604,23 +784,30 @@ def main():
         reference = prepare_reference()
         print(f"Reference model verified: {reference.name} ({REFERENCE_BLOCK} samples)")
         return
-    if args.engine == "meanvc2-cuda":
-        if not args.profiles and not args.meanvc_anchors:
-            args.meanvc_anchors = ROOT / "artifacts/mc-two-01"
-        profiles = load_meanvc2_profiles(args.meanvc_models or meanvc_engine.DEFAULT,
-                                         args.meanvc_anchors, args.profiles, args.meanvc_steps or 2)
-    elif args.engine == "rvc-cuda":
-        profiles = load_rvc_profiles(args.profiles)
-    else:
-        profiles = load_profiles(args.profiles)
-    if args.benchmark:
-        print(json.dumps({k: benchmark(v) for k, v in profiles.items()}))
-    elif args.input or args.output:
-        if not args.input or not args.output or args.voice not in profiles:
-            parser.error("Specify --input, --output and an available voice.")
-        print(json.dumps(render(profiles[args.voice], args.input, args.output)))
-    else:
-        asyncio.run(run_service(profiles, args.port, args.stage_port, args.engine == "llvc" and not args.profiles))
+    profiles = None
+    try:
+        if args.engine == "meanvc2-cuda":
+            if not args.profiles and not args.meanvc_anchors:
+                args.meanvc_anchors = ROOT / "artifacts/mc-two-01"
+            profiles = load_meanvc2_profiles(args.meanvc_models or meanvc_engine.DEFAULT,
+                                             args.meanvc_anchors, args.profiles, args.meanvc_steps or 2)
+        elif args.engine == "rvc-cuda":
+            profiles = load_rvc_profiles(args.profiles)
+        else:
+            profiles = load_profiles(args.profiles)
+        if args.benchmark:
+            print(json.dumps({k: benchmark(v) for k, v in profiles.items()}))
+        elif args.input or args.output:
+            if not args.input or not args.output or args.voice not in profiles:
+                parser.error("Specify --input, --output and an available voice.")
+            print(json.dumps(render(profiles[args.voice], args.input, args.output)))
+        else:
+            asyncio.run(run_service(profiles, args.port, args.stage_port,
+                                    args.engine == "llvc" and not args.profiles,
+                                    watch_stdin=True, install_signals=True))
+    finally:
+        if profiles is not None:
+            close_profiles(profiles)
 
 
 if __name__ == "__main__":
