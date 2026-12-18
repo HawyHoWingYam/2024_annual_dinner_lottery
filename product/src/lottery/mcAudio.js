@@ -5,6 +5,33 @@ const SFX_DUCK_GAIN = 10 ** (-8 / 20); // -8 dB ducking during MC speech
 const MAX_SFX_CACHE = 32;
 const SAFE_SFX_NAME = /^[a-z0-9][a-z0-9_-]{0,63}(?:\.(?:wav|mp3|ogg))?$/i;
 
+const AUDIO_ERROR_MESSAGES = Object.freeze({
+  NotAllowedError: "未授權使用音訊輸出裝置，請在主投影核對權限",
+  NotFoundError: "找不到所選音訊輸出裝置，請核對裝置連線",
+  NotReadableError: "未能存取音訊輸出裝置，請檢查是否被其他程式佔用",
+  AbortError: "音訊裝置操作已中斷，請重新選擇或重試",
+  InvalidStateError: "音效裝置狀態無效或已關閉，請在主投影重新啟用音訊",
+  OverconstrainedError: "音訊裝置不支援目前設定，請核對選擇",
+  SecurityError: "瀏覽器安全設定拒絕存取音訊裝置，請核對主投影權限",
+  EncodingError: "語音檔解碼失敗，請核對音庫檔案"
+});
+
+function formatAudioError(error, fallback = "請先喺主投影按一下啟用音訊") {
+  if (!error) return fallback;
+  const rawMsg = typeof error.message === "string" ? error.message.trim() : "";
+  const name = typeof error.name === "string" ? error.name : "";
+  if (/[\u3400-\u9FFF]/.test(rawMsg)) return rawMsg;
+  if (Object.hasOwn(AUDIO_ERROR_MESSAGES, name)) return AUDIO_ERROR_MESSAGES[name];
+  if (name === "TypeError" && /^(?:failed to fetch|networkerror|load failed)/i.test(rawMsg)) {
+    return "未能連線讀取音訊資源，請核對伺服器連線";
+  }
+  if ((typeof DOMException === "function" && error instanceof DOMException) ||
+      /DOMException/i.test(name) || (name && name !== "Error" && name.endsWith("Error"))) {
+    return fallback;
+  }
+  return rawMsg || fallback;
+}
+
 function createAudioContext() {
   try {
     return new AudioContext({ latencyHint: "interactive", sampleRate: 48000 });
@@ -111,10 +138,10 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
   }
 
   async function decodeWithAbort(targetCtx, rawBytes, signal) {
-    if (signal?.aborted || isClosedContext(targetCtx)) throw new Error("Audio unavailable");
+    if (signal?.aborted || isClosedContext(targetCtx)) throw new Error("音效裝置未就緒，請在主投影重新啟用");
     let onAbort;
     const aborted = new Promise((_, reject) => {
-      onAbort = () => reject(new Error("aborted"));
+      onAbort = () => reject(new Error("音訊播放已中斷"));
       signal?.addEventListener("abort", onAbort);
     });
     let decode;
@@ -203,7 +230,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
   function resetClosedContext() {
     ctx.onstatechange = null;
     stopSfx();
-    if (current && !current.cue.silent) fail(current, new Error("AudioContext closed"));
+    if (current && !current.cue.silent) fail(current, new Error("音效裝置已關閉，請在主投影重新啟用音訊"));
     if (current) cutSpeech();
     for (const node of [speechGain?.input, speechGain, speechAnalyser, sfxGain, emergencyOutputGain, outputMonitor]) {
       try { node?.disconnect(); } catch {}
@@ -216,7 +243,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
 
   function fail(item, error) {
     if (!isCurrent(item)) return;
-    const detail = error?.message || "請先喺主投影按一下啟用音訊";
+    const detail = formatAudioError(error, "請先喺主投影按一下啟用音訊");
     cut();
     update({ warning: detail, ...(item.live ? { liveReady: false } : {}) });
     void Promise.resolve(report(item.cue, item.live ? "live-error" : "failed", { detail })).catch(() => {});
@@ -226,7 +253,13 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     if (!isOutput() || !audioUnlocked()) return;
     if (ctx?.state === "closed") resetClosedContext();
     if (!ctx) {
-      ctx = createAudioContext();
+      try {
+        ctx = createAudioContext();
+      } catch (err) {
+        ctx = null;
+        update({ audioReady: false, warning: formatAudioError(err, "未能啟動音效裝置") });
+        return { ready: false, panicked };
+      }
       speechGain = ctx.createGain();
       speechGain.gain.value = 0;
       speechAnalyser = ctx.createAnalyser();
@@ -253,9 +286,11 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
       ctx.onstatechange = () => {
         if (ctx !== targetCtx) return;
         if (panicked) enforcePanicSilence();
-        if (!outputActive() && current && !current.cue.silent) fail(current, new Error("音效裝置已暫停，請在投影重新啟用"));
         if (targetCtx.state === "closed") resetClosedContext();
-        else applySfxGain();
+        else {
+          if (!outputActive() && current && !current.cue.silent) fail(current, new Error("音效裝置已暫停，請在投影重新啟用"));
+          applySfxGain();
+        }
         update({ audioReady: outputActive() });
       };
       speechGain.input = limiter;
@@ -270,7 +305,11 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
         if (!panicked && activeSfx.size) applySfxGain();
         if (!S.audioReady) update({ audioReady: true });
         return syncRouteBestEffort();
-      }).catch(() => ctx === targetCtx && !isClosedContext(targetCtx) && update({ warning: "未能啟動音效裝置" }));
+      }).catch(err => {
+        if (ctx === targetCtx && !isClosedContext(targetCtx)) {
+          update({ warning: formatAudioError(err, "未能啟動音效裝置") });
+        }
+      });
     } else if (outputActive()) {
       if (!S.audioReady) update({ audioReady: true });
       void syncRouteBestEffort();
@@ -297,8 +336,12 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
       if (id === sink) break;
       if (typeof targetCtx.setSinkId !== "function") throw new Error("此瀏覽器只支援系統預設輸出");
       const promise = Promise.resolve().then(() => {
-        if (ctx !== targetCtx || !outputActive()) throw new Error("Audio unavailable");
+        if (ctx !== targetCtx || !outputActive()) throw new Error("請先喺主投影按一下啟用音訊");
         return targetCtx.setSinkId(id);
+      }).catch(err => {
+        const mapped = formatAudioError(err, "未能切換音訊輸出裝置");
+        if (mapped !== err?.message) throw new Error(mapped);
+        throw err;
       }).then(() => {
         if (ctx === targetCtx && !isClosedContext(targetCtx)) sink = id;
       }).finally(() => {
@@ -344,7 +387,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
         const decodeCtx = ctx;
         const canDecode = () => {
           if (!isCurrent(item)) return false;
-          if (ctx !== decodeCtx || isClosedContext(decodeCtx)) throw new Error("Audio unavailable");
+          if (ctx !== decodeCtx || isClosedContext(decodeCtx)) throw new Error("音效裝置未就緒，請在主投影重新啟用");
           return true;
         };
         const url = new URL(cue.audioUrl, location.href);
@@ -515,7 +558,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
       if (!isCurrent(item)) return;
       const targetCtx = ctx;
       const requireActive = () => {
-        if (ctx !== targetCtx || !outputActive()) throw new Error("Audio unavailable");
+        if (ctx !== targetCtx || !outputActive()) throw new Error("音效裝置未就緒，請在主投影重新啟用");
       };
       requireActive();
       if (!workletLoaded) {
@@ -547,7 +590,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
       item.liveNode = liveInput.converted;
       const primed = await liveInput.primed;
       if (!isCurrent(item)) return;
-      if (!primed) throw new Error("Live input unavailable");
+      if (!primed) throw new Error("未能啟動即時變聲輸入，請核對咪高峰及變聲服務");
       requireActive();
       prepareSpeechStart(item);
       speechGain.gain.value = 1;
@@ -562,7 +605,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     } catch (err) {
       if (checkOnly && isCurrent(item)) {
         cut();
-        update({ liveReady: false, warning: err.message || "變聲自檢失敗" });
+        update({ liveReady: false, warning: formatAudioError(err, "變聲自檢失敗") });
       } else fail(item, err);
     }
   }
