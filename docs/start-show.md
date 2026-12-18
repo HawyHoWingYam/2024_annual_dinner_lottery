@@ -64,7 +64,11 @@
 自訂活動路徑需成對提供。採用分開的本機目錄，避免誤選空白的結果資料夾。啟動前核對 `eventData` 的參加人數、結果筆數及版本。結果不符時先停機檢查，保留所有原檔。
 
 ```powershell
-$show = @{ DataDir = 'D:\Show\data'; CacheDir = 'D:\Show\cache' }
+$showRoot = Join-Path $env:LOCALAPPDATA 'HanaMusubiShow'
+$show = @{
+    DataDir = Join-Path $showRoot 'data'
+    CacheDir = Join-Path $showRoot 'cache'
+}
 .\start-show.ps1 @show -Offline -CheckOnly
 .\start-show.ps1 @show -Offline
 ```
@@ -107,7 +111,7 @@ $show = @{ DataDir = 'D:\Show\data'; CacheDir = 'D:\Show\cache' }
 | `-EnableDevices` | 只限綵排，容許手動開咪及鏡頭。`-NoVoice` 仍禁咪，`-NoStudio` 仍停用角色及鏡頭。 |
 | `-Inference auto` 或 `cpu` | 預設 `auto`。GPU 變聲引擎不可用 `-Inference cpu`。 |
 | `-VoiceEngine llvc` | 預設 LLVC，CPU，每批 416 個樣本／26 ms。明確指定任何引擎均不可配 `-NoVoice`。 |
-| `-VoiceEngine meanvc2-cuda` | GPU CUDA，每批 640 個樣本／40 ms。限後台無返聽模式（約 230 ms，勿開耳機返聽）。 |
+| `-VoiceEngine meanvc2-cuda` | Blackwell 預設 CPU／CUDA 混合執行，每批 640 個樣本／40 ms。限後台無返聽模式（約 230 ms，勿開耳機返聽）。 |
 | `-VoiceEngine rvc-cuda` | GPU CUDA，必須用 `-Profiles` 指定以 SHA-256 鎖定模型的本機 JSON。 |
 | `-VoicePython <path>` | 預設 `artifacts\mc-onnx\Scripts\python.exe`。依引擎選下列 CPU、GPU 或 PyTorch CUDA + cuDNN 環境。 |
 | `-MeanvcModels <dir>` | 預設 `artifacts\meanvc2-pilot`。三個 `-Meanvc` 選項只適用於 `-VoiceEngine meanvc2-cuda`。 |
@@ -117,10 +121,13 @@ $show = @{ DataDir = 'D:\Show\data'; CacheDir = 'D:\Show\cache' }
 
 別名：`-Port` 對應 `-LotteryPort`，`-Live2dPort`、`-Live2dDir` 對應 `-StudioPort`、`-StudioDir`，`-Profile` 或 `-VoiceProfiles` 對應 `-Profiles`，`-RebuildFrontend` 對應 `-Rebuild`。
 
+以下 `$mirrorDir` 只供本機測試。演出當日改用實體 USB 隨身碟上的專用資料夾，重新插入時保持相同磁碟代號及路徑。
+
 ```powershell
-.\start-show.ps1 -Offline -Inference cpu -MirrorDir 'E:\ShowMirror' -CheckOnly
+$mirrorDir = Join-Path $env:LOCALAPPDATA 'HanaMusubiMirror'
+.\start-show.ps1 -Offline -Inference cpu -MirrorDir $mirrorDir -CheckOnly
 .\start-show.ps1 -Rehearsal -EnableDevices -VoiceEngine meanvc2-cuda -MeanvcModels 'artifacts\meanvc2-pilot' -MeanvcAnchors 'artifacts\mc-two-01' -MeanvcSteps 2 -CheckOnly
-.\start-show.ps1 -Offline -VoiceEngine rvc-cuda -Profiles 'D:\Show\voices\rvc-pth.json' -VoicePython 'artifacts\voice-gpu-py312\Scripts\python.exe' -CheckOnly
+.\start-show.ps1 -Offline -VoiceEngine rvc-cuda -Profiles 'artifacts\rvc\rvc-pth.json' -VoicePython 'artifacts\voice-gpu-py312\Scripts\python.exe' -CheckOnly
 ```
 
 **舊入口 `start-with-aimc.ps1`** 委派給 `start-show.ps1`，轉交 `-Offline`、`-CheckOnly`、`-Inference`、`-MirrorDir`、`-LotteryPort` 及 `-RebuildFrontend`（轉為 `-Rebuild`）。Studio 就緒才把 `-Live2dPort`、`-Live2dDir` 轉為對應 Studio 參數，否則加 `-NoStudio`。指定 `-NoVoice` 或變聲 Python 缺失、匯入失敗或逾時就用 `-NoVoice`，否則轉交所選 `-VoicePython`、`-VoiceEngine`、`-Profiles`、`-MeanvcModels`、`-MeanvcAnchors`、`-MeanvcSteps`。正式場直接用 `start-show.ps1`，切勿並行。
@@ -140,15 +147,21 @@ py -3.12 -m venv artifacts\voice-gpu-py312
 - **環境 A　即時變聲 ONNX Runtime**　`artifacts\mc-onnx` 不裝 PyTorch。GPU 版用上列清單（`onnxruntime-gpu==1.23.2`、`nvidia-cudnn-cu12`、CUDA 12 DLL、`numpy`、`soundfile`、`websockets`），供預設 LLVC、MeanVC2 及 RVC `rvc-onnx-v1`。純 CPU 跑 LLVC 時，最後一行改用 `server\scripts\requirements-voice.txt`，兩份清單只選一份。
 - **環境 B　離線合成及對齊**　`artifacts\voice-gpu-py312` 另裝原生支援 `sm_120` 的 PyTorch 2.7+（`cu128`）、`transformers`、`pycantonese`、`pyloudnorm` 等，按[音庫製作指引](voice-production.md)執行 `render_voice_gpu.py`、`align_visemes.py`。要用 `rvc-pth-v2`，另確認 CUDA、cuDNN、`rvc.load_cuda_synthesizer`、`numpy`、`soundfile`、`websockets` 可用，再按上例指定 `-VoicePython`。
 
+- **另設 Qwen 合成環境**　離線製作 CC0 粵語音庫（`hk-qwen3-tts`／`qwen3-tts`）時，另建 Python 3.12 venv（如 `artifacts\qwen-tts-py312`），安裝 PyTorch `cu128`。把 `qwen-tts` 鎖定的 `transformers` 版本留在此環境，以免影響 `artifacts\voice-gpu-py312` 的 `align_visemes.py --backend ctc`。
+
+**MeanVC2 混合執行**　在 Blackwell `sm_120`，`-VoiceEngine meanvc2-cuda` 預設以 CPU 多執行緒執行動態 INT8 編碼器 `content_80ms.onnx`，以 CUDA 執行流模型 `dit_40ms.onnx` 和聲碼器 `vocoder.onnx`，並設 RMS 靜音閘。模型只讀取一次，以同一份位元組驗證 SHA-256 及載入，避免核對後檔案被替換。RTX 5060 Ti 每批運算約 14–16 ms，咪至 PA 仍約 230 ms，只限後台無返聽操作。
+
 **首次冷啟動 PTX JIT（探針逾時 90 秒）**　這套 `onnxruntime-gpu==1.23.2` 在 `sm_120` 沒有預編 cubin 可用，首次 CUDA 推論靠 CUDA 12 PTX 即時編譯，約 30 秒寫入 `%APPDATA%\NVIDIA\ComputeCache`。啟動器保留 NVIDIA 快取，勿預設 `CUDA_CACHE_DISABLE=1`。`CUDAExecutionProvider` 探針最多等 90 秒，CPU 探針 15 秒。暖機後重複預檢或啟動時，探針通常少於 1 秒（約 0.4 秒），整體啟動另計。
+
+**預檢與啟動時限**　`-Inference auto` 下，`llvc` 必須通過 CPU 探針，CUDA 探針結果獨立列出。`rvc-pth-v2` 預檢會在 CUDA 實際執行 2×2 矩陣乘法，可及早發現不支援 `sm_120` 的舊版 PyTorch 套件。`meanvc2-cuda` 和 `rvc-cuda` 的服務啟動時限為 120 秒，長於冷啟動探針的 90 秒。Studio 和 LLVC 各為 45 秒。
 
 更新驅動或換機後，開場前在 GPU 環境先跑 `.\start-show.ps1 -Offline -Inference auto -CheckOnly` 預熱。用 MeanVC2 時加 `-VoiceEngine meanvc2-cuda`。
 
 ### 指定變聲角色
 
 ```powershell
-.\start-show.ps1 -Rehearsal -Profiles 'D:\Show\voices\profiles.json' -CheckOnly
-.\start-show.ps1 -Rehearsal -Profiles 'D:\Show\voices\profiles.json'
+.\start-show.ps1 -Rehearsal -Profiles 'artifacts\llvc\profiles.json' -CheckOnly
+.\start-show.ps1 -Rehearsal -Profiles 'artifacts\llvc\profiles.json'
 ```
 
 以下為 LLVC 設定。省略 `-Profiles` 時，三個角色採用同一個參考音色的不同處理，仍須由負責人試聽和確認演出授權。`-Profiles` 接受 UTF-8 JSON，可只列明已核准的角色。欄位 `file` 可用本機絕對路徑或相對於 JSON 目錄的檔名，`sha256` 需要填寫該模型的完整小寫 SHA-256，`ratio` 可省略，範圍 0.6 至 1.3。下例的校驗值為提示字樣，使用前須替換。
@@ -169,6 +182,8 @@ py -3.12 -m venv artifacts\voice-gpu-py312
 
 ### 前端、檢查及故障處理
 
+- `-DataDir`、`-CacheDir`、`-MirrorDir` 均不可與 `artifacts/show-dist` 重疊。路徑含空格時請用引號包住整個參數值。為安全傳遞 Windows PowerShell 5.1 參數，`start-show.ps1` 會移除路徑末尾的 `\` 或 `/`（保留磁碟根目錄），並拒絕內含 `"` 的值。
+- `verifyData()` 會按 `state.records` 重建稽核內容，與現有 `lottery_results.csv` 逐位元組比對。若 `auditPending` 為真，先核對主檔及得獎紀錄，再按[備份指引](event-backup.md)處理。
 - `-CheckOnly` 暫時測試能否綁定本機埠、核對所需檔案、版本和模型校驗值。正式模式另核對 CSV 及現有抽獎狀態。它不會建置、建立綵排資料、啟動常駐服務或跑完整變聲模型，但會按環境執行推論探針。`build.mode` 為 `needed` 表示下次啟動仍需建置。
 - 正常啟動按原始碼及鎖檔的 SHA-256 比對已建置版本，重新驗證輸出後才重用。需要時在 `artifacts/show-dist` 下建立獨立的新版本及 Vite 暫存目錄，不會清除 `product/dist` 或覆蓋上一版。舊版本保留以便核對，演出前留意磁碟空間。
 - `-Rebuild` 強制建立新版。`-NoBuild` 找不到可重用的版本時會中止。`-DistDir` 指定可信、單獨存放的預建網頁目錄，只做檔案結構和介面版本檢查，不會比對本機原始碼。該目錄會用於網站公開內容，切勿混入名單、設定、音庫或密鑰。
