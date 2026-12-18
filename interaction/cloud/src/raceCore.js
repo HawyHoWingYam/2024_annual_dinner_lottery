@@ -8,6 +8,11 @@ const defaults = {
 const byTeam = fn => Object.fromEntries(TEAM_IDS.map(id => [id, fn(id)]));
 const zeros = () => byTeam(() => 0);
 const fail = code => ({ ok: false, code });
+const validTime = n => Number.isSafeInteger(n) && n >= 0;
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const maxTime = BigInt(Number.MAX_SAFE_INTEGER);
+const sealDelay = config => BigInt(config.countdownMs) + BigInt(config.durationMs) + BigInt(config.graceMs);
+const batchSpan = config => BigInt(config.batchCount) * BigInt(config.batchIntervalMs);
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const ack = seat => ({
   confirmedTaps: seat.confirmedTaps,
@@ -27,12 +32,23 @@ function compare(a, b, mode) {
   if (mode === 'charge' && (a.reachedSeq !== null || b.reachedSeq !== null)) {
     return (a.reachedSeq ?? Infinity) - (b.reachedSeq ?? Infinity);
   }
-  const left = BigInt(a.totalTaps) * BigInt(b.denom);
-  const right = BigInt(b.totalTaps) * BigInt(a.denom);
+  const left = a.totalTaps * BigInt(b.denom);
+  const right = b.totalTaps * BigInt(a.denom);
   return left === right ? 0 : left > right ? -1 : 1;
 }
 
 export class RaceCore {
+  #teamTotalExact;
+  #teamCheckpointDeltaExact;
+
+  #credit(id, n, value) {
+    const deltas = this.#teamCheckpointDeltaExact[id];
+    deltas[n] = (deltas[n] ?? 0n) + BigInt(value);
+    this.#teamTotalExact[id] += BigInt(value);
+    this.teamCheckpointDelta[id][n] = Number(deltas[n]);
+    this.teamTotal[id] = Number(this.#teamTotalExact[id]);
+  }
+
   constructor() {
     this.revokedMinVer = new Map();
     this.revocationOps = new Map();
@@ -57,6 +73,8 @@ export class RaceCore {
     this.lockedSeats = new Set();
     this.lockedDenom = null;
     this.lockedCounts = null;
+    this.#teamTotalExact = byTeam(() => 0n);
+    this.#teamCheckpointDeltaExact = byTeam(() => []);
     this.teamTotal = zeros();
     this.teamCheckpointDelta = byTeam(() => []);
     this.sealedResult = null;
@@ -67,6 +85,7 @@ export class RaceCore {
   }
 
   createRound(options = {}) {
+    if (!isRecord(options)) return fail('INVALID_ROUND');
     const { roundId, mode = 'race', allowEmptyTeams = false } = options;
     if (typeof roundId !== 'string' || !/^[\w.:-]{1,96}$/.test(roundId)) return fail('INVALID_ROUND');
     if (!['race', 'charge', 'coop'].includes(mode)) return fail('INVALID_MODE');
@@ -76,6 +95,7 @@ export class RaceCore {
       if (!positive(config[key])) return fail('INVALID_CONFIG');
     }
     if (typeof allowEmptyTeams !== 'boolean' || config.batchCount > 1024) return fail('INVALID_CONFIG');
+    if (sealDelay(config) > maxTime || batchSpan(config) > maxTime) return fail('INVALID_CONFIG');
     const reset = this.reset();
     if (!reset.ok) return reset;
     Object.assign(this, config, { roundId, mode, allowEmptyTeams });
@@ -85,6 +105,7 @@ export class RaceCore {
   }
 
   claimSeat(seatNonce, teamId, ver, nowMs) {
+    if (!validTime(nowMs)) return fail('INVALID_TIME');
     if (!TEAM_IDS.includes(teamId) || !validSeat(seatNonce, ver)) return fail('INVALID_SEAT');
     if (ver < (this.revokedMinVer.get(seatNonce) ?? 1)) return fail('TOKEN_REVOKED');
     this.advanceClock(nowMs);
@@ -102,6 +123,7 @@ export class RaceCore {
   }
 
   heartbeat(seatNonce, connEpoch, nowMs) {
+    if (!validTime(nowMs)) return fail('INVALID_TIME');
     const seat = this.seats.get(seatNonce);
     if (seat?.revoked) return fail('TOKEN_REVOKED');
     if (!seat || seat.connEpoch !== connEpoch) {
@@ -124,6 +146,8 @@ export class RaceCore {
   }
 
   startCountdown(nowMs) {
+    if (!validTime(nowMs) || BigInt(nowMs) + sealDelay(this) > maxTime ||
+        BigInt(nowMs) + BigInt(this.countdownMs) + batchSpan(this) > maxTime) return fail('INVALID_CONFIG');
     if (this.state !== 'LOBBY') return fail('INVALID_STATE');
     const { counts, active } = this.activeSeats(nowMs);
     const emptyTeams = TEAM_IDS.filter(id => !counts[id]);
@@ -144,6 +168,7 @@ export class RaceCore {
   }
 
   advanceClock(nowMs) {
+    if (!Number.isFinite(nowMs)) return this.state;
     if (this.state === 'COUNTDOWN' && nowMs >= this.startAt) this.state = 'RUNNING';
     if (this.state === 'RUNNING' && nowMs >= this.endAt) this.state = 'SETTLING';
     if (this.state === 'SETTLING' && nowMs >= this.sealAt) {
@@ -161,12 +186,12 @@ export class RaceCore {
     const limit = Math.min(this.batchCount, this.recoveryThrough);
     if (limit <= 0) return true;
 
-    const { teams, coopTotal } = this.stats(this.sealAt);
+    const { teams, coopTotal } = this.#exactStats(this.sealAt);
     const batchCap = BigInt(this.maxTapsPerBatch);
     const roundCap = BigInt(this.maxTapsPerRound);
     const charge = this.mode === 'charge';
     const delta = byTeam(() => 0n);
-    const lower = charge && byTeam(id => teams[id].checkpointTotals.map(BigInt));
+    const lower = charge && byTeam(id => [...teams[id].checkpointTotals]);
     const upper = charge && byTeam(id => [...lower[id]]);
     for (const nonce of this.lockedSeats) {
       const seat = this.seats.get(nonce);
@@ -203,14 +228,14 @@ export class RaceCore {
     }
 
     if (this.mode === 'coop') {
-      const total = BigInt(coopTotal);
+      const total = coopTotal;
       const target = BigInt(this.coopTarget);
       return total >= target || TEAM_IDS.reduce((sum, id) => sum + delta[id], total) < target;
     }
 
     const bounds = byTeam(id => {
       const denom = BigInt(teams[id].denom);
-      const total = BigInt(teams[id].totalTaps);
+      const total = teams[id].totalTaps;
       // Race uses the same average comparison as two charge non-finishers.
       if (!charge) return { denom, low: total, high: total + delta[id],
         earliest: Infinity, latest: Infinity, observed: Infinity };
@@ -256,7 +281,10 @@ export class RaceCore {
     return { ok: true, ...(this.abortReason ? { abortReason: this.abortReason } : {}) };
   }
 
-  submitBatch({ seatNonce, connEpoch, roundId, seq, delta, missedBatches = [] }, nowMs) {
+  submitBatch(envelope, nowMs) {
+    if (!isRecord(envelope)) return fail('INVALID_BATCH');
+    if (!validTime(nowMs)) return fail('INVALID_TIME');
+    const { seatNonce, connEpoch, roundId, seq, delta, missedBatches = [] } = envelope;
     this.advanceClock(nowMs);
     if (roundId !== this.roundId) return fail('ROUND_MISMATCH');
     if (this.sealAt !== null && nowMs >= this.sealAt) {
@@ -266,6 +294,7 @@ export class RaceCore {
     if (!['RUNNING', 'SETTLING'].includes(this.state)) return fail('NOT_RUNNING');
     if (!this.lockedSeats.has(seatNonce)) return fail('LATE_JOIN_SPECTATE');
     const seat = this.seats.get(seatNonce);
+    if (!seat) return fail('LATE_JOIN_SPECTATE');
     if (seat.revoked) return fail('TOKEN_REVOKED');
     if (seat.connEpoch !== connEpoch) {
       this.telemetry.staleConnRejects++;
@@ -276,13 +305,13 @@ export class RaceCore {
     for (const batch of entries) {
       if (!positive(batch?.seq) || batch.seq > this.batchCount) return fail('INVALID_SEQ');
       if (!Number.isSafeInteger(batch.delta) || batch.delta < 0) return fail('INVALID_DELTA');
-      if (nowMs < this.startAt + batch.seq * this.batchIntervalMs - 500) return fail('EARLY_BATCH');
+      if (BigInt(nowMs) < BigInt(this.startAt) + BigInt(batch.seq) * BigInt(this.batchIntervalMs) - 500n) return fail('EARLY_BATCH');
     }
 
     // Stage the entire envelope first. Old values never get clipped again against
     // the remaining budget, even if a retry arrives after the cap was reached.
     const pending = new Map();
-    let remaining = this.maxTapsPerRound - seat.confirmedTaps;
+    let remaining = Math.max(0, this.maxTapsPerRound - seat.confirmedTaps);
     let clamped = false;
     for (const { seq: n, delta: raw } of entries.sort((a, b) => a.seq - b.seq)) {
       const previous = pending.get(n)?.value ?? seat.acceptedBatches.get(n);
@@ -308,13 +337,15 @@ export class RaceCore {
       }
       seat.acceptedBatches.set(n, value);
       seat.confirmedTaps += value;
-      this.teamCheckpointDelta[seat.teamId][n] += value;
-      this.teamTotal[seat.teamId] += value;
+      this.#credit(seat.teamId, n, value);
     }
     return { ok: true, ...ack(seat), clamped };
   }
 
-  applyRevocation({ opId, seatNonce, minVer }, nowMs) {
+  applyRevocation(input, nowMs) {
+    if (!isRecord(input)) return fail('INVALID_REVOCATION');
+    if (!validTime(nowMs)) return fail('INVALID_TIME');
+    const { opId, seatNonce, minVer } = input;
     if (!validSeat(seatNonce, minVer) || typeof opId !== 'string' || !opId) return fail('INVALID_REVOCATION');
     if (this.revocationOps.has(opId)) return this.revocationOps.get(opId);
     const version = Math.max(this.revokedMinVer.get(seatNonce) ?? 1, minVer);
@@ -327,29 +358,43 @@ export class RaceCore {
     return result;
   }
 
-  stats(nowMs) {
+  #exactStats(nowMs) {
     const counts = this.lockedCounts ?? this.activeSeats(nowMs).counts;
-    let coopTotal = 0;
+    let coopTotal = 0n;
     const teams = byTeam(id => {
-      const totalTaps = this.teamTotal[id];
+      const totalTaps = this.#teamTotalExact[id];
       coopTotal += totalTaps;
       const denom = this.lockedDenom?.[id] ?? Math.max(counts[id], this.minTeamDenom);
-      const checkpointTotals = [0]; // Index by 1-based batch sequence.
+      const checkpointTotals = [0n]; // Index by 1-based batch sequence.
       let reachedSeq = null;
       for (let n = 1; n <= this.batchCount; n++) {
-        checkpointTotals[n] = checkpointTotals[n - 1] + (this.teamCheckpointDelta[id][n] ?? 0);
-        if (reachedSeq === null && BigInt(checkpointTotals[n]) >= BigInt(this.chargeTarget) * BigInt(denom)) {
+        checkpointTotals[n] = checkpointTotals[n - 1] + (this.#teamCheckpointDeltaExact[id][n] ?? 0n);
+        if (reachedSeq === null && checkpointTotals[n] >= BigInt(this.chargeTarget) * BigInt(denom)) {
           reachedSeq = n;
         }
       }
-      return { activeCount: counts[id], denom, totalTaps, checkpointTotals, reachedSeq,
-        avgDisplay: (totalTaps / denom).toFixed(2) };
+      return { activeCount: counts[id], denom, totalTaps, checkpointTotals, reachedSeq };
     });
-    return { teams, coopTotal, coopTarget: this.coopTarget, coopUnlocked: coopTotal >= this.coopTarget };
+    return { teams, coopTotal };
+  }
+
+  #displayStats({ teams, coopTotal }) {
+    const display = byTeam(id => {
+      const team = teams[id];
+      const totalTaps = Number(team.totalTaps);
+      return { ...team, totalTaps, checkpointTotals: team.checkpointTotals.map(Number),
+        avgDisplay: (totalTaps / team.denom).toFixed(2) };
+    });
+    return { teams: display, coopTotal: Number(coopTotal), coopTarget: this.coopTarget,
+      coopUnlocked: coopTotal >= BigInt(this.coopTarget) };
+  }
+
+  stats(nowMs) {
+    return this.#displayStats(this.#exactStats(nowMs));
   }
 
   settle() {
-    const stats = this.stats(this.sealAt);
+    const stats = this.#exactStats(this.sealAt);
     const ranking = [];
     if (this.mode !== 'coop') {
       const order = (a, b) => compare(stats.teams[a], stats.teams[b], this.mode);
@@ -361,7 +406,7 @@ export class RaceCore {
       });
     }
     return freezeResult({ roundId: this.roundId, mode: this.mode, sealAt: this.sealAt,
-      version: this.roundId + '@' + this.sealAt, ...stats, ranking });
+      version: this.roundId + '@' + this.sealAt, ...this.#displayStats(stats), ranking });
   }
 
   clock(nowMs) {
@@ -410,6 +455,7 @@ export class RaceCore {
       core.seats.set(nonce, { teamId, ver, connEpoch, lastHeartbeatAt, revoked,
         acceptedBatches: new Map(batches), rawBatches: new Map(raw),
         confirmedTaps: batches.reduce((total, [, value]) => total + value, 0) });
+      for (const [n, value] of batches) core.#credit(teamId, n, value);
       if (locked) core.lockedSeats.add(nonce);
     }
     if (core.lockedDenom) {
