@@ -35,6 +35,25 @@ test("draw key lock swallows stage controls across phases, repeats and award mod
   }
 });
 
+test("draw lock leaves modified browser shortcuts alone in every phase and mode", () => {
+  const shortcuts = [
+    { code: "ArrowLeft", altKey: true }, { code: "ArrowRight", altKey: true },
+    { code: "Space", ctrlKey: true }, { code: "Enter", ctrlKey: true },
+    { code: "Space", metaKey: true }, { code: "Escape", metaKey: true }
+  ];
+  for (const phase of Object.values(STAGE_PHASES)) {
+    for (const stageMode of ["lottery", "award"]) {
+      const context = { drawKeyLocked: true, stageMode };
+      for (const event of shortcuts) {
+        assert.equal(shouldSwallowKey(phase, event, context), false);
+        assert.equal(resolveKeyAction(phase, event, context), "ignore");
+      }
+      assert.equal(shouldSwallowKey(phase, null, context), false);
+      assert.equal(shouldSwallowKey(phase, undefined, context), false);
+    }
+  }
+});
+
 test("lock alone blocks draw and selection, including the manual reminder exception", () => {
   const phase = STAGE_PHASES.STANDBY;
   const ready = { nextPrize: { itemName: "禮物", count: 1 }, drawKeyLocked: false };
@@ -313,6 +332,17 @@ test("award mode and fullscreen video protect against accidental lottery draw ke
   assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "Space" }, { videoFullscreen: true }), "ignore");
   assert.equal(resolveKeyAction(STAGE_PHASES.STANDBY, { code: "ArrowRight" }, { videoFullscreen: true }), "ignore");
   assert.equal(shouldSwallowKey(STAGE_PHASES.STANDBY, { code: "Space" }, { videoFullscreen: true }), true);
+});
+
+test("resolveAvatarStageViewModel defaults missing or empty embed URLs and preserves server URLs", () => {
+  const { resolveAvatarStageViewModel } = require("./stageStateMachine.cjs");
+  const fallback = "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary";
+  const serverUrl = "https://studio.example/?stage=1&inference=cpu";
+  const resolveUrl = (avatar) => resolveAvatarStageViewModel({ stageState: { avatar } }).embedUrl;
+
+  assert.equal(resolveUrl({}), fallback);
+  assert.equal(resolveUrl({ embedUrl: "" }), fallback);
+  assert.equal(resolveUrl({ embedUrl: serverUrl }), serverUrl);
 });
 
 test("resolveAvatarStageViewModel pauses WebGL during fullscreen rain/video and picks safe non-obstructing slots", () => {

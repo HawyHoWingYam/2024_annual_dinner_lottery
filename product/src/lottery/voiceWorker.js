@@ -18,6 +18,14 @@ let lastGlitches = 0;
 let lastInput = 0;
 let closed = false;
 
+function normalizeEngineName(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (/^MeanVC2\b/i.test(text)) return "MeanVC2";
+  if (/^RVC\b/i.test(text)) return "RVC";
+  if (/^LLVC\b/i.test(text)) return "LLVC";
+  return "";
+}
+
 function release(detail) {
   if (closed) return;
   closed = true;
@@ -86,9 +94,12 @@ onmessage = ({ data }) => {
   if (data.type === "stop") return release();
   if (data.type === "open" && !socket) {
     const { port, voiceId, checkOnly } = data;
+    let activeEngine = normalizeEngineName(data.engine);
     sessionId = data.sessionId;
     if (!Number.isInteger(port) || port < 1024 || port > 65535) return release("本機變聲服務埠無效");
-    const fail = () => release("變聲器未連接，請啟動本機 LLVC 並測試咪高峰");
+    const fail = () => release(activeEngine
+      ? `變聲器未連接，請啟動本機 ${activeEngine} 並測試咪高峰`
+      : "變聲器未連接，請啟動本機變聲服務（MeanVC2/RVC/LLVC）並測試咪高峰");
     socket = new WebSocket("ws://127.0.0.1:" + port + "/convert", protocol);
     socket.binaryType = "arraybuffer";
     socket.onopen = () => socket.send(JSON.stringify({ voiceId, checkOnly }));
@@ -103,6 +114,7 @@ onmessage = ({ data }) => {
           m.blockSize < 80 || m.blockSize > 3200 || socket.protocol !== protocol) {
         return release("無對應聲線，或模型未通過自檢");
       }
+      activeEngine = m.engine;
       clearTimeout(deadline);
       size = m.blockSize;
       socket.onmessage = receive;

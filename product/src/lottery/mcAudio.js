@@ -29,6 +29,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
   let emergencyOutputGain;
   let outputMonitor;
   let sink = "";
+  let pendingRoute;
   let current = null;
   let generation = 0;
   let workletLoaded = null;
@@ -50,7 +51,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
   const isCurrent = item => current === item && item.gen === generation && isOutput();
   const speechAudible = () => Boolean(current && !current.cue.silent);
   const samples = new Float32Array(512);
-  const S = { audioReady: false, silent: true, engine: "LLVC · CPU" };
+  const S = { audioReady: false, silent: true, engine: "" };
   const update = info => {
     if (info.liveReady === false && !info.profileRevision) S.profileRevision = "";
     Object.assign(S, info);
@@ -202,18 +203,45 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
       };
       speechGain.input = limiter;
     }
-    if (!outputActive()) void ctx.resume().catch(() => update({ warning: "未能啟動音效裝置" }));
-    else if (!S.audioReady) update({ audioReady: true });
+    if (!outputActive()) {
+      void ctx.resume().then(() => {
+        if (!outputActive()) return;
+        if (!S.audioReady) update({ audioReady: true });
+        return syncRouteBestEffort();
+      }).catch(() => update({ warning: "未能啟動音效裝置" }));
+    } else {
+      if (!S.audioReady) update({ audioReady: true });
+      void syncRouteBestEffort();
+    }
+  }
+
+  function syncRouteBestEffort() {
+    if (!outputActive() || (!pendingRoute && (selected().output || "") === sink)) return Promise.resolve();
+    return route().catch(() => {});
   }
 
   async function route() {
     if (!ctx || !outputActive()) throw new Error("請先喺主投影按一下啟用音訊");
-    const id = selected().output || "";
-    if (id !== sink) {
-      if (typeof ctx.setSinkId !== "function") throw new Error("此瀏覽器只支援系統預設輸出");
-      await ctx.setSinkId(id);
-      sink = id;
+    const targetCtx = ctx;
+    // Re-read the selection after each wait. Multiple callers can wake together.
+    while (ctx === targetCtx && outputActive()) {
+      const id = selected().output || "";
+      if (pendingRoute?.ctx === targetCtx) {
+        if (pendingRoute.id === id) await pendingRoute.promise;
+        else await pendingRoute.promise.catch(() => {});
+        continue;
+      }
+      if (id === sink) break;
+      if (typeof targetCtx.setSinkId !== "function") throw new Error("此瀏覽器只支援系統預設輸出");
+      const promise = Promise.resolve().then(() => targetCtx.setSinkId(id)).then(() => {
+        if (ctx === targetCtx) sink = id;
+      }).finally(() => {
+        if (pendingRoute?.promise === promise) pendingRoute = undefined;
+      });
+      pendingRoute = { ctx: targetCtx, id, promise };
+      await promise;
     }
+    if (ctx !== targetCtx || !outputActive()) throw new Error("請先喺主投影按一下啟用音訊");
     update({ audioReady: true, audioLatencyMs: ((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000 });
   }
 
@@ -337,6 +365,10 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
         if (buffer && buffer.length > 0) sfxCache.set(url.pathname, buffer);
       }
       if (!valid() || !buffer || buffer.length < 1) return { ok: false, skipped: true };
+      if (pendingRoute || (selected().output || "") !== sink) {
+        await syncRouteBestEffort();
+        if (!valid()) return { ok: false, skipped: true };
+      }
       const source = ctx.createBufferSource();
       source.buffer = buffer;
       source.connect(sfxGain);
@@ -391,6 +423,7 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
       if (!isCurrent(item)) return;
       const liveInput = await openConvertedInput({
         ctx, cue, ...selected(), checkOnly, signal: item.abort.signal,
+        engine: selected().engine || cue?.engine || S.engine,
         onError: err => fail(item, err), onMetrics: telemetry => {
           if (isCurrent(item)) update(telemetry);
         }
