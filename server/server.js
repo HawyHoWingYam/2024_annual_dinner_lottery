@@ -263,7 +263,140 @@ async function unlinkFileWithRetry(filePath, { fsImpl = fs, ...options } = {}) {
   }
 }
 
+function wantsStageView(req) {
+  const view = req?.query?.view;
+  return [view].flat().some(value => typeof value === "string" && value.trim().toLowerCase() === "stage") ||
+    lotteryRounds.isStageDrawRequest({ headers: req?.headers });
+}
+
+function computePlaylistRevision(playlist) {
+  return digest(JSON.stringify(playlist.map(item => [
+    item.filename, item.title, item.defaultMode, Boolean(item.defaultLoop),
+    item.defaultEndBehavior, item.sizeBytes, item.mtimeMs
+  ])));
+}
+
+function createSseHub({
+  maxBufferedBytes = 256 * 1024,
+  maxBackpressureWrites = 3,
+  heartbeatMs = 20000
+} = {}) {
+  const clients = new Map();
+
+  function remove(res, { destroy = false } = {}) {
+    const meta = clients.get(res);
+    if (!meta) return;
+    clients.delete(res);
+    res.off("drain", meta.onDrain);
+    res.off("close", meta.onClose);
+    res.off("error", meta.onClose);
+    meta.req?.off("close", meta.onClose);
+    if (destroy) {
+      const socket = res.socket;
+      try {
+        if (res.destroy) res.destroy();
+        else res.end();
+      } catch (_) { /* Still attempt socket teardown. */ }
+      try {
+        if (socket && !socket.destroyed) socket.destroy();
+      } catch (_) { /* Already disconnected. */ }
+    }
+  }
+
+  function add(res, req) {
+    if (clients.has(res)) return;
+    const meta = {
+      req, backpressured: false, stalledWrites: 0, drainAttached: false,
+      onClose: () => remove(res),
+      onDrain() {
+        meta.backpressured = false;
+        meta.stalledWrites = 0;
+        meta.drainAttached = false;
+      }
+    };
+    clients.set(res, meta);
+    res.once("close", meta.onClose);
+    res.once("error", meta.onClose);
+    req?.once("close", meta.onClose);
+  }
+
+  function bufferedBytes(res) {
+    return (Number.isFinite(res.writableLength) ? res.writableLength : 0) +
+      (Number.isFinite(res.socket?.writableLength) ? res.socket.writableLength : 0);
+  }
+
+  function writeClient(res, payload, { isHeartbeat = false } = {}) {
+    const meta = clients.get(res);
+    if (!meta || res.destroyed || res.writableEnded || res.socket?.destroyed) {
+      remove(res);
+      return false;
+    }
+    const current = bufferedBytes(res);
+    const overflow = !isHeartbeat && current + Buffer.byteLength(payload) > maxBufferedBytes;
+    if (current > maxBufferedBytes) {
+      remove(res, { destroy: true });
+      return false;
+    }
+    if (meta.backpressured) {
+      meta.stalledWrites += 1;
+      if (meta.stalledWrites >= maxBackpressureWrites || overflow) {
+        remove(res, { destroy: true });
+        return false;
+      }
+      if (isHeartbeat) return false;
+    } else if (current > 0 && overflow) {
+      remove(res, { destroy: true });
+      return false;
+    }
+
+    let ready;
+    try {
+      ready = res.write(payload);
+    } catch (_) {
+      remove(res, { destroy: true });
+      return false;
+    }
+    if (bufferedBytes(res) > maxBufferedBytes) {
+      remove(res, { destroy: true });
+      return false;
+    }
+    if (!ready && !meta.drainAttached && clients.has(res)) {
+      meta.backpressured = true;
+      meta.drainAttached = true;
+      res.once("drain", meta.onDrain);
+    }
+    return ready;
+  }
+
+  const format = (name, data) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+  function broadcast(name, data) {
+    if (!clients.size) return;
+    const payload = format(name, data);
+    for (const res of clients.keys()) writeClient(res, payload);
+  }
+  function heartbeat() {
+    for (const res of clients.keys()) writeClient(res, ": ping\n\n", { isHeartbeat: true });
+  }
+  const timer = setInterval(heartbeat, heartbeatMs);
+  timer.unref();
+
+  function close() {
+    clearInterval(timer);
+    for (const res of clients.keys()) {
+      remove(res);
+      try { res.end(); } catch (_) { /* Already disconnected. */ }
+    }
+  }
+  return {
+    add, remove, broadcast, heartbeat, close, size: () => clients.size,
+    sendInitial: (res, name, data) => writeClient(res, format(name, data))
+  };
+}
+
 function createApp({
+  sseMaxBufferedBytes = 256 * 1024,
+  sseMaxBackpressureWrites = 3,
+  sseHeartbeatMs = 20000,
   maxVideoUploadBytes = mediaStore.MAX_VIDEO_UPLOAD_BYTES,
   videoFs = fs,
   videoRenameRetryMs = 20,
@@ -352,31 +485,13 @@ function createApp({
   const settings = preferences(resolvedCacheDir);
   Object.assign(showState.avatar, settings.initial?.avatar);
 
-  const sseClients = new Set();
-  const sseHeartbeat = setInterval(() => {
-    for (const res of sseClients) {
-      try {
-        res.write(": ping\n\n");
-      } catch (_) {
-        sseClients.delete(res);
-      }
-    }
-  }, 20000);
-  if (typeof sseHeartbeat.unref === "function") {
-    sseHeartbeat.unref();
-  }
-
-  function broadcastSse(eventName, data) {
-    if (sseClients.size === 0) return;
-    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const res of sseClients) {
-      try {
-        res.write(payload);
-      } catch (_) {
-        sseClients.delete(res);
-      }
-    }
-  }
+  const sseHub = createSseHub({
+    maxBufferedBytes: sseMaxBufferedBytes,
+    maxBackpressureWrites: sseMaxBackpressureWrites,
+    heartbeatMs: sseHeartbeatMs
+  });
+  const broadcastSse = sseHub.broadcast;
+  app.getSseClientCount = () => sseHub.size();
 
   function broadcastStateChange(reason = "update") {
     broadcastSse("update", {
@@ -476,11 +591,11 @@ function createApp({
     playlistCache?.invalidate();
   }
 
-  function getCurrentPlaylist() {
+  function getCurrentPlaylist({ reconcile = true } = {}) {
     const playlist = playlistCache
       ? playlistCache.get(mediaConfig)
       : mediaStore.buildVideoPlaylist(resolvedVideosDir, mediaConfig);
-    showState = showController.reconcileVideoStateWithPlaylist(showState, playlist);
+    if (reconcile) showState = showController.reconcileVideoStateWithPlaylist(showState, playlist);
     return playlist;
   }
 
@@ -646,7 +761,7 @@ function createApp({
     };
   }
 
-  function buildAdminState() {
+  function buildAdminState(playlist = getCurrentPlaylist()) {
     const health = computeCurrentHealth();
     const stats = getQuotaStats();
 
@@ -656,7 +771,6 @@ function createApp({
       state.selectedPrizeId
     );
 
-    const playlist = getCurrentPlaylist();
     const availableVideos = new Set(playlist.map(item => item.filename));
     const activeAward =
       showState.stageMode === "award"
@@ -734,6 +848,7 @@ function createApp({
         missingVideos: missingAwardVideos
       },
       videos: {
+        revision: computePlaylistRevision(playlist),
         items: playlist,
         active: showController.buildStageVideoView(showState, playlist),
         telemetry: showState.telemetry
@@ -959,16 +1074,8 @@ function createApp({
     if (typeof res.flushHeaders === "function") {
       res.flushHeaders();
     }
-    sseClients.add(res);
-    res.write(
-      `event: connected\ndata: ${JSON.stringify({
-        version: state.version,
-        showSeq: showState.showSeq
-      })}\n\n`
-    );
-    req.on("close", () => {
-      sseClients.delete(res);
-    });
+    sseHub.add(res, req);
+    sseHub.sendInitial(res, "connected", { version: state.version, showSeq: showState.showSeq });
   });
 
   apiRouter.post("/stage/presence", (req, res) => {
@@ -1565,12 +1672,29 @@ function createApp({
     if (!incomingItems) {
       return res.status(400).json({ ok: false, error: "請提供有效的 items 清單陣列" });
     }
+    const { expectedShowSeq, expectedPlaylistRevision } = req.body;
     invalidateVideoCache();
+    if (expectedShowSeq != null || expectedPlaylistRevision != null) {
+      // Reconciliation can advance showSeq if the playing file vanished.
+      const currentPlaylist = getCurrentPlaylist({ reconcile: false });
+      const staleSeq = expectedShowSeq != null &&
+        (!Number.isSafeInteger(expectedShowSeq) || expectedShowSeq !== showState.showSeq);
+      const staleRevision = expectedPlaylistRevision != null &&
+        (typeof expectedPlaylistRevision !== "string" ||
+          expectedPlaylistRevision.trim() !== computePlaylistRevision(currentPlaylist));
+      if (staleSeq || staleRevision) {
+        return res.status(409).json({
+          ok: false, code: "PLAYLIST_CHANGED",
+          error: "影片播放清單已被其他操作更新，請重新核對最新清單後再儲存。",
+          state: buildAdminState(currentPlaylist)
+        });
+      }
+    }
     mediaConfig = mediaStore.saveMediaConfigAtomic(resolvedCacheDir, { items: incomingItems });
-    getCurrentPlaylist();
+    const updatedPlaylist = getCurrentPlaylist();
     showState.showSeq += 1;
     broadcastStateChange("video-playlist-update");
-    return res.json({ ok: true, state: buildAdminState() });
+    return res.json({ ok: true, playlistRevision: computePlaylistRevision(updatedPlaylist), state: buildAdminState(updatedPlaylist) });
   });
 
   apiRouter.delete("/admin/videos/:filename", (req, res) => {
@@ -1666,7 +1790,7 @@ function createApp({
       }
       showState = showController.applyAvatarControl(showState, body).showState;
       broadcastStateChange(command);
-      return res.json({ ok: true, drawKeyLocked: showState.drawKeyLocked, state: buildAdminState() });
+      return res.json({ ok: true, drawKeyLocked: showState.drawKeyLocked, state: wantsStageView(req) ? buildStageState() : buildAdminState() });
     }
     if (rehearsal && !rehearsal.enableDevices && (
       ["takeover", "sound-check", "refresh-devices", "set-devices", "set-aec-ns", "set-live-trim", "calibrate", "reconnect-camera", "preload-tracking"].includes(command) ||
@@ -1697,7 +1821,7 @@ function createApp({
       const result = director.control(body);
       if (!result.ok) return res.status(400).json(result);
     }
-    return res.json({ ok: true, state: buildAdminState() });
+    return res.json({ ok: true, state: wantsStageView(req) ? buildStageState() : buildAdminState() });
   });
 
   apiRouter.post("/admin/avatar/speak", async (req, res) => {
@@ -1768,7 +1892,7 @@ function createApp({
     if (!cueRes.ok) return res.status(409).json(cueRes);
     return res.json({
       ...cueRes, spokenText: text,
-      state: buildAdminState()
+      state: wantsStageView(req) ? buildStageState() : buildAdminState()
     });
   });
 
@@ -2003,15 +2127,7 @@ function createApp({
     director.close();
     channel.close();
     activeTtsService.close?.();
-    clearInterval(sseHeartbeat);
-    for (const res of sseClients) {
-      try {
-        res.end();
-      } catch (_) {
-        // Ignore already-closed client
-      }
-    }
-    sseClients.clear();
+    sseHub.close();
     if (watcher) {
       const activeWatcher = watcher;
       watcher = null;
@@ -2092,6 +2208,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  createSseHub,
   isWindowsReservedFilename,
   validateExactVideoFilename,
   renameFileWithWindowsRetry,

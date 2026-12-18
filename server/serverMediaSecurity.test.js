@@ -3,10 +3,10 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { once } = require("node:events");
+const { EventEmitter, once } = require("node:events");
 const http = require("node:http");
 const { Writable } = require("node:stream");
-const { createApp, isWindowsReservedFilename, validateExactVideoFilename, unlinkFileWithRetry } = require("./server");
+const { createApp, createSseHub, isWindowsReservedFilename, validateExactVideoFilename, unlinkFileWithRetry } = require("./server");
 
 async function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-guard-"));
@@ -45,8 +45,178 @@ async function fixture(t, options = {}) {
     assert.equal(response.status, status, filename);
     return result;
   }
-  return { api, videos, dataDir, upload, uploadUrl, remove };
+  return { app, api, videos, dataDir, cacheDir, upload, uploadUrl, remove };
 }
+
+test("playlist writes support legacy clients and reject stale or invalid preconditions", async t => {
+  const { api, videos, cacheDir } = await fixture(t);
+  const file = path.join(videos, "clip.mp4");
+  fs.writeFileSync(file, "video");
+  const config = path.join(cacheDir, "media_config.json");
+  async function put(title, guards, status = 200) {
+    const response = await fetch(api + "/admin/videos/playlist", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: [{ filename: "clip.mp4", title }], ...guards })
+    });
+    const result = await response.json();
+    assert.equal(response.status, status);
+    assert.equal(result.ok, status === 200);
+    if (status === 200) {
+      assert.ok(result.playlistRevision);
+      assert.equal(result.playlistRevision, result.state.videos.revision);
+      assert.equal(result.state.videos.items[0].title, title);
+    } else {
+      assert.equal(result.code, "PLAYLIST_CHANGED");
+      assert.equal(result.error, "影片播放清單已被其他操作更新，請重新核對最新清單後再儲存。");
+    }
+    return result.state;
+  }
+
+  let state = await put("legacy");
+  const legacyRevision = state.videos.revision;
+  for (const mode of ["nullable", "seq", "revision", "both"]) {
+    const expectedShowSeq = state.showSeq;
+    const expectedPlaylistRevision = " " + state.videos.revision + " ";
+    const guards = {
+      nullable: { expectedShowSeq: null, expectedPlaylistRevision: null },
+      seq: { expectedShowSeq }, revision: { expectedPlaylistRevision },
+      both: { expectedShowSeq, expectedPlaylistRevision }
+    };
+    const next = await put(mode, guards[mode]);
+    assert.equal(next.showSeq, state.showSeq + 1);
+    assert.notEqual(next.videos.revision, state.videos.revision);
+    state = next;
+  }
+
+  const saved = fs.readFileSync(config);
+  const expectedShowSeq = state.showSeq;
+  const expectedPlaylistRevision = state.videos.revision;
+  for (const guards of [
+    { expectedShowSeq: expectedShowSeq - 1, expectedPlaylistRevision },
+    { expectedShowSeq: String(expectedShowSeq) }, { expectedShowSeq: 1.5 },
+    { expectedShowSeq, expectedPlaylistRevision: legacyRevision },
+    { expectedPlaylistRevision: 42 }, { expectedPlaylistRevision: "" }
+  ]) {
+    const fresh = await put("rejected", guards, 409);
+    assert.equal(fresh.showSeq, expectedShowSeq);
+    assert.deepEqual(fresh.videos.items, state.videos.items);
+    assert.equal(fresh.videos.revision, expectedPlaylistRevision);
+    assert.deepEqual(fs.readFileSync(config), saved);
+  }
+  fs.appendFileSync(file, " changed outside the console");
+  const fresh = await put("rejected", { expectedPlaylistRevision }, 409);
+  assert.notEqual(fresh.videos.revision, expectedPlaylistRevision);
+  assert.equal(fresh.showSeq, expectedShowSeq);
+  assert.deepEqual(fs.readFileSync(config), saved);
+
+  const play = await fetch(api + "/admin/videos/control", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "play", filename: "clip.mp4" })
+  });
+  assert.equal(play.status, 200);
+  const playing = (await play.json()).state;
+  fs.unlinkSync(file);
+  const conflict = await put("missing", { expectedPlaylistRevision: playing.videos.revision }, 409);
+  assert.equal(conflict.showSeq, playing.showSeq);
+  assert.deepEqual(conflict.videos.items, []);
+  assert.deepEqual(fs.readFileSync(config), saved);
+});
+
+function sseClient(hub, ready = true) {
+  const res = Object.assign(new EventEmitter(), {
+    req: new EventEmitter(), writes: [], ready, writableLength: 0,
+    socket: { writableLength: 0, destroy() { this.destroyed = true; } },
+    write(payload) { this.writes.push(payload); return this.ready; },
+    destroy() { this.destroyed = true; },
+    end() { this.writableEnded = true; }
+  });
+  hub.add(res, res.req);
+  return res;
+}
+
+test("SSE drain resets stalls and wedged clients cannot queue pings or block healthy peers", t => {
+  const hub = createSseHub({ maxBackpressureWrites: 3 });
+  t.after(() => hub.close());
+  const slow = sseClient(hub, false);
+  const healthy = sseClient(hub);
+  hub.sendInitial(slow, "connected", {});
+  hub.broadcast("update", { showSeq: 1 });
+  hub.heartbeat();
+  assert.equal(slow.listenerCount("drain"), 1);
+  assert.equal(slow.writes.length, 2);
+  slow.emit("drain");
+  slow.ready = true;
+  hub.heartbeat();
+  assert.equal(slow.writes.at(-1), ": ping\n\n");
+  slow.ready = false;
+  hub.broadcast("update", {});
+  hub.heartbeat();
+  hub.heartbeat();
+  assert.equal(hub.size(), 2);
+  hub.heartbeat();
+  assert.equal(slow.writes.length, 4);
+  assert.ok(slow.destroyed && slow.socket.destroyed);
+  assert.deepEqual(slow.eventNames(), []);
+  assert.deepEqual(slow.req.eventNames(), []);
+  assert.equal(hub.size(), 1);
+  assert.equal(healthy.writes[0], 'event: update\ndata: {"showSeq":1}\n\n');
+  assert.equal(healthy.writes.filter(item => item === ": ping\n\n").length, 5);
+  hub.close();
+  assert.ok(healthy.writableEnded);
+  assert.deepEqual(healthy.eventNames(), []);
+  assert.equal(hub.size(), 0);
+});
+
+test("SSE checks combined byte limits before and after writing and isolates write failures", t => {
+  const hub = createSseHub({ maxBufferedBytes: 64 });
+  t.after(() => hub.close());
+  for (const [responseBytes, socketBytes] of [[65, 0], [0, 65], [32, 33], [30, 30]]) {
+    const res = sseClient(hub);
+    res.writableLength = responseBytes;
+    res.socket.writableLength = socketBytes;
+    hub.broadcast("update", {});
+    assert.ok(res.destroyed && res.socket.destroyed);
+    assert.equal(res.writes.length, 0);
+  }
+  const growing = sseClient(hub);
+  growing.write = () => { growing.writableLength = 65; return false; };
+  const broken = sseClient(hub);
+  broken.write = () => { throw new Error("disconnected"); };
+  hub.broadcast("update", {});
+  assert.ok(growing.destroyed && broken.destroyed);
+  assert.equal(hub.size(), 0);
+  for (const event of ["close", "error"]) {
+    const res = sseClient(hub);
+    res.emit(event);
+    assert.equal(hub.size(), 0);
+    assert.deepEqual(res.req.eventNames(), []);
+  }
+});
+
+test("/api/events releases disconnected streams and closeWatcher ends live streams", { timeout: 5000 }, async t => {
+  const { app, api } = await fixture(t, { sseHeartbeatMs: 20 });
+  async function connect() {
+    const [response] = await once(http.get(api + "/events"), "response");
+    response.setEncoding("utf8");
+    const [initial] = await once(response, "data");
+    assert.match(initial, /^event: connected\ndata: /);
+    assert.equal(app.getSseClientCount(), 1);
+    return response;
+  }
+  const first = await connect();
+  first.destroy();
+  for (let i = 0; i < 100 && app.getSseClientCount(); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(app.getSseClientCount(), 0);
+  const second = await connect();
+  const [ping] = await once(second, "data");
+  assert.match(ping, /: ping/);
+  const ended = once(second, "end");
+  await app.closeWatcher();
+  await ended;
+  assert.equal(app.getSseClientCount(), 0);
+});
 
 const locked = code => Object.assign(new Error(code), { code });
 const reserved = ["CON.mp4", "nul.webm", "AUX.extra.mp4", "COM1.mov", "LPT9.m4v"];

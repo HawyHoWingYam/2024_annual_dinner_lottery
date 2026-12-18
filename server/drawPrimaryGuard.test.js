@@ -42,7 +42,63 @@ async function fixture(t, options = {}) {
     return { requestId: "first", prizeId: view.selectedPrizeId, roundId: view.nextRoundId,
       expectedVersion: view.version, expectedShowSeq: view.showSeq };
   };
-  return { post, state, presence, draw, cacheDir };
+  return { post, state, presence, draw, cacheDir, admin: async () => (await fetch(api + "/admin/state")).json() };
+}
+
+const privateKeys = new Set([
+  "records", "stats", "health", "ticketNo", "participantId", "pool", "tier", "mirror",
+  "auditPending", "currentRoundPrizeId", "datasetSummary", "cacheCoverage"
+]);
+
+function assertStageSafe(value) {
+  if (!value || typeof value !== "object") return;
+  for (const [key, child] of Object.entries(value)) {
+    assert.ok(!privateKeys.has(key), "unexpected Stage key " + key);
+    assertStageSafe(child);
+  }
+}
+
+for (const [query, headers, stage] of [
+  ["?view=stage", {}, true],
+  ["?view=admin&view=%20StAgE%20", { "X-Client-Role": "admin" }, true],
+  ["", { "X-Stage-Id": "main" }, true],
+  ["", { "X-Client-Role": "stage" }, true],
+  ["", { "X-Stage-Client": "true" }, true],
+  ["", {}, false],
+  ["", { "X-Client-Role": "admin" }, false]
+]) {
+  test("avatar response after draw " + query + JSON.stringify(headers), async t => {
+    const f = await fixture(t, { ttsService: {
+      cacheDir: os.tmpdir(), inspectCacheCoverage: () => ({}),
+      resolveCachedClip: () => ({ filePath: path.join(os.tmpdir(), "synthetic.wav"), durationMs: 6000 })
+    } });
+    await f.presence(false);
+    await f.post("/draw", await f.draw());
+    assert.ok((await f.admin()).records.length);
+    async function command(route, body) {
+      const result = await f.post("/admin/avatar/" + route + query, body, headers);
+      const { state } = result;
+      assert.equal(state.showSeq, (await f.state()).showSeq);
+      assert.ok(Number.isSafeInteger(state.showSeq));
+      assert.ok(state.avatar);
+      assert.equal(typeof state.drawKeyLocked, "boolean");
+      if (stage) {
+        assertStageSafe(result);
+        assert.ok(state.video);
+        assert.equal(state.director.panicked, body.action === "panic-hide");
+      } else {
+        assert.ok(Array.isArray(state.records) && state.records.length);
+        assert.ok(state.stats && state.videos && state.health);
+      }
+      return state;
+    }
+    await command("control", { action: "panic-hide" });
+    const { panicRevision } = (await f.admin()).director;
+    await command("control", { action: "restore", panicRevision });
+    assert.equal((await command("control", { action: "set-draw-key-lock", locked: true })).drawKeyLocked, true);
+    await command("speak", { presetId: "countdown" });
+    await command("speak", { text: "Welcome!" });
+  });
 }
 
 test("stage markers distinguish absent, disabled and array-valued signals", () => {
