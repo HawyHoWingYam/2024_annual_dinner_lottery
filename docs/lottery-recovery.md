@@ -34,18 +34,24 @@
 
 ### 先核對本機副本
 
-在專案根目錄執行。每次只選 `--status` 或 `--restore` 其中一項。兩者均可省略 `--data` 和 `--cache`，預設分別為 `server/data` 和 `server/cache`。如需指定其他本機目錄，查核、復原和覆查須沿用同一對路徑。工具拒絕空白、UNC 或 URL 路徑。
+在專案根目錄執行 `node server/scripts/recover-lottery.js`，每次選用以下一種方式。
+
+- `--help` 顯示用法。
+- `--status [--data <dir>] [--cache <dir>]` 查核本機資料。
+- `--restore <backupHash> [--allow-stale-audit] [--data <dir>] [--cache <dir>]` 復原主檔。`--allow-stale-audit` 只可配合 `--restore`，與 `--status` 或 `--help` 同用會被拒絕。
+
+`--data` 和 `--cache` 預設分別為 `server/data` 和 `server/cache`。如需指定其他本機目錄，查核、復原和覆查須沿用同一對路徑。工具拒絕空白、UNC 或 URL 路徑。
 
 ~~~powershell
 node server/scripts/recover-lottery.js --status --data server/data --cache server/cache
 if ($LASTEXITCODE -ne 0) { throw '查核失敗，請暫停復原' }
 ~~~
 
-`--status` 只讀取資料，不會列出得獎者姓名。先看 `cacheLocked` 是否為 `false`。副本有效且符合名單時，核對最近輪次 `backupRound`、版本 `backupVersion`、筆數 `backupRecords` 和副本摘要 `backupHash`。確認稽核檔與副本相符（`auditMatchesBackup=true`），並與控台紀錄逐項核對。
-
-**只在 `canRestore=true` 且人手核對無誤後才執行下一步。** 主檔必須遺失或損壞，名單及設定有效，副本有效且符合當次資料，稽核檔齊全相符，cache 亦未被鎖定。主檔仍可讀、資料不符或任何一項未通過，工具均拒絕覆寫。
+`--status` 只讀取資料，不會列出得獎者姓名。先確認主檔 `state.json` 遺失（`missing`）或損壞（`invalid`）、名單及設定有效（工具內部檢查 `data.ok`）、副本 `state.json.bak` 有效（`valid`）且符合當次資料，並且 `cacheLocked=false`。逐項核對控台紀錄、最近輪次 `backupRound`、版本 `backupVersion`、筆數 `backupRecords` 和副本摘要 `backupHash`。
 
 ### 復原及覆查
+
+**一般復原只在 `canRestore=true` 且人手核對無誤後才執行。** 除上述條件外，還須 `auditMatchesBackup=true`。現有 `lottery_results.csv` 須與按副本產生的 CSV 逐位元組相同。只有副本紀錄為零筆時，稽核檔遺失也算相符。一般復原只寫回主檔。
 
 輸入剛才核對的 `backupHash`，須為 64 個小寫十六進位字元（`0–9`、`a–f`）。
 
@@ -57,7 +63,32 @@ node server/scripts/recover-lottery.js --status --data server/data --cache serve
 if ($LASTEXITCODE -ne 0) { throw '覆查失敗，請勿重開服務' }
 ~~~
 
-查核或復原完成均回傳 `0`，即使 `canRestore=false` 也一樣。參數或復原出錯回傳 `1`，包括摘要格式錯誤（`INVALID_HASH`）、無法取得鎖（`CACHE_LOCKED`）及復原期間主檔變更（`PRIMARY_CHANGED`）。覆查確認 `primary` 為 `valid`、`audit` 為 `matched`，才啟動單一抽獎服務並核對控台紀錄。
+### 稽核檔遺失或落後時（`--allow-stale-audit`）
+
+先執行 `node server/scripts/recover-lottery.js --help`，確認工具已列出此選項。若最後一次開抽或作廢時試算表或防毒軟件佔用 CSV，稽核檔可能遺失或落後。只有在上述主檔、副本、資料及鎖的條件均符合，單因 `auditMatchesBackup=false` 而令 `canRestore=false` 時，才考慮此方式。**先停機並完整備份 `cache` 和 `data`，人手逐筆核實應以 `state.json.bak` 為準，才可繼續。**
+
+工具取得 cache 鎖後會檢查稽核紀錄是否只向前更新（R03，`isAuditConsistentWithBackup`）。稽核檔可遺失。如檔案存在，須同時符合以下條件。
+
+- CSV 可按 UTF-8 正確解析，標題列與副本產生的 CSV 完全相同，資料列數不超過副本紀錄筆數。
+- 從第一筆起依次逐欄比對，每列均須與副本同一位置的紀錄相同。唯一例外是 CSV 仍為 `VALID`（`voided_at` 為空），副本已為 `VOIDED`（`voided_at` 非空），其餘欄位完全相同。
+
+如有多餘資料列、UTF-8 或 CSV 損壞、標題不符、得獎者或獎項等欄位被改動，或由 `VOIDED` 回退至 `VALID`，工具會在寫入主檔及稽核檔前以 `AUDIT_CONFLICT` 停止，回傳 `1`。
+
+~~~powershell
+$backupHash = Read-Host '請貼上已核對的 backupHash'
+node server/scripts/recover-lottery.js --restore $backupHash --allow-stale-audit --data server/data --cache server/cache
+if ($LASTEXITCODE -ne 0) { throw '復原或重建稽核失敗，請保留原檔' }
+node server/scripts/recover-lottery.js --status --data server/data --cache server/cache
+if ($LASTEXITCODE -ne 0) { throw '覆查失敗，請勿重開服務' }
+~~~
+
+檢查通過後，工具先從 `state.json.bak` 復原 `state.json`，再按同一副本重建 `lottery_results.csv`。兩個檔案分別以原子方式寫入。如第二步失敗，主檔可能已復原，請保持停機並核對兩檔。
+
+### 覆查結果及錯誤處理
+
+兩種方式均須用 `--status` 覆查。確認 `primary: "valid"`、`audit: "matched"`，才啟動單一抽獎服務並核對控台紀錄。一般復原時若副本為零筆且原本沒有稽核檔，稽核檔仍會缺失，請先交由負責人核對。
+
+查核成功即回傳 `0`，即使 `canRestore=false` 也一樣。復原成功回傳 `0`。參數或復原出錯回傳 `1`，包括摘要格式錯誤（`INVALID_HASH`）、無法取得鎖（`CACHE_LOCKED`）、主檔變更（`PRIMARY_CHANGED`）及稽核紀錄衝突（`AUDIT_CONFLICT`）。工具亦會拒絕符號連結（`UNSAFE_LINK`）、非一般檔案或有多個硬連結的檔案（`NOT_A_REGULAR_FILE`），以及應為目錄卻不是目錄的路徑（`EXPECTED_DIRECTORY`）。
 
 復原工具與[啟動器](start-show.md) `startShow.cjs` 共用每個 cache 目錄的 Windows 具名管道鎖 `\\.\pipe\onigiri-<32-hex-id>`，同一時間只容許一方取得鎖。取得鎖後會重新核對副本摘要、名單及稽核內容，寫入前再確認主檔未變。副本、稽核內容或主檔有變便停止。只有原來存在的壞檔才會另存為 `state.damaged-*.json`，主檔遺失時沒有壞檔副本。
 
