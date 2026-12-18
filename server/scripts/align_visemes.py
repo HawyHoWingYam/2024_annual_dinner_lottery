@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import unicodedata
 import wave
 
 import numpy as np
@@ -32,10 +33,10 @@ MAX_AUDIO_BYTES = 16 * 1024 * 1024
 ID_RE = re.compile(r"[a-f0-9]{64}")
 
 KANA_MAP = {
-    **{c: "A" for c in "あぁかがさざただなはばぱまやゃらわ"},
-    **{c: "I" for c in "いぃきぎしじちぢにひびぴみり"},
-    **{c: "U" for c in "うぅくぐすずつづぬふぶぷむゆゅる"},
-    **{c: "E" for c in "えぇけげせぜてでねへべぺめれ"},
+    **{c: "A" for c in "あぁかがさざただなはばぱまやゃらわゎゕ"},
+    **{c: "I" for c in "いぃきぎしじちぢにひびぴみりゐ"},
+    **{c: "U" for c in "うぅくぐすずつづぬふぶぷむゆゅるゔ"},
+    **{c: "E" for c in "えぇけげせぜてでねへべぺめれゑゖ"},
     **{c: "O" for c in "おぉこごそぞとどのほぼぽもよょろを"},
 }
 
@@ -116,7 +117,7 @@ def english_to_visemes(text: str) -> list[str]:
         if token[0].isalpha():
             groups = re.findall(r"[aeiouyAEIOUY]+", token)
             if not groups:
-                visemes.append("A")
+                visemes.append("REST")
             for g in groups:
                 first = g[0].upper()
                 visemes.append("I" if first == "Y" else first)
@@ -165,6 +166,16 @@ def chunk_to_viseme_units(lang: str, text: str, jyutping_fn=None) -> list[tuple[
             v = kana_to_viseme(ch)
             if v:
                 units.append((ch, v))
+            elif ch in "んンっッ":
+                units.append((ch, "REST"))
+            elif ch == "ー":
+                if not units or units[-1][1] == "REST":
+                    return []
+                units.append((ch, units[-1][1]))
+            elif ch.isspace() or ch in PAUSE_PUNCT or unicodedata.category(ch).startswith("P"):
+                continue
+            else:
+                return []
         return units
     return []
 
