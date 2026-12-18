@@ -16,6 +16,7 @@ Strict offline guarantee: never downloads models, never phones home, never sends
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
 from functools import cache
 import hashlib
 import io
@@ -128,9 +129,77 @@ def audio_sha(path: Path) -> str:
     return sha256_bytes(read_bounded(path, MAX_AUDIO_BYTES))
 
 
+@contextmanager
+def _staged_file(path: Path, raw: bytes):
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(raw)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+
+        def publish(*, exclusive=True):
+            nonlocal tmp_path
+            if exclusive:
+                try:
+                    os.link(tmp_path, path)
+                    return
+                except FileExistsError:
+                    raise
+                except OSError:
+                    # Recheck before falling back on filesystems without hard links.
+                    _require_absent(path)
+            tmp_path.replace(path)
+            tmp_path = None
+
+        yield publish
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_replace(path: Path, raw: bytes) -> None:
+    with _staged_file(path, raw) as publish:
+        publish(exclusive=False)
+
+
+def _require_absent(path: Path) -> None:
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(path)
+
+
+def _publish_staged_files(items: list[tuple[Path, bytes]], before_publish=None) -> None:
+    for dst, _ in items:
+        _require_absent(dst)
+    published: list[Path] = []
+    try:
+        with ExitStack() as stack:
+            staged = [(stack.enter_context(_staged_file(dst, raw)), dst) for dst, raw in items]
+            if before_publish is not None:
+                before_publish()
+            for publish, dst in staged:
+                publish()
+                published.append(dst)
+    except BaseException:
+        with ExitStack() as rollback:
+            for dst in published:
+                rollback.callback(dst.unlink, missing_ok=True)
+        raise
+
+
+def _atomic_write_exclusive(path: Path, raw: bytes) -> None:
+    _publish_staged_files([(path, raw)])
+
+
+def _json_bytes(record: dict) -> bytes:
+    return json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 def write_json_exclusive(path: Path, record: dict) -> None:
-    with path.open("x", encoding="utf-8", newline="\n") as out:
-        json.dump(record, out, ensure_ascii=False, allow_nan=False)
+    _atomic_write_exclusive(path, _json_bytes(record))
 
 
 def read_wav_float32(path: Path) -> tuple[np.ndarray, int]:
@@ -175,17 +244,23 @@ def read_wav_float32(path: Path) -> tuple[np.ndarray, int]:
 def verify_wav_mono_24k_pcm16(path: Path) -> dict:
     """Validate that a WAV file on disk is strictly mono 24 kHz 16-bit PCM."""
     raw = read_bounded(path, MAX_AUDIO_BYTES)
-    with wave.open(io.BytesIO(raw), "rb") as w:
-        channels = w.getnchannels()
-        sampwidth = w.getsampwidth()
-        rate = w.getframerate()
-        frames = w.getnframes()
-        comptype = w.getcomptype()
-    checked(
-        comptype == "NONE" and channels == TARGET_CHANNELS and sampwidth == 2
-        and rate == TARGET_RATE and frames > 0,
-        f"WAV must be mono {TARGET_RATE} Hz PCM16: {path.name}",
-    )
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as w:
+            channels = w.getnchannels()
+            sampwidth = w.getsampwidth()
+            rate = w.getframerate()
+            frames = w.getnframes()
+            checked(
+                w.getcomptype() == "NONE" and channels == TARGET_CHANNELS and sampwidth == 2
+                and rate == TARGET_RATE and frames > 0,
+                f"WAV must be mono {TARGET_RATE} Hz PCM16: {path.name}",
+            )
+            pcm = w.readframes(frames)
+            checked(len(pcm) == frames * channels * sampwidth, f"Truncated WAV: {path.name}")
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Invalid or truncated WAV: {path.name}") from exc
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    checked(len(samples) == frames and bool(np.all(np.isfinite(samples))), f"Invalid WAV samples: {path.name}")
     return {
         "rate": rate,
         "channels": channels,
@@ -392,8 +467,7 @@ def normalize_lufs(
     }
 
 
-def write_wav_mono_24k_pcm16(path: Path, signal: np.ndarray) -> dict:
-    """Write strictly mono 24 kHz 16-bit PCM WAV exclusively and return metadata."""
+def _encode_wav_mono_24k_pcm16(signal: np.ndarray) -> tuple[bytes, dict]:
     x = np.asarray(signal, dtype=np.float32).reshape(-1)
     checked(len(x) > 0 and bool(np.all(np.isfinite(x))), "Cannot write empty or non-finite WAV")
     pcm = pcm16(x)
@@ -405,15 +479,19 @@ def write_wav_mono_24k_pcm16(path: Path, signal: np.ndarray) -> dict:
         w.setframerate(TARGET_RATE)
         w.writeframes(pcm.tobytes())
     raw = buf.getvalue()
-    with path.open("xb") as out:
-        out.write(raw)
-    return {
+    return raw, {
         "rate": TARGET_RATE,
         "channels": TARGET_CHANNELS,
         "frames": len(pcm),
         "durationMs": round(len(pcm) * 1000 / TARGET_RATE),
         "sha256": sha256_bytes(raw),
     }
+
+
+def write_wav_mono_24k_pcm16(path: Path, signal: np.ndarray) -> dict:
+    raw, info = _encode_wav_mono_24k_pcm16(signal)
+    _atomic_write_exclusive(path, raw)
+    return info
 
 
 def load_plan(work: Path) -> list[dict]:
@@ -525,7 +603,11 @@ def build_receipt(batch_sha: str, row: dict, anchor_sha: str, wav_sha: str) -> d
 
 def pending_rows(work: Path, rows: list[dict], batch: dict | None) -> list[dict]:
     receipts = work / "render-receipts"
-    checked(receipts.is_dir() if batch else not receipts.exists(), "Incomplete rendering batch")
+    if batch is None:
+        checked(not receipts.exists(), "Incomplete rendering batch")
+    else:
+        checked(not receipts.exists() or (receipts.is_dir() and not receipts.is_symlink()),
+                "Incomplete rendering batch")
     batch_sha = sha256_bytes(read_bounded(work / "render-origin.json", 32768))
     pending = []
     for row in rows:
@@ -761,13 +843,64 @@ def _enforce_offline_env() -> None:
     )
 
 
+def _check_torch_device_available(torch_mod, device: str, backend_name: str) -> None:
+    if device == "cuda":
+        checked(bool(torch_mod.cuda.is_available()), f"{backend_name} requested --device cuda but CUDA is unavailable")
+    elif device == "mps":
+        mps = getattr(getattr(torch_mod, "backends", None), "mps", None)
+        checked(mps is not None and bool(mps.is_available()),
+                f"{backend_name} requested --device mps but MPS is unavailable")
+
+
+def _extract_concrete_device(obj) -> str | None:
+    def device_type(value):
+        dev = getattr(value, "device", None)
+        name = dev if isinstance(dev, str) else getattr(dev, "type", None)
+        return name.split(":", 1)[0] if isinstance(name, str) else None
+
+    actual = device_type(obj)
+    params_fn = getattr(obj, "parameters", None)
+    if actual is not None or not callable(params_fn):
+        return actual
+    try:
+        first = next(iter(params_fn()), None)
+    except TypeError:
+        return None
+    return device_type(first)
+
+
+def _verify_cosyvoice_device(model, requested_device: str, backend_name: str) -> None:
+    for obj in (model, getattr(model, "model", None)):
+        actual = _extract_concrete_device(obj)
+        if actual is not None and actual.lower() != requested_device.lower():
+            raise RuntimeError(
+                f"{backend_name} loaded on '{actual}' instead of requested --device '{requested_device}'"
+            )
+
+
+def _construct_cosyvoice(cls, torch_mod, device, backend_name, *args, **kwargs):
+    _check_torch_device_available(torch_mod, device, backend_name)
+    try:
+        param = inspect.signature(cls).parameters.get("device")
+    except (TypeError, ValueError):
+        param = None
+    if param is not None and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+        kwargs["device"] = device
+    model = cls(*args, **kwargs)
+    _verify_cosyvoice_device(model, device, backend_name)
+    return model
+
+
 def _load_cosyvoice2_backend(args: argparse.Namespace) -> SimpleNamespace:
     """Apache-2.0 CosyVoice2-Yue offline backend (ASLP-lab/Cosyvoice2-Yue-ZoengJyutGaai)."""
     _enforce_offline_env()
     from cosyvoice.cli.cosyvoice import CosyVoice2
     import torch
 
-    model = CosyVoice2(str(args.model_dir.resolve()), load_jit=False, load_trt=False, fp16=False)
+    model = _construct_cosyvoice(
+        CosyVoice2, torch, args.device, "CosyVoice2-Yue", str(args.model_dir.resolve()),
+        load_jit=False, load_trt=False, fp16=False,
+    )
     rate = int(getattr(model, "sample_rate", TARGET_RATE))
 
     def synthesize(text: str, instruction: str, key: str, ref: Path | None = None, row: dict | None = None) -> tuple[np.ndarray, int]:
@@ -796,13 +929,18 @@ def _load_cosyvoice3_backend(args: argparse.Namespace) -> SimpleNamespace:
         from cosyvoice.cli.cosyvoice import AutoModel as Model
     import torch
 
-    model = Model(model_dir=str(_local_model_dir(args.model_dir)))
+    model = _construct_cosyvoice(
+        Model, torch, args.device, "CosyVoice3", model_dir=str(_local_model_dir(args.model_dir))
+    )
     rate = int(getattr(model, "sample_rate", TARGET_RATE))
     frontend = not getattr(args, "cosy_no_frontend", False)
 
     def synthesize(text, instruction, key, ref=None, row=None):
         checked(ref is not None and ref.is_file(), "CosyVoice3 requires a reference WAV")
-        torch.manual_seed(int(hashlib.sha256(key.encode()).hexdigest()[:7], 16))
+        seed = int(hashlib.sha256(key.encode()).hexdigest()[:7], 16)
+        torch.manual_seed(seed)
+        if args.device == "cuda" and torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
         stream = model.inference_instruct2(text, COSY3_INSTRUCT, str(ref), stream=False, text_frontend=frontend)
         chunks = []
         for item in stream:
@@ -1373,18 +1511,19 @@ def run(args: argparse.Namespace) -> dict:
         prepare_anchor(key, anchors / anchor_name(key), args, backend, float(args.target_lufs), sources.get(key))
 
     if batch is None:
-        receipts.mkdir()
         batch = doc["batch"] = {**settings, "anchors": anchors_for(work, keys)}
-        tmp = receipts / "origin.tmp"
-        write_json_exclusive(tmp, doc)
-        tmp.replace(work / "render-origin.json")
+        _atomic_write_replace(work / "render-origin.json", _json_bytes(doc))
+        receipts.mkdir(exist_ok=True)
 
     if args.anchors_only:
         return {"total": len(rows), "pending": len(pending), "completed": len(rows) - len(pending), "anchorsOnly": True}
 
     batch_sha = sha256_bytes(read_bounded(work / "render-origin.json", 32768))
     completed_now = 0
-    for row in pending[:args.limit]:
+    selected = pending[:args.limit]
+    if selected:
+        receipts.mkdir(exist_ok=True)
+    for row in selected:
         key = anchor_key(row, batch["anchors"])
         ref = anchors / anchor_name(key)
         anchor_sha = batch["anchors"][key]
@@ -1422,19 +1561,20 @@ def run(args: argparse.Namespace) -> dict:
             _check_tts_duration(args, row["text"], raw_sig, raw_rate)
             sig24 = resample_to_24k(raw_sig, raw_rate)
         norm_sig, levels = normalize_lufs(sig24, TARGET_RATE, float(args.target_lufs))
-        info = write_wav_mono_24k_pcm16(wav_path, norm_sig)
+        wav_raw, info = _encode_wav_mono_24k_pcm16(norm_sig)
+        items = [(wav_path, wav_raw)]
         if measured:
             segments[-1]["endMs"] = info["durationMs"]
-            write_json_exclusive(
-                wav_path.with_suffix(".segments.json"),
-                {"sha256": info["sha256"], "timingSource": "measured", "segments": segments},
-            )
-        checked(audio_sha(ref) == anchor_sha, "Voice reference changed during rendering")
-        write_json_exclusive(
-            receipts / f"{row['takeId']}.json",
-            {**build_receipt(batch_sha, row, anchor_sha, info["sha256"]),
-             "lufsAfter": levels["lufsAfter"], "truePeakDbtp": levels["truePeakDbtp"]},
-        )
+            timing = {"sha256": info["sha256"], "timingSource": "measured", "segments": segments}
+            items.append((wav_path.with_suffix(".segments.json"), _json_bytes(timing)))
+        receipt = {
+            **build_receipt(batch_sha, row, anchor_sha, info["sha256"]),
+            "lufsAfter": levels["lufsAfter"], "truePeakDbtp": levels["truePeakDbtp"],
+        }
+        items.append((receipts / f"{row['takeId']}.json", _json_bytes(receipt)))
+        _publish_staged_files(items, before_publish=lambda: checked(
+            audio_sha(ref) == anchor_sha, "Voice reference changed during rendering"
+        ))
         completed_now += 1
         print(f"Completed {row['takeId'][:12]} ({info['durationMs']} ms, 24kHz mono PCM16)")
 

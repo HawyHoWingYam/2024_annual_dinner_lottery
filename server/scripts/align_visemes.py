@@ -63,20 +63,27 @@ def read_bounded(path: Path, limit: int) -> bytes:
 
 def read_wav_info(path: Path) -> tuple[np.ndarray, int, int, str]:
     raw = read_bounded(path, MAX_AUDIO_BYTES)
-    wav_sha = sha256_bytes(raw)
-    with wave.open(io.BytesIO(raw), "rb") as w:
-        channels = w.getnchannels()
-        sampwidth = w.getsampwidth()
-        rate = w.getframerate()
-        frames = w.getnframes()
-        checked(w.getcomptype() == "NONE" and channels in (1, 2) and sampwidth == 2 and frames > 0,
-                f"Expected PCM16 WAV: {path.name}")
-        pcm = w.readframes(frames)
+    try:
+        with wave.open(io.BytesIO(raw), "rb") as w:
+            channels = w.getnchannels()
+            sampwidth = w.getsampwidth()
+            rate = w.getframerate()
+            frames = w.getnframes()
+            checked(
+                w.getcomptype() == "NONE" and channels in (1, 2) and sampwidth == 2
+                and rate > 0 and frames > 0,
+                f"Expected PCM16 WAV: {path.name}",
+            )
+            pcm = w.readframes(frames)
+            checked(len(pcm) == frames * channels * sampwidth, f"Truncated WAV: {path.name}")
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Invalid or truncated WAV: {path.name}") from exc
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
     if channels == 2:
         samples = samples.reshape(-1, 2).mean(axis=1, dtype=np.float32)
+    checked(len(samples) == frames and bool(np.all(np.isfinite(samples))), f"Invalid WAV samples: {path.name}")
     duration_ms = round(frames * 1000 / rate)
-    return samples, rate, duration_ms, wav_sha
+    return samples, rate, duration_ms, sha256_bytes(raw)
 
 
 def jyutping_to_viseme(syllable: str) -> str:
@@ -473,15 +480,26 @@ def load_aligner(args: argparse.Namespace):
     raise ValueError(f"Unsupported aligner backend: {args.backend}")
 
 
+def _atomic_write_bytes(path: Path, raw: bytes) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(raw)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        tmp_path.replace(path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def write_sidecar(path: Path, data: dict) -> None:
     raw = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-        tmp_path = Path(tmp.name)
-        tmp.write(raw)
-    try:
-        tmp_path.replace(path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    _atomic_write_bytes(path, raw)
 
 
 def invalidate_stale(path: Path, dry_run: bool) -> dict:
@@ -616,7 +634,8 @@ def align_workspace(args: argparse.Namespace, aligner=None) -> dict:
     }
     if not args.dry_run:
         report_path = work / "alignment-report.json"
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8", newline="\n")
+        raw = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        _atomic_write_bytes(report_path, raw)
     return report
 
 

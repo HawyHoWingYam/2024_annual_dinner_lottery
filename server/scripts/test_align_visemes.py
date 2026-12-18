@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -75,6 +76,30 @@ class AlignVisemesTest(unittest.TestCase):
             limit=None,
         )
         return argparse.Namespace(**{**defaults, **overrides})
+
+    def test_read_wav_info_rejects_short_pcm(self):
+        write_test_wav(self.wav_path, dur_s=0.1)
+        raw = self.wav_path.read_bytes()
+        self.assertEqual(len(raw), 44 + 2400 * 2)
+        self.wav_path.write_bytes(raw[:-2])
+        with self.assertRaisesRegex(ValueError, "Truncated WAV"):
+            av.read_wav_info(self.wav_path)
+
+    def test_atomic_alignment_outputs_preserve_prior_files(self):
+        sidecar = self.wav_path.with_suffix(".segments.json")
+        report = self.work / "alignment-report.json"
+        for path, write in (
+            (sidecar, lambda: av.write_sidecar(sidecar, {"segments": []})),
+            (report, lambda: av.align_workspace(self.make_args(limit=0), aligner=object())),
+        ):
+            path.write_bytes(b"previous")
+            for owner, method, error in ((av.os, "fsync", KeyboardInterrupt), (Path, "replace", OSError)):
+                with self.subTest(path=path, method=method):
+                    with patch.object(owner, method, side_effect=error), self.assertRaises(error):
+                        write()
+                    self.assertEqual(path.read_bytes(), b"previous")
+                    self.assertEqual(list(self.work.rglob("*.tmp")), [])
+
 
     def test_cantonese_english_japanese_viseme_mapping(self):
         self.assertEqual(av.jyutping_to_viseme("gung1"), "U")
@@ -258,7 +283,10 @@ class AlignVisemesTest(unittest.TestCase):
         self.assertEqual(fallback["takes"][0]["oovMatchCounts"], {"exact": 2, "base": 2})
 
     def test_real_ctc_vocab_homophones(self):
-        path = Path(r"D:\models\w2v2-yue-ctc\vocab.json")
+        model_dir = os.environ.get("W2V2_YUE_CTC_DIR")
+        if not model_dir:
+            self.skipTest("W2V2_YUE_CTC_DIR is not set")
+        path = Path(model_dir) / "vocab.json"
         if not path.is_file():
             self.skipTest("Local Cantonese CTC vocabulary unavailable")
         try:
