@@ -113,8 +113,8 @@ button {
   border: 1px solid #d8cbb6;
   border-radius: 999px;
   background: #fbf8efc9;
-  color: #65756a;
-  font-size: 11px;
+  color: #3c5147;
+  font-size: clamp(12px, 1.3vh, 16px);
   font-weight: 800;
 }
 
@@ -272,6 +272,7 @@ button {
   box-shadow: 0 7px 20px #3c2e1c17, inset 0 0 0 1.5px #c9984838;
   cursor: pointer;
   transition: border-color .22s ease, background .22s ease, transform .18s ease;
+  overflow: hidden;
 }
 
 .stage-prize-board[hidden] {
@@ -294,7 +295,7 @@ button {
   padding: 2px 10px;
   border-radius: 999px;
   background: #f9e3d8;
-  color: #a94c31;
+  color: #8f381f;
   font-size: clamp(11px, 1.5vh, 18px);
   font-weight: 900;
   letter-spacing: .06em;
@@ -310,11 +311,11 @@ button {
   color: #1f473e;
   font-size: clamp(24px, calc(min(4.8vw, 8.8vh) * var(--board-scale, 1)), 92px);
   font-weight: 900;
-  line-height: 1.1;
+  line-height: 1.06;
   letter-spacing: .04em;
   text-align: center;
   overflow-wrap: anywhere;
-  word-break: keep-all;
+  text-wrap: balance;
 }
 
 .roof-hatch {
@@ -909,6 +910,9 @@ button {
   letter-spacing: .025em;
   line-height: 1.35;
   box-shadow: 0 .3em .95em #29423b20;
+  max-height: calc(100vh - (var(--projection-scale, .58) * 545px + 4vh));
+  overflow: clip;
+  overflow-clip-margin: 0.42em;
 }
 
 .avatar-speech-pill::after {
@@ -1017,16 +1021,18 @@ button {
   right: 18px;
   bottom: 8px;
   margin: 0;
-  padding: 3px 10px;
+  padding: 5px 14px;
   border-radius: 999px;
-  background: #fffaf099;
-  color: #5b7265;
-  font-size: 11px;
+  background: #fffdf7;
+  color: #183831;
+  font-size: clamp(14px, 1.45vh, 20px);
   font-weight: 700;
   letter-spacing: 0.06em;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+  border: 1px solid #c9984880;
+  box-shadow: 0 2px 8px #3b2d1818;
 }
 
 .toast {
@@ -1039,11 +1045,24 @@ button {
   border: 1px solid #dfcfb6;
   border-radius: 9px;
   background: #fffaf0;
-  color: #725d44;
-  font-size: 12px;
+  color: #4c3b28;
+  font-size: clamp(14px, 1.5vh, 20px);
   font-weight: 800;
   box-shadow: 0 10px 32px #40311c25;
   transition: opacity .2s, transform .2s;
+  overflow-wrap: anywhere;
+}
+
+#stageKeyLockBadge {
+  border: 1.5px solid #ffd56b99;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
+  font-size: clamp(14px, 1.6vh, 22px) !important;
+  max-width: calc(100vw - 2rem);
+  overflow-wrap: anywhere;
+}
+
+#stageKeyLockBadge[hidden] {
+  display: none !important;
 }
 
 .toast.is-hidden {
