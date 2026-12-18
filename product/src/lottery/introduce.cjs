@@ -1,14 +1,21 @@
+function isValidRect(rect) {
+  return rect != null && Number.isFinite(rect.left) && Number.isFinite(rect.top) &&
+    Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width > 0 && rect.height > 0;
+}
+
 // Measure once when the gesture starts. Both the avatar and cards can be
 // translated/scaled by the stage, so layout widths or slot names won't do.
 function visibleBox(element) {
-  if (!element || element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) {
+  if (typeof element?.getBoundingClientRect !== "function" ||
+      element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) === false) {
     return null;
   }
   const rect = element.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0 ? rect : null;
+  return isValidRect(rect) ? rect : null;
 }
 
 function targets(doc) {
+  if (!doc || typeof doc.querySelector !== "function") return [];
   const award = doc.querySelector('#awardMoment[aria-hidden="false"]');
   const draw = doc.querySelector('#drawMoment[aria-hidden="false"]');
   const grid = draw?.querySelector("#winnerGrid") || award?.querySelector("#awardReveal:not([hidden]) #awardGrid");
@@ -22,11 +29,13 @@ function targets(doc) {
 }
 
 function aimIntroduction(frames, actor, labels, width, height) {
-  if (!actor || !(width > 0 && height > 0)) return frames;
+  if (!Array.isArray(frames) || !isValidRect(actor) || !Number.isFinite(width) ||
+      !Number.isFinite(height) || !(width > 0 && height > 0)) return frames;
+  const validLabels = Array.isArray(labels) ? labels.filter(isValidRect) : [];
   // Match the eye anchor used by the stage's procedural gaze. The DOM's
   // positive Y points down, while Studio's head and eye Y point up.
-  const centre = (start, size, fallback) => labels.length
-    ? labels.reduce((sum, r) => sum + r[start] + r[size] / 2, 0) / labels.length : fallback;
+  const centre = (start, size, fallback) => validLabels.length
+    ? validLabels.reduce((sum, r) => sum + r[start] + r[size] / 2, 0) / validLabels.length : fallback;
   const dx = centre("left", "width", width / 2) - (actor.left + actor.width / 2);
   const dy = (actor.top + actor.height * .45) - centre("top", "height", height / 2);
   const clamp = v => Math.max(-1, Math.min(1, v));
@@ -49,12 +58,13 @@ function aimIntroduction(frames, actor, labels, width, height) {
 }
 
 function presentationKeyframes(visual, iframe, tracking) {
-  const frames = visual.keyframes;
-  if (visual.motionPreset !== "introduce" || !frames?.length || tracking || visual.nameReading || visual.live) {
+  const frames = visual?.keyframes;
+  if (!visual || visual.motionPreset !== "introduce" || !frames?.length || tracking || visual.nameReading || visual.live) {
     return frames;
   }
-  const doc = iframe.ownerDocument;
-  const viewport = doc.defaultView;
+  const doc = iframe?.ownerDocument;
+  const viewport = doc?.defaultView;
+  if (!doc || !viewport) return frames;
   return aimIntroduction(frames, visibleBox(iframe), targets(doc), viewport.innerWidth, viewport.innerHeight);
 }
 
