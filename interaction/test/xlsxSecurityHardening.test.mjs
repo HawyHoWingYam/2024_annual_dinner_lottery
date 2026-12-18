@@ -4,6 +4,7 @@ import { lstatSync, constants } from 'node:fs';
 import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { deflateRawSync } from 'node:zlib';
 import ExcelJS from 'exceljs';
 import { validateXlsxArchive, readBuffer, inspectMentiWorkbook, extractQuizRows } from '../src/scoring/mentiXlsx.js';
 import { createDownloadsWatcher, safeWatchDir } from '../server/downloadsWatcher.mjs';
@@ -14,12 +15,28 @@ const MiB = 1024 * 1024;
 const unsafe = { code: 'XLSX_UNSAFE_ARCHIVE', status: 422 };
 const invalidDir = { code: 'WATCH_DIR_INVALID', status: 400 };
 
-// Only headers are meaningful. Never allocate the advertised inflated payload.
+// Give positive ratio fixtures enough compressed bytes without padding the stream.
+function deflated(raw, noiseBytes = 0) {
+  const bytes = Buffer.alloc(raw);
+  // Deterministic incompressible prefix keeps fixture sizes stable across zlib versions.
+  let seed = 1;
+  for (let i = 0; i < noiseBytes; i++) {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    bytes[i] = seed;
+  }
+  return { method: 8, raw, payload: deflateRawSync(bytes) };
+}
+
+// Default to one stored byte to preserve fixed header offsets. Never allocate from raw.
 function zip(entries = [{}], { zip64 = false, overlap = false, padding = 0, comment = 0 } = {}) {
   const chunks = [], headers = [];
   let offset = 0;
-  for (const [index, { raw = 1, compressed = 1, method = 8, flags = 0 }] of entries.entries()) {
-    const name = Buffer.from(String(index));
+  for (const [index, entry] of entries.entries()) {
+    const { raw = 1, method = 0, flags = 0, payload = Buffer.alloc(entry.compressed ?? 1),
+      compressed = payload.length } = entry;
+    const name = Buffer.from(entry.name ?? String(index));
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50);
     local.writeUInt16LE(flags, 6);
@@ -46,8 +63,8 @@ function zip(entries = [{}], { zip64 = false, overlap = false, padding = 0, comm
     }
     headers.push(header, name, extra);
     if (!overlap || !index) {
-      chunks.push(local, name, Buffer.alloc(compressed));
-      offset += 30 + name.length + compressed;
+      chunks.push(local, name, payload);
+      offset += 30 + name.length + payload.length;
     }
   }
   const cd = Buffer.concat(headers);
@@ -91,7 +108,7 @@ test('reject malformed archives before constructing a workbook', async () => {
     bytes[index < 0 ? bytes.length + index : index] ^= 2;
     await rejected(bytes);
   }
-  const descriptor = zip([{ flags: 8 }]);
+  const descriptor = zip([{ ...deflated(1), flags: 8 }]);
   descriptor.fill(0, 18, 26);
   assert.equal(validateXlsxArchive(descriptor).entryCount, 1);
   const bytes = zip(undefined, { comment: 65535 });
@@ -113,27 +130,59 @@ test('ZIP64 locator, record, extra field and 64-bit bounds', async () => {
 });
 
 test('entry count and inflated byte limits apply before ExcelJS', async () => {
+  const large = deflated(64 * MiB + 1, MiB);
   for (const zip64 of [false, true]) {
-    const bytes = zip([{ raw: 64 * MiB + 1, compressed: MiB }], { zip64 });
+    const bytes = zip([large], { zip64 });
     await rejected(bytes);
     assert.equal(validateXlsxArchive(bytes, { maxUncompressedBytes: 65 * MiB }).entryCount, 1);
   }
-  await rejected(zip(Array(2).fill({ raw: 33 * MiB, compressed: MiB })));
+  await rejected(zip(Array(2).fill({ method: 8, raw: 33 * MiB, compressed: MiB })));
   await rejected(zip(Array(501).fill({})));
   assert.equal(validateXlsxArchive(zip(Array(500).fill({}))).entryCount, 500);
   await rejected(zip(), { maxEntries: 0 });
 });
 
 test('ratio checks cover individual entries, aggregate, overlap and padding', async () => {
-  const tiny = { raw: 3 * MiB, compressed: 100 };
+  const tiny = deflated(3 * MiB);
   assert.equal(validateXlsxArchive(zip([tiny])).entryCount, 1);
   await rejected(zip([tiny, tiny]));
   await rejected(zip([tiny, tiny], { padding: MiB }));
-  const shared = Array(2).fill({ raw: 3 * MiB, compressed: 40000 });
+  const shared = Array(2).fill(deflated(3 * MiB, 40000));
   assert.equal(validateXlsxArchive(zip(shared)).entryCount, 2);
   await rejected(zip(shared, { overlap: true }));
-  await rejected(zip([{ raw: 6 * MiB }, { raw: MiB, compressed: MiB }]));
-  await rejected(zip([{ raw: 6 * MiB, compressed: 0 }]));
+  await rejected(zip([{ method: 8, raw: 6 * MiB }, { raw: MiB, compressed: MiB }]));
+  await rejected(zip([{ method: 8, raw: 6 * MiB, compressed: 0 }]));
+});
+
+for (const size of [65, 6]) {
+  test('reject ' + size + ' MiB deflate stream declaring 16 bytes before ExcelJS', async () => {
+    await rejected(zip([{ ...deflated(size * MiB), raw: 16 }]));
+  });
+}
+
+test('reject hidden cumulative expansion under ratio and byte limits', async () => {
+  const part = deflated(3 * MiB);
+  const lie = { ...part, raw: 16 };
+  await rejected(zip([lie, lie]));
+  // A truthful first entry forces the second inflate to use the remaining budget.
+  await rejected(zip([part, lie]));
+  await rejected(zip([deflated(64), { ...deflated(64), raw: 16 }]), { maxUncompressedBytes: 80 });
+});
+
+test('only empty deflate output fits an exhausted archive budget', async () => {
+  const limits = { maxUncompressedBytes: 4 };
+  const full = [{ method: 0, raw: 0, compressed: 0 }, { raw: 1 }, deflated(3)];
+  const empty = { ...deflated(0), flags: 0x800, name: '空.xml' };
+  assert.equal(validateXlsxArchive(zip([...full, empty]), limits).totalUncompressedBytes, 4);
+  await rejected(zip([...full, { ...deflated(1), raw: 0 }]), limits);
+});
+
+test('reject small size lies, corrupt or truncated deflate and unsupported methods', async () => {
+  const valid = deflated(64);
+  await rejected(zip([{ ...valid, raw: 16 }]));
+  await rejected(zip([{ method: 8, payload: Buffer.from([0xff]) }]));
+  await rejected(zip([{ ...valid, payload: valid.payload.subarray(0, -1) }]));
+  await rejected(zip([{ method: 12 }]));
 });
 
 test('encryption rejected independently in central and local headers', async () => {
@@ -157,9 +206,11 @@ test('quiz import translates unsafe archive and removes saved copy', async t => 
   const store = createStore(dir);
   await store.ready;
   const quiz = createQuizService({ store });
-  await assert.rejects(quiz.importXlsx({ buffer: zip([{ raw: 65 * MiB }]) }),
-    { code: 'QUIZ_XLSX_INVALID', status: 422, reason: unsafe.code });
-  assert.deepEqual(await readdir(path.join(dir, 'imports')), []);
+  for (const entry of [{ method: 8, raw: 65 * MiB }, { ...deflated(6 * MiB), raw: 16 }]) {
+    await assert.rejects(quiz.importXlsx({ buffer: zip([entry]) }),
+      { code: 'QUIZ_XLSX_INVALID', status: 422, reason: unsafe.code });
+    assert.deepEqual(await readdir(path.join(dir, 'imports')), []);
+  }
 });
 
 async function workbook(rows = 1, multi = false) {

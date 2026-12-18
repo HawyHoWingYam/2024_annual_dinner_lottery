@@ -1,5 +1,7 @@
+import { constants as bufferConstants } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { inflateRawSync } from 'node:zlib';
 import ExcelJS from 'exceljs';
 
 function failure(code, message) {
@@ -114,6 +116,7 @@ function checkLocal(buf, cdOffset, { local, compressed, raw }, method) {
     if ((storedCompressed !== 0xffffffff && BigInt(storedCompressed) !== compressed) ||
         (storedRaw !== 0xffffffff && BigInt(storedRaw) !== raw)) unsafeArchive();
   }
+  return Number(data);
 }
 
 export function validateXlsxArchive(input, limits = {}) {
@@ -129,30 +132,64 @@ export function validateXlsxArchive(input, limits = {}) {
   const ratio = BigInt(config.maxCompressionRatio);
   const { count, offset, end } = directory(buf);
   if (count > BigInt(config.maxEntries)) unsafeArchive();
+  // Finish all metadata checks before inflating any payload.
+  const entries = [];
   let pos = Number(offset), totalRaw = 0n, totalCompressed = 0n;
   for (let i = 0n; i < count; i++) {
     if (pos + 46 > end || buf.readUInt32LE(pos) !== 0x02014b50) unsafeArchive();
     const method = buf.readUInt16LE(pos + 10);
-    if ((buf.readUInt16LE(pos + 8) & 0x0041) || method === 99) unsafeArchive();
+    if (buf.readUInt16LE(pos + 8) & 0x0041) unsafeArchive();
+    if (method !== 0 && method !== 8) unsafeArchive();
     const extra = pos + 46 + buf.readUInt16LE(pos + 28);
     const extraEnd = extra + buf.readUInt16LE(pos + 30);
     const next = extraEnd + buf.readUInt16LE(pos + 32);
     if (next > end) unsafeArchive();
     const entry = entrySizes(buf, pos, extra, extraEnd);
-    checkLocal(buf, offset, entry, method);
+    const dataStart = checkLocal(buf, offset, entry, method);
     const { raw, compressed } = entry;
     if (method === 0 && compressed !== raw) unsafeArchive();
     totalRaw += raw;
     totalCompressed += compressed;
     if (raw > max || totalRaw > max || (raw > threshold && raw > compressed * ratio)) unsafeArchive();
+    entries.push({ method, dataStart, compressed, raw });
     pos = next;
   }
   if (pos !== end) unsafeArchive();
   // Cap overlapping ranges at physical length and exclude unreferenced padding.
   const effective = totalCompressed < BigInt(buf.length) ? totalCompressed : BigInt(buf.length);
   if (totalRaw > threshold && totalRaw > effective * ratio) unsafeArchive();
+
+  // Verify actual output independently of the sizes supplied by both headers.
+  const archiveRatioCap = effective * ratio > threshold ? effective * ratio : threshold;
+  const archiveMaxRaw = archiveRatioCap < max ? archiveRatioCap : max;
+  let actualTotalRaw = 0n;
+  for (const entry of entries) {
+    if (entry.method === 0) {
+      actualTotalRaw += entry.compressed;
+    } else {
+      const remaining = archiveMaxRaw - actualTotalRaw;
+      if (remaining < 0n) unsafeArchive();
+      const entryRatioCap = entry.compressed * ratio > threshold ? entry.compressed * ratio : threshold;
+      const entryLimit = remaining < entryRatioCap ? remaining : entryRatioCap;
+      // zlib requires a positive limit even when only empty output is legal.
+      const maxOutputLength = entryLimit > 0n ? Math.min(Number(entryLimit), bufferConstants.MAX_LENGTH) : 1;
+      let inflated;
+      try {
+        inflated = inflateRawSync(buf.subarray(entry.dataStart, entry.dataStart + Number(entry.compressed)),
+          { maxOutputLength });
+      } catch {
+        unsafeArchive();
+      }
+      const actualRaw = BigInt(inflated.length);
+      if (actualRaw > entryLimit || actualRaw !== entry.raw || actualRaw > max ||
+          (actualRaw > threshold && actualRaw > entry.compressed * ratio)) unsafeArchive();
+      actualTotalRaw += actualRaw;
+    }
+    if (actualTotalRaw > max || actualTotalRaw > archiveMaxRaw) unsafeArchive();
+  }
+  if (actualTotalRaw > max || (actualTotalRaw > threshold && actualTotalRaw > effective * ratio)) unsafeArchive();
   return { entryCount: Number(count), totalCompressedBytes: Number(totalCompressed),
-    totalUncompressedBytes: Number(totalRaw) };
+    totalUncompressedBytes: Number(actualTotalRaw) };
 }
 
 export async function readBuffer(buffer, options = {}) {
