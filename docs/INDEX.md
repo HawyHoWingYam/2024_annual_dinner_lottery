@@ -4,7 +4,9 @@
 
 - [README-ZH_CN.MD](../README-ZH_CN.MD) — 簡體中文專案快速入門與環境安裝
 - [README.MD](../README.MD) — 英文專案總覽與啟動說明
-- [GLOSSARY.md](../GLOSSARY.md) — 系統專有名詞與領域術語表
+- [GLOSSARY.md](../GLOSSARY.md) — 系統專有名詞、領域術語與 2026 演出日關鍵概念表
+- [CONTRIBUTING.md](../CONTRIBUTING.md) — 開發環境建置、四套 Python 3.12 虛擬環境、ADR 審查清單、PowerShell 5.1 與 PR 衛生規範
+- [SECURITY.md](../SECURITY.md) — 本機迴路信任邊界、ADR 安全不變量、PDPO 三處清理與安全通報政策
 
 ## 演出操作員（Show Operator）
 
@@ -51,6 +53,7 @@
 
 ## 獨立互動與雲端競賽（Interaction / Cloud）
 
+- [interaction/README.md](../interaction/README.md) — 獨立互動服務（`127.0.0.1:18890`）與 Cloudflare Free 競賽架構、快速啟動、安全防護及 PDPO 清理指南
 - [operator-interaction-runbook.md](../interaction/docs/operator-interaction-runbook.md) — 年會互動控台（`:18890`）、B3 PA 試聲、單機三道閘與 PDPO 三處清理
 - [p0a-test-checklist.md](../interaction/docs/p0a-test-checklist.md) — P0A 硬閘口：Mentimeter Basic 真機試玩與 Score500 核對表
 - [p0b-runbook.md](../interaction/docs/p0b-runbook.md) — P0B 驗收：Cloudflare Free 單一 SQLite RaceRoom DO 700 人壓測手冊
