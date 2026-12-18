@@ -662,6 +662,135 @@ async function consoleFixture() {
   return { context, get, fallback };
 }
 
+test('A3 serializes slow race polls and discards a response superseded by a mutation', async t => {
+  const { service } = await fixture(t);
+  const state = (await service()).getAdminState();
+  const { context, get } = await consoleFixture();
+  const polls = [];
+  const response = data => ({ ok: true, json: async () => data });
+  context.fetch = url => {
+    if (url.endsWith('/race/fallback')) return response({ ...state, coopTotal: 42 });
+    assert.match(url, /\/race\/state$/);
+    const poll = Promise.withResolvers();
+    polls.push(poll);
+    return poll.promise;
+  };
+  const first = context.refreshRace();
+  await context.refreshRace();
+  assert.equal(polls.length, 1);
+  polls[0].resolve(response({ ...state, coopTotal: 17 }));
+  await first;
+  assert.match(get('raceTotal').textContent, /17 \//);
+
+  const second = context.refreshRace();
+  assert.equal(polls.length, 2);
+  await context.raceAction('fallback');
+  polls[1].resolve(response(state));
+  await second;
+  assert.match(get('raceTotal').textContent, /42 \//);
+
+  const failed = context.refreshRace();
+  polls[2].reject(new Error('offline'));
+  await assert.rejects(failed, /offline/);
+  const retry = context.refreshRace();
+  polls[3].resolve(response(state));
+  await retry;
+  assert.equal(polls.length, 4);
+});
+
+test('A3 blocks implicit Enter and asks before creating a cloud round', async t => {
+  const { service } = await fixture(t);
+  const state = { ...(await service()).getAdminState(), sourceMode: 'cloud', connected: true };
+  const { context, get } = await consoleFixture();
+  const form = get('roundForm');
+  let prevented = 0;
+  const enter = target => form.onkeydown({ key: 'Enter', target, preventDefault() { prevented++; } });
+  enter(get('chargeTarget'));
+  assert.equal(prevented, 1);
+  enter(get('createRound'));
+  assert.equal(prevented, 1);
+
+  context.displayRace(state);
+  context.FormData = class extends Map {
+    constructor() {
+      super([['mode', 'race'], ['minTeamDenom', '4'], ['chargeTarget', '10'], ['coopTarget', '20']]);
+    }
+  };
+  context.crypto = { randomUUID: () => 'round-op' };
+  const prompts = [], calls = [];
+  context.confirm = message => prompts.push(message) === 2;
+  context.fetch = async (url, options) => {
+    calls.push([url, options.method]);
+    return { ok: true, json: async () => state };
+  };
+  await form.onsubmit();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /雲端正式模式/);
+  assert.equal(calls.length, 0);
+  await form.onsubmit();
+  assert.equal(prompts.length, 2);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][0], /\/race\/round$/);
+  assert.equal(calls[0][1], 'POST');
+});
+
+test('A3 race and watcher polls write live text only when it changes', async t => {
+  const { service } = await fixture(t);
+  const race = await service();
+  await race.createRound();
+  const state = race.getAdminState();
+  const { context, get } = await consoleFixture();
+  const writes = { raceConnection: 0, guard: 0, watchError: 0 };
+  for (const id of Object.keys(writes)) {
+    let text = '';
+    Object.defineProperty(get(id), 'textContent', {
+      get() { return text; },
+      set(value) { text = value; writes[id]++; },
+    });
+  }
+  for (let i = 0; i < 2; i++) {
+    context.displayRace(state);
+    context.showWatcher({ running: true, lastError: 'offline' });
+  }
+  assert.deepEqual(writes, { raceConnection: 1, guard: 1, watchError: 1 });
+  context.displayRace({ ...state, sourceMode: 'cloud', allowEmptyTeams: !state.allowEmptyTeams });
+  context.showWatcher({ running: true, lastError: '' });
+  assert.deepEqual(writes, { raceConnection: 2, guard: 2, watchError: 2 });
+});
+
+test('A3 restores saved settings and clears walk-in details on dialog close', async () => {
+  const { context, get } = await consoleFixture();
+  const title = { name: 'eventTitle' };
+  get('config').querySelectorAll = () => [title];
+  context.showConfig({ eventTitle: 'Saved', portalBaseUrl: '', picsContact: '', picsAddress: '', purgeDate: '' });
+  title.value = 'Draft';
+  get('configDialog').onclose();
+  assert.equal(title.value, 'Saved');
+  title.value = 'Draft';
+  get('configDialog').showModal = () => assert.equal(title.value, 'Saved');
+  get('settings').onclick();
+  let resets = 0;
+  get('walk').reset = () => resets++;
+  get('walkDialog').onclose();
+  assert.equal(resets, 1);
+});
+
+test('A3 labels dialogs, exposes initial tab state and identifies the round submit button', async () => {
+  const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  for (const [id, title] of Object.entries({
+    cloudDialog: 'cloudTitle', configDialog: 'configTitle', walkDialog: 'walkTitle', replacement: 'replaceTitle',
+  })) {
+    const dialog = html.match(new RegExp('<dialog id="' + id + '".*?</dialog>', 's'))?.[0] ?? '';
+    assert.match(dialog, new RegExp('^<dialog [^>]*aria-labelledby="' + title + '"'));
+    assert.ok(dialog.includes('<h3 id="' + title + '">'));
+  }
+  for (const tab of ['studio', 'desk', 'quiz', 'race']) {
+    assert.ok(html.includes('data-tab="' + tab + '" aria-pressed="' + (tab === 'studio') + '"'));
+  }
+  const form = html.match(/<form id="roundForm".*?<\/form>/s)?.[0] ?? '';
+  assert.match(form, /<button id="createRound" type="submit">建立回合<\/button>/);
+});
+
 test('A3 confirms pending cloud creation and binds fallback to the displayed round', async t => {
   const { service } = await fixture(t);
   const state = { ...(await service()).getAdminState(), sourceMode: 'cloud', connected: false,

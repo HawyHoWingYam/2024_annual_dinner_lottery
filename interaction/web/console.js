@@ -43,10 +43,13 @@ function element(tag, text, className = '') {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+function setText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
+}
 function notify(message, warn = false) {
   const box = $('notice');
   box.hidden = !message;
-  box.textContent = message;
+  setText(box, message);
   box.className = warn ? 'warn' : '';
 }
 async function api(path, body, method = 'POST') {
@@ -95,15 +98,24 @@ for (const tab of $('tabs').children) {
 for (const button of document.querySelectorAll('.close')) {
   button.onclick = () => button.closest('dialog').close();
 }
+let savedConfig = null;
 function showConfig(config) {
-  for (const input of $('config').querySelectorAll('input')) input.value = config[input.name];
+  savedConfig = config;
+  for (const input of $('config').querySelectorAll?.('input') ?? []) input.value = config[input.name];
   $('event').textContent = config.eventTitle;
   $('cloud').textContent = config.hasCloudConfig ? '● 已設定雲端補發' : '○ 尚未設定雲端補發';
   $('warning').textContent = config.portalBaseUrl.includes('example.workers.dev') ||
     [config.picsContact, config.picsAddress, config.purgeDate].some(v => v.includes('[待填')) ?
     '試印用 · 正式印卡前請先在活動設定填妥入口及私隱聲明。' : '';
 }
-$('settings').onclick = () => $('configDialog').showModal();
+$('settings').onclick = () => {
+  if (savedConfig) showConfig(savedConfig);
+  $('configDialog').showModal();
+};
+$('configDialog').onclose = () => {
+  if (savedConfig) showConfig(savedConfig);
+  else $('config').reset?.();
+};
 $('config').onsubmit = action(async () => {
   showConfig(await api('/config', fields($('config')), 'PUT'));
   $('configDialog').close();
@@ -221,6 +233,7 @@ async function search() {
 }
 $('search').onsubmit = action(search);
 $('addWalkIn').onclick = () => $('walkDialog').showModal();
+$('walkDialog').onclose = () => $('walk').reset?.();
 $('walk').onsubmit = action(async () => {
   const { participant } = await api('/walkin', fields($('walk')));
   $('walkDialog').close();
@@ -244,14 +257,14 @@ function previewRules() {
   inputs.minCorrect.max = q;
   $('crossover').hidden = inputs.rankMode.value !== 'weighted' ||
     !Number.isFinite(w) || !Number.isFinite(q) || w * q < 100;
-  $('crossover').textContent = '加權模式下，少答對一題也可能' + (w * q === 100 ? '平手' : '反勝') +
-    '。要確保答對較多者優先，請將 W 設為小於 ' + (100 / q).toFixed(2) + '，或選字典序。';
+  setText($('crossover'), '加權模式下，少答對一題也可能' + (w * q === 100 ? '平手' : '反勝') +
+    '。要確保答對較多者優先，請將 W 設為小於 ' + (100 / q).toFixed(2) + '，或選字典序。');
   $('rulesStatus').textContent = quizState?.settingsLocked ? '已鎖定' : dirty ? '尚未儲存' : '可修改';
 }
 function showWatcher(status) {
   $('watchStatus').textContent = status.running ? '● 監看中' : '○ 已停止';
   $('watchStatus').title = status.dirPath;
-  $('watchError').textContent = messages[status.lastError] || status.lastError || '';
+  setText($('watchError'), messages[status.lastError] || status.lastError || '');
   disable('watchStart', status.running || quizState.rankingLocked);
   disable('watchStop', !status.running);
   disable('watchScan', !status.running);
@@ -410,7 +423,7 @@ function displayAudio(state) {
   $('audioVolume').disabled = false;
   $('audioVolume').value = Math.round(state.volume * 100);
   $('audioLevel').textContent = $('audioVolume').value + '%';
-  $('clipCount').textContent = '離線聲帶 ' + state.availableCount + ' / ' + state.totalCount;
+  setText($('clipCount'), '離線聲帶 ' + state.availableCount + ' / ' + state.totalCount);
   $('clipCount').classList.toggle('warn', state.availableCount < state.totalCount);
   disable('soundcheck', !state.enabled);
   disable('pollIntro', !state.enabled || !state.clips.some(c => c.id === 'prize_poll_intro' && c.available));
@@ -436,13 +449,13 @@ function updateSinkCapability() {
   const el = $('sinkCapability');
   if (!el) return;
   if (!sinkSupported()) {
-    el.textContent = '此瀏覽器不支援指定 PA 輸出（setSinkId），僅可使用「系統預設」輸出；如已儲存指定裝置 ID，B3 將顯示「PA 輸出未就緒」並暫停播放。';
+    setText(el, '此瀏覽器不支援指定 PA 輸出（setSinkId），僅可使用「系統預設」輸出；如已儲存指定裝置 ID，B3 將顯示「PA 輸出未就緒」並暫停播放。');
     el.className = 'warn';
   } else if (!outputs.length) {
-    el.textContent = '支援 setSinkId · 尚未掃描到具名 PA 裝置，請按「授權掃描 PA 裝置」或手動輸入裝置 ID。';
+    setText(el, '支援 setSinkId · 尚未掃描到具名 PA 裝置，請按「授權掃描 PA 裝置」或手動輸入裝置 ID。');
     el.className = '';
   } else {
-    el.textContent = '支援 setSinkId · 已偵測 ' + outputs.length + ' 個音訊輸出裝置。';
+    setText(el, '支援 setSinkId · 已偵測 ' + outputs.length + ' 個音訊輸出裝置。');
     el.className = '';
   }
 }
@@ -504,6 +517,7 @@ const modes = { race: '飯糰競速', charge: '飯糰集氣', coop: '全場合�
 const phases = { IDLE: '待機', LOBBY: '等候入隊', COUNTDOWN: '倒數', RUNNING: '比賽中',
   SETTLING: '結算中', SEALED: '已封盤，等待發布', PUBLISHED: '已發布', ABORTED: '已中止' };
 let raceState, raceBusy = false, raceRequest = 0;
+let raceRefreshing = false;
 function displayRace(state) {
   raceState = state;
   const { sourceMode, connected, telemetry, history, fallbackMode, allowEmptyTeams } = state;
@@ -513,9 +527,9 @@ function displayRace(state) {
   const empty = state.teams.some(team => !team.activeCount);
   $('sourceMode').value = sourceMode;
   disable('sourceMode', active && !(sourceMode === 'cloud' && !connected));
-  $('raceConnection').textContent = local ? '綵排 · 不接收手機點擊' : connected ? '● 已連線' :
+  setText($('raceConnection'), local ? '綵排 · 不接收手機點擊' : connected ? '● 已連線' :
     '○ 雲端連線中斷' + (state.pendingCloudAbortRoundId ? '（待中止舊回合）' :
-      state.pendingCloudRoundId ? '（待確認建房）' : '');
+      state.pendingCloudRoundId ? '（待確認建房）' : ''));
   $('roundFields').disabled = active || !connected;
   if (active) {
     const form = $('roundForm').elements;
@@ -533,8 +547,8 @@ function displayRace(state) {
       element('small', '人均 ' + avgDisplay));
     return card;
   }));
-  $('guard').textContent = lobby && empty ? allowEmptyTeams ? '已允許零人隊，請確認每隊人數。' :
-    '有隊伍尚未就緒，暫時無法開賽。' : '';
+  setText($('guard'), lobby && empty ? allowEmptyTeams ? '已允許零人隊，請確認每隊人數。' :
+    '有隊伍尚未就緒，暫時無法開賽。' : '');
   $('populate').hidden = !local;
   disable('populate', !lobby || !local);
   disable('countdown', !connected || !lobby || (empty && !allowEmptyTeams));
@@ -553,10 +567,15 @@ function displayRace(state) {
     row.winners.map(id => teams[id][0]).join('、'))));
 }
 async function refreshRace() {
-  if (raceBusy) return;
+  if (raceBusy || raceRefreshing) return;
+  raceRefreshing = true;
   const request = ++raceRequest;
-  const state = await api('/race/state');
-  if (request === raceRequest) displayRace(state);
+  try {
+    const state = await api('/race/state');
+    if (request === raceRequest) displayRace(state);
+  } finally {
+    raceRefreshing = false;
+  }
 }
 async function raceAction(route, body = {}, method) {
   if (raceBusy) return;
@@ -602,7 +621,11 @@ $('sourceMode').onchange = action(() => {
   }
   return raceAction('source-mode', force ? { sourceMode: nextMode, force: true } : { sourceMode: nextMode });
 });
+$('roundForm').onkeydown = event => {
+  if (event?.key === 'Enter' && event.target !== $('createRound')) event.preventDefault();
+};
 $('roundForm').onsubmit = action(() => {
+  if (raceState?.sourceMode === 'cloud' && !confirm('目前為雲端正式模式，確定建立新的正式回合？')) return;
   const params = fields($('roundForm'));
   params.allowEmptyTeams = Boolean(params.allowEmptyTeams);
   for (const key of ['minTeamDenom', 'chargeTarget', 'coopTarget']) params[key] = Number(params[key]);
@@ -640,5 +663,5 @@ for (const button of document.querySelectorAll('[data-fallback]')) {
 setInterval(async () => {
   if ($('race').hidden) return;
   try { await refreshRace(); }
-  catch { $('raceConnection').textContent = '工作站連線中斷'; }
+  catch { setText($('raceConnection'), '工作站連線中斷'); }
 }, 500);
