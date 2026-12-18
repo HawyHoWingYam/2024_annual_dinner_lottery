@@ -44,6 +44,74 @@ function checkNotOverlappingBuilds({ dataDir, cacheDir, mirrorDir }) {
   }
 }
 
+function checkLocalPath(value, key) {
+  const trimmed = value.trim();
+  check(trimmed, "Empty --" + key);
+  check(!value.includes("\0"), "Invalid --" + key);
+  check(!/^[\\/]{2}|^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed), "Use local paths only");
+}
+
+function verifyMirror({ dataDir, cacheDir, mirrorDir }) {
+  if (dataDir != null) checkLocalPath(dataDir, "data-dir");
+  if (cacheDir != null) checkLocalPath(cacheDir, "cache-dir");
+  checkLocalPath(mirrorDir, "mirror-dir");
+  const { mirror } = checkMirrorPath({ data: dataDir, cache: cacheDir, mirror: mirrorDir });
+  const exists = Boolean(directory(mirror));
+  const statePath = path.join(mirror, "state.json");
+  const entry = exists && fs.lstatSync(statePath, { throwIfNoEntry: false });
+  check(!entry || (!entry.isSymbolicLink() && entry.isFile()), "Mirror state.json must be a regular file, not a link");
+  let probeDir = mirror;
+  while (!directory(probeDir) && path.dirname(probeDir) !== probeDir) probeDir = path.dirname(probeDir);
+  try {
+    fs.accessSync(probeDir, fs.constants.W_OK);
+    if (entry) {
+      fs.accessSync(statePath, fs.constants.R_OK | fs.constants.W_OK);
+      // Privileged POSIX accounts can pass access() even for a read-only file.
+      if (!(entry.mode & 0o222)) throw new Error("Read-only state");
+    }
+  } catch {
+    check(false, "Mirror directory or state.json is not writable");
+  }
+  return { path: mirror, exists, writable: true };
+}
+
+const loopback = "127.0.0.1,localhost,::1";
+const proxyKeys = new Set(["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "GIT_HTTP_PROXY",
+  "NPM_CONFIG_PROXY", "NPM_CONFIG_HTTPS_PROXY", "NODE_USE_ENV_PROXY"]);
+
+function buildStudioEnv(baseEnv = process.env, lotteryPort) {
+  const env = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (/^VITE_STAGE_(ALLOWED_ORIGINS|PARENT_ORIGIN|ALLOWED_PORTS|PARENT_PORT)$/i.test(key)) delete env[key];
+  }
+  if (Number.isInteger(lotteryPort) && lotteryPort >= 1 && lotteryPort <= 65535) {
+    env.VITE_STAGE_ALLOWED_ORIGINS = url(lotteryPort) + ",http://localhost:" + lotteryPort;
+    env.VITE_STAGE_ALLOWED_PORTS = String(lotteryPort);
+    env.VITE_STAGE_PARENT_PORT = String(lotteryPort);
+  }
+  return env;
+}
+
+function buildChildEnv(baseEnv = process.env, { offline = false } = {}) {
+  const env = { ...baseEnv };
+  const bypass = new Set(loopback.split(","));
+  const forced = { AGENT_DRIVER_ALLOW_LAN: "0" };
+  if (offline) Object.assign(forced, {
+    MC_OFFLINE: "1", HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1", HF_DATASETS_OFFLINE: "1",
+    HF_HUB_DISABLE_TELEMETRY: "1", DO_NOT_TRACK: "1", PIP_NO_INDEX: "1"
+  });
+  // Windows child environments fold case, including mixed-case overrides.
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === "NO_PROXY") {
+      if (!offline) for (const host of (env[key] || "").split(",")) if (host.trim()) bypass.add(host.trim());
+      delete env[key];
+    } else if (Object.hasOwn(forced, upper) || (offline && proxyKeys.has(upper))) delete env[key];
+  }
+  const hosts = [...bypass].join(",");
+  return { ...env, ...forced, NO_PROXY: hosts, no_proxy: hosts };
+}
+
 function config(argv) {
   const flags = ["rehearsal", "demo-voices", "demo-whole", "demo-extra", "demo-auto", "demo-backup", "demo-video",
     "enable-devices", "offline", "check-only", "no-studio", "no-voice", "rebuild", "no-build"];
@@ -56,8 +124,7 @@ function config(argv) {
   ]) });
   for (const key of strings) {
     if (opts[key] === undefined) continue;
-    check(opts[key].trim(), "Empty --" + key);
-    check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(opts[key]), "Use local paths only");
+    checkLocalPath(opts[key], key);
   }
   check(!opts.rehearsal || !(opts["data-dir"] || opts["cache-dir"] || opts["mirror-dir"]),
     "Rehearsal forbids event data, cache or mirror paths");
@@ -104,9 +171,7 @@ function config(argv) {
   check(new Set(ports).size === ports.length, "Active ports must be different");
   const envMirror = !opts.rehearsal && typeof process.env.MIRROR_DIR === "string" ? process.env.MIRROR_DIR.trim() : "";
   const rawMirror = opts["mirror-dir"] ? opts["mirror-dir"].trim() : envMirror;
-  if (rawMirror) {
-    check(!/^[\\/]{2}|^[a-z]+:\/\//i.test(rawMirror), "Use local paths only");
-  }
+  if (rawMirror) checkLocalPath(rawMirror, "mirror-dir");
   const configValues = {
     lotteryPort, studioPort, voicePort, studio, voice, ports,
     demoVoices: !!opts["demo-voices"], demoWhole: !!opts["demo-whole"], demoExtra: !!opts["demo-extra"],
@@ -233,7 +298,7 @@ function frontend(c) {
   const dir = path.join(folder, "dist");
   log("building");
   const result = spawnSync(process.execPath, ["-e", BUILD, dir], {
-    cwd: PRODUCT, windowsHide: true, timeout: 120000, encoding: "utf8", env: { ...process.env, NODE_ENV: "production" }
+    cwd: PRODUCT, windowsHide: true, timeout: 120000, encoding: "utf8", env: { ...buildChildEnv(process.env, { offline: c.offline }), NODE_ENV: "production" }
   });
   check(result.status === 0, "Webpack failed. Check product dependencies and build configuration");
   checkDist(dir, c.demoWhole, c.demoExtra, c.demoAuto);
@@ -460,7 +525,25 @@ const INFERENCE_PROBE = [
   "print(json.dumps({'ok': ok, 'providers': active}))"
 ].join("\n");
 
-function probeInference(python, provider, runProbe = spawnSync) {
+function classifyCudaProbeFailure(res) {
+  const stderr = String(res?.stderr || "");
+  if (!res?.error && !stderr.trim()) return null;
+  if (res.error?.code === "ETIMEDOUT" || res.signal === "SIGALRM") return { code: "CUDA_PROBE_TIMEOUT",
+    hint: "CUDA probe timed out (cold Blackwell sm_120 PTX JIT may need a retry with NVIDIA ComputeCache enabled)" };
+  // Only return fixed messages. Native tracebacks can include private paths.
+  const output = stderr + "\n" + String(res.stdout || "");
+  if (/no kernel image|sm_120|nvrtc|ptx/i.test(output)) return { code: "CUDA_KERNEL_INCOMPATIBLE",
+    hint: "GPU architecture kernel mismatch (Blackwell sm_120 requires PyTorch cu128 / CUDA 12.8+ runtime)" };
+  if (/cudnn|cublas|cudart|cufft|curand|cusolver|loadlibrary|\.dll/i.test(output)) return { code: "CUDA_LIBRARY_MISSING",
+    hint: "CUDA/cuDNN shared library failed to load (verify CUDA 12 / cuDNN 9 runtime DLLs)" };
+  if (/driver version is insufficient|no cuda-capable device|cudaerrornodevice|cuda initialization/i.test(output))
+    return { code: "CUDA_DRIVER_OR_DEVICE", hint: "NVIDIA driver or CUDA device unavailable (verify nvidia-smi and driver version)" };
+  if (/out of memory|cudaerrormemoryallocation/i.test(output)) return { code: "CUDA_OUT_OF_MEMORY",
+    hint: "GPU out of memory during CUDA preflight probe" };
+  return { code: "CUDA_PROBE_FAILED", hint: "CUDA preflight probe failed (verify NVIDIA driver, CUDA 12.8+ and cuDNN 9 runtime)" };
+}
+
+function probeInference(python, provider, runProbe = spawnSync, options = {}) {
   const isCuda = provider === "CUDAExecutionProvider";
   // Keep NVIDIA PTX ComputeCache enabled and allow cold Blackwell (sm_120)
   // PTX JIT (~30s first run, <1s warm) to complete cleanly.
@@ -468,15 +551,17 @@ function probeInference(python, provider, runProbe = spawnSync) {
     windowsHide: true,
     encoding: "utf8",
     timeout: isCuda ? 90000 : 15000,
-    env: { ...process.env }
+    env: options.offline ? buildChildEnv(process.env, { offline: true }) : { ...process.env }
   });
   if (res.status === 0) {
     try {
       const { ok, providers } = JSON.parse(res.stdout.trim().split(/\r?\n/).pop());
-      return { provider, providers, ok: ok === true && providers?.[0] === provider };
+      const valid = ok === true && providers?.[0] === provider;
+      if (valid || !isCuda) return { provider, providers, ok: valid };
     } catch { /* Invalid probe output is a failed qualification. */ }
   }
-  return { provider, ok: false, providers: [] };
+  const diagnostic = isCuda ? classifyCudaProbeFailure(res) : null;
+  return { provider, ok: false, providers: [], ...(diagnostic ? { diagnostic } : {}) };
 }
 
 // Import the service's read-only validators with bytecode and CUDA caches disabled.
@@ -500,9 +585,10 @@ except (ValueError, TypeError, KeyError, OSError, AttributeError) as exc:
 `;
 
 function gpuProfiles(c, runProbe = spawnSync) {
+  const env = c.offline ? buildChildEnv(process.env, { offline: true }) : { ...process.env };
   const ids = Object.keys(require("../speechPlan").VOICE_PROFILES);
   const opts = { cwd: __dirname, windowsHide: true, encoding: "utf8", timeout: 30000,
-    env: { ...process.env, CUDA_CACHE_DISABLE: "1" } };
+    env: { ...env, CUDA_CACHE_DISABLE: "1" } };
   const result = runProbe(c.python, ["-B", "-X", "utf8", "-c", GPU_MANIFEST, c.voiceEngine,
     c.meanvcModels, c.meanvcAnchors, String(c.meanvcSteps), c.profiles || "", JSON.stringify(ids)], opts);
   const probeError = "Verify GPU voice interpreter, numpy, soundfile and websockets";
@@ -529,8 +615,10 @@ function gpuProfiles(c, runProbe = spawnSync) {
       "ok = callable(load_cuda_synthesizer) and torch.cuda.is_available() is True and torch.backends.cudnn.is_available() " +
       'and abs((torch.ones((2, 2), device="cuda") @ torch.ones((2, 2), device="cuda")).sum().item() - 8.0) < 1e-4; ' +
       "sys.exit(0 if ok else 1)"],
-    { cwd: __dirname, windowsHide: true, encoding: "utf8", timeout: 90000, env: { ...process.env } });
-    check(torch.status === 0, "RVC PyTorch requires numpy, soundfile, websockets, rvc.load_cuda_synthesizer and torch CUDA with cuDNN (CUDA kernel probe failed)");
+    { cwd: __dirname, windowsHide: true, encoding: "utf8", timeout: 90000, env });
+    const torchDiag = torch.status === 0 ? null : classifyCudaProbeFailure(torch);
+    check(torch.status === 0, "RVC PyTorch requires numpy, soundfile, websockets, rvc.load_cuda_synthesizer and torch CUDA with cuDNN (" +
+      (torchDiag?.hint || "CUDA kernel probe failed") + ")");
     if (!formats.includes("rvc-onnx-v1")) {
       return { ...info, runtime: "torch", cudaAvailable: true, cudnnAvailable: true, inferenceProbeOk: true };
     }
@@ -555,7 +643,8 @@ function voiceInfo(c, runProbe = spawnSync) {
   const gpuVersions = regular(gpuReqPath) ? parseRequirements(gpuReqPath) : null;
   const allNames = [...new Set([...cpuVersions.map(([n]) => n), ...(gpuVersions ? gpuVersions.map(([n]) => n) : [])])];
   const result = runProbe(c.python, ["-B", "-X", "utf8", "-c", VOICE_PROBE, ...allNames], {
-    windowsHide: true, encoding: "utf8", timeout: 15000
+    windowsHide: true, encoding: "utf8", timeout: 15000,
+    ...(c.offline ? { env: buildChildEnv(process.env, { offline: true }) } : {})
   });
   check(result.status === 0, "Verify Python and local voice dependencies");
   let probe;
@@ -575,8 +664,9 @@ function voiceInfo(c, runProbe = spawnSync) {
   if (gpu) {
     check(matchesGpu, "GPU voice requires requirements-voice-gpu.txt");
     check(cudaAvailable && cudnnAvailable, "GPU voice requires CUDAExecutionProvider and cuDNN");
-    const gpuProbe = probeInference(c.python, "CUDAExecutionProvider", runProbe);
-    check(gpuProbe.ok === true, "GPU voice CUDA inference probe failed");
+    const gpuProbe = probeInference(c.python, "CUDAExecutionProvider", runProbe, { offline: Boolean(c.offline) });
+    check(gpuProbe.ok === true, gpuProbe.diagnostic
+      ? "GPU voice CUDA inference probe failed: " + gpuProbe.diagnostic.hint : "GPU voice CUDA inference probe failed");
     return { ...gpu, python, runtime, lockfile, providers, cudaAvailable, cudnnAvailable,
       inferenceProbeOk: true, inferenceProbe: gpuProbe, gpuProbe };
   }
@@ -614,10 +704,10 @@ function voiceInfo(c, runProbe = spawnSync) {
     if (!hashes.has(file)) hashes.set(file, sha(fs.readFileSync(file)));
     check(spec.sha256 === hashes.get(file), "LLVC model checksum mismatch");
   }
-  const probeResult = probeInference(c.python, "CPUExecutionProvider", runProbe);
+  const probeResult = probeInference(c.python, "CPUExecutionProvider", runProbe, { offline: Boolean(c.offline) });
   check(probeResult.ok === true, "LLVC CPU inference probe failed");
   const gpuProbe = c.inference === "auto" && cudaAvailable
-    ? probeInference(c.python, "CUDAExecutionProvider", runProbe) : null;
+    ? probeInference(c.python, "CUDAExecutionProvider", runProbe, { offline: Boolean(c.offline) }) : null;
   return {
     inferenceProbeOk: probeResult.ok, inferenceProbe: probeResult,
     ...(gpuProbe ? { gpuProbe, cudaProbeOk: gpuProbe.ok } : {}),
@@ -952,10 +1042,10 @@ function killServiceTree(child) {
 }
 
 function service(label, executable, args, cwd, children, options = {}) {
-  const { startupTimeoutMs = SERVICE_STARTUP_TIMEOUT_MS, closeGraceMs = 4000,
+  const { signal, offline = false, startupTimeoutMs = SERVICE_STARTUP_TIMEOUT_MS, closeGraceMs = 4000,
     closeForceMs = 3000, killTree = killServiceTree } = options;
   const child = spawn(executable, args, {
-    cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, AGENT_DRIVER_ALLOW_LAN: "0" }
+    cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: buildChildEnv(options.env ?? process.env, { offline })
   });
   child.stdin.on("error", () => {});
   child.stderr.resume(); // Native diagnostics may contain local names and paths.
@@ -978,7 +1068,7 @@ function service(label, executable, args, cwd, children, options = {}) {
   async function shutdown() {
     stopping = true;
     try {
-      child.stdin.end();
+      try { child.stdin?.end(); } catch { /* Already closed or failed to spawn. */ }
       await waitForClose(closeGraceMs);
       if (!closed) {
         try { killTree(child); } catch { /* Still bound the wait for inherited pipes. */ }
@@ -995,8 +1085,14 @@ function service(label, executable, args, cwd, children, options = {}) {
       lines.close();
     }
   }
+  let onAbort;
   const ready = new Promise((resolve, reject) => {
     const fail = reason => reject(Object.assign(new Error(reason), { reason }));
+    onAbort = () => {
+      clearTimeout(timeout);
+      const reason = label + " startup aborted";
+      reject(Object.assign(new Error(reason), { reason, aborted: true }));
+    };
     timeout = setTimeout(() => fail(label + " startup timed out"), startupTimeoutMs);
     child.once("error", () => { clearTimeout(timeout); fail(label + " could not start"); });
     child.once("exit", () => {
@@ -1004,6 +1100,8 @@ function service(label, executable, args, cwd, children, options = {}) {
       if (!accepted) fail(label + " exited before readiness");
       else if (!stopping) log("warning", { reason: label + " disconnected. No automatic restart or mode switch" });
     });
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     lines.on("line", line => {
       let value;
       try { value = JSON.parse(line); } catch { return; }
@@ -1018,7 +1116,11 @@ function service(label, executable, args, cwd, children, options = {}) {
     running: () => child.exitCode === null && child.signalCode === null && accepted,
     close() { return closing ??= shutdown(); }
   });
-  return ready;
+  return ready.finally(() => signal?.removeEventListener("abort", onAbort));
+}
+
+async function closeChildren(children) {
+  await Promise.allSettled(children.map(child => child.close()));
 }
 
 async function get(port, route, type = "json") {
@@ -1031,65 +1133,81 @@ async function get(port, route, type = "json") {
   return res.json();
 }
 
-async function startDependencies(c, details, children, signal) {
-  if (c.studio) {
-    fs.mkdirSync(BUILDS, { recursive: true });
-    const cache = path.join(BUILDS, details.studio.viteCacheName);
-    fs.mkdirSync(cache, { recursive: true });
-    try {
-      fs.writeFileSync(path.join(cache, BUILD_OWNER_MARKER),
-        JSON.stringify({ managedBy: "startShow", kind: "vite-cache", name: details.studio.viteCacheName }),
-        { flag: "wx", flush: true });
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
+async function startDependencies(c, details, children, signal, hooks = {}) {
+  const { spawnService = service, fetchCheck = get, buildRoot = BUILDS } = hooks;
+  let complete = false;
+  try {
+    if (signal?.aborted) return;
+    if (c.studio) {
+      const cache = path.join(buildRoot, details.studio.viteCacheName);
+      fs.mkdirSync(cache, { recursive: true });
+      try {
+        fs.writeFileSync(path.join(cache, BUILD_OWNER_MARKER),
+          JSON.stringify({ managedBy: "startShow", kind: "vite-cache", name: details.studio.viteCacheName }),
+          { flag: "wx", flush: true });
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
+      }
+      const ready = await spawnService("Studio", process.execPath, ["--input-type=module", "-e", VITE,
+        String(c.studioPort), c.rehearsal && !c.enableDevices ? POLICY : "microphone=()", cache], c.studioDir, children,
+        { signal, offline: c.offline, env: buildStudioEnv(process.env, c.lotteryPort) });
+      if (signal?.aborted) return;
+      check(ready.port === c.studioPort && ready.engine === "Vite" && ready.version === details.studio.vite,
+        "Wrong Studio service version or port");
+      if (signal?.aborted) return;
+      const agent = await fetchCheck(c.studioPort, "/api/agent/status");
+      if (signal?.aborted) return;
+      check(agent?.ok && Array.isArray(agent.clients) && agent.clients.length === agent.connectedClients &&
+        Object.hasOwn(agent, "primaryClientId") && Number.isInteger(agent.queueLength), "Invalid Studio Agent response");
+      if (signal?.aborted) return;
+      const rig = await fetchCheck(c.studioPort, "/" + RIG, "bytes");
+      if (signal?.aborted) return;
+      check(sha(rig) === details.studio.sha256, "Wrong live Studio model");
     }
-    const ready = await service("Studio", process.execPath, ["--input-type=module", "-e", VITE,
-      String(c.studioPort), c.rehearsal && !c.enableDevices ? POLICY : "microphone=()", cache], c.studioDir, children);
-    check(ready.port === c.studioPort && ready.engine === "Vite" && ready.version === details.studio.vite,
-      "Wrong Studio service version or port");
-    const agent = await get(c.studioPort, "/api/agent/status");
-    check(agent?.ok && Array.isArray(agent.clients) && agent.clients.length === agent.connectedClients &&
-      Object.hasOwn(agent, "primaryClientId") && Number.isInteger(agent.queueLength), "Invalid Studio Agent response");
-    check(sha(await get(c.studioPort, "/" + RIG, "bytes")) === details.studio.sha256, "Wrong live Studio model");
-  }
-  if (c.voice && !signal.aborted) {
-    const args = ["-B", "-X", "utf8", "-u", "-c", PYTHON, VOICE, "--port", String(c.voicePort),
-      "--stage-port", String(c.lotteryPort), "--engine", c.voiceEngine];
-    const voice = details.voice;
-    const label = voice.engineLabel || "LLVC";
-    if (label === "MeanVC2") {
-      args.push("--meanvc-models", c.meanvcModels, "--meanvc-steps", String(c.meanvcSteps));
-      if (!c.profiles) args.push("--meanvc-anchors", c.meanvcAnchors);
-    }
-    if (c.profiles) args.push("--profiles", c.profiles);
-    const ready = await service(label, c.python, args, ROOT, children,
-      { startupTimeoutMs: voiceStartupTimeoutMs(c.voiceEngine) });
-    check(ready.port === c.voicePort && ready.engine === label && ready.provider === voice.provider, "Incorrect voice service");
-    const health = await get(c.voicePort, "/health");
-    check(health.id === "onigiri-" + label.toLowerCase() && health.ready === true && health.engine === label &&
-      health.provider === voice.provider &&
-      health.reference === voice.reference && health.referenceGraphSha256 === voice.referenceGraphSha256 &&
-      (!health.reference ||
-        (health.blockSize === 416 && health.blockMs === 26 && health.profiles?.every(id => health.blockSizes?.[id] === 416))) &&
-      health.protocol === voice.protocol && health.sampleRate === 16000 && Array.isArray(health.profiles) &&
-      health.profiles.slice().sort().join() === voice.profiles.join() &&
-      health.profiles.every(id => Number.isInteger(health.blockSizes?.[id]) &&
-        health.blockSizes[id] >= 160 && health.blockSizes[id] <= 1600), label + " health or profile mismatch");
-    if (label !== "LLVC") {
-      const sizes = new Set(Object.values(voice.blockSizes));
-      const common = sizes.size === 1 ? sizes.values().next().value : null;
-      check(health.blockSize === common && health.blockMs === (common && common / 16) &&
-        voice.profiles.every(id => health.blockSizes[id] === voice.blockSizes[id] &&
-          health.profileRevisions?.[id] === voice.profileRevisions[id]), "GPU voice profile mismatch");
+    if (signal?.aborted) return;
+    if (c.voice) {
+      const args = ["-B", "-X", "utf8", "-u", "-c", PYTHON, VOICE, "--port", String(c.voicePort),
+        "--stage-port", String(c.lotteryPort), "--engine", c.voiceEngine];
+      const voice = details.voice;
+      const label = voice.engineLabel || "LLVC";
       if (label === "MeanVC2") {
-        check(health.backstageLatencyWarning === true && health.estimatedPaLatencyMs === 230 &&
-          voice.profiles.every(id => (health.steps?.[id] ?? health.steps) === voice.stepsByVoice[id]),
-          "MeanVC2 latency or steps mismatch");
-      } else {
-        check(voice.profiles.every(id => Object.entries(voice.tuning[id]).every(
-          ([k, v]) => health.tuning?.[id]?.[k] === v)), "RVC tuning mismatch");
+        args.push("--meanvc-models", c.meanvcModels, "--meanvc-steps", String(c.meanvcSteps));
+        if (!c.profiles) args.push("--meanvc-anchors", c.meanvcAnchors);
+      }
+      if (c.profiles) args.push("--profiles", c.profiles);
+      const ready = await spawnService(label, c.python, args, ROOT, children,
+        { signal, offline: c.offline, startupTimeoutMs: voiceStartupTimeoutMs(c.voiceEngine) });
+      if (signal?.aborted) return;
+      check(ready.port === c.voicePort && ready.engine === label && ready.provider === voice.provider, "Incorrect voice service");
+      const health = await fetchCheck(c.voicePort, "/health");
+      check(health.id === "onigiri-" + label.toLowerCase() && health.ready === true && health.engine === label &&
+        health.provider === voice.provider &&
+        health.reference === voice.reference && health.referenceGraphSha256 === voice.referenceGraphSha256 &&
+        (!health.reference ||
+          (health.blockSize === 416 && health.blockMs === 26 && health.profiles?.every(id => health.blockSizes?.[id] === 416))) &&
+        health.protocol === voice.protocol && health.sampleRate === 16000 && Array.isArray(health.profiles) &&
+        health.profiles.slice().sort().join() === voice.profiles.join() &&
+        health.profiles.every(id => Number.isInteger(health.blockSizes?.[id]) &&
+          health.blockSizes[id] >= 160 && health.blockSizes[id] <= 1600), label + " health or profile mismatch");
+      if (label !== "LLVC") {
+        const sizes = new Set(Object.values(voice.blockSizes));
+        const common = sizes.size === 1 ? sizes.values().next().value : null;
+        check(health.blockSize === common && health.blockMs === (common && common / 16) &&
+          voice.profiles.every(id => health.blockSizes[id] === voice.blockSizes[id] &&
+            health.profileRevisions?.[id] === voice.profileRevisions[id]), "GPU voice profile mismatch");
+        if (label === "MeanVC2") {
+          check(health.backstageLatencyWarning === true && health.estimatedPaLatencyMs === 230 &&
+            voice.profiles.every(id => (health.steps?.[id] ?? health.steps) === voice.stepsByVoice[id]),
+            "MeanVC2 latency or steps mismatch");
+        } else {
+          check(voice.profiles.every(id => Object.entries(voice.tuning[id]).every(
+            ([k, v]) => health.tuning?.[id]?.[k] === v)), "RVC tuning mismatch");
+        }
       }
     }
+    complete = true;
+  } finally {
+    if (!complete || signal?.aborted) await closeChildren(children);
   }
 }
 
@@ -1146,9 +1264,14 @@ async function checkStage(c, dir) {
 
 async function main(argv) {
   const c = config(argv);
+  if (c.offline) {
+    const env = buildChildEnv(process.env, { offline: true });
+    for (const key of Object.keys(process.env)) if (!Object.hasOwn(env, key)) delete process.env[key];
+    Object.assign(process.env, env);
+  }
   check(Number(process.versions.node.split(".")[0]) >= 22, "Node.js 22 or later is required");
   const children = [];
-  let server, app, lock, lease;
+  let server, app, lock, lease, depsPromise;
   const stop = new AbortController();
   const requestStop = () => stop.abort();
   const stopped = new Promise(resolve => stop.signal.addEventListener("abort", resolve, { once: true }));
@@ -1176,10 +1299,7 @@ async function main(argv) {
       node: process.version, server: require("../package.json").version,
       ports: c.ports, studio: c.studio ? studioInfo(c) : null, voice: c.voice ? voiceInfo(c) : null,
       eventData: c.rehearsal ? "synthetic" : verifyData(c),
-      mirror: c.rehearsal || !c.mirrorDir ? null : {
-        path: checkMirrorPath({ data: c.dataDir, cache: c.cacheDir, mirror: c.mirrorDir }).mirror,
-        exists: Boolean(directory(c.mirrorDir))
-      },
+      mirror: c.rehearsal || !c.mirrorDir ? null : verifyMirror(c),
       disk: diskInfo(c.rehearsal ? os.tmpdir() : c.cacheDir)
     };
     if (c.checkOnly) {
@@ -1210,7 +1330,9 @@ async function main(argv) {
     if (c.rehearsal && c.demoVideo && !checkPracticeVideo(dirs.dataDir, true)) {
       fs.writeFileSync(path.join(dirs.dataDir, "videos", DEMO_VIDEO), practiceVideo, { flag: "wx", flush: true });
     }
-    await Promise.race([startDependencies(c, info, children, stop.signal), stopped]);
+    depsPromise = startDependencies(c, info, children, stop.signal);
+    depsPromise.catch(() => {});
+    await Promise.race([depsPromise, stopped]);
     if (stop.signal.aborted) return;
     app = createApp({
       ...dirs,
@@ -1264,7 +1386,12 @@ async function main(argv) {
     }
     try { await app?.closeWatcher(); }
     finally {
-      await Promise.allSettled(children.map(child => child.close()));
+      await closeChildren(children);
+      if (depsPromise) {
+        let timer;
+        await Promise.race([depsPromise.catch(() => {}), new Promise(resolve => { timer = setTimeout(resolve, 1000); })]);
+        clearTimeout(timer);
+      }
       if (lock?.listening) await new Promise(resolve => lock.close(resolve));
       lease?.release();
       if (hadServer || children.length) log("stopped");
@@ -1284,6 +1411,7 @@ function formatErrorReason(err) {
 
 module.exports = { leaseBuild, pruneShowDist, BUILD_OWNER_MARKER, BUILDS, gpuProfiles, voiceInfo,
   probeInference, verifyData, service, voiceStartupTimeoutMs, SERVICE_STARTUP_TIMEOUT_MS,
+  verifyMirror, buildChildEnv, buildStudioEnv, closeChildren, startDependencies, classifyCudaProbeFailure,
   GPU_VOICE_STARTUP_TIMEOUT_MS, formatErrorReason };
 
 if (require.main === module) {

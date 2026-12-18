@@ -78,7 +78,9 @@ foreach ($key in $paths.Keys) {
         $value = $PSBoundParameters[$key]
         if ([string]::IsNullOrWhiteSpace($value)) { throw "Empty path: $key" }
         if ($value.Contains('"')) { throw "Invalid path (embedded quote): $key" }
+        if ($value.Trim() -match '^[\\/]{2}|^[A-Za-z][A-Za-z0-9+.-]*://') { throw "Use local paths only: $key" }
         $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($value)
+        if ($resolved -match '^[\\/]{2}') { throw "Use local paths only: $key" }
         if ($resolved.Contains('"')) { throw "Invalid path (embedded quote): $key" }
         # A final backslash can escape the closing native argument quote in PS 5.1.
         $trimmed = $resolved.TrimEnd('\', '/')

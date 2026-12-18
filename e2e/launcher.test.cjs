@@ -1285,3 +1285,235 @@ test("synthetic RVC CUDA launcher health", { skip: !integration }, async t => {
     assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
   });
 });
+
+
+
+test("PowerShell rejects network, device and URI mirror arguments", windowsOnly, () => {
+  for (const value of [String.raw`\\server\share\usb`, String.raw`\\?\C:\usb`, "file://server/share"]) {
+    const res = spawnSync("powershell.exe", ["-NoProfile", "-File", PS, "-MirrorDir", value, "-CheckOnly"],
+      { ...cwd, encoding: "utf8", timeout: 10000 });
+    assert.ifError(res.error);
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /Use local paths only/i);
+  }
+});
+
+test("launcher rejects disguised UNC, URI and NUL paths before resolution", () => {
+  for (const key of ["--data-dir", "--mirror-dir"]) {
+    assert.match(invoke([key, String.raw` \\server\share`, "--check-only"]).reason, /Use local paths only/i);
+  }
+  for (const mirrorDir of [" //server/share", " x+1.2-z://server/share", "a\0b", String.raw`\\?\C:\usb`]) {
+    assert.throws(() => require(ENTRY).verifyMirror({ mirrorDir }), /Use local paths only|Invalid --mirror-dir/);
+  }
+});
+
+test("mirror preflight checks writable ancestors and state without creating files", t => {
+  const root = fixture(t);
+  const mirrorDir = path.join(root, "missing", "mirror");
+  const verify = () => require(ENTRY).verifyMirror({ mirrorDir });
+  assert.deepEqual(verify(), { path: mirrorDir, exists: false, writable: true });
+  assert.deepEqual(fs.readdirSync(root), []);
+  fs.mkdirSync(mirrorDir, { recursive: true });
+  assert.deepEqual(verify(), { path: mirrorDir, exists: true, writable: true });
+  assert.deepEqual(fs.readdirSync(mirrorDir), []);
+  const state = path.join(mirrorDir, "state.json");
+  fs.writeFileSync(state, "{}");
+  assert.equal(verify().writable, true);
+  fs.chmodSync(state, 0o444);
+  try {
+    assert.throws(verify, /not writable/i);
+  } finally {
+    fs.chmodSync(state, 0o666);
+  }
+});
+
+test("mirror preflight rejects links at the root, ancestor and state.json", t => {
+  const root = fixture(t);
+  const dest = path.join(root, "dest");
+  const link = path.join(root, "link");
+  fs.mkdirSync(dest);
+  fs.symlinkSync(dest, link, "junction");
+  for (const mirrorDir of [link, path.join(link, "nested")]) {
+    assert.throws(() => require(ENTRY).verifyMirror({ mirrorDir }), { code: "INVALID_MIRROR_PATH", reason: /symlinks or junctions/ });
+  }
+  const target = path.join(root, "target");
+  fs.writeFileSync(target, "{}");
+  const state = path.join(dest, "state.json");
+  try { fs.symlinkSync(target, state, "file"); }
+  catch (err) {
+    if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+    // Junctions exercise the same link check without Windows developer mode.
+    fs.symlinkSync(fs.mkdtempSync(path.join(root, "other-")), state, "junction");
+  }
+  assert.throws(() => require(ENTRY).verifyMirror({ mirrorDir: dest }), /regular file, not a link/i);
+});
+
+test("offline environment strips mixed-case proxies without changing CUDA cache or input", () => {
+  const { buildChildEnv } = require(ENTRY);
+  const keys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "Ftp_Proxy",
+    "GIT_HTTP_PROXY", "NPM_CONFIG_PROXY", "npm_config_https_proxy", "NODE_USE_ENV_PROXY"];
+  const base = Object.freeze({ ...Object.fromEntries(keys.map(k => [k, "proxy"])),
+    NO_PROXY: "example.org", CUDA_CACHE_DISABLE: "0", Agent_Driver_Allow_Lan: "1" });
+  const env = buildChildEnv(base, { offline: true });
+  for (const key of keys) assert.ok(!Object.hasOwn(env, key));
+  for (const key of ["MC_OFFLINE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE",
+    "HF_HUB_DISABLE_TELEMETRY", "DO_NOT_TRACK", "PIP_NO_INDEX"]) assert.equal(env[key], "1");
+  assert.equal(env.NO_PROXY, "127.0.0.1,localhost,::1");
+  assert.equal(env.no_proxy, env.NO_PROXY);
+  assert.equal(env.AGENT_DRIVER_ALLOW_LAN, "0");
+  assert.equal(env.CUDA_CACHE_DISABLE, "0");
+  assert.equal(buildChildEnv({}, { offline: true }).CUDA_CACHE_DISABLE, undefined);
+  assert.equal(buildChildEnv(base).no_proxy, env.NO_PROXY + ",example.org");
+  assert.equal(buildChildEnv(base).HTTP_PROXY, "proxy");
+});
+
+test("offline service passes sanitized environment into a live process", async t => {
+  const { service, closeChildren } = require(ENTRY);
+  const children = [];
+  t.after(() => closeChildren(children));
+  const proxy = "http://127.0.0.1:7890";
+  const script = `const { HTTP_PROXY, https_proxy, HF_HUB_OFFLINE, MC_OFFLINE } = process.env;
+    console.log(JSON.stringify({ ready: true, HTTP_PROXY, https_proxy, HF_HUB_OFFLINE, MC_OFFLINE }));
+    process.stdin.resume();`;
+  const ready = await service("stub", process.execPath, ["-e", script], ROOT, children,
+    { offline: true, env: { ...process.env, HTTP_PROXY: proxy, https_proxy: proxy } });
+  assert.deepEqual(ready, { ready: true, HF_HUB_OFFLINE: "1", MC_OFFLINE: "1" });
+});
+
+
+
+
+test("Studio pins the custom lottery port through offline child startup", async t => {
+  const { buildStudioEnv, startDependencies, service, closeChildren } = require(ENTRY);
+  const base = Object.freeze({
+    vite_stage_allowed_origins: "https://stale.invalid", VITE_STAGE_PARENT_ORIGIN: "http://localhost:18888",
+    vite_stage_allowed_ports: "18888", VITE_STAGE_PARENT_PORT: "18888", KEEP: "yes"
+  });
+  const expected = {
+    VITE_STAGE_ALLOWED_ORIGINS: "http://127.0.0.1:18889,http://localhost:18889",
+    VITE_STAGE_ALLOWED_PORTS: "18889", VITE_STAGE_PARENT_PORT: "18889"
+  };
+  assert.deepEqual(buildStudioEnv(base, 18889), { KEEP: "yes", ...expected });
+  for (const port of [0, 65536, 1.5, "18889", undefined]) {
+    assert.deepEqual(buildStudioEnv(base, port), { KEEP: "yes" });
+  }
+
+  const children = [];
+  t.after(() => closeChildren(children));
+  const rig = Buffer.from("stub");
+  const sha256 = require("node:crypto").createHash("sha256").update(rig).digest("hex");
+  const config = { studio: true, studioDir: ROOT, studioPort: 5173, lotteryPort: 18889, offline: true };
+  const details = { studio: { viteCacheName: "stub", vite: "test", sha256 } };
+  const script = `
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      /^(VITE_STAGE_(ALLOWED_ORIGINS|PARENT_ORIGIN|ALLOWED_PORTS|PARENT_PORT)|HTTP_PROXY|MC_OFFLINE|AGENT_DRIVER_ALLOW_LAN)$/i.test(key)));
+    console.log(JSON.stringify({ ready: true, port: 5173, engine: "Vite", version: "test", env }));
+    process.stdin.resume();`;
+  let observed;
+  await startDependencies(config, details, children, new AbortController().signal, {
+    buildRoot: fixture(t),
+    async spawnService(label, exe, args, dir, list, opts) {
+      assert.equal(label, "Studio");
+      assert.equal(opts.offline, true);
+      for (const [key, value] of Object.entries(expected)) assert.equal(opts.env[key], value);
+      assert.equal(opts.env.VITE_STAGE_PARENT_ORIGIN, undefined);
+      const env = { ...opts.env, HTTP_PROXY: "http://127.0.0.1:7890" };
+      const ready = await service(label, exe, ["-e", script], dir, list, { ...opts, env, startupTimeoutMs: 5000 });
+      observed = ready.env;
+      return ready;
+    },
+    fetchCheck(port, route) {
+      if (route === "/api/agent/status") {
+        return { ok: true, clients: [], connectedClients: 0, primaryClientId: null, queueLength: 0 };
+      }
+      return rig;
+    }
+  });
+  assert.deepEqual(observed, { ...expected, MC_OFFLINE: "1", AGENT_DRIVER_ALLOW_LAN: "0" });
+});
+
+for (const abort of [false, true]) {
+  test(abort ? "abort while Studio starts closes the process before fetch or Voice"
+    : "Studio status failure closes the ready process before rejection", async t => {
+    const { service, startDependencies, closeChildren } = require(ENTRY);
+    const buildRoot = fixture(t);
+    const children = [], calls = [], unhandled = [];
+    const stop = new AbortController();
+    const onError = err => unhandled.push(err);
+    process.on("unhandledRejection", onError);
+    t.after(async () => {
+      process.off("unhandledRejection", onError);
+      await closeChildren(children);
+    });
+    const c = { studio: true, voice: true, studioPort: 5173, studioDir: ROOT, offline: true };
+    const details = { studio: { viteCacheName: "stub", vite: "test" }, voice: {} };
+    const script = `require("fs").writeFileSync("pid", String(process.pid));
+      process.stdin.resume();
+      if (!${abort}) console.log(JSON.stringify({ ready: true, engine: "Vite", port: 5173, version: "test" }));`;
+    const pending = startDependencies(c, details, children, stop.signal, {
+      buildRoot,
+      spawnService(label, exe, args, dir, list, opts) {
+        calls.push(label);
+        assert.equal(label, "Studio");
+        assert.equal(opts.signal, stop.signal);
+        assert.equal(opts.offline, true);
+        const ready = service(label, exe, ["-e", script], buildRoot, list, { ...opts, startupTimeoutMs: 5000 });
+        if (abort) stop.abort();
+        return ready;
+      },
+      fetchCheck(port, route) {
+        calls.push(route);
+        assert.ok(children[0].running());
+        throw new Error("status failed");
+      }
+    });
+    await assert.rejects(pending, abort ? { reason: "Studio startup aborted", aborted: true } : /status failed/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, abort ? ["Studio"] : ["Studio", "/api/agent/status"]);
+    assert.equal(children[0].running(), false);
+    const pid = Number(fs.readFileSync(path.join(buildRoot, "pid"), "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    assert.deepEqual(unhandled, []);
+  });
+}
+
+test("CUDA probe diagnostics are private and propagate through MeanVC2 and torch offline probes", () => {
+  const { classifyCudaProbeFailure, probeInference, gpuProfiles, voiceInfo } = require(ENTRY);
+  const provider = "CUDAExecutionProvider";
+  const versions = Object.fromEntries(fs.readFileSync(path.join(path.dirname(ENTRY), "requirements-voice-gpu.txt"), "utf8")
+    .split(/\r?\n/).filter(line => line.includes("==")).map(line => line.split("==")));
+  const manifest = { blockSizes: { male_host: 640 }, stepsByVoice: { male_host: 1 },
+    tuning: { male_host: { format: "rvc-pth-v2" } } };
+  const imports = { importsOk: true, versions, providers: [provider], cudnnAvailable: true };
+  const config = { offline: true, python: process.execPath };
+  for (const [failure, code, hint] of [
+    [{ stderr: String.raw`C:\Users\secret\venv\torch.py sm_120: no kernel image` }, "CUDA_KERNEL_INCOMPATIBLE", /sm_120.*cu128/],
+    [{ error: { code: "ETIMEDOUT" } }, "CUDA_PROBE_TIMEOUT", /PTX JIT.*ComputeCache/],
+    [{ stderr: "cudnn64_9.dll not found" }, "CUDA_LIBRARY_MISSING", /DLLs/],
+    [{ stderr: "CUDA driver version is insufficient" }, "CUDA_DRIVER_OR_DEVICE", /nvidia-smi/],
+    [{ stderr: "CUDA out of memory" }, "CUDA_OUT_OF_MEMORY", /out of memory/],
+    [{ stderr: "secret" }, "CUDA_PROBE_FAILED", /preflight probe failed/],
+    [{ stdout: "" }, null, /probe failed/]
+  ]) {
+    const res = { status: 1, ...failure };
+    const diagnostic = classifyCudaProbeFailure(res);
+    if (code) {
+      assert.equal(diagnostic.code, code);
+      assert.match(diagnostic.hint, hint);
+      assert.doesNotMatch(JSON.stringify(diagnostic), /secret|Users|torch\.py/);
+    } else assert.equal(diagnostic, null);
+    assert.deepEqual(probeInference("python.exe", provider, () => res),
+      { provider, ok: false, providers: [], ...(diagnostic ? { diagnostic } : {}) });
+    function sequence(...values) {
+      return (_, args, opts) => {
+        assert.equal(opts.env.MC_OFFLINE, "1");
+        assert.equal(opts.env.HTTP_PROXY, undefined);
+        const value = values.shift();
+        assert.equal(opts.env.CUDA_CACHE_DISABLE, value === manifest ? "1" : process.env.CUDA_CACHE_DISABLE);
+        return value ? { status: 0, stdout: JSON.stringify(value) } : res;
+      };
+    }
+    assert.throws(() => gpuProfiles({ ...config, voiceEngine: "rvc-cuda" }, sequence(manifest)), hint);
+    assert.throws(() => voiceInfo({ ...config, voiceEngine: "meanvc2-cuda" }, sequence(manifest, imports)), hint);
+  }
+});
