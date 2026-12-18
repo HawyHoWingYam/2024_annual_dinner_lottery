@@ -271,7 +271,6 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   root.addEventListener("focusin", event => keyboardNotice(event.target));
   root.addEventListener("focusout", event => keyboardNotice(event.relatedTarget));
   const choices = roleChoices();
-  let roleQueue = Promise.resolve();
   function syncChoice(id, rows, value) {
     setOptions(id, rows, value, undefined, true);
     const el = $(id), busy = String(choices.waiting(id));
@@ -308,14 +307,15 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       finish = choices.begin(id, value);
       $(id).setAttribute("aria-busy", "true");
     }
-    const run = roleQueue.then(() => apply(cmd)).finally(() => {
+    // Dispatch immediately: per-edit tokens from begin()/beginAll() already keep
+    // a slow or held request from overwriting a newer selection, so one hung
+    // role POST must never block the other role dropdowns.
+    return apply(cmd).finally(() => {
       // Also roll back a rejected selection to the latest accepted snapshot,
       // which may already include a change from the other console.
       finish();
       if (state()?.director) syncRoles(state());
     });
-    roleQueue = run.catch(() => {});
-    return run;
   }
   let previewStatus = { enabled: false };
   const previewToggle = $("mc-camera-preview-toggle");

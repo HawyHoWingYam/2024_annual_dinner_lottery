@@ -148,6 +148,8 @@ def manual_reset(show):
             show.note("Static pose replaces transient motion", previous=preset)
             show.admin.bring_to_front()
             before, seq = press(label,preset)
+            # Keep Stage rAF unthrottled (background tabs drop to ~1 Hz on slow CI).
+            show.stage.bring_to_front()
             rig.wait_for_function("i=>replacedPoses[i].frames.some(f=>"+condition+")",arg=before)
             after, rest = press(stop,"")
             # Keep the projection fully visible while observing the release.

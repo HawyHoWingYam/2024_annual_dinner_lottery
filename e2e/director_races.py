@@ -301,8 +301,17 @@ def exercise(show):
         defer_key(delayed, "Shift+6", "set-mode")
         request, waiting = posted(source, CONTROL, lambda: show.spin(key, source))
         assert request["expectedLive"] == "off" and request["expectedLiveRevision"]
-        assert waiting["state"]["director"]["progress"]["next"] == index
-        block_page_changes(start["state"]["director"]["active"]["id"])
+        if source == stage:
+            # S02: Stage POSTs receive the ADR-0001 stage view without Admin-only
+            # director progress/active fields or records; read those from the Admin API.
+            assert "records" not in waiting["state"]
+            assert "progress" not in waiting["state"]["director"]
+            admin_director = show.api()["director"]
+            assert admin_director["progress"]["next"] == index
+            block_page_changes(admin_director["active"]["id"])
+        else:
+            assert waiting["state"]["director"]["progress"]["next"] == index
+            block_page_changes(start["state"]["director"]["active"]["id"])
         media[0].continue_()
         live = show.wait_mc(lambda d: d["live"] == "on", 12, "live after complete name")
         mode, reason = reject_key(delayed, "set-mode")
