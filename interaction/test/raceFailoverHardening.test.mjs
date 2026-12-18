@@ -458,3 +458,161 @@ test('legacy abort binds on load and malformed markers fail startup', async t =>
     await assert.rejects(f.race.ready, { code: 'INVALID_RACE_STORE', status: 500 });
   }
 });
+
+const unsafeSwing = 'RECOVERY_SCORE_SWING_UNSAFE';
+
+for (const source of ['mock', 'RaceCore']) {
+  test('S11: ' + source + ' recovery abort survives offline restart and reset preserves history', async t => {
+    const f = await fixture(t);
+    if (source === 'mock') {
+      f.respond = () => Response.json({ ...f.core.getAdminSnapshot(1000), state: 'ABORTED', abortReason: unsafeSwing });
+    } else {
+      for (const id of Object.keys(f.core.getAdminSnapshot(1000).teams)) {
+        f.core.claimSeat('seat-' + id, id, 1, 1000);
+      }
+      assert.equal(f.core.startCountdown(1000).ok, true);
+      // Recovery left the first batch missing for every team in a tied race.
+      f.core.recoveryThrough = 1;
+      assert.equal(f.core.advanceClock(f.core.sealAt), 'ABORTED');
+    }
+    await f.race.refresh();
+    assert.equal(f.state().abortReason, unsafeSwing);
+    assert.equal(f.state().history[0].abortReason, unsafeSwing);
+    assert.equal((await f.disk()).lastSnapshot.abortReason, unsafeSwing);
+    const audit = await readFile(join(f.store.dir, 'audit.ndjson'), 'utf8');
+    const aborted = audit.trim().split('\n').map(JSON.parse).find(e => e.action === 'RACE_ABORTED');
+    checkSafe(aborted.details);
+    assert.equal(aborted.details.abortReason, unsafeSwing);
+
+    f.respond = () => failure(503);
+    await f.restart();
+    assert.equal(f.state().abortReason, unsafeSwing);
+    assert.equal(f.state().history[0].abortReason, unsafeSwing);
+    f.respond = (path, body) => path === 'reset'
+      ? Response.json({ ok: true, opId: body.opId })
+      : Response.json(new RaceCore().getAdminSnapshot(2000));
+    await f.race.reset();
+    assert.equal(f.state().abortReason, null);
+    assert.equal(f.state().history[0].abortReason, unsafeSwing);
+    assert.equal((await f.disk()).lastSnapshot.abortReason, null);
+  });
+}
+
+test('S11: reject untrusted and out-of-state reasons, including restored history', async t => {
+  const f = await fixture(t);
+  const raw = f.core.getAdminSnapshot(1000);
+  for (const abortReason of ['private-value', { name: 'private-value' }, 'UNKNOWN_REASON', unsafeSwing]) {
+    const state = abortReason === unsafeSwing ? 'PUBLISHED' : 'ABORTED';
+    const roundId = 'r-' + f.state().history.length;
+    f.respond = () => Response.json({ ...raw, roundId, state, abortReason, sealedResult: { ranking: [] } });
+    await f.race.refresh();
+    assert.equal(f.state().abortReason, null);
+    assert.equal(f.state().history.at(-1).abortReason, null);
+    assert.equal((await f.disk()).lastSnapshot.abortReason, null);
+  }
+  const saved = await f.disk();
+  saved.history[0].abortReason = { name: 'private-value' };
+  delete saved.history[1].abortReason;
+  saved.history.at(-1).abortReason = unsafeSwing;
+  saved.lastSnapshot.abortReason = unsafeSwing;
+  await f.store.write('race', saved);
+  f.respond = () => failure(503);
+  await f.restart();
+  assert.equal(f.state().abortReason, null);
+  assert.deepEqual(f.state().history.map(h => h.abortReason), [null, null, null, null]);
+});
+
+test('S11: EPERM leaves the previous view and reason intact, including reason-only changes', async t => {
+  const f = await fixture(t);
+  f.core.abort(unsafeSwing);
+  for (const reason of [unsafeSwing, null]) {
+    f.respond = () => Response.json({ ...f.core.getAdminSnapshot(1000), abortReason: reason });
+    const before = f.state(), disk = await f.disk(), projections = f.views.length;
+    const write = f.store.write;
+    f.store.write = async () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); };
+    await assert.rejects(f.race.refresh(), { code: 'EPERM' });
+    assert.deepEqual(f.state(), before);
+    assert.deepEqual(await f.disk(), disk);
+    assert.equal(f.views.length, projections);
+    f.store.write = write;
+    await f.race.refresh();
+    assert.equal(f.state().abortReason, reason);
+    assert.equal((await f.disk()).lastSnapshot.abortReason, reason);
+  }
+});
+
+async function fallbackFixture(t, source) {
+  if (source === 'pending') return loseRound(t);
+  const f = await fixture(t, source === 'cloud');
+  if (source === 'local-sim') {
+    await f.race.setSourceMode(source);
+    await f.race.createRound(round);
+  }
+  return f;
+}
+
+async function rejectFallback(t, f, options, error = conflict('ROUND_MISMATCH')) {
+  const before = f.state(), projections = f.views.length;
+  const write = t.mock.method(f.store, 'write');
+  try {
+    await assert.rejects(f.race.setFallbackMode(egg, 'A3', { abortActive: true, ...options }), error);
+    assert.equal(write.mock.callCount(), 0);
+    assert.deepEqual(f.state(), before);
+    assert.equal(f.views.length, projections);
+  } finally {
+    write.mock.restore();
+  }
+}
+
+for (const source of ['cloud', 'local-sim', 'pending']) {
+  test('S02: stale fallback leaves ' + source + ' untouched', async t => {
+    const f = await fallbackFixture(t, source);
+    const field = source === 'pending' ? 'expectedPendingRoundId' : 'expectedRoundId';
+    for (const abortActive of [false, true]) {
+      await rejectFallback(t, f, { abortActive, [field]: null });
+      await rejectFallback(t, f, { abortActive, [field]: 'r-old' });
+    }
+    if (source === 'pending') {
+      await rejectFallback(t, f, { expectedRoundId: 'r1' });
+      f.respond = undefined;
+      await f.race.refresh();
+      assert.equal(f.state().state, 'LOBBY');
+      assert.equal(f.state().pendingCloudRoundId, null);
+      await rejectFallback(t, f, { expectedPendingRoundId: 'r1' });
+    }
+    // Legacy positional calls still abort the original round.
+    const result = await f.race.setFallbackMode(egg, 'A3', true);
+    assert.equal(result.fallbackMode, egg);
+    if (source === 'local-sim') assert.equal(result.state, 'ABORTED');
+    else assert.equal(result.pendingCloudAbortRoundId, 'r1');
+  });
+
+  for (const signature of ['fourth', 'third', 'body']) {
+    test('S02: matching ' + source + ' fallback via ' + signature, async t => {
+      const f = await fallbackFixture(t, source);
+      const ids = { expectedRoundId: source === 'pending' ? null : 'r1',
+        expectedPendingRoundId: source === 'pending' ? 'r1' : null };
+      const apply = options => {
+        if (signature === 'fourth') return f.race.setFallbackMode(egg, 'A3', true, options);
+        if (signature === 'third') return f.race.setFallbackMode(egg, 'A3', { abortActive: true, ...options });
+        return f.race.setFallbackMode({ fallbackMode: egg, actor: 'A3', abortActive: true, ...options });
+      };
+      await assert.rejects(apply({ ...ids, expectedRoundId: 'r-old' }), conflict('ROUND_MISMATCH'));
+      await assert.rejects(apply({ ...ids, expectedPendingRoundId: 'r-other' }), conflict('ROUND_MISMATCH'));
+      const result = await apply(ids);
+      assert.equal(result.fallbackMode, egg);
+      assert.equal(result.pendingCloudRoundId, null);
+      if (source === 'local-sim') assert.equal(result.state, 'ABORTED');
+      else assert.equal(result.pendingCloudAbortRoundId, 'r1');
+    });
+  }
+}
+
+test('S02: validate both expectations before matching or aborting', async t => {
+  const f = await fixture(t);
+  const invalid = { code: 'INVALID_ROUND', status: 400 };
+  for (const id of ['', 'bad id', 'seatNonce', 0, false, {}, ['r1']]) {
+    await rejectFallback(t, f, { expectedRoundId: id }, invalid);
+    await rejectFallback(t, f, { expectedRoundId: null, expectedPendingRoundId: id }, invalid);
+  }
+});
