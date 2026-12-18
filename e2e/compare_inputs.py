@@ -25,6 +25,7 @@ CORE = """
 server/package.json server/package-lock.json server/server.js server/audioFormat.js server/audioPacks.js
 server/avatarBridge.js server/csvData.js server/edgeScripts.js server/help.js server/lotteryRounds.js
 server/lotteryState.js server/lotteryStore.js server/mcDirector.js server/mcPreferences.js server/mediaStore.js
+server/recordedClipsStore.js
 server/showController.js server/speechPlan.js server/stageChannel.js server/ttsService.js server/voiceProduction.js
 server/testing/buildFixturePack.js server/testing/demoSpeech.js server/testing/demoBackup.js server/testing/demoWhole.js
 server/scripts/listening.cjs server/scripts/listeningPage.cjs server/scripts/listeningScores.cjs
@@ -49,7 +50,8 @@ STUDIO = """
 package.json package-lock.json index.html config/vite.config.ts server/agentDriverCore.ts server/agentDriverPlugin.ts
 src/main.tsx src/StageApp.tsx src/index.css src/characters/registry.ts src/characters/parseRig.ts src/characters/types.ts
 src/types/live2d.ts src/types/petBridge.ts src/engine/agentTimeline.ts src/engine/bangsPassPlan.ts
-src/engine/bezierWarp.ts src/engine/eyeGazeConfig.ts src/engine/eyeLayerOpacity.ts src/engine/fullBodyMocap.ts
+src/engine/bezierWarp.ts src/engine/expressionCompositor.ts src/engine/eyeGazeConfig.ts
+src/engine/eyeLayerOpacity.ts src/engine/fullBodyMocap.ts
 src/engine/gestureStateMachine.ts src/engine/petFaceCompensation.ts src/engine/physics.ts src/engine/projectionHead.ts
 src/engine/projectionInference.ts src/engine/stageAppearance.ts src/engine/stageCamera.ts
 src/engine/stageOrigin.ts src/engine/stageRegistration.ts src/engine/stageCameraPreview.ts src/engine/petEmbedGuard.ts
