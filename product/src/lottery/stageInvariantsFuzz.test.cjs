@@ -8,12 +8,12 @@ const phases = ["standby", "drawing", "animating", "lockout", "holding", "fading
 const modes = ["face", "upper", "full", "live", "manual", "auto", "audio", "video", "human"];
 const liveStates = ["off", "starting", "on", "stopping", "returning"];
 const targets = [
-  ...["", "text", "search", "email", "password", "url", "tel", "number"]
+  ...["", "text", "search", "email", "password", "url", "tel", "number", "date"]
     .map(type => ({ tagName: "input", type })),
   { tagName: "input" }, { tagName: "textarea" }, { tagName: "select" },
   { tagName: "div", isContentEditable: true }
 ].map(target => ({ target, editable: true })).concat([
-  ...["range", "checkbox", "radio", "button", "submit", "reset", "color", "file", "date"]
+  ...["range", "checkbox", "radio", "button", "submit", "reset", "color", "file"]
     .map(type => ({ tagName: "input", type })),
   { tagName: "button" }, { tagName: "div" }, { tagName: "span" }, null
 ].map(target => ({ target, editable: false })));

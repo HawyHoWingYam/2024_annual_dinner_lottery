@@ -12,7 +12,7 @@ const audio = read("mcAudio.js")
   .replace(/^import \{ openConvertedInput \} from "\.\/voiceInput";\r?\n/, "")
   .replace("export function createMcAudio", "function createMcAudio");
 const stage = read("index.js");
-const handlers = ["videoAudioAllowed", "setAutoplayMuted", "handleAudioUnlockGesture", "unlockStageAudio"]
+const handlers = ["setButtonHidden", "videoAudioAllowed", "setAutoplayMuted", "handleAudioUnlockGesture", "unlockStageAudio"]
   .map(name => {
     const start = stage.indexOf("function " + name + "(");
     assert.ok(start >= 0, name);
@@ -46,7 +46,7 @@ function setup() {
     stageAudioUnlocked: false, requiresFreshUnlock: false, autoplayMuted: true,
     videoVisible: true, latestVideoState: { muted: false, volume: 0.75 }
   };
-  const dom = { stageVideo: { muted: true }, stageUnlockBtn: {}, lineStatus: { textContent: "" } };
+  const dom = { stageVideo: { muted: true }, stageUnlockBtn: { blur() {} }, lineStatus: { textContent: "" } };
   const status = { audioReady: false };
   const createMcAudio = vm.runInNewContext(audio + "\ncreateMcAudio", {
     AudioContext, require, cancelAnimationFrame() {}, clearTimeout
@@ -56,7 +56,7 @@ function setup() {
     selected: () => ({ output: "" }), status: info => Object.assign(status, info)
   });
   const projection = { owns: () => true, panicked: () => false, unlock: () => mc.unlock() };
-  const sandbox = { state, dom, projection, mcShortcut, pendingUnlockUntil: 0, sendVideoTelemetry() {} };
+  const sandbox = { state, dom, projection, mcShortcut, document: { activeElement: null }, pendingUnlockUntil: 0, sendVideoTelemetry() {} };
   vm.runInNewContext(handlers, sandbox);
   return { state, dom, projection, contexts, status, mc, gesture: sandbox.handleAudioUnlockGesture };
 }

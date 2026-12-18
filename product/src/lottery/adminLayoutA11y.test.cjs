@@ -121,7 +121,7 @@ test('Admin dialogs reference headings and icon buttons have accessible names', 
 
 test('Critical Admin feedback is exposed to assistive technology', () => {
   for (const id of [
-    'show-context', 'sync-pill', 'alert-stack', 'stage-audio-unlock-banner', 'toast-stack',
+    'show-context', 'sync-live-status', 'alert-stack', 'stage-audio-unlock-banner', 'toast-stack',
     'mc-callout', 'mc-notice', 'mc-key-lock-status', 'mc-live-guide-summary',
   ]) {
     const tag = byId(id);

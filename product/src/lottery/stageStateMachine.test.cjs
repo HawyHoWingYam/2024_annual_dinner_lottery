@@ -334,15 +334,18 @@ test("award mode and fullscreen video protect against accidental lottery draw ke
   assert.equal(shouldSwallowKey(STAGE_PHASES.STANDBY, { code: "Space" }, { videoFullscreen: true }), true);
 });
 
-test("resolveAvatarStageViewModel defaults missing or empty embed URLs and preserves server URLs", () => {
+test("resolveAvatarStageViewModel defaults omitted embed URLs, keeps explicit empty unmounted, and preserves server URLs", () => {
   const { resolveAvatarStageViewModel } = require("./stageStateMachine.cjs");
   const fallback = "http://127.0.0.1:5173/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary";
   const serverUrl = "https://studio.example/?stage=1&inference=cpu";
-  const resolveUrl = (avatar) => resolveAvatarStageViewModel({ stageState: { avatar } }).embedUrl;
+  const resolveVm = (avatar) => resolveAvatarStageViewModel({ stageState: { avatar } });
 
-  assert.equal(resolveUrl({}), fallback);
-  assert.equal(resolveUrl({ embedUrl: "" }), fallback);
-  assert.equal(resolveUrl({ embedUrl: serverUrl }), serverUrl);
+  assert.equal(resolveVm({}).embedUrl, fallback);
+  const emptyVm = resolveVm({ enabled: true, embedUrl: "" });
+  assert.equal(emptyVm.embedUrl, "");
+  assert.equal(emptyVm.shouldMountIframe, false);
+  assert.equal(emptyVm.visible, false);
+  assert.equal(resolveVm({ embedUrl: serverUrl }).embedUrl, serverUrl);
 });
 
 test("resolveAvatarStageViewModel pauses WebGL during fullscreen rain/video and picks safe non-obstructing slots", () => {
