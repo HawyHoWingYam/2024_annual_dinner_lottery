@@ -1,10 +1,14 @@
 """Build an offline two-way listening comparison from verified synthetic jobs only."""
 import argparse
+import errno
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import sys
+import tempfile
+import time
 import wave
 
 if __package__:
@@ -19,6 +23,69 @@ else:
 
 FORMAT = "delivery-lab-v1"
 TEMPLATE = Path(__file__).with_suffix(".html")
+
+
+DRIVE_REMOTE = 4
+
+
+def _drive_type(root):
+    if os.name != "nt":
+        return None
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def _reject_remote_drive(path):
+    drive = PureWindowsPath(path).drive or Path(path).absolute().drive
+    if drive.startswith("\\\\") or (drive and _drive_type(drive + "\\") == DRIVE_REMOTE):
+        raise ValueError("請使用本機資料夾，不可使用網路磁碟機")
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
+def _replace_with_retry(src, dest, *, reject_existing=False, exists_message=None):
+    for attempt in range(1, 5):
+        if reject_existing and dest.exists():
+            raise ValueError(exists_message)
+        try:
+            os.replace(src, dest)
+            return
+        except OSError as exc:
+            if reject_existing and dest.exists():
+                raise ValueError(exists_message) from exc
+            transient = (isinstance(exc, PermissionError)
+                         or exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
+                         or getattr(exc, "winerror", None) in (5, 32))
+            if not transient or attempt == 4:
+                raise
+            time.sleep(0.02 * attempt)
+
+
+def _write_bytes_atomic(dest, payload):
+    tmp = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        _replace_with_retry(Path(tmp.name), dest)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
+def _publish_staged_dir(out, populate, *, exists_message=None):
+    stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.stage-", dir=out.parent))
+    try:
+        populate(stage)
+        _replace_with_retry(stage, out, reject_existing=True, exists_message=exists_message)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def synthetic_pairs(folder):
@@ -79,6 +146,7 @@ def page(report, media):
 
 
 def build(out, models, challenges, automatic=None):
+    _reject_remote_drive(out)
     out = base.physical(out.absolute())
     compare.require(out.parent==base.ART and re.fullmatch("delivery-lab-[a-zA-Z0-9_-]+", out.name)
                     and not out.exists(), "請指定 artifacts/delivery-lab-新編號")
@@ -97,19 +165,24 @@ def build(out, models, challenges, automatic=None):
                   ceilingDbTP=compare.mix.CEILING, sampleRate=compare.mix.SR, groups=groups)
     html = page(report, media)
     report["pageSha256"] = compare.sha(html)
-    out.mkdir()
+    auto_bytes = None
     if automatic:
-        with (out/"automatic-sources.json").open("x", encoding="utf-8") as f:
-            json.dump([folder.name for folder in automatic], f, separators=(",",":"))
-    with (out/"index.html").open("xb") as f:
-        f.write(html)
-    with (out/"metrics.json").open("x", encoding="utf-8") as f:
-        json.dump(report, f, ensure_ascii=False, indent=2, allow_nan=False)
+        auto_bytes = json.dumps([folder.name for folder in automatic], separators=(",", ":")).encode("utf-8")
+    metrics_bytes = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+    def populate(stage):
+        if auto_bytes is not None:
+            _write_bytes_atomic(stage / "automatic-sources.json", auto_bytes)
+        _write_bytes_atomic(stage / "index.html", html)
+        _write_bytes_atomic(stage / "metrics.json", metrics_bytes)
+
+    _publish_staged_dir(out, populate, exists_message="請指定 artifacts/delivery-lab-新編號")
     print(out.name, len(groups), "pairs", len(media), "files", report["pageSha256"][:12])
 
 
 def verified_automatic(out):
     """Reconstruct the ten takes from the sealed jobs at packaging time only."""
+    _reject_remote_drive(out)
     out = base.physical(out.absolute())
     compare.require(out == base.ART/"delivery-lab-02", "只接受已建立的自動主持試音頁")
     entries = json.loads(compare.bounded(out/"automatic-sources.json", 16384))
@@ -147,6 +220,7 @@ def verified_automatic(out):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cosy", nargs="+", action="extend", type=Path, help="CosyVoice batches, last take per line wins")
     p.add_argument("--challenge", nargs="+", action="extend", type=Path, help="Extended batches, last take per line wins")

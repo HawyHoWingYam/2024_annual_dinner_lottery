@@ -5,9 +5,14 @@ reading.  The two acting controls are deliberately separate.  No event data,
 microphone input, live settings, review receipts or installed voices.
 """
 import argparse
+import errno
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import shutil
+import sys
+import tempfile
+import time
 
 if __package__:
     from . import expressive_challenge as challenge
@@ -51,7 +56,78 @@ SAMPLES = {
 }
 
 
+DRIVE_REMOTE = 4
+
+
+def _drive_type(root):
+    if os.name != "nt":
+        return None
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def _reject_remote_drive(path):
+    drive = PureWindowsPath(path).drive or Path(path).absolute().drive
+    if drive.startswith("\\\\") or (drive and _drive_type(drive + "\\") == DRIVE_REMOTE):
+        raise ValueError("請使用本機資料夾，不可使用網路磁碟機")
+
+
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+
+
+def _replace_with_retry(src, dest, *, reject_existing=False, exists_message=None):
+    for attempt in range(1, 5):
+        if reject_existing and dest.exists():
+            raise ValueError(exists_message)
+        try:
+            os.replace(src, dest)
+            return
+        except OSError as exc:
+            if reject_existing and dest.exists():
+                raise ValueError(exists_message) from exc
+            transient = (isinstance(exc, PermissionError)
+                         or exc.errno in (errno.EACCES, errno.EPERM, errno.EBUSY)
+                         or getattr(exc, "winerror", None) in (5, 32))
+            if not transient or attempt == 4:
+                raise
+            time.sleep(0.02 * attempt)
+
+
+def _write_bytes_atomic(dest, payload):
+    tmp = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        _replace_with_retry(Path(tmp.name), dest)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
+def _publish_staged_dir(out, populate, *, allow_existing=False, exists_message=None):
+    stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.stage-", dir=out.parent))
+    try:
+        populate(stage)
+        try:
+            _replace_with_retry(stage, out, reject_existing=True, exists_message=exists_message)
+        except ValueError:
+            if allow_existing and out.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+                return False
+            raise
+        return True
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+
+
 def destination(raw):
+    _reject_remote_drive(raw)
     folder = compare.local(raw)
     require(folder.parent == compare.ARTIFACTS and re.fullmatch("opening-readings-[0-9]{2,6}", folder.name),
             "請用獨立本機目錄，例如 artifacts/opening-readings-01")
@@ -70,23 +146,20 @@ def job_for(role, seed=SEED):
                 modelRevision=pilot.REVISION, build="b13171", cliSha256=challenge.CLI_SHA)
 
 
-def read_take(folder, role, seed=SEED, *, create=False):
-    job = job_for(role, seed)
-    require(compare.bounded(folder / "synthetic.only", 64) == MARKER, "不可使用其他工作目錄")
-    anchor = challenge.verified_anchor(job["voiceId"])
-    work = compare.local(folder / "takes")
-    if create:
-        args = argparse.Namespace(out=work, anchor=anchor, timeout=TIMEOUT)
-        require(pilot.render(args, {SCENE: job["text"]}, job), "全句合成未完成，請查閱該次 cli.log")
+def _collect_takes(root, job):
     # Interrupted attempts can coexist with the one completed recording.
     matches = []
     prefix = pilot.prefix(job)
-    for sub in sorted(work.glob(prefix+"*")):
+    for sub in sorted(root.glob(prefix+"*")):
         path = compare.local(sub)
         require(re.fullmatch("[0-9a-f]{12}", path.name[len(prefix):]) and path.is_dir(), "試音路徑不符")
         record = compare.read_json(path / "run.json")
         if record["status"] == "ok":
             matches.append((path, pilot.checked_record(path, {SCENE: job["text"]}, job["voiceId"], job)))
+    return matches
+
+
+def _validate_take(matches, role, job, anchor):
     require(len(matches) == 1, "需要一份完整對應的合成紀錄 · "+role)
     path, run = matches[0]
     require(run["flags"] == pilot.command(job, path, anchor) and run["timeoutSec"] == TIMEOUT
@@ -97,7 +170,49 @@ def read_take(folder, role, seed=SEED, *, create=False):
     return path, run
 
 
+def _preserve_failed_takes(folder, stage):
+    for attempt in stage.iterdir():
+        if attempt.is_dir():
+            failed = compare.local(folder / "failed-takes")
+            failed.mkdir(exist_ok=True)
+            dest = failed / attempt.name
+            if dest.exists():
+                dest = failed / (attempt.name + "-" + stage.name.removeprefix(".takes-stage-"))
+            _replace_with_retry(attempt, dest, reject_existing=True, exists_message="試音路徑已存在")
+
+
+def read_take(folder, role, seed=SEED, *, create=False):
+    _reject_remote_drive(folder)
+    job = job_for(role, seed)
+    require(compare.bounded(folder / "synthetic.only", 64) == MARKER, "不可使用其他工作目錄")
+    anchor = challenge.verified_anchor(job["voiceId"])
+    work = compare.local(folder / "takes")
+    matches = _collect_takes(work, job)
+    if matches or not create:
+        path, run = _validate_take(matches, role, job, anchor)
+        if create:
+            pilot.emit(dict(status="reused", take=path.name, sha256=run["sha256"]))
+        return path, run
+
+    # Keep the attempt at the same depth so relative CLI paths survive promotion.
+    stage = Path(tempfile.mkdtemp(prefix=".takes-stage-", dir=folder))
+    try:
+        args = argparse.Namespace(out=stage, anchor=anchor, timeout=TIMEOUT)
+        if not pilot.render(args, {SCENE: job["text"]}, job):
+            _preserve_failed_takes(folder, stage)
+            require(False, "全句合成未完成，請查閱該次 cli.log")
+        path, run = _validate_take(_collect_takes(stage, job), role, job, anchor)
+        dest = work / path.name
+        require(run["flags"] == pilot.command(job, dest, anchor), "試音工具、依據、長度或錄音格式不符 · "+role)
+        work.mkdir(exist_ok=True)
+        _replace_with_retry(path, dest, reject_existing=True, exists_message="試音路徑已存在")
+        return dest, run
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
 def render(folder, roles, seed, *, dry_run=False):
+    _reject_remote_drive(folder)
     require(len(roles) == len(set(roles)) and roles, "請勿重複指定同一配搭")
     jobs = [job_for(role, seed) for role in roles]
     if dry_run:
@@ -111,9 +226,11 @@ def render(folder, roles, seed, *, dry_run=False):
     require(pilot.verify_assets() == challenge.CLI_SHA, "本機語音工具版本不符")
     marker = compare.local(folder / "synthetic.only")
     if not folder.exists():
-        folder.mkdir()
-        with marker.open("xb") as output:
-            output.write(MARKER)
+        def initialize(stage):
+            _write_bytes_atomic(stage / "synthetic.only", MARKER)
+            (stage / "takes").mkdir()
+
+        _publish_staged_dir(folder, initialize, allow_existing=True)
     require(compare.bounded(marker, 64) == MARKER, "不可使用其他工作目錄")
     compare.local(folder / "takes").mkdir(exist_ok=True)
     for i, role in enumerate(roles, 1):
@@ -124,6 +241,7 @@ def render(folder, roles, seed, *, dry_run=False):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--seed", type=int, default=SEED)
