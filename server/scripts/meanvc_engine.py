@@ -693,7 +693,7 @@ def _main():
             "gpuUsedBeforeMb": vram_baseline,
             "gpuUsedAfterMb": vram_after,
         }
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -210,6 +210,20 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(report["slowerThanFrame"], 1)
         self.assertEqual(report["maxLagMs"], 10)
 
+    def test_benchmark_rejects_nonfinite_metrics_before_printing(self):
+        def session(folder, name, threads, provider):
+            return SimpleNamespace(run=ModelFixture().run, get_providers=lambda: [vc.PROVIDERS[provider]])
+
+        for metric in (float("nan"), float("inf"), float("-inf")):
+            with (self.subTest(metric=metric), patch.object(vc, "session", session),
+                  patch.object(sys, "argv", ["bench", "--provider", "cuda", "--warmup", "1", "--blocks", "1"]),
+                  patch.object(vc, "query_gpu_used_mb", return_value=None),
+                  patch.object(vc, "query_vram_mb", return_value=metric),
+                  patch("builtins.print") as output):
+                with self.assertRaisesRegex(ValueError, "Out of range float"):
+                    vc._main()
+                output.assert_not_called()
+
     @unittest.skipUnless(CUDA and MODELS_DIR.is_dir(), "Local hybrid CUDA models required")
     def test_real_hybrid_latency_and_gate(self):
         with vc.Models(MODELS_DIR, threads=1, provider="cuda") as models:
