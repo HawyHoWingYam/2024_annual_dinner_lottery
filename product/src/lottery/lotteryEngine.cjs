@@ -21,6 +21,79 @@ function isLargeGrandEligibleFtPool(poolConfig) {
     poolConfig.allowedTiers.some(tier => LARGE_GRAND_TIERS.has(tier));
 }
 
+const LARGE_BIT = 4;
+const GRAND_BIT = 8;
+const ALL_TIERS = (1 << TIERS.length) - 1;
+
+function getEffectivePoolTierMask(pool) {
+  if (!Array.isArray(pool.allowedTiers)) return 0;
+  const mask = TIERS.reduce((bits, tier, i) =>
+    pool.allowedTiers.includes(tier) ? bits | (1 << i) : bits, 0);
+  return isFtPool(pool) ? mask : mask & ~(LARGE_BIT | GRAND_BIT);
+}
+
+function tierDemand(prizes, field) {
+  const demand = TIERS.map(() => 0);
+  for (const prize of prizes) {
+    const i = TIERS.indexOf(prize.tier);
+    if (i >= 0 && Number.isInteger(prize[field])) demand[i] += prize[field];
+  }
+  return demand;
+}
+
+function hallCoverage(pools, demandByTier, getCapacity) {
+  const demand = Array(ALL_TIERS + 1).fill(0);
+  const supply = Array(ALL_TIERS + 1).fill(0);
+  for (let mask = 1; mask <= ALL_TIERS; mask++) {
+    for (let i = 0; i < TIERS.length; i++) {
+      if (mask & (1 << i)) demand[mask] += demandByTier[i];
+    }
+  }
+  // A pool contributes once even if it serves several tiers in the subset.
+  for (const pool of pools) {
+    const bits = getEffectivePoolTierMask(pool);
+    const capacity = getCapacity(pool);
+    for (let mask = 1; mask <= ALL_TIERS; mask++) {
+      if (mask & bits) supply[mask] += capacity;
+    }
+  }
+  return { demand, supply };
+}
+
+function computeLargeGrandFtSmallMediumBudget(ftLargeGrandPools, largeSlots, grandSlots, getCapacity) {
+  let L = 0, G = 0, B = 0;
+  let smCapL = 0, smCapG = 0, smCapB = 0;
+  for (const pool of ftLargeGrandPools) {
+    const bits = getEffectivePoolTierMask(pool);
+    const capacity = getCapacity(pool);
+    const flexible = pool.allowedTiers.some(t => SMALL_MEDIUM_TIERS.has(t)) ? capacity : 0;
+    if ((bits & LARGE_BIT) && (bits & GRAND_BIT)) {
+      B += capacity;
+      smCapB += flexible;
+    } else if (bits & LARGE_BIT) {
+      L += capacity;
+      smCapL += flexible;
+    } else {
+      G += capacity;
+      smCapG += flexible;
+    }
+  }
+  const slackL = L + B - largeSlots;
+  const slackG = G + B - grandSlots;
+  const slackLG = L + G + B - largeSlots - grandSlots;
+  if (slackLG <= 0) return 0;
+
+  // Spending shared capacity consumes both singleton slacks. The optimum
+  // lies between the two breakpoints, clipped to the feasible interval.
+  const maxB = Math.min(smCapB, Math.max(0, Math.min(slackL, slackG, slackLG)));
+  const mid = Math.floor((slackL + slackG - smCapL - smCapG) / 2);
+  const clamp = x => Math.max(0, Math.min(maxB, x));
+  const budget = x => Math.min(slackLG, x +
+    Math.min(smCapL, Math.max(0, slackL - x)) +
+    Math.min(smCapG, Math.max(0, slackG - x)));
+  return Math.max(budget(0), budget(maxB), budget(clamp(mid)), budget(clamp(mid + 1)));
+}
+
 function buildPoolLookup(poolQuotas = []) {
   const byGroupRole = new Map();
   const byName = new Map();
@@ -382,16 +455,16 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
   const totalFtQuota = poolQuotas
     .filter(p => isFtPool(p))
     .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
-  const totalLargeGrandEligibleFtQuota = poolQuotas
-    .filter(isLargeGrandEligibleFtPool)
+  const ftLargeGrandPools = poolQuotas.filter(isLargeGrandEligibleFtPool);
+  const totalLargeGrandEligibleFtQuota = ftLargeGrandPools
     .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
   const totalSmallMediumOnlyFtQuota = totalFtQuota - totalLargeGrandEligibleFtQuota;
   const totalNonFtQuota = totalWinnerQuota - totalFtQuota;
 
   const totalPrizeSlots = prizes.reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
-  const totalLargeGrandSlots = prizes
-    .filter(p => LARGE_GRAND_TIERS.has(p.tier))
-    .reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
+  const demandByTier = tierDemand(prizes, "count");
+  const [, , totalLargeSlots, totalGrandSlots] = demandByTier;
+  const totalLargeGrandSlots = totalLargeSlots + totalGrandSlots;
   const totalSmallMediumSlots = prizes
     .filter(p => SMALL_MEDIUM_TIERS.has(p.tier))
     .reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
@@ -408,7 +481,10 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
         : `全體組別總配額（${totalWinnerQuota}）少於總獎項名額（${totalPrizeSlots}），缺少 ${totalPrizeSlots - totalWinnerQuota} 個名額`
   });
 
-  const ftSmallMediumCap = Math.max(0, totalLargeGrandEligibleFtQuota - totalLargeGrandSlots) + totalSmallMediumOnlyFtQuota;
+  const quota = p => Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0;
+  const ftSmallMediumCap = computeLargeGrandFtSmallMediumBudget(
+    ftLargeGrandPools, totalLargeSlots, totalGrandSlots, quota
+  ) + totalSmallMediumOnlyFtQuota;
   const quotaLabel = totalSmallMediumOnlyFtQuota > 0 ? "可抽 Large 或 Grand 的正職總配額" : "正職總配額";
   pushCheck({
     key: "ft_quota_vs_large_grand",
@@ -438,16 +514,21 @@ function validateDataset({ participants = [], prizes = [], poolQuotas = [], exis
 
   // 7. Per-tier allowed pool coverage
   const tierShortages = [];
-  for (const tier of TIERS) {
-    const tierSlots = prizes
-      .filter(p => p.tier === tier)
-      .reduce((sum, p) => sum + (Number.isInteger(p.count) ? p.count : 0), 0);
+  const { demand, supply } = hallCoverage(poolQuotas, demandByTier, quota);
+  for (const [i, tier] of TIERS.entries()) {
+    const tierSlots = demandByTier[i];
     if (tierSlots <= 0) continue;
-    const tierQuota = poolQuotas
-      .filter(p => Array.isArray(p.allowedTiers) && p.allowedTiers.includes(tier))
-      .reduce((sum, p) => sum + (Number.isInteger(p.winnerQuota) ? p.winnerQuota : 0), 0);
+    const tierQuota = supply[1 << i];
     if (tierQuota < tierSlots) {
       tierShortages.push(`${tier} 可參與配額 (${tierQuota}) < 名額 (${tierSlots})`);
+    }
+  }
+
+  for (let mask = 1; mask < ALL_TIERS; mask++) {
+    if ((mask & (mask - 1)) === 0 || supply[mask] >= demand[mask]) continue;
+    const names = TIERS.filter((tier, i) => mask & (1 << i));
+    if (names.every(tier => demandByTier[TIERS.indexOf(tier)] > 0)) {
+      tierShortages.push(`${names.join(" + ")} 聯合可參與配額 (${supply[mask]}) < 總名額 (${demand[mask]})`);
     }
   }
 
@@ -824,14 +905,16 @@ function computeQuotaStats({ participants = [], prizes = [], poolQuotas = [], re
   const ftTotalQuota = ftPools.reduce((sum, p) => sum + p.winnerQuota, 0);
   const ftLargeGrandTotalQuota = ftLargeGrandPools.reduce((sum, p) => sum + p.winnerQuota, 0);
   const ftEffectiveRemainingTotal = ftLargeGrandPools.reduce((sum, p) => sum + p.effectiveRemainingQuota, 0);
-  const totalLargeGrandSlots = prizeStats
-    .filter(p => LARGE_GRAND_TIERS.has(p.tier))
-    .reduce((sum, p) => sum + p.count, 0);
-  const remainingLargeGrandSlots = prizeStats
-    .filter(p => LARGE_GRAND_TIERS.has(p.tier))
-    .reduce((sum, p) => sum + p.remaining, 0);
-  const smallMediumCap = Math.max(0, ftLargeGrandTotalQuota - totalLargeGrandSlots) + (ftTotalQuota - ftLargeGrandTotalQuota);
-  const smallMediumRemaining = Math.max(0, ftEffectiveRemainingTotal - remainingLargeGrandSlots);
+  const [, , totalL, totalG] = tierDemand(prizeStats, "count");
+  const [, , remainingL, remainingG] = tierDemand(prizeStats, "remaining");
+  const totalLargeGrandSlots = totalL + totalG;
+  const remainingLargeGrandSlots = remainingL + remainingG;
+  const smallMediumCap = computeLargeGrandFtSmallMediumBudget(
+    ftLargeGrandPools, totalL, totalG, p => p.winnerQuota
+  ) + (ftTotalQuota - ftLargeGrandTotalQuota);
+  const smallMediumRemaining = computeLargeGrandFtSmallMediumBudget(
+    ftLargeGrandPools, remainingL, remainingG, p => p.effectiveRemainingQuota
+  );
 
   const ft = {
     totalQuota: ftTotalQuota,
@@ -989,6 +1072,7 @@ function drawForPrize({
   const updatedRecords = [...records];
   const drawnRecords = [];
   const isSmallOrMedium = SMALL_MEDIUM_TIERS.has(prize.tier);
+  const targetBit = 1 << TIERS.indexOf(prize.tier);
 
   for (let slot = 0; slot < target; slot += 1) {
     const slotStats = computeQuotaStats({
@@ -998,20 +1082,31 @@ function drawForPrize({
       records: updatedRecords
     });
 
-    const ftCanDrawSmallMedium =
-      slotStats.ft.effectiveRemainingTotal > slotStats.ft.remainingLargeGrandSlots;
-
-    const openPools = new Set(
-      slotStats.pools
-        .filter(poolStat => {
-          if (!poolStat.allowedTiers.includes(prize.tier)) return false;
-          if (LARGE_GRAND_TIERS.has(prize.tier) && !poolStat.isFt) return false;
-          if (poolStat.effectiveRemainingQuota <= 0) return false;
-          if (isSmallOrMedium && isLargeGrandEligibleFtPool(poolStat) && !ftCanDrawSmallMedium) return false;
-          return true;
-        })
-        .map(poolStat => poolStat.pool)
+    const basePools = slotStats.pools.filter(p =>
+      p.effectiveRemainingQuota > 0 && (getEffectivePoolTierMask(p) & targetBit));
+    const { demand, supply } = hallCoverage(
+      slotStats.pools, tierDemand(slotStats.prizes, "remaining"), p => p.effectiveRemainingQuota
     );
+
+    // Only subsets excluding the drawn tier can lose supply without losing demand.
+    const preserves = (bits, mask) =>
+      (mask & bits) === 0 || (mask & targetBit) !== 0 || supply[mask] > demand[mask];
+    const preferred = basePools.filter(pool => {
+      const bits = getEffectivePoolTierMask(pool);
+      return preserves(bits, LARGE_BIT) && preserves(bits, GRAND_BIT) &&
+        preserves(bits, LARGE_BIT | GRAND_BIT);
+    });
+    // Even after voids cause shortages, never release reserved FT tickets to Small/Medium.
+    const stage1Pools = isSmallOrMedium || preferred.length ? preferred : basePools;
+    const stage2 = stage1Pools.filter(pool => {
+      const bits = getEffectivePoolTierMask(pool);
+      for (let mask = 1; mask <= ALL_TIERS; mask++) {
+        if (!preserves(bits, mask)) return false;
+      }
+      return true;
+    });
+    const finalPools = stage2.length ? stage2 : stage1Pools;
+    const openPools = new Set(finalPools.map(p => p.pool));
 
     if (openPools.size === 0) {
       break;
