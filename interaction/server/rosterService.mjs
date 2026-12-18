@@ -176,7 +176,15 @@ function summary(roster) {
     pendingCount: participants.filter(p => p.pendingReissue).length, validation: validateRoster(roster) };
 }
 
+async function issued({ p, config, secrets, opId }) {
+  return {
+    ok: true, status: 'ACKED', opId, gameCode: p.gameCode, tokenVersion: p.tokenVersion,
+    ...await renderPortal(p, config, secrets.playerHmacSecret), participant: safeView(p),
+  };
+}
+
 export function createRosterService({ store, cloudAdminClient }) {
+  const inFlightReissues = new Map();
   const mutate = fn => store.withLock(async () => {
     await store.ready;
     return fn(await store.read('roster'));
@@ -249,21 +257,22 @@ export function createRosterService({ store, cloudAdminClient }) {
       });
     },
 
-    reissueCard(input) {
-      return mutate(async roster => {
+    async reissueCard(input) {
+      const intent = await mutate(async roster => {
         const p = findParticipant(roster, input);
         if (!TEAM_IDS.includes(p.teamId)) throw problem('INVALID_TEAM');
         const opId = input.opId ?? p.pendingReissue?.opId ?? randomUUID();
         if (typeof opId !== 'string' || !/^[\w.:-]{1,128}$/.test(opId)) throw problem('INVALID_OP');
         if (p.pendingReissue && opId !== p.pendingReissue.opId) throw problem('REISSUE_CONFLICT', 409);
         const [config, secrets] = await Promise.all([store.read('config'), store.read('secrets')]);
-        const issued = async () => ({
-          ok: true, status: 'ACKED', opId, gameCode: p.gameCode, tokenVersion: p.tokenVersion,
-          ...await renderPortal(p, config, secrets.playerHmacSecret), participant: safeView(p),
-        });
-        if (opId === p.lastReissueOpId) return issued();
+        if (opId === p.lastReissueOpId) return { p, config, secrets, opId };
         if (roster.participants.some(other => other !== p &&
           [other.pendingReissue?.opId, other.lastReissueOpId].includes(opId))) throw problem('OP_ID_CONFLICT', 409);
+        const active = inFlightReissues.get(p.participantId);
+        if (active) {
+          if (active.opId !== opId) throw problem('REISSUE_CONFLICT', 409);
+          return { join: active.promise };
+        }
         if (!p.pendingReissue && !cloudAdminClient && !hasCloudConfig(secrets)) {
           throw problem('CLOUD_NOT_CONFIGURED', 409);
         }
@@ -273,29 +282,72 @@ export function createRosterService({ store, cloudAdminClient }) {
           p.pendingReissue = { opId, targetVer: p.tokenVersion + 1, requestedAt: now(), lastError: null };
           await store.write('roster', roster);
         }
-        const { targetVer } = p.pendingReissue;
-        const body = { opId, seatNonce: p.seatNonce, minVer: targetVer };
+        const { promise, resolve: resolveOp, reject: rejectOp } = Promise.withResolvers();
+        promise.catch(() => {});
+        const entry = { opId, promise };
+        inFlightReissues.set(p.participantId, entry);
+        return { participantId: p.participantId, opId, targetVer: p.pendingReissue.targetVer,
+          seatNonce: p.seatNonce, secrets, entry, resolveOp, rejectOp };
+      });
+
+      if (intent.p) return issued(intent);
+      if (intent.join) {
+        const result = await intent.join;
+        return { ...result, ...(result.participant && { participant: { ...result.participant } }) };
+      }
+      const { participantId, opId, targetVer, seatNonce, secrets, entry, resolveOp, rejectOp } = intent;
+      const cleanup = () => {
+        if (inFlightReissues.get(participantId) === entry) inFlightReissues.delete(participantId);
+      };
+      try {
+        // Neither the remote operation nor callers waiting on it may hold the store lock.
+        const body = { opId, seatNonce, minVer: targetVer };
         let ack;
         try {
           ack = cloudAdminClient ? await cloudAdminClient.revokeSeat(body) : await revoke(secrets, body);
         } catch {
           ack = { ok: false };
         }
-        const details = { participantId: p.participantId, opId, targetVer };
-        if (ack?.ok !== true || (ack.opId !== undefined && ack.opId !== opId) ||
-            (ack.minVer !== undefined && (!Number.isSafeInteger(ack.minVer) || ack.minVer < targetVer))) {
-          const error = ack?.code === 'CLOUD_NOT_CONFIGURED' ? ack.code : 'CLOUD_REVOKE_FAILED';
-          p.pendingReissue.lastError = error;
-          await save(roster, 'REISSUE_PENDING', input.actor, { ...details, error });
-          return { ok: false, status: 'PENDING_CLOUD_REVOKE', opId, targetVer, gameCode: p.gameCode,
-            backupMentiUrl: config.mentiJoinUrl, error };
-        }
-        p.tokenVersion = ack.minVer !== undefined ? Math.max(targetVer, ack.minVer) : targetVer;
-        p.lastReissueOpId = opId;
-        p.pendingReissue = null;
-        await save(roster, 'REISSUE_ACK', input.actor, { ...details, tokenVersion: p.tokenVersion });
-        return issued();
-      });
+
+        const outcome = await mutate(async roster => {
+          try {
+            const [config, secrets] = await Promise.all([store.read('config'), store.read('secrets')]);
+            const p = roster.participants.find(item => item.participantId === participantId);
+            if (!p) throw problem('PARTICIPANT_NOT_FOUND', 404);
+            if (p.pendingReissue?.opId !== opId) {
+              if (!p.pendingReissue && p.lastReissueOpId === opId) return { p, config, secrets, opId };
+              throw problem('REISSUE_CONFLICT', 409);
+            }
+            if (p.pendingReissue.targetVer !== targetVer || p.seatNonce !== seatNonce) {
+              throw problem('REISSUE_CONFLICT', 409);
+            }
+            const details = { participantId, opId, targetVer };
+            if (ack?.ok !== true || (ack.opId !== undefined && ack.opId !== opId) ||
+                (ack.minVer !== undefined && (!Number.isSafeInteger(ack.minVer) || ack.minVer < targetVer))) {
+              const error = ack?.code === 'CLOUD_NOT_CONFIGURED' ? ack.code : 'CLOUD_REVOKE_FAILED';
+              p.pendingReissue.lastError = error;
+              await save(roster, 'REISSUE_PENDING', input.actor, { ...details, error });
+              return { ok: false, status: 'PENDING_CLOUD_REVOKE', opId, targetVer, gameCode: p.gameCode,
+                backupMentiUrl: config.mentiJoinUrl, error };
+            }
+            p.tokenVersion = ack.minVer !== undefined ? Math.max(targetVer, ack.minVer) : targetVer;
+            p.lastReissueOpId = opId;
+            p.pendingReissue = null;
+            await save(roster, 'REISSUE_ACK', input.actor, { ...details, tokenVersion: p.tokenVersion });
+            return { p, config, secrets, opId };
+          } finally {
+            cleanup();
+          }
+        });
+        const result = outcome.p ? await issued(outcome) : outcome;
+        resolveOp(result);
+        return result;
+      } catch (error) {
+        rejectOp(error);
+        throw error;
+      } finally {
+        cleanup(); // Also cover failures before the final lock callback runs.
+      }
     },
   };
 }
