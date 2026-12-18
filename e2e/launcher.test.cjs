@@ -30,6 +30,27 @@ function fixture(t) {
   return dir;
 }
 
+function distFixture(t) {
+  const dist = fixture(t);
+  fs.mkdirSync(path.join(dist, "img"));
+  fs.mkdirSync(path.join(dist, "worker"));
+  const files = {
+    "index.html": "<!doctype html><title>stage</title>\n",
+    "admin.html": "<!doctype html><title>admin</title>\n",
+    "lottery.js": "// vcPort noRig stage/presence\n",
+    "admin.js": "// voiceDisabled studioDisabled rehearsalNotice mc-offline panicRevision expectedFailure demoWhole demoExtra demoAuto\n",
+    "img/onigiri-winner.svg": "<svg></svg>\n",
+    "worker/female-walk-01.webp": "RIFF0000WEBPVP8 ",
+    "worker/male-walk-01.webp": "RIFF0000WEBPVP8 ",
+    "mc-voice-worker.js": "// onigiri.llvc.1\n",
+    "mc-voice-worklet.js": "// onigiri-converter\n"
+  };
+  for (const [name, content] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dist, name), content, { flag: "wx" });
+  }
+  return dist;
+}
+
 async function listen(port = 0) {
   const server = net.createServer(socket => socket.destroy()).listen({ host: HOST, port, exclusive: true });
   await once(server, "listening");
@@ -109,20 +130,27 @@ async function launch(ports, dir, args, action) {
 
 test("CLI and PowerShell check-only use no runtime files and reject conflicting options", async t => {
   const dir = fixture(t);
+  const dist = distFixture(t);
   const p = await available();
   const base = options(p, dir, offline);
-  const builds = path.join(ROOT, "artifacts", "show-dist");
-  const snapshot = () => [builds, path.join(builds, ".leases")].map(dir =>
-    fs.existsSync(dir) ? [fs.statSync(dir).mtimeMs, fs.readdirSync(dir)] : null);
+  const snapshot = () => ["", ...fs.readdirSync(dist, { recursive: true }).sort()].map(name => {
+    const stat = fs.statSync(path.join(dist, name));
+    return [name, stat.isDirectory(), stat.size, stat.mtimeMs];
+  });
   const before = snapshot();
-  assert.equal(invoke([...base, "--check-only"], 0).event, "check");
+  const checked = invoke([...base, "--dist-dir", dist, "--check-only"], 0);
+  assert.equal(checked.event, "check");
+  assert.equal(checked.build.mode, "external");
+  assert.equal(checked.build.dir, dist);
   if (process.platform === "win32") {
     const event = invoke(["-Rehearsal", "-CheckOnly", "-NoVoice", "-NoStudio", "-RehearsalDir", dir,
-      "-LotteryPort", String(p[0])], 0, true);
+      "-LotteryPort", String(p[0]), "-DistDir", dist], 0, true);
     assert.equal(event.rehearsal, true);
     assert.deepEqual(event.ports, [p[0]]);
+    assert.equal(event.build.mode, "external");
+    assert.equal(event.build.dir, dist);
   }
-  assert.deepEqual(snapshot(), before, "check-only must not register, release or prune builds");
+  assert.deepEqual(snapshot(), before, "check-only must not modify the per-test dist directory");
   for (const flag of ["--demo-voices","--demo-backup","--enable-devices"]) {
     assert.match(invoke([flag, "--check-only", ...offline]).reason, /--rehearsal/);
   }
@@ -152,6 +180,7 @@ test("3B rejects event paths and missing rehearsal opt-in before service checks"
 test("event launcher protects the original backup and accepts only a completed, matching restore pair", async t => {
   const backup = require("../server/scripts/eventBackup.cjs");
   const root = fixture(t);
+  const dist = distFixture(t);
   const data = path.join(root, "data"), cache = path.join(root, "cache");
   fs.mkdirSync(data);
   fs.mkdirSync(cache);
@@ -185,7 +214,7 @@ test("event launcher protects the original backup and accepts only a completed, 
   assert.match(check(...dirs(first, path.join(second, "cache"))), /same completed restore/);
   assert.match(check(...dirs(first, path.join(first, "cahce"))), /same completed restore/);
   assert.equal(fs.existsSync(path.join(first, "cahce")), false);
-  const verified = invoke([...dirs(first), "--check-only"], 0);
+  const verified = invoke([...dirs(first), "--dist-dir", dist, "--check-only"], 0);
   assert.equal(verified.rehearsal, false);
   assert.equal(verified.eventData.participants, 2);
   assert.deepEqual(fs.readdirSync(path.join(first, "cache")), []);
@@ -251,9 +280,9 @@ test("resuming a whole-phrase rehearsal checks both the version marker and the i
 });
 
 test("occupied ports are never reused or stopped", async t => {
-  const dir = fixture(t);
   const other = await listen();
-  t.after(() => other.close());
+  t.after(() => new Promise(resolve => other.close(resolve)));
+  const dir = fixture(t);
   const p = await available();
   for (const i of [0, 1, 2]) {
     const selected = [...p];
@@ -292,14 +321,17 @@ test("explicit profile errors stop startup without reverting to the bundled refe
 
 test("isolated offline draw survives stop/start, duplicate cache ownership is refused", async t => {
   const dir = fixture(t);
+  const dist = distFixture(t);
   const ports = await available();
-  const old = await launch(ports, dir, offline, async (info, api) => {
-    assert.ok(["built", "reused"].includes(info.build.mode));
+  const old = await launch(ports, dir, [...offline, "--dist-dir", dist], async (info, api) => {
+    assert.equal(info.build.mode, "external");
+    assert.equal(info.build.dir, dist);
     assert.deepEqual(info.ports, [ports[0]]);
     const other = await available();
     const duplicate = invoke(options(other, dir, [...offline, "--dist-dir", info.build.dir]));
     assert.match(duplicate.reason, /cache is already in use/);
-    const formal = [...offline, "--check-only", "--offline", "--dist-dir", info.build.dir];
+    const [formalPort] = await available();
+    const formal = [...offline, "--check-only", "--offline", "--lottery-port", String(formalPort), "--dist-dir", info.build.dir];
     const data = path.join(dir, "data");
     const cache = path.join(dir, "results");
     assert.match(invoke([...formal, "--data-dir", data, "--cache-dir", cache]).reason, /not event data/);
@@ -343,8 +375,9 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
     assert.equal(round.round.status, "pending");
     return { epoch: stage.serverEpoch, round: await api("rounds/" + round.roundId), id: round.roundId };
   });
-  await launch(ports, dir, [...offline, "--no-build"], async (info, api) => {
-    assert.equal(info.build.mode, "reused");
+  await launch(ports, dir, [...offline, "--no-build", "--dist-dir", dist], async (info, api) => {
+    assert.equal(info.build.mode, "external");
+    assert.equal(info.build.dir, dist);
     const stage = await api("state");
     assert.ok(stage.serverEpoch > old.epoch);
     assert.equal(stage.round.status, "interrupted");
@@ -648,13 +681,15 @@ function eventFixture(t) {
 
 test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enforces disjoint paths", async t => {
   const { data, cache, mirror } = eventFixture(t);
+  const dist = distFixture(t);
   const ports = await available();
 
   // Rehearsal forbids --mirror-dir
   assert.match(invoke([...options(ports, fixture(t), offline), "--mirror-dir", mirror, "--check-only"]).reason, /forbids/);
 
   // Event check-only rejects overlapping/nested mirror paths
-  const eventBase = [...offline, "--offline", "--lottery-port", String(ports[0]), "--data-dir", data, "--cache-dir", cache];
+  const eventBase = [...offline, "--offline", "--lottery-port", String(ports[0]),
+    "--dist-dir", dist, "--data-dir", data, "--cache-dir", cache];
   assert.match(invoke([...eventBase, "--mirror-dir", cache, "--check-only"]).reason, /disjoint/i);
   assert.match(invoke([...eventBase, "--mirror-dir", path.join(data, "nested"), "--check-only"]).reason, /disjoint/i);
 
@@ -676,7 +711,7 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
   // PowerShell -MirrorDir forwards cleanly on Windows
   if (process.platform === "win32") {
     const psChk = invoke(["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice",
-      "-LotteryPort", String(ports[0]), "-DataDir", data, "-CacheDir", cache, "-MirrorDir", mirror], 0, true);
+      "-LotteryPort", String(ports[0]), "-DataDir", data, "-CacheDir", cache, "-MirrorDir", mirror, "-DistDir", dist], 0, true);
     assert.equal(psChk.mirror.path, mirror);
     assert.equal(fs.existsSync(mirror), false);
   }
@@ -690,12 +725,17 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
   child.stdin.on("error", () => {});
   child.stderr.resume();
   const lines = createInterface({ input: child.stdout });
+  const messages = [];
+  let sawReady = false;
+  let failure = null;
   try {
     for await (const line of lines) {
       if (!line.startsWith("{")) continue;
       const info = JSON.parse(line);
+      messages.push(info);
       if (info.event === "error") assert.fail(info.reason);
       if (info.event !== "ready") continue;
+      sawReady = true;
       assert.equal(info.mirror.path, mirror);
       const admin = await (await fetch(info.stage + "api/state?view=admin", { signal: AbortSignal.timeout(3000) })).json();
       assert.equal(admin.mirror.enabled, true);
@@ -716,11 +756,16 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
       assert.equal(mirrored, true, "committed state.json should mirror into --mirror-dir");
       break;
     }
+    assert.equal(sawReady, true, "Launcher exited before ready");
+  } catch (err) {
+    failure = err;
+    throw err;
   } finally {
+    lines.close();
     child.stdin.end("stop\n");
     const [exit] = await done;
     clearTimeout(timer);
-    assert.equal(exit, 0);
+    if (!failure) assert.equal(exit, 0, messages.find(m => m.event === "error")?.reason);
     await available(ports);
   }
 });
@@ -729,40 +774,42 @@ test("live PID leases protect old builds and Vite caches while dead and unleased
   const root = fixture(t);
   const live = "0123456789abcdef-live", vite = "vite-6.1.0-live";
   const { leaseBuild, BUILD_OWNER_MARKER } = require(ENTRY);
-  const lease = await leaseBuild(root, () => ({ dir: path.join(root, live, "dist") }), vite);
-  t.after(lease.release);
   const leases = path.join(root, ".leases");
-  const dead = "0123456789abcdef-dead", unused = "vite-6.2.0-unused";
-  const old = new Date(Date.now() - 3600000);
-  const build = "0123456789abcdef-";
-  const keep = [live, vite, "other", build + "unmarked", "vite-6.2.0-unmarked", build + "state",
-    "vite-6.2.0-data", build + "invalid"];
-  const remove = [dead, unused, build + "ready", build + "owned", "vite-6.2.0-dead"];
-  for (const name of [...keep, ...remove]) {
-    const dir = path.join(root, name);
-    fs.mkdirSync(dir);
-    if ([live, vite, unused, build + "owned", build + "state", "vite-6.2.0-data"].includes(name)) {
-      fs.writeFileSync(path.join(dir, BUILD_OWNER_MARKER), JSON.stringify({
-        managedBy: "startShow", kind: name.startsWith("vite-") ? "vite-cache" : "build"
-      }));
+  const lease = await leaseBuild(root, () => ({ dir: path.join(root, live, "dist") }), vite);
+  try {
+    const dead = "0123456789abcdef-dead", unused = "vite-6.2.0-unused";
+    const old = new Date(Date.now() - 3600000);
+    const build = "0123456789abcdef-";
+    const keep = [live, vite, "other", build + "unmarked", "vite-6.2.0-unmarked", build + "state",
+      "vite-6.2.0-data", build + "invalid"];
+    const remove = [dead, unused, build + "ready", build + "owned", "vite-6.2.0-dead"];
+    for (const name of [...keep, ...remove]) {
+      const dir = path.join(root, name);
+      fs.mkdirSync(dir);
+      if ([live, vite, unused, build + "owned", build + "state", "vite-6.2.0-data"].includes(name)) {
+        fs.writeFileSync(path.join(dir, BUILD_OWNER_MARKER), JSON.stringify({
+          managedBy: "startShow", kind: name.startsWith("vite-") ? "vite-cache" : "build"
+        }));
+      }
+      if (name === build + "ready") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k","output":"o"}');
+      if (name === build + "invalid") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k"}');
+      if (name === build + "state") fs.writeFileSync(path.join(dir, "state.json"), "{}");
+      if (name === "vite-6.2.0-data") fs.writeFileSync(path.join(dir, "participants.csv"), "");
+      fs.utimesSync(dir, old, old);
     }
-    if (name === build + "ready") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k","output":"o"}');
-    if (name === build + "invalid") fs.writeFileSync(path.join(dir, "ready.json"), '{"key":"k"}');
-    if (name === build + "state") fs.writeFileSync(path.join(dir, "state.json"), "{}");
-    if (name === "vite-6.2.0-data") fs.writeFileSync(path.join(dir, "participants.csv"), "");
-    fs.utimesSync(dir, old, old);
+    const exited = spawnSync(process.execPath, ["-e", ""]);
+    fs.writeFileSync(path.join(leases, "dead.json"), JSON.stringify({
+      pid: exited.pid, distName: dead, viteCacheName: "vite-6.2.0-dead"
+    }));
+    const result = spawnSync(process.execPath, ["-e",
+      "require(process.argv[1]).leaseBuild(process.argv[2], () => ({dir: process.cwd()})).then(l => l.release())",
+      ENTRY, root], cwd);
+    assert.equal(result.status, 0, String(result.stderr));
+    for (const name of keep) assert.ok(fs.existsSync(path.join(root, name)), name);
+    for (const name of remove) assert.ok(!fs.existsSync(path.join(root, name)), name);
+  } finally {
+    lease.release();
   }
-  const exited = spawnSync(process.execPath, ["-e", ""]);
-  fs.writeFileSync(path.join(leases, "dead.json"), JSON.stringify({
-    pid: exited.pid, distName: dead, viteCacheName: "vite-6.2.0-dead"
-  }));
-  const result = spawnSync(process.execPath, ["-e",
-    "require(process.argv[1]).leaseBuild(process.argv[2], () => ({dir: process.cwd()})).then(l => l.release())",
-    ENTRY, root], cwd);
-  assert.equal(result.status, 0, String(result.stderr));
-  for (const name of keep) assert.ok(fs.existsSync(path.join(root, name)), name);
-  for (const name of remove) assert.ok(!fs.existsSync(path.join(root, name)), name);
-  lease.release();
   assert.deepEqual(fs.readdirSync(leases), []);
 });
 
@@ -786,6 +833,7 @@ test("event paths cannot overlap managed builds through CLI or direct verificati
 const windowsOnly = { skip: process.platform !== "win32" };
 test("PowerShell preserves spaced event paths and drive roots in native argv", windowsOnly, async t => {
   const { data, cache, mirror } = eventFixture(t);
+  const dist = distFixture(t);
   const dirs = [data, cache, mirror].map(dir => dir + " space");
   fs.renameSync(data, dirs[0]);
   fs.renameSync(cache, dirs[1]);
@@ -795,7 +843,7 @@ test("PowerShell preserves spaced event paths and drive roots in native argv", w
   for (const suffix of ["\\", "/"]) {
     const args = ["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice", "-LotteryPort", String((await available())[0]),
       "-DataDir", dirs[0] + suffix, "-CacheDir", dirs[1] + suffix, "-MirrorDir", dirs[2] + suffix];
-    const info = invoke(args, 0, true);
+    const info = invoke([...args, "-DistDir", dist], 0, true);
     assert.equal(info.mirror.path, dirs[2]);
     assert.equal(info.eventData.participants, 2);
     const result = spawnSync("powershell.exe", ["-NoProfile", "-File", PS, ...args, "-DistDir", root],
@@ -994,6 +1042,7 @@ test("legacy wrapper forwards -VoicePython when probe succeeds and falls back wh
 
 test("check-only distinguishes manifest coverage from missing and corrupt WAV files", async t => {
   const { data, cache } = eventFixture(t);
+  const dist = distFixture(t);
   const { prepareJobs, reviewToken } = require("../server/audioPacks");
   const { timedSegments } = require("../server/audioFormat");
   const digest = bytes => require("node:crypto").createHash("sha256").update(bytes).digest("hex");
@@ -1027,7 +1076,7 @@ test("check-only distinguishes manifest coverage from missing and corrupt WAV fi
   const file = path.join(folder, "audio", sha256 + ".wav");
   const [port] = await available();
   const check = () => invoke([...offline, "--check-only", "--lottery-port", String(port),
-    "--data-dir", data, "--cache-dir", cache], 0).eventData.packs.rolesCoverage;
+    "--dist-dir", dist, "--data-dir", data, "--cache-dir", cache], 0).eventData.packs.rolesCoverage;
   for (const fault of ["missingFiles", "corruptFiles"]) {
     if (fault === "corruptFiles") fs.writeFileSync(file, Buffer.alloc(bytes.length, 1));
     const report = check();
@@ -1155,6 +1204,8 @@ test("formatErrorReason surfaces missing module detail and npm ci hint on MODULE
 
 test("verifyData separates media/pack I/O failures from lottery dataset mismatch", t => {
   const Module = require("node:module");
+  const origLoad = Module._load;
+  t.after(() => { Module._load = origLoad; });
   const root = fixture(t);
   const dataDir = path.join(root, "data");
   const cacheDir = path.join(root, "cache");
@@ -1162,8 +1213,6 @@ test("verifyData separates media/pack I/O failures from lottery dataset mismatch
   fs.mkdirSync(cacheDir);
   let stateMismatch = false;
   let videoIoError = false;
-  const origLoad = Module._load;
-  t.after(() => { Module._load = origLoad; });
   Module._load = function (request, parent, isMain) {
     if (parent?.filename === ENTRY) {
       if (request === "../csvData") {
@@ -1484,7 +1533,6 @@ for (const abort of [false, true]) {
   test(abort ? "abort while Studio starts closes the process before fetch or Voice"
     : "Studio status failure closes the ready process before rejection", async t => {
     const { service, startDependencies, closeChildren } = require(ENTRY);
-    const buildRoot = fixture(t);
     const children = [], calls = [], unhandled = [];
     const stop = new AbortController();
     const onError = err => unhandled.push(err);
@@ -1493,6 +1541,7 @@ for (const abort of [false, true]) {
       process.off("unhandledRejection", onError);
       await closeChildren(children);
     });
+    const buildRoot = fixture(t);
     const c = { studio: true, voice: true, studioPort: 5173, studioDir: ROOT, offline: true };
     const details = { studio: { viteCacheName: "stub", vite: "test" }, voice: {} };
     const script = `require("fs").writeFileSync("pid", String(process.pid));
