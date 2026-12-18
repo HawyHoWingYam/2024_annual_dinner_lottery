@@ -65,9 +65,20 @@ function normalizeCornerSize(size, fallback = "md") {
   return VALID_CORNER_SIZES.has(val) ? val : fallback;
 }
 
+function parseStrictNonNegativeInt(value) {
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function parseFiniteNumber(value) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
 function clampVolume(volume, fallback = 1) {
-  const num = Number(volume);
-  if (!Number.isFinite(num)) return fallback;
+  const num = parseFiniteNumber(volume);
+  if (num === null) return fallback;
   return Math.max(0, Math.min(1, Math.round(num * 100) / 100));
 }
 
@@ -126,10 +137,13 @@ function createDefaultShowState() {
   };
 }
 
+function awardPageSize(perPage) {
+  return Number.isSafeInteger(perPage) && perPage > 0 ? perPage : DEFAULT_AWARD_PER_PAGE;
+}
+
 function paginateWinners(winners = [], perPage = DEFAULT_AWARD_PER_PAGE) {
   const list = Array.isArray(winners) ? winners : [];
-  const effectivePerPage =
-    Number.isInteger(perPage) && perPage > 0 ? perPage : DEFAULT_AWARD_PER_PAGE;
+  const effectivePerPage = awardPageSize(perPage);
   if (list.length === 0) return [];
   const pages = [];
   for (let i = 0; i < list.length; i += effectivePerPage) {
@@ -139,53 +153,63 @@ function paginateWinners(winners = [], perPage = DEFAULT_AWARD_PER_PAGE) {
 }
 
 function findAwardSection(sections = [], sectionId) {
-  if (!sectionId) return null;
-  return (Array.isArray(sections) ? sections : []).find(s => s.sectionId === sectionId) || null;
+  const targetId = typeof sectionId === "string" ? sectionId.trim() : "";
+  if (!targetId || !Array.isArray(sections)) return null;
+  return sections.find(s => s?.sectionId === targetId) || null;
+}
+
+function awardPaging(section, award) {
+  const state = award && typeof award === "object" ? award : {};
+  const winners = Array.isArray(section.winners) ? section.winners : [];
+  const perPage = awardPageSize(section.perPage);
+  const totalPages = Math.max(1, Math.ceil(winners.length / perPage));
+  const page = Math.max(0, Math.min(Number.isInteger(state.page) ? state.page : 0, totalPages - 1));
+  const step = winners.length && state.step === "winners" ? "winners" : "cover";
+  return { winners, perPage, totalPages, page, step };
 }
 
 function buildAwardStageView(sections = [], awardState = {}) {
   const section = findAwardSection(sections, awardState?.activeSectionId);
   if (!section) return null;
 
-  const perPage =
-    Number.isInteger(section.perPage) && section.perPage > 0
-      ? section.perPage
-      : DEFAULT_AWARD_PER_PAGE;
-  const pages = paginateWinners(section.winners, perPage);
-  const totalPages = Math.max(1, pages.length);
-  const page = Math.max(0, Math.min(Number.isInteger(awardState?.page) ? awardState.page : 0, totalPages - 1));
-  const step = awardState?.step === "winners" ? "winners" : "cover";
-  const pageWinners = step === "winners" ? pages[page] || [] : [];
+  const { winners, perPage, totalPages, page, step } = awardPaging(section, awardState);
+  const globalStartIndex = step === "winners" ? page * perPage : 0;
+  const pageWinners = step === "winners" ? winners.slice(globalStartIndex, globalStartIndex + perPage) : [];
 
   return {
     sectionId: section.sectionId,
-    title: section.title,
-    subtitle: section.subtitle || "",
+    title: String(section.title ?? "").trim(),
+    subtitle: String(section.subtitle ?? "").trim(),
     step,
     page,
     totalPages,
     perPage,
-    globalStartIndex: page * perPage,
-    totalWinners: section.winners.length,
-    winners: pageWinners.map(w => ({
-      name: String(w.name || "").trim(),
-      department: String(w.department || "").trim(),
-      note: String(w.note || "").trim()
-    })),
+    globalStartIndex,
+    totalWinners: winners.length,
+    winners: pageWinners.map(entry => {
+      const w = entry && typeof entry === "object" ? entry : {};
+      return {
+        name: String(w.name ?? "").trim(),
+        department: String(w.department ?? "").trim(),
+        note: String(w.note ?? "").trim()
+      };
+    }),
     hasPrev: step === "winners",
-    hasNext: step === "cover" ? section.winners.length > 0 : page < totalPages - 1,
-    videoFile: section.videoFile || ""
+    hasNext: step === "cover" ? winners.length > 0 : page < totalPages - 1,
+    videoFile: String(section.videoFile ?? "").trim()
   };
 }
 
 function presentAwardSection(showState, sections = [], { sectionId, skipCover = false } = {}) {
-  const targetId = String(sectionId || "").trim();
+  const targetId = typeof sectionId === "string" ? sectionId.trim() : "";
   const section = findAwardSection(sections, targetId);
   if (!section) {
     return { ok: false, error: `找不到頒獎部分：${targetId || "(空白)"}` };
   }
 
-  const presented = new Set(showState.award.presentedSectionIds || []);
+  const winners = Array.isArray(section.winners) ? section.winners : [];
+  const ids = showState.award?.presentedSectionIds;
+  const presented = new Set(Array.isArray(ids) ? ids : []);
   presented.add(section.sectionId);
 
   const nextState = {
@@ -194,7 +218,7 @@ function presentAwardSection(showState, sections = [], { sectionId, skipCover = 
     stageMode: "award",
     award: {
       activeSectionId: section.sectionId,
-      step: skipCover ? "winners" : "cover",
+      step: skipCover && winners.length ? "winners" : "cover",
       page: 0,
       presentedSectionIds: Array.from(presented)
     },
@@ -218,18 +242,18 @@ function navigateAward(showState, sections = [], { action, page } = {}) {
     return { ok: false, error: "目前的頒獎部分不存在於名單中" };
   }
 
-  const perPage =
-    Number.isInteger(section.perPage) && section.perPage > 0
-      ? section.perPage
-      : DEFAULT_AWARD_PER_PAGE;
-  const pages = paginateWinners(section.winners, perPage);
-  const totalPages = Math.max(1, pages.length);
-  const currentStep = showState.award.step === "winners" ? "winners" : "cover";
-  const currentPage = Math.max(0, Math.min(showState.award.page || 0, totalPages - 1));
+  const { winners, totalPages, step: currentStep, page: currentPage } = awardPaging(section, showState.award);
 
   let nextStep = currentStep;
   let nextPage = currentPage;
   const normalizedAction = String(action || "").trim().toLowerCase();
+
+  if (!winners.length) {
+    if (normalizedAction === "goto") return { ok: false, error: "這個頒獎部分目前沒有得獎名單頁面" };
+    if (["next", "advance", "reveal"].includes(normalizedAction)) {
+      return { ok: true, changed: false, showState };
+    }
+  }
 
   if (normalizedAction === "reveal") {
     nextStep = "winners";
@@ -256,9 +280,9 @@ function navigateAward(showState, sections = [], { action, page } = {}) {
       return { ok: true, changed: false, showState };
     }
   } else if (normalizedAction === "goto") {
-    const parsedPage = Number(page);
-    if (!Number.isInteger(parsedPage) || parsedPage < 0 || parsedPage >= totalPages) {
-      return { ok: false, error: `無效的頁碼：${page}（有效範圍 1 至 ${totalPages}）` };
+    const parsedPage = parseStrictNonNegativeInt(page);
+    if (parsedPage === null || parsedPage >= totalPages) {
+      return { ok: false, error: `無效的頁碼：${typeof page === "object" ? "?" : String(page)}（有效範圍 0 至 ${totalPages - 1}）` };
     }
     nextStep = "winners";
     nextPage = parsedPage;
@@ -325,44 +349,31 @@ function clearPresentedAwards(showState) {
 }
 
 function reconcileAwardStateWithSections(showState, sections = []) {
-  const validIds = new Set((Array.isArray(sections) ? sections : []).map(s => s.sectionId));
-  const filteredPresented = (showState.award.presentedSectionIds || []).filter(id => validIds.has(id));
-  const activeId = showState.award.activeSectionId;
-
-  if (showState.stageMode === "award" && (!activeId || !validIds.has(activeId))) {
-    return {
-      ...showState,
-      showSeq: showState.showSeq + 1,
-      stageMode: "lottery",
-      award: {
-        activeSectionId: null,
-        step: "cover",
-        page: 0,
-        presentedSectionIds: filteredPresented
-      }
-    };
-  }
-
-  if (activeId && validIds.has(activeId)) {
-    const section = findAwardSection(sections, activeId);
-    const totalPages = Math.max(1, paginateWinners(section.winners, section.perPage).length);
-    const clampedPage = Math.max(0, Math.min(showState.award.page || 0, totalPages - 1));
-    return {
-      ...showState,
-      award: {
-        ...showState.award,
-        page: clampedPage,
-        presentedSectionIds: filteredPresented
-      }
-    };
-  }
+  const validIds = new Set((Array.isArray(sections) ? sections : [])
+    .filter(s => typeof s?.sectionId === "string" && s.sectionId)
+    .map(s => s.sectionId));
+  const { activeSectionId, presentedSectionIds } = showState.award;
+  const filtered = Array.isArray(presentedSectionIds)
+    ? presentedSectionIds.filter(id => validIds.has(id)) : [];
+  const section = findAwardSection(sections, activeSectionId);
+  const { page, step } = section ? awardPaging(section, showState.award) : { page: 0, step: "cover" };
+  const changed = section
+    ? page !== showState.award.page || step !== showState.award.step
+    : showState.stageMode === "award";
 
   return {
     ...showState,
+    ...(changed && {
+      showSeq: showState.showSeq + 1,
+      avatar: { ...showState.avatar, activeAwardHighlightIndex: -1, speakingText: "" }
+    }),
+    stageMode: !section && showState.stageMode === "award" ? "lottery" : showState.stageMode,
     award: {
       ...showState.award,
-      activeSectionId: null,
-      presentedSectionIds: filteredPresented
+      activeSectionId: section?.sectionId ?? null,
+      step,
+      page,
+      presentedSectionIds: filtered
     }
   };
 }
@@ -531,8 +542,8 @@ function applyVideoControl(showState, playlist = [], command = {}, context = {})
     if (!prev.active) {
       return { ok: false, error: "目前沒有播放中的影片可供跳轉進度" };
     }
-    const targetSec = Number(command.seekTargetSec);
-    if (!Number.isFinite(targetSec) || targetSec < 0) {
+    const targetSec = parseFiniteNumber(command.seekTargetSec);
+    if (targetSec === null || targetSec < 0) {
       return { ok: false, error: "無效的跳轉時間秒數" };
     }
     return {
@@ -660,15 +671,18 @@ function presentAwardWithLinkedVideo(
   showState,
   sections = [],
   playlist = [],
-  { sectionId, skipCover = true, playLinkedVideo = false, videoMode = "corner" } = {}
+  options = {},
+  context = {}
 ) {
+  const { sectionId, skipCover = true, playLinkedVideo = false, videoMode = "corner",
+    expectedVideoCommandSeq, expectedLiveRevision } = options;
   const awardResult = presentAwardSection(showState, sections, { sectionId, skipCover });
   if (!awardResult.ok) {
     return awardResult;
   }
 
   let nextState = awardResult.showState;
-  const linkedFilename = awardResult.section.videoFile;
+  const linkedFilename = typeof awardResult.section.videoFile === "string" ? awardResult.section.videoFile.trim() : "";
   if (playLinkedVideo && !linkedFilename) {
     return { ok: false, error: "這個頒獎部分未設定關聯影片，請選擇只上屏或先指定影片" };
   }
@@ -676,11 +690,13 @@ function presentAwardWithLinkedVideo(
     const videoResult = applyVideoControl(nextState, playlist, {
       action: "load-play",
       filename: linkedFilename,
-      mode: normalizeVideoMode(videoMode, "corner")
-    });
+      mode: normalizeVideoMode(videoMode, "corner"),
+      expectedVideoCommandSeq,
+      expectedLiveRevision
+    }, context);
     if (!videoResult.ok) {
       return {
-        ok: false,
+        ...videoResult,
         error: `已找到頒獎部分，但關聯影片無法播放：${videoResult.error}`
       };
     }
@@ -695,7 +711,7 @@ function reconcileVideoStateWithPlaylist(showState, playlist = []) {
   const activeFile = showState.video.filename;
   if (!activeFile) return showState;
 
-  const matched = items.find(item => item.filename === activeFile);
+  const matched = items.find(item => item?.filename === activeFile);
   if (!matched) {
     if (!showState.video.active) {
       return {
@@ -712,7 +728,13 @@ function reconcileVideoStateWithPlaylist(showState, playlist = []) {
     return {
       ...showState,
       showSeq: showState.showSeq + 1,
-      telemetry: { ...showState.telemetry, commandSeq: showState.video.commandSeq + 1, status: "stopped" },
+      telemetry: {
+        ...showState.telemetry,
+        commandSeq: showState.video.commandSeq + 1,
+        status: "stopped",
+        currentTime: 0,
+        autoplayMuted: false
+      },
       video: {
         ...showState.video,
         active: false,
@@ -744,35 +766,32 @@ function reconcileVideoStateWithPlaylist(showState, playlist = []) {
 
 function applyVideoTelemetry(showState, payload = {}) {
   const video = showState.video;
-  const seq = Number(payload.commandSeq);
-  if ((payload.commandSeq != null && (!Number.isFinite(seq) || seq !== video.commandSeq)) ||
-      (video.active && payload.filename && payload.filename !== video.filename) ||
-      (!video.active && (payload.ended === true ||
-        ["playing", "paused", "autoplay-muted", "ended-hold"].includes(payload.status)))) {
+  const data = payload && typeof payload === "object" ? payload : {};
+  const seq = parseStrictNonNegativeInt(data.commandSeq);
+  if ((data.commandSeq != null && (seq === null || seq !== video.commandSeq)) ||
+      (video.active && data.filename && data.filename !== video.filename) ||
+      (!video.active && (data.ended === true ||
+        ["playing", "paused", "autoplay-muted", "ended-hold"].includes(data.status)))) {
     return { showState, stateChanged: false, ignored: true };
   }
   const nowIso = new Date().toISOString();
   const prevTel = showState.telemetry;
-  const nextCurrentTime = Number.isFinite(Number(payload.currentTime))
-    ? Math.max(0, Number(payload.currentTime))
-    : prevTel.currentTime;
-  const nextDuration = Number.isFinite(Number(payload.duration))
-    ? Math.max(0, Number(payload.duration))
-    : prevTel.duration;
+  const nextCurrentTime = Math.max(0, parseFiniteNumber(data.currentTime) ?? prevTel.currentTime);
+  const nextDuration = Math.max(0, parseFiniteNumber(data.duration) ?? prevTel.duration);
 
   let nextState = {
     ...showState,
     telemetry: {
       commandSeq: video.commandSeq,
-      filename: typeof payload.filename === "string" ? payload.filename : prevTel.filename,
-      status: typeof payload.status === "string" ? payload.status : prevTel.status,
+      filename: typeof data.filename === "string" ? data.filename : prevTel.filename,
+      status: typeof data.status === "string" ? data.status : prevTel.status,
       currentTime: Math.round(nextCurrentTime * 100) / 100,
       duration: Math.round(nextDuration * 100) / 100,
       autoplayMuted:
-        payload.autoplayMuted !== undefined ? Boolean(payload.autoplayMuted) : prevTel.autoplayMuted,
+        data.autoplayMuted !== undefined ? Boolean(data.autoplayMuted) : prevTel.autoplayMuted,
       stageAudioUnlocked:
-        payload.stageAudioUnlocked !== undefined
-          ? Boolean(payload.stageAudioUnlocked)
+        data.stageAudioUnlocked !== undefined
+          ? Boolean(data.stageAudioUnlocked)
           : prevTel.stageAudioUnlocked,
       reportedAt: nowIso
     }
@@ -781,7 +800,7 @@ function applyVideoTelemetry(showState, payload = {}) {
   let stateChanged = false;
   const matchesActiveVideo = video.active && !video.loop;
 
-  if (payload.ended === true && matchesActiveVideo) {
+  if (data.ended === true && matchesActiveVideo) {
     if (showState.video.endBehavior === "auto-hide") {
       nextState = {
         ...nextState,
@@ -857,15 +876,28 @@ function buildStageVideoView(showState, playlist = []) {
   };
 }
 
+function normalizeStudioUrl(raw) {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return "";
+  try {
+    const { protocol } = new URL(value);
+    if (protocol !== "http:" && protocol !== "https:") return "";
+    return value.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
 function buildStageAvatarView(
   showState,
   { studioUrl = "http://127.0.0.1:5173", live2dOnline = null } = {}
 ) {
   const av = showState.avatar || {};
+  const baseUrl = normalizeStudioUrl(studioUrl);
   const suppressedByVideo = Boolean(showState.video && showState.video.active);
   return {
     enabled: Boolean(av.enabled),
-    online: typeof live2dOnline === "boolean" ? live2dOnline : null,
+    online: !baseUrl ? false : (typeof live2dOnline === "boolean" ? live2dOnline : null),
     suppressedByVideo,
     mode: av.mode === "manual" ? "manual" : "auto",
     slotOverride: av.slotOverride || null,
@@ -878,7 +910,9 @@ function buildStageAvatarView(
     speakingText: av.speakingText || "",
     expression: av.expression || "default",
     props: Array.isArray(av.props) ? av.props : [],
-    embedUrl: `${String(studioUrl).replace(/\/+$/, "")}/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary${process.env.MC_INFERENCE === "cpu" ? "&inference=cpu" : ""}`
+    embedUrl: baseUrl
+      ? `${baseUrl}/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary${process.env.MC_INFERENCE === "cpu" ? "&inference=cpu" : ""}`
+      : ""
   };
 }
 
@@ -904,14 +938,15 @@ function advanceVideoBoundary(showState, disable, panic = false) {
 }
 
 function applyAvatarControl(showState, command = {}) {
-  const action = String(command.action || "").trim().toLowerCase();
+  const cmd = command && typeof command === "object" ? command : {};
+  const action = String(cmd.action || "").trim().toLowerCase();
   const prev = showState.avatar;
 
   if (action === "set-draw-key-lock") {
     return {
       ok: true,
       interruptRequired: false,
-      showState: { ...showState, showSeq: showState.showSeq + 1, drawKeyLocked: Boolean(command.locked) }
+      showState: { ...showState, showSeq: showState.showSeq + 1, drawKeyLocked: Boolean(cmd.locked) }
     };
   }
 
@@ -936,7 +971,7 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "restore" || action === "set-enabled") {
-    const nextEnabled = action === "restore" ? true : Boolean(command.enabled);
+    const nextEnabled = action === "restore" ? true : Boolean(cmd.enabled);
     return {
       ok: true,
       interruptRequired: !nextEnabled,
@@ -956,7 +991,7 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "set-slot") {
-    const rawSlot = command.slotOverride ? String(command.slotOverride).trim().toLowerCase() : "";
+    const rawSlot = cmd.slotOverride ? String(cmd.slotOverride).trim().toLowerCase() : "";
     if (!rawSlot || rawSlot === "auto") {
       return {
         ok: true,
@@ -991,7 +1026,7 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "set-voice") {
-    const vId = String(command.voiceId || "").trim();
+    const vId = String(cmd.voiceId || "").trim();
     if (!VALID_AVATAR_VOICES.has(vId)) {
       return { ok: false, error: `不支援的 AI MC 聲線：${vId || "(空白)"}` };
     }
@@ -1010,7 +1045,7 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "set-lottery-mute") {
-    const muted = Boolean(command.muted);
+    const muted = Boolean(cmd.muted);
     return {
       ok: true,
       interruptRequired: muted && showState.stageMode === "lottery",
@@ -1026,7 +1061,7 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "set-award-presenter") {
-    const mode = String(command.presenterMode || "").trim().toLowerCase();
+    const mode = String(cmd.presenterMode || "").trim().toLowerCase();
     if (mode !== "aimc" && mode !== "video") {
       return { ok: false, error: `不支援的頒獎主持模式：${mode || "(空白)"}` };
     }
@@ -1047,10 +1082,10 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "set-expression") {
-    const expr = String(command.expression || "default").trim().toLowerCase();
+    const expr = String(cmd.expression || "default").trim().toLowerCase();
     const safeExpr = VALID_AVATAR_EXPRESSIONS.has(expr) ? expr : "default";
-    const incomingProps = Array.isArray(command.props)
-      ? command.props.filter(p => VALID_AVATAR_PROPS.has(p))
+    const incomingProps = Array.isArray(cmd.props)
+      ? cmd.props.filter(p => VALID_AVATAR_PROPS.has(p))
       : prev.props;
     return {
       ok: true,
@@ -1068,8 +1103,8 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "set-award-highlight") {
-    const idx = Number.isInteger(command.index) ? command.index : -1;
-    const text = typeof command.text === "string" ? command.text : "";
+    const idx = Number.isInteger(cmd.index) && cmd.index >= 0 ? cmd.index : -1;
+    const text = typeof cmd.text === "string" ? cmd.text : "";
     if (prev.activeAwardHighlightIndex === idx && prev.speakingText === text) {
       return { ok: true, interruptRequired: false, showState };
     }

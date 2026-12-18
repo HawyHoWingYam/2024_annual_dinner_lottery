@@ -261,3 +261,186 @@ test("panic-hide pauses audible video, fences stale ends and requires explicit p
   assert.equal(restored.video.status, "paused");
   assert.equal(applyVideoControl(restored, list, { action: "play" }).showState.video.status, "playing");
 });
+
+const {
+  findAwardSection, reconcileAwardStateWithSections, clampVolume,
+  reconcileVideoStateWithPlaylist, applyAvatarControl
+} = require("./showController");
+
+test("stage avatar stays offline for invalid studio URLs and preserves valid studio status", () => {
+  const { buildStageAvatarView } = require("./showController");
+  const state = createDefaultShowState();
+  for (const studioUrl of [null, "", "   ", 123, "not-a-url", "javascript:alert(1)", "ftp://studio.test"]) {
+    for (const live2dOnline of [null, true, false]) {
+      const view = buildStageAvatarView(state, { studioUrl, live2dOnline });
+      assert.equal(view.embedUrl, "");
+      assert.equal(view.online, false);
+    }
+  }
+
+  const suffix = "/?mode=pet&character=onigiri_mc&stage=1&externalAudio=1&role=stage_primary" +
+    (process.env.MC_INFERENCE === "cpu" ? "&inference=cpu" : "");
+  const local = "http://127.0.0.1:5173";
+  const defaults = buildStageAvatarView(state);
+  assert.equal(defaults.embedUrl, local + suffix);
+  assert.equal(defaults.online, null);
+  for (const base of [local, "https://studio.test"]) {
+    for (const live2dOnline of [null, true, false]) {
+      const view = buildStageAvatarView(state, { studioUrl: ` ${base}/// `, live2dOnline });
+      assert.equal(view.embedUrl, base + suffix);
+      assert.equal(view.online, live2dOnline);
+    }
+  }
+});
+
+test("pagination uses safe sizes and preserves exact and partial pages", () => {
+  const list = Array.from({ length: 11 }, (_, i) => i);
+  for (const size of [0, -1, NaN, Infinity, 1.5, "2", null, undefined, 2 ** 53]) {
+    assert.deepEqual(paginateWinners(list, size), [list.slice(0, 10), [10]]);
+  }
+  for (const input of [null, {}, "abc", []]) assert.deepEqual(paginateWinners(input), []);
+  assert.deepEqual(paginateWinners([1, 2, 3, 4], 2), [[1, 2], [3, 4]]);
+  assert.deepEqual(paginateWinners([1, 2, 3], 2), [[1, 2], [3]]);
+  assert.deepEqual(paginateWinners([1, 2], 1), [[1], [2]]);
+});
+
+test("section selection trims strings only and normalizes presentation history", () => {
+  const state = createDefaultShowState();
+  const sections = [null, undefined, {}, { sectionId: "[object Object]" }, { sectionId: "1" }, ...SAMPLE_SECTIONS];
+  for (const sectionId of [1, {}, ["AWD-01"], null, undefined, " ", ""]) {
+    assert.equal(findAwardSection(sections, sectionId), null);
+    assert.equal(presentAwardSection(state, sections, { sectionId }).ok, false);
+  }
+  const sectionId = " AWD-01 ";
+  assert.equal(findAwardSection(sections, sectionId), SAMPLE_SECTIONS[0]);
+  for (const history of [{}, "bad", ["AWD-01", "AWD-01"]]) {
+    state.award.presentedSectionIds = history;
+    const result = presentAwardSection(state, sections, { sectionId });
+    assert.deepEqual(result.showState.award.presentedSectionIds, ["AWD-01"]);
+  }
+});
+
+test("empty or malformed winner lists stay on cover for all forward actions", () => {
+  for (const winners of [undefined, null, [], "bad", { length: 1 }]) {
+    const sections = [{ sectionId: "S", winners }];
+    const { showState } = presentAwardSection(createDefaultShowState(), sections, { sectionId: "S", skipCover: true });
+    assert.equal(showState.award.step, "cover");
+    const view = buildAwardStageView(sections, { ...showState.award, step: "winners", page: 4 });
+    assert.deepEqual([view.step, view.page, view.globalStartIndex, view.hasPrev, view.hasNext, view.winners],
+      ["cover", 0, 0, false, false, []]);
+    for (const action of ["next", "advance", "reveal"]) {
+      assert.deepEqual(navigateAward(showState, sections, { action }), { ok: true, changed: false, showState });
+    }
+    assert.deepEqual(navigateAward(showState, sections, { action: "goto", page: 0 }),
+      { ok: false, error: "這個頒獎部分目前沒有得獎名單頁面" });
+  }
+});
+
+test("stage view projects only trimmed public fields and clamps page offsets", () => {
+  const winner = { name: " A ", department: " B ", note: " C ", winnerId: "id", pronunciation: "alias",
+    ticketNo: "T", participantId: "P", pool: "FT", tier: "Grand", extra: true };
+  const sections = [{ sectionId: "S", title: 42, subtitle: " Sub ", videoFile: " v.mp4 ",
+    perPage: 2, winners: [winner, null, undefined, 5, winner] }];
+  const view = (page, step = "winners") => buildAwardStageView(sections, { activeSectionId: "S", step, page });
+  const empty = { name: "", department: "", note: "" };
+  assert.deepEqual(view(0).winners, [{ name: "A", department: "B", note: "C" }, empty]);
+  assert.deepEqual(view(1).winners, [empty, empty]);
+  assert.deepEqual([view(0).title, view(0).subtitle, view(0).videoFile], ["42", "Sub", "v.mp4"]);
+  for (const page of [-2, 0, 1.5, "1", NaN]) {
+    assert.deepEqual([view(page).page, view(page).globalStartIndex], [0, 0]);
+  }
+  assert.deepEqual([view(99).page, view(99).globalStartIndex], [2, 4]);
+  assert.equal(view(2, "cover").globalStartIndex, 0);
+});
+
+test("goto accepts only in-range safe integers and decimal digit strings", () => {
+  const state = presentAwardSection(createDefaultShowState(), SAMPLE_SECTIONS, { sectionId: "AWD-01" }).showState;
+  const go = page => navigateAward(state, SAMPLE_SECTIONS, { action: "goto", page });
+  for (const page of ["", "   ", null, undefined, false, true, [], [1], {}, -1, 1.5, 2, "1.0", "1e0", "+1", Infinity]) {
+    const result = go(page);
+    assert.equal(result.ok, false);
+    assert.match(result.error, /^無效的頁碼：/);
+  }
+  for (const page of [0, 1, "1", " 01 "]) assert.equal(go(page).showState.award.page, Number(page));
+  state.award = { ...state.award, step: "winners", page: 0.5 };
+  assert.equal(navigateAward(state, SAMPLE_SECTIONS, { action: "next" }).showState.award.page, 1);
+});
+
+test("reconciliation clears stale speech and highlights once on deletion, shrink or emptying", () => {
+  const state = createDefaultShowState();
+  state.stageMode = "award";
+  state.award = { activeSectionId: "S", page: 2, step: "winners", presentedSectionIds: ["S", "T", "gone"] };
+  Object.assign(state.avatar, { activeAwardHighlightIndex: 4, speakingText: "old" });
+  const other = [null, undefined, {}, { sectionId: "T" }];
+  for (const [count, mode, step, page] of [[null, "lottery", "cover", 0], [2, "award", "winners", 1], [0, "award", "cover", 0]]) {
+    const sections = count === null ? other : [...other, { sectionId: "S", perPage: 1, winners: Array(count).fill({}) }];
+    const next = reconcileAwardStateWithSections(state, sections);
+    assert.equal(next.stageMode, mode);
+    assert.deepEqual(next.award, { activeSectionId: count === null ? null : "S", step, page,
+      presentedSectionIds: count === null ? ["T"] : ["S", "T"] });
+    assert.equal(next.showSeq, state.showSeq + 1);
+    assert.equal(next.avatar.activeAwardHighlightIndex, -1);
+    assert.equal(next.avatar.speakingText, "");
+    assert.deepEqual(reconcileAwardStateWithSections(next, sections), next);
+  }
+  const inactive = reconcileAwardStateWithSections({ ...state, stageMode: "lottery" }, other);
+  assert.deepEqual(inactive.award, { activeSectionId: null, step: "cover", page: 0, presentedSectionIds: ["T"] });
+});
+
+test("linked playback failures are atomic and forward both revision conflicts", () => {
+  const state = createDefaultShowState();
+  const play = (input, videoFile, options = {}) => presentAwardWithLinkedVideo(input,
+    [{ ...SAMPLE_SECTIONS[0], videoFile }], SAMPLE_PLAYLIST,
+    { sectionId: "AWD-01", playLinkedVideo: true, ...options }, { liveRevision: 7 });
+  for (const [input, file, options] of [
+    [applyAvatarControl(state, { action: "panic-hide" }).showState, "readout.mp4"],
+    [state, undefined], [state, "  "], [state, "missing.mp4"],
+    [state, "readout.mp4", { expectedVideoCommandSeq: 1 }],
+    [state, "readout.mp4", { expectedLiveRevision: 6 }]
+  ]) {
+    const before = structuredClone(input);
+    const result = play(input, file, options);
+    assert.equal(result.ok, false);
+    assert.deepEqual(input, before);
+    if (options) assert.deepEqual([result.conflict, result.status, result.code], [true, 409, "STALE_VIDEO_COMMAND"]);
+  }
+  assert.equal(play(state, "readout.mp4", { expectedLiveRevision: 7, expectedVideoCommandSeq: 0 }).ok, true);
+});
+
+test("volume, seek and telemetry avoid implicit numeric coercion", () => {
+  const state = applyVideoControl(createDefaultShowState(), SAMPLE_PLAYLIST, { action: "load-play" }).showState;
+  Object.assign(state.telemetry, { currentTime: 12, duration: 60 });
+  const seek = seekTargetSec => applyVideoControl(state, SAMPLE_PLAYLIST, { action: "seek", seekTargetSec });
+  for (const value of ["", " ", null, undefined, true, false, [], [1], {}, Symbol(), NaN, Infinity]) {
+    assert.equal(clampVolume(value, 0.4), 0.4);
+    assert.deepEqual(seek(value), { ok: false, error: "無效的跳轉時間秒數" });
+    const { telemetry } = applyVideoTelemetry(state, { currentTime: value, duration: value }).showState;
+    assert.deepEqual([telemetry.currentTime, telemetry.duration], [12, 60]);
+  }
+  assert.equal(seek(-1).ok, false);
+  assert.equal(seek("1.25").showState.video.seekTargetSec, 1.25);
+  assert.equal(clampVolume("0.25"), 0.25);
+  assert.equal(applyVideoTelemetry(state, null).showState.telemetry.currentTime, 12);
+  for (const commandSeq of ["", " ", true, false, [1], 1.5, "1.0", "1e0", -1, Symbol()]) {
+    assert.equal(applyVideoTelemetry(state, { commandSeq, ended: true }).ignored, true);
+  }
+  for (const commandSeq of [null, "1", 1]) {
+    const { telemetry } = applyVideoTelemetry(state, { commandSeq, currentTime: "2", duration: "30" }).showState;
+    assert.deepEqual([telemetry.currentTime, telemetry.duration], [2, 30]);
+  }
+});
+
+test("playlist removal resets playback telemetry and avatar indices respect the sentinel", () => {
+  const state = applyVideoControl(createDefaultShowState(), SAMPLE_PLAYLIST, { action: "load-play" }).showState;
+  Object.assign(state.telemetry, { currentTime: 10, autoplayMuted: true });
+  assert.equal(reconcileVideoStateWithPlaylist(state, [null, ...SAMPLE_PLAYLIST]), state);
+  const stopped = reconcileVideoStateWithPlaylist(state, [undefined, null]);
+  assert.equal(stopped.video.active, false);
+  assert.deepEqual([stopped.telemetry.status, stopped.telemetry.currentTime, stopped.telemetry.autoplayMuted],
+    ["stopped", 0, false]);
+  assert.equal(applyAvatarControl(state, null).ok, false);
+  for (const index of [-10, -1, 0, 2, 1.5]) {
+    const result = applyAvatarControl(state, { action: "set-award-highlight", index });
+    assert.equal(result.showState.avatar.activeAwardHighlightIndex, [0, 2].includes(index) ? index : -1);
+  }
+});
