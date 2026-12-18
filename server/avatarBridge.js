@@ -1,5 +1,6 @@
 const DEFAULT_STUDIO_URL = resolveStudioUrl(process.env.LIVE2D_STUDIO_URL);
 const TARGET_CHARACTER_ID = "onigiri_mc";
+const MAX_RESPONSE_BYTES = 256 * 1024;
 
 const ALL_AVATAR_PROPS = Object.freeze([
   "prop_golden_onigiri",
@@ -264,6 +265,8 @@ function parseLoopbackUrl(raw) {
       !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i.test(raw)) return null;
   try {
     const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname.toLowerCase())) return null;
     return url.port === "0" || url.username || url.password ? null : url;
   } catch { return null; }
 }
@@ -294,15 +297,81 @@ function studioError(message, isOffline = true, status) {
   return Object.assign(new Error(message), { isOffline, status });
 }
 
+async function cancelBody(response) {
+  try { await response?.body?.cancel?.(); } catch { /* Already closed or aborted. */ }
+}
+
+async function readBoundedJson(response, signal, maxBytes) {
+  const oversized = () => Object.assign(studioError("Studio 回應過大", true, response.status), { oversized: true });
+  if (typeof response.headers?.get === "function") {
+    const length = Number(response.headers.get("content-length"));
+    if (Number.isFinite(length) && length > maxBytes) {
+      await cancelBody(response);
+      throw oversized();
+    }
+  }
+
+  if (typeof response.body?.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    const cancel = async () => {
+      try { await reader.cancel(); } catch { /* Preserve the original failure. */ }
+    };
+    // Also unblock pending reads on streams that ignore the fetch signal.
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        signal.throwIfAborted();
+        if (done) break;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        totalBytes += chunk.byteLength;
+        if (totalBytes > maxBytes) throw oversized();
+        if (chunk.byteLength) chunks.push(chunk);
+      }
+    } catch (err) {
+      if (!signal.aborted) await cancel();
+      throw err;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      reader.releaseLock();
+    }
+    return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8"));
+  }
+
+  // Lightweight fetch substitutes may expose only text() or json().
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    signal.throwIfAborted();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) throw oversized();
+    return JSON.parse(text);
+  }
+  if (typeof response.json === "function") return response.json();
+}
+
+function parseDeliveredTo(data) {
+  return Number.isInteger(data?.deliveredTo) && data.deliveredTo >= 0 ? data.deliveredTo : null;
+}
+
+function deliveryMetadata(response) {
+  const deliveredTo = parseDeliveredTo(response);
+  return deliveredTo === null ? {} : { deliveredTo, delivered: deliveredTo > 0 };
+}
+
 function createAvatarBridge({
   studioUrl = DEFAULT_STUDIO_URL,
   fetchImpl = globalThis.fetch,
   autoSelect = true,
   statusTtlMs = 2500,
+  maxResponseBytes = MAX_RESPONSE_BYTES,
   timeoutMs
 } = {}) {
   const baseUrl = parseStudioOrigin(studioUrl);
   const ttl = boundedMs(statusTtlMs, 2500);
+  const maxBytes = Number.isFinite(maxResponseBytes) && maxResponseBytes > 0
+    ? Math.max(1024, Math.min(1024 * 1024, Math.floor(maxResponseBytes))) : MAX_RESPONSE_BYTES;
   const disconnected = { characterId: null, expressions: [], props: [], clientReady: false, connectedClients: 0 };
   let cachedHealth = { ...disconnected, online: false, studioUrl: baseUrl, checkedAt: 0, lastError: null };
   let statusVerifiedAt = 0;
@@ -326,10 +395,9 @@ function createAvatarBridge({
     let timer;
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => {
-        reject(timedOut());
         controller.abort();
+        reject(timedOut());
       }, boundedMs(limit, 1800));
-      timer.unref?.();
     });
     async function send() {
       const response = await fetchImpl(baseUrl + pathname, {
@@ -340,21 +408,32 @@ function createAvatarBridge({
         signal: controller.signal,
         redirect: "error"
       });
-      if (controller.signal.aborted) throw timedOut();
+      if (controller.signal.aborted) {
+        await cancelBody(response);
+        throw timedOut();
+      }
       let data;
-      try { data = await response.json(); }
-      catch (err) { if (aborted(err)) throw timedOut(); }
+      try {
+        data = await readBoundedJson(response, controller.signal, maxBytes);
+      } catch (err) {
+        if (err?.oversized) throw err;
+        if (aborted(err)) throw timedOut();
+        // Preserve HTTP errors even when the body is not JSON.
+      }
       if (controller.signal.aborted) throw timedOut();
       const { status } = response;
       if (!response.ok || data?.ok === false) {
         throw studioError(data?.error || "HTTP " + status, !response.ok && !(status >= 400 && status < 500), status);
       }
-      if (!data || typeof data !== "object" || Array.isArray(data)) throw studioError("Studio 未回傳有效 JSON");
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw studioError("Studio 未回傳有效 JSON", true, status);
       return data;
     }
     try {
-      return await Promise.race([send(), deadline]);
+      const sendPromise = send();
+      sendPromise.catch(() => {});
+      return await Promise.race([sendPromise, deadline]);
     } catch (err) {
+      if (err?.oversized) throw err;
       if (aborted(err)) throw timedOut();
       if (err?.isOffline !== undefined) throw err;
       throw studioError(err?.message || String(err));
@@ -458,7 +537,7 @@ function createAvatarBridge({
     try {
       const response = await requestJson(pathname, { body, timeoutMs: timeoutMs ?? limit });
       record(seq);
-      return { ok: true, response };
+      return { ok: true, ...deliveryMetadata(response), response };
     } catch (err) {
       record(seq, err);
       return failure(err);
@@ -522,7 +601,7 @@ function createAvatarBridge({
   async function interrupt({ resetState = true, clearProps = true } = {}) {
     const seq = beginCommand();
     const limit = boundedMs(timeoutMs, 1200);
-    let response, interruptError, resetError;
+    let response, resetResponse, interruptError, resetError;
     try {
       response = await requestJson("/api/agent/interrupt", {
         body: { resetState: Boolean(resetState) }, timeoutMs: limit
@@ -532,7 +611,7 @@ function createAvatarBridge({
     }
     if (clearProps && !interruptError?.isOffline) {
       try {
-        await requestJson("/api/agent/state", {
+        resetResponse = await requestJson("/api/agent/state", {
           body: {
             state: "idle",
             expression: mapLogicalExpressionToStudio("neutral"),
@@ -551,9 +630,15 @@ function createAvatarBridge({
       };
     }
     if (resetError) {
-      return { ...failure(resetError), partial: true, interrupted: true, propsCleared: false, response };
+      return { ...failure(resetError), partial: true, interrupted: true, propsCleared: false,
+        ...deliveryMetadata(response), response };
     }
-    return { ok: true, interrupted: true, propsCleared: Boolean(clearProps), response };
+    const resetDeliveredTo = parseDeliveredTo(resetResponse);
+    return {
+      ok: true, interrupted: true, propsCleared: Boolean(clearProps), ...deliveryMetadata(response),
+      ...(resetDeliveredTo !== null ? { resetDeliveredTo, resetDelivered: resetDeliveredTo > 0 } : {}),
+      response
+    };
   }
 
   return {
@@ -567,6 +652,7 @@ function createAvatarBridge({
 }
 
 module.exports = {
+  MAX_RESPONSE_BYTES,
   parseStudioOrigin,
   resolveStudioUrl,
   boundedMs,
