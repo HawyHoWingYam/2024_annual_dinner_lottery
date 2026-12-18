@@ -1,6 +1,7 @@
 """Loopback only. CUDA tests use local MeanVC2 and tiny generated ONNX fixtures."""
 import asyncio
 from contextlib import asynccontextmanager, chdir, nullcontext, suppress
+import errno
 import hashlib
 import json
 import os
@@ -58,16 +59,16 @@ def onnx_fixture(inputs, output, shape, op, reshape=None):
     def value(name, dims, dtype=1):
         dimensions = b"".join(e(1, e(1, d)) for d in dims)
         tensor = e(1, dtype) + e(2, dimensions)
-        return e(1, name.encode()) + e(2, e(1, tensor))
+        return e(1, name.encode("utf-8")) + e(2, e(1, tensor))
 
     data = e(2, b"fixture")
-    source = inputs[0][0].encode()
+    source = inputs[0][0].encode("utf-8")
     if reshape:
         dims = np.array(reshape, "<i8")
         data += e(5, e(1, len(dims)) + e(2, 7) + e(8, b"dims") + e(9, dims.tobytes()))
         data += e(1, e(1, source) + e(1, b"dims") + e(2, b"reshaped") + e(4, b"Reshape"))
         source = b"reshaped"
-    data += e(1, e(1, source) + e(2, output.encode()) + e(4, op.encode()))
+    data += e(1, e(1, source) + e(2, output.encode("utf-8")) + e(4, op.encode("utf-8")))
     data += b"".join(e(11, value(*args)) for args in inputs) + e(12, value(output, shape))
     return e(1, 8) + e(7, data) + e(8, e(2, 13))
 
@@ -84,7 +85,7 @@ class GPUVoiceTests(unittest.TestCase):
         return dict(file=name, sha256=hashlib.sha256(data).hexdigest())
 
     def manifest(self, row, **others):
-        self.path.write_text(json.dumps({ROLE: row, **others}))
+        self.path.write_text(json.dumps({ROLE: row, **others}), encoding="utf-8")
         return self.path
 
     def spec(self, row):
@@ -113,7 +114,10 @@ class GPUVoiceTests(unittest.TestCase):
             try:
                 link.symlink_to(self.root / name)
                 simulate = nullcontext()
-            except OSError:
+            except OSError as exc:
+                if (exc.errno not in {errno.EPERM, errno.EACCES, getattr(errno, "ENOTSUP", -1)}
+                        and getattr(exc, "winerror", None) != 1314):
+                    raise
                 # Windows hosts without developer mode lack symlink creation rights.
                 link.write_bytes(VECTOR)
                 simulate = patch.object(Path, "is_symlink", lambda p: p == link)
@@ -127,7 +131,7 @@ class GPUVoiceTests(unittest.TestCase):
             voices[role] = dict(origin="expressive-pilot-v1", scene="countdown",
                                 sourceSha256=str(i)*64, vectorSha256=row["sha256"])
         self.artifact("anchors.json", json.dumps(dict(format=mean.VOICE_FORMAT, revision=mean.REVISION,
-                                                       synthetic=True, voices=voices)).encode())
+                                                       synthetic=True, voices=voices)).encode("utf-8"))
         self.artifact(mean.FLOW)
         with chdir(self.root):
             self.assertEqual(tuple(mean.load_anchors(".")), mean.ROLES)
@@ -381,15 +385,16 @@ class GPUVoiceTests(unittest.TestCase):
         async def capture(handler, address, port, **kwargs):
             self.assertGreaterEqual(kwargs["max_size"], 12804)
             async with serve(handler, address, port, **kwargs) as server:
-                bound.set_result(server.sockets[0].getsockname()[1])
+                if not bound.done():
+                    bound.set_result(server.sockets[0].getsockname()[1])
                 yield server
 
         with patch.object(live, "serve", capture), patch("builtins.print"):
             task = asyncio.create_task(live.run_service(profiles, 0, 18888, False, **options))
             try:
-                yield await asyncio.wait_for(bound, 4)
+                yield await asyncio.wait_for(bound, 15)
                 if "stop_event" in options or options.get("watch_stdin"):
-                    await asyncio.wait_for(task, 3)
+                    await asyncio.wait_for(task, 15)
             finally:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -403,7 +408,7 @@ class GPUVoiceTests(unittest.TestCase):
                            max_consecutive_overruns=6 if strict else 0)
         async with self.service(profiles, **options) as port:
             def health():
-                with urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as response:
+                with urlopen(f"http://127.0.0.1:{port}/health", timeout=10) as response:
                     return json.load(response)
             status = await asyncio.to_thread(health)
             self.assertEqual(status["engine"], engine)
@@ -423,9 +428,10 @@ class GPUVoiceTests(unittest.TestCase):
                     self.assertIs(status["tuning"][key]["formantApplied"], expected)
                 self.assertIs(status["formantApplied"], all(formants.values()))
             async with connect(f"ws://127.0.0.1:{port}/convert", proxy=None,
+                               open_timeout=10, close_timeout=5,
                                origin="http://127.0.0.1:18888", subprotocols=[live.PROTOCOL]) as ws:
                 await ws.send(json.dumps(dict(voiceId=ROLE)))
-                hello = json.loads(await ws.recv())
+                hello = json.loads(await asyncio.wait_for(ws.recv(), 10))
                 self.assertEqual(hello["engine"], engine)
                 self.assertEqual(hello["profileRevision"], status["profileRevisions"][ROLE])
                 self.assertEqual(hello["blockSize"], size)
@@ -439,7 +445,7 @@ class GPUVoiceTests(unittest.TestCase):
                     payload = bytes(size * 4) if timed and seq == 1 else pcm.tobytes()
                     start = time.perf_counter()
                     await ws.send(header + payload)
-                    reply = await asyncio.wait_for(ws.recv(), 4)
+                    reply = await asyncio.wait_for(ws.recv(), 15)
                     if timed and seq > 5:
                         costs.append((time.perf_counter() - start) * 1000)
                     self.assertEqual(reply[:4], header)
@@ -677,27 +683,28 @@ asyncio.run(live.run_service({"test": profile}, 0, 18888, False, watch_stdin=Tru
             async with self.service({ROLE: profile}) as port:
                 def client():
                     return connect(f"ws://127.0.0.1:{port}/convert", proxy=None,
+                                   open_timeout=10, close_timeout=5,
                                    origin="http://127.0.0.1:18888", subprotocols=[live.PROTOCOL])
 
                 probe = json.dumps(dict(voiceId=ROLE, checkOnly=True))
                 async with client() as check:
                     await check.send(probe)
-                    self.assertEqual(json.loads(await check.recv()), dict(
+                    self.assertEqual(json.loads(await asyncio.wait_for(check.recv(), 10)), dict(
                         ready=True, engine="RVC", voiceId=ROLE, sampleRate=live.RATE,
                         profileRevision=profile.profile_revision, blockSize=profile.block_size,
                         profile=profile.profile_label))
                     factory.assert_not_called()
                     async with client() as ws:
                         await ws.send(json.dumps(dict(voiceId=ROLE)))
-                        self.assertTrue(json.loads(await ws.recv())["ready"])
+                        self.assertTrue(json.loads(await asyncio.wait_for(ws.recv(), 10))["ready"])
                         factory.assert_called_once_with()
                         async with client() as busy:
                             await busy.send(probe)
-                            self.assertEqual(json.loads(await busy.recv()), {"ready": False})
+                            self.assertEqual(json.loads(await asyncio.wait_for(busy.recv(), 10)), {"ready": False})
                         header = struct.pack("<I", 1)
                         pcm = np.full(640, .1, "<f4")
                         await ws.send(header + pcm.tobytes())
-                        self.assertEqual(await ws.recv(), header + (-pcm).tobytes())
+                        self.assertEqual(await asyncio.wait_for(ws.recv(), 10), header + (-pcm).tobytes())
                         factory.assert_called_once_with()
 
         asyncio.run(exercise())

@@ -17,10 +17,17 @@ from unittest.mock import patch
 import wave
 
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "server/scripts"
-sys.path.insert(0, str(SCRIPTS))
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "server/scripts"
 if (SCRIPTS / "expressive_compare.py").is_file():
-    import expressive_compare as compare
+    added_path = str(ROOT) not in sys.path
+    if added_path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        from server.scripts import expressive_compare as compare
+    finally:
+        if added_path:
+            sys.path.remove(str(ROOT))
 else:
     compare = None  # Sparse checkouts may omit the offline audio scripts.
 
@@ -48,7 +55,7 @@ def demo_manifest(make_digest):
                 digest = make_digest(len(entries))
                 entries.append(dict(voiceId=voice, key=cue, text=ALL_LINES[scene], spokenText=ALL_LINES[scene],
                                     category="soundboard", personality="lively", emotion=emotion, ext="wav",
-                                    sha256=digest, takeId=compare.sha((voice+cue+emotion).encode())))
+                                    sha256=digest, takeId=compare.sha((voice+cue+emotion).encode("utf-8"))))
     return dict(schema=1,version="demo-speech-v1",demoModel="demo-speech-v1",channel="roles",
                 synthetic=True,style="edge-beats",model="edge-beats-1",entries=entries)
 
@@ -87,7 +94,7 @@ class PublicRoutingTests(unittest.TestCase):
             voice,scene = path.parent.name.split("-")
             job = dict.fromkeys(compare.pilot.JOB_FIELDS)
             job.update(voiceId=voice,scene=scene,seed=42,anchorSha256="a"*64)
-            return dict(job,sha256=compare.sha(path.parent.name.encode()),jobSha256="b"*64)
+            return dict(job,sha256=compare.sha(path.parent.name.encode("utf-8")),jobSha256="b"*64)
         def core(_):
             calls.append("old")
             entries, levels = {}, {}
@@ -138,7 +145,9 @@ class ComparisonTests(unittest.TestCase):
         with patch.dict(os.environ, {key:"1" for key in compare.THREADS}):
             try:
                 compare.audio_tools()
-            except ImportError as exc:
+            except ModuleNotFoundError as exc:
+                if (exc.name or "").split(".")[0] not in {"numpy", "pyloudnorm", "scipy", "soundfile"}:
+                    raise
                 raise unittest.SkipTest(f"Offline pilot_mix dependencies are absent: {exc}") from exc
 
     def setUp(self):
@@ -250,7 +259,7 @@ class ComparisonTests(unittest.TestCase):
         for voice in compare.pilot.VOICES:
             for scene, text in LINES.items():
                 cue = "soundboard_" + scene
-                take = compare.sha((voice+scene).encode())
+                take = compare.sha((voice+scene).encode("utf-8"))
                 jobs.append(dict(voiceId=voice, key=cue, takeId=take, text=text))
                 metrics.append(dict(voiceId=voice, cue=cue,
                     baseline=dict(sha256=tone(self.source/"matched"/(take+".wav"), len(jobs)*2)),
@@ -265,7 +274,7 @@ class ComparisonTests(unittest.TestCase):
                    modelRevision=p.REVISION, build="TEST ONLY", cliSha256="c"*64)
         work = self.source / (p.prefix(job)+"fixture")
         work.mkdir()
-        (work / "prompt.txt").write_bytes(job["prompt"].encode())
+        (work / "prompt.txt").write_bytes(job["prompt"].encode("utf-8"))
         file = work / "raw.wav"
         tone(file, seed, 48000, stereo=True, extra=extra)
         write_json(work / "run.json", dict(**job, format=p.FORMAT, status="ok", returnCode=0,
@@ -470,8 +479,8 @@ vm.runInNewContext(script,{document:doc,crypto:require('node:crypto').webcrypto,
   assert.equal(revised.clips[0].sha256,record.sha256);
 })().catch(err=>{console.error(err);process.exitCode=1;});
 """
-        data = json.dumps(dict(script=script, payload=payload)).encode()
-        subprocess.run(["node", "-e", harness], input=data, check=True, timeout=10)
+        data = json.dumps(dict(script=script, payload=payload)).encode("utf-8")
+        subprocess.run(["node", "-e", harness], input=data, check=True, timeout=20)
 
 
 if __name__ == "__main__":

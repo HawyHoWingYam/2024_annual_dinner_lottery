@@ -10,11 +10,18 @@ import tempfile
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server" / "scripts"))
-import expressive_pilot as pilot
+ROOT = Path(__file__).resolve().parents[1]
+added_path = str(ROOT) not in sys.path
+if added_path:
+    sys.path.insert(0, str(ROOT))
+try:
+    from server.scripts import expressive_pilot as pilot
+finally:
+    if added_path:
+        sys.path.remove(str(ROOT))
 
 FAKE = r'''
-import os, struct, sys, time
+import os, struct, sys, threading
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -39,7 +46,7 @@ if Path(__file__).with_suffix(".fail").exists():
     out.write_bytes(b"incomplete")
     sys.exit(9)
 if prompt.startswith("(timeout)"):
-    time.sleep(30)
+    threading.Event().wait(30)
 if prompt.startswith("(broken)"):
     out.write_bytes(b"RIFF")
     sys.exit(0)
@@ -79,7 +86,7 @@ class ExpressivePilotTest(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = pilot.main(["--out", str(self.out), *map(str, args)])
         if code != expected:
-            logs = [log.read_text(errors="replace") for log in self.out.glob("*/cli.log")]
+            logs = [log.read_text(encoding="utf-8", errors="replace") for log in self.out.glob("*/cli.log")]
             self.fail(f"Unexpected return code {code}, expected {expected}\n{err.getvalue()}\n{logs}")
         return [json.loads(line) for line in out.getvalue().splitlines()]
 
@@ -151,7 +158,7 @@ class ExpressivePilotTest(unittest.TestCase):
             self.assertEqual((record["durationSec"], record["sampleRate"]), (0.1, 48000))
             self.assertEqual(record["sha256"], hashlib.sha256((folder / "raw.wav").read_bytes()).hexdigest())
             self.assertEqual((folder / "prompt.txt").read_bytes(),
-                             "(香港粵語，女聲)大家準備好未？三、二、一，開獎！".encode())
+                             "(香港粵語，女聲)大家準備好未？三、二、一，開獎！".encode("utf-8"))
             self.assertIn(b"fake", (folder / "cli.log").read_bytes())
         self.assertEqual([r["status"] for r in self.invoke(*args)], ["reused", "reused"])
         first = self.out / results[1]["take"] / "raw.wav"
