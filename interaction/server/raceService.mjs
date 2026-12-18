@@ -398,7 +398,12 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   }
 
   function copyCore() {
-    return Object.assign(new RaceCore(), structuredClone(core));
+    const next = RaceCore.fromCheckpointJson(core.toCheckpointJson());
+    for (const [nonce, seat] of core.seats) {
+      const cloned = next.seats.get(nonce);
+      if (cloned && seat.jitter !== undefined) cloned.jitter = seat.jitter;
+    }
+    return next;
   }
 
   async function refresh(actor, persist = false, options = {}) {

@@ -29,6 +29,70 @@ function checkPublic(view) {
   ].sort());
 }
 
+test('P0/#622: local-sim copyCore preserves jitter, checkpoints and reachedSeq via checkpoint JSON', async t => {
+  let wall = 1000;
+  const dir = await mkdtemp(join(tmpdir(), 'race-copy-core-'));
+  const race = createRaceService({ store: createStore(dir), now: () => wall });
+  t.after(async () => {
+    try {
+      await race.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  await race.ready;
+  assert.equal(race.getPublicRaceView().sourceMode, 'local-sim');
+  try {
+    const serialize = t.mock.method(RaceCore.prototype, 'toCheckpointJson');
+    const restore = t.mock.method(RaceCore, 'fromCheckpointJson');
+    t.mock.method(Math, 'random', () => 0.8);
+    await race.createRound({ mode: 'charge', durationMs: 6000, countdownMs: 1000, graceMs: 1000, chargeTarget: 10 });
+    await race.populate({ perTeam: 1, autoTap: true });
+    await race.startCountdown();
+    const { startAt, batchIntervalMs, graceMs, sealAt } = race.getPublicRaceView();
+    // Even after the first boundary, the staggered batch is still pending.
+    for (wall of [startAt + 100, startAt + batchIntervalMs + 100]) {
+      await race.refresh();
+      assert.ok(race.getPublicRaceView().teams.every(team => team.totalTaps === 0));
+    }
+    for (let n = 1; n <= 6; n++) {
+      const boundary = startAt + n * batchIntervalMs;
+      const spread = n === 6 ? Math.min(2000, graceMs * 0.7) : batchIntervalMs * 0.45;
+      wall = boundary + spread * 0.85;
+      await race.refresh();
+      const { teams } = race.getPublicRaceView();
+      assert.equal(teams.length, 6);
+      for (const team of teams) {
+        assert.ok(team.checkpointTotals[n] > team.checkpointTotals[n - 1]);
+        assert.equal(team.totalTaps, team.checkpointTotals[n]);
+        assert.equal(team.reachedSeq, 1);
+      }
+    }
+    wall = sealAt;
+    await race.refresh();
+    const sealed = race.getPublicRaceView();
+    assert.equal(sealed.state, 'SEALED');
+    assert.equal(sealed.teams.length, 6);
+    assert.ok(sealed.teams.every(team => team.reachedSeq === 1 && team.totalTaps === team.checkpointTotals[6] &&
+      team.checkpointTotals[6] > team.checkpointTotals[5]));
+    await race.publish();
+    const published = race.getPublicRaceView();
+    assert.equal(published.state, 'PUBLISHED');
+    assert.equal(Object.keys(published.sealedResult.teams).length, 6);
+    for (const { teamId, totalTaps } of sealed.teams) {
+      const team = published.sealedResult.teams[teamId];
+      assert.equal(team.reachedSeq, 1);
+      assert.equal(team.totalTaps, totalTaps);
+      assert.equal(team.totalTaps, team.checkpointTotals[6]);
+    }
+    checkPublic(published);
+    assert.ok(serialize.mock.callCount() >= 9);
+    assert.ok(restore.mock.callCount() >= 9);
+  } finally {
+    t.mock.restoreAll();
+  }
+});
+
 async function until(predicate) {
   const deadline = performance.now() + 2000;
   while (!predicate()) {
