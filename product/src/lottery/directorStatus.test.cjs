@@ -7,12 +7,17 @@ const {
 const {mcShortcut} = require("./mcKeys.cjs");
 
 test("the dock warns on exactly the targets where transport keys are ignored", () => {
-  for (const target of [null, {tagName:"INPUT"}, {tagName:"TEXTAREA"}, {tagName:"SELECT"},
-    {tagName:"BUTTON"}, {tagName:"A"}, {tagName:"DIV",isContentEditable:true}]) {
+  for (const target of [null, {tagName:"INPUT"}, {tagName:"INPUT",type:"text"}, {tagName:"INPUT",type:"search"},
+    {tagName:"INPUT",type:"number"}, {tagName:"INPUT",type:"range"}, {tagName:"INPUT",type:"checkbox"},
+    {tagName:"TEXTAREA"}, {tagName:"SELECT"}, {tagName:"BUTTON"}, {tagName:"A"},
+    {tagName:"DIV",isContentEditable:true}]) {
     for (const code of ["KeyX", "KeyM", "KeyB"]) {
       assert.equal(editingField(target), !mcShortcut({shiftKey:true, code, target}));
     }
   }
+  assert.equal(editingField({tagName:"INPUT",type:"range"}), false);
+  assert.equal(editingField({tagName:"INPUT",type:"checkbox"}), false);
+  assert.equal(editingField({tagName:"SELECT"}), true);
 });
 
 test("outstanding choices shield only their own field and release to the latest confirmed state", () => {

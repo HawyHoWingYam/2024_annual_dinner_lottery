@@ -287,6 +287,7 @@ const projection = createProjection({
     state.videoGeneration++;
     dom.stageVideo.muted = true;
     dom.stageVideo.pause();
+    syncAvatarLayer();
   },
   isVideoQuiet() {
     const video = dom.stageVideo;
@@ -1441,7 +1442,10 @@ window.addEventListener("resize", () => {
 });
 
 function syncAvatarLayer() {
-  const effectiveStageState = getEffectiveAvatarStageState(state.machine);
+  const rawStageState = getEffectiveAvatarStageState(state.machine);
+  const effectiveStageState = projection.panicked() && rawStageState
+    ? { ...rawStageState, avatar: { ...(rawStageState.avatar || {}), enabled: false } }
+    : rawStageState;
   const vm = resolveAvatarStageViewModel({
     stageState: effectiveStageState,
     phase: state.machine.phase,

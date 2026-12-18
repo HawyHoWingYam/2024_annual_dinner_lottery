@@ -38,11 +38,22 @@ function cueAllowed(state, cmd) {
   return !["video","human"].includes(d.mode) && (!d.live || d.live === "off") && !d.pendingLive;
 }
 
+const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "password", "url", "tel", "number"]);
+
+function isEditableTarget(el) {
+  if (!el) return false;
+  if (el.isContentEditable) return true;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag !== "INPUT") return false;
+  const type = typeof el.type === "string" ? el.type.trim().toLowerCase() : "";
+  return TEXT_INPUT_TYPES.has(type);
+}
+
 function mcShortcut(event) {
   if (!event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.repeat ||
       event.isComposing || event.keyCode === 229 || event.defaultPrevented) return null;
-  const el = event.target;
-  if (el && (el.isContentEditable || ["TEXTAREA", "INPUT", "SELECT"].includes(el.tagName))) return null;
+  if (isEditableTarget(event.target)) return null;
   const match = /^(?:Digit|Numpad)([1-9])$/.exec(event.code);
   if (match) return { action: "set-mode", mode: MODES[Number(match[1]) - 1][0] };
   if (ACTIONS[event.code]) return { action: ACTIONS[event.code] };
@@ -55,4 +66,4 @@ function mcShortcut(event) {
   }
   return null;
 }
-module.exports = { MODES, ACTIONS, SPEECH_KEYS, REACTIONS, mcShortcut, cueAllowed };
+module.exports = { MODES, ACTIONS, SPEECH_KEYS, REACTIONS, isEditableTarget, mcShortcut, cueAllowed };

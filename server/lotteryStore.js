@@ -49,7 +49,10 @@ class LotteryStore {
       this.mirrorDir = checked.mirror;
       this.expectedMirrorDir = checked.mirror;
       this.mirrorProtectedRoots = checked.protectedRoots;
-      this.mirrorIdentity = fs.lstatSync(this.mirrorDir, { bigint: true, throwIfNoEntry: false });
+      const initialStat = fs.lstatSync(this.mirrorDir, { bigint: true, throwIfNoEntry: false });
+      this.mirrorIdentity = initialStat && !initialStat.isSymbolicLink() && initialStat.isDirectory()
+        ? { dev: initialStat.dev, ino: initialStat.ino }
+        : null;
     }
     this.mirrorRetryMs = Number.isFinite(mirrorRetryMs) && mirrorRetryMs > 0 ? mirrorRetryMs : DEFAULT_MIRROR_RETRY_MS;
     this._mirrorFs = mirrorFs || fs.promises;
@@ -183,22 +186,28 @@ class LotteryStore {
 
   async _writeMirrorAtomic(job) {
     const fsp = this._mirrorFs;
-    const validate = async () => {
-      this.mirrorIdentity = await assertSafeMirrorDestination(
-        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, this.mirrorIdentity);
-    };
-    if (!this.mirrorIdentity) {
-      await validate();
-      if (!this.mirrorIdentity) await fsp.mkdir(this.mirrorDir, { recursive: true });
+    // Allow re-creation and dev/ino refresh across USB replugs or spare-stick
+    // swaps on a verified safe mirror path, then pin identity across open->rename.
+    let writeIdentity = await assertSafeMirrorDestination(
+      this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, null);
+    if (!writeIdentity) {
+      await fsp.mkdir(this.mirrorDir, { recursive: true });
+      writeIdentity = await assertSafeMirrorDestination(
+        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, null);
     }
+    if (!writeIdentity) throw new Error("USB mirror directory disappeared");
+    this.mirrorIdentity = writeIdentity;
+    const validate = async () => {
+      writeIdentity = await assertSafeMirrorDestination(
+        this.mirrorDir, this.mirrorProtectedRoots, this.expectedMirrorDir, writeIdentity);
+      this.mirrorIdentity = writeIdentity;
+    };
     const destPath = path.join(this.mirrorDir, help.STATE_FILENAME);
     const suffix = `${process.pid}.${job.seq}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
     const tmpPath = path.join(this.mirrorDir, `.${help.STATE_FILENAME}.${suffix}.tmp`);
     let handle = null;
     let created = false;
     try {
-      await validate();
-      if (!this.mirrorIdentity) throw new Error("USB mirror directory disappeared");
       handle = await fsp.open(tmpPath, "wx");
       created = true;
       await validate();

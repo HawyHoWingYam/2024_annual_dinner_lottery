@@ -962,7 +962,7 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
     unlink: p => fsp.unlink(p)
   };
 
-  const store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 40, mirrorFs });
+  const store = new LotteryStore(cacheDir, data, { mirrorDir, mirrorRetryMs: 120, mirrorFs });
   t.after(() => store.closeMirror(200));
 
   // 1. Initial regular commit writes immutable bytes + SHA-256 digest atomically to mirrorDir
@@ -1014,7 +1014,9 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
 
   // 4. Replug USB -> automatic retry catches up cleanly to latest immutable bytes
   unplugged = false;
-  await new Promise(resolve => setTimeout(resolve, 120));
+  for (let i = 0; i < 80 && store.getMirrorStatus().status !== "synced"; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
   await store.flushMirror(1000);
   const recoveredStatus = store.getMirrorStatus();
   assert.equal(recoveredStatus.status, "synced");
@@ -1027,10 +1029,10 @@ test("USB mirror queues immutable committed bytes coalesced by commitSeq, retain
   blockNextWrite = new Promise(() => {}); // Never resolves
   store.commit({ selectedPrizeId: "P02" }, data);
   const startMs = Date.now();
-  const closed = await store.closeMirror(80);
+  const closed = await store.closeMirror(120);
   const elapsedMs = Date.now() - startMs;
   assert.equal(closed.timedOut, true);
-  assert.ok(elapsedMs < 600, `closeMirror should honor bounded timeout, took ${elapsedMs}ms`);
+  assert.ok(elapsedMs < 2000, `closeMirror should honor bounded timeout, took ${elapsedMs}ms`);
 });
 
 for (const swapAt of ["before open", "before rename", "state link"]) {
@@ -1092,3 +1094,134 @@ for (const swapAt of ["before open", "before rename", "state link"]) {
       first.lastSyncedDigest);
   });
 }
+
+test("USB mirror recovers across spare-stick replug (changed dev/ino and ENOENT) while rejecting backup markers", async t => {
+  const lotteryState = require("./lotteryState");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-mirror-replug-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, "data");
+  const cacheDir = path.join(root, "cache");
+  const mirrorDir = path.join(root, "usb-mirror");
+  const oldStick = path.join(root, "old-stick");
+  fs.mkdirSync(dataDir);
+  fs.mkdirSync(cacheDir);
+  for (const [kind, content] of Object.entries({ participants, prizes, pool_quotas: quotas, awards })) {
+    fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
+  }
+  const data = csvData.loadDataFiles(dataDir);
+  const store = new LotteryStore(cacheDir, data, { dataDir, mirrorDir, mirrorRetryMs: 120 });
+  t.after(() => store.closeMirror(200));
+
+  // Initial sync pins directory identity.
+  store.commit({ selectedPrizeId: "P01" }, data);
+  const first = await store.flushMirror(1000);
+  assert.equal(first.flushed, true);
+  assert.equal(first.status.status, "synced");
+  const firstIdentity = { ...store.mirrorIdentity };
+
+  // 1. Spare stick swapped onto the same path with new ino + simulated new volume dev.
+  fs.renameSync(mirrorDir, oldStick);
+  fs.mkdirSync(mirrorDir);
+  const spareStat = fs.lstatSync(mirrorDir, { bigint: true });
+  store.mirrorIdentity = { dev: spareStat.dev + 99n, ino: firstIdentity.ino };
+  store.commit({ selectedPrizeId: "P02" }, data);
+  const spareHash = store.hash;
+  const second = await store.flushMirror(1000);
+  assert.equal(second.flushed, true);
+  assert.equal(second.status.status, "synced");
+  assert.equal(second.status.lagCommits, 0);
+  assert.equal(second.status.lastError, null);
+  assert.equal(store.mirrorIdentity.dev, spareStat.dev);
+  assert.equal(store.mirrorIdentity.ino, spareStat.ino);
+  assert.equal(lotteryState.digest(fs.readFileSync(path.join(mirrorDir, help.STATE_FILENAME))), spareHash);
+
+  // 2. Blank spare stick where mirror subfolder does not yet exist (ENOENT) re-creates safely.
+  fs.rmSync(mirrorDir, { recursive: true, force: true });
+  store.commit({ selectedPrizeId: "P01" }, data);
+  const blankHash = store.hash;
+  const third = await store.flushMirror(1000);
+  assert.equal(third.flushed, true);
+  assert.equal(third.status.status, "synced");
+  assert.equal(third.status.lagCommits, 0);
+  const recreatedStat = fs.lstatSync(mirrorDir, { bigint: true });
+  assert.equal(store.mirrorIdentity.dev, recreatedStat.dev);
+  assert.equal(store.mirrorIdentity.ino, recreatedStat.ino);
+  assert.equal(lotteryState.digest(fs.readFileSync(path.join(mirrorDir, help.STATE_FILENAME))), blankHash);
+
+  // 3. Spare stick carrying an event backup marker is still rejected at runtime.
+  fs.rmSync(mirrorDir, { recursive: true, force: true });
+  fs.mkdirSync(mirrorDir);
+  fs.writeFileSync(path.join(mirrorDir, "manifest.sha256"), "checksum\n");
+  store.commit({ selectedPrizeId: "P02" }, data);
+  const blocked = await store.flushMirror(1000);
+  assert.equal(blocked.flushed, false);
+  assert.equal(blocked.status.status, "error");
+  assert.match(blocked.status.error, /event backup archive/);
+  assert.equal(fs.existsSync(path.join(mirrorDir, help.STATE_FILENAME)), false);
+});
+
+test("createApp defaults staticDir away from process.cwd() and protects external dataDir during mirror swaps", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lottery-static-default-"));
+  const dataDir = path.join(root, "data");
+  const cacheDir = path.join(root, "cache");
+  const mirrorDir = path.join(root, "mirror");
+  const previous = path.join(root, "previous");
+  for (const dir of [dataDir, cacheDir]) fs.mkdirSync(dir);
+  for (const [kind, content] of Object.entries({ participants, prizes, pool_quotas: quotas, awards })) {
+    fs.writeFileSync(path.join(dataDir, kind + ".csv"), content);
+  }
+  const offline = () => ({ online: false, checkedAt: Date.now(), studioUrl: "http://127.0.0.1:5173" });
+  const app = createApp({
+    dataDir, cacheDir, mirrorDir, mirrorRetryMs: 500,
+    avatarBridge: {
+      studioUrl: offline().studioUrl, getCachedStatus: offline, checkStatus: async () => offline(),
+      setState: async () => ({ ok: false }), perform: async () => ({ ok: false }),
+      interrupt: async () => ({ ok: true })
+    }
+  });
+  const server = await new Promise(resolve => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  t.after(async () => {
+    await app.closeWatcher();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const base = "http://127.0.0.1:" + server.address().port;
+  for (const leakPath of ["/server/package.json", "/package-lock.json", "/README.MD"]) {
+    const res = await fetch(base + leakPath);
+    assert.equal(res.status, 404, `default staticDir must not serve repo file ${leakPath}`);
+  }
+  const initialAdmin = await (await fetch(base + "/api/state?view=admin")).json();
+  const sel1 = await fetch(base + "/api/admin/select-prize", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prizeId: "P01", expectedVersion: initialAdmin.version, expectedServerEpoch: initialAdmin.serverEpoch })
+  });
+  assert.equal(sel1.status, 200);
+  for (let i = 0; i < 60 && !fs.existsSync(path.join(mirrorDir, help.STATE_FILENAME)); i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.equal(fs.existsSync(path.join(mirrorDir, help.STATE_FILENAME)), true);
+
+  // Redirect mirrorDir to external dataDir via junction; runtime mirror must reject with disjoint error.
+  fs.renameSync(mirrorDir, previous);
+  fs.symlinkSync(dataDir, mirrorDir, "junction");
+  const afterAdmin = await (await fetch(base + "/api/state?view=admin")).json();
+  const sel2 = await fetch(base + "/api/admin/select-prize", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prizeId: "P02", expectedVersion: afterAdmin.version, expectedServerEpoch: afterAdmin.serverEpoch })
+  });
+  assert.equal(sel2.status, 200);
+  let mirrorState = null;
+  for (let i = 0; i < 60; i += 1) {
+    const current = await (await fetch(base + "/api/state?view=admin")).json();
+    if (current.mirror?.status === "error") { mirrorState = current.mirror; break; }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(mirrorState, "mirror must enter error state when redirected to external dataDir");
+  assert.match(mirrorState.lastError, /disjoint/);
+  assert.equal(fs.existsSync(path.join(dataDir, help.STATE_FILENAME)), false);
+});

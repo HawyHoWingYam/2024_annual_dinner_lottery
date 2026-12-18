@@ -1472,6 +1472,7 @@ function buildAlertDiffKey(state) {
     awardsErrors: Array.isArray(state?.awards?.errors) ? state.awards.errors : [],
     redrawPrizes,
     voidPrompt: state?.voidPrompt ?? null,
+    drawKeyLocked: Boolean(state?.drawKeyLocked),
     mirrorErr
   });
 }
@@ -2096,8 +2097,8 @@ function renderRecordsSection() {
     if (filterLabels[key]) btn.textContent = filterLabels[key];
   });
 
-  // Attach original sequence number and put newest draws at the top
-  const indexed = rawRecords.map((rec, idx) => ({ rec, seq: idx + 1 })).reverse();
+  // Backend already returns newest draws first; preserve order with 1-based draw sequence
+  const indexed = rawRecords.map((rec, idx) => ({ rec, seq: rawRecords.length - idx }));
   const query = ui.recordQuery.trim().toLowerCase();
 
   const filtered = indexed.filter(({ rec }) => {
@@ -3247,11 +3248,11 @@ function computeSectionKeys(state) {
     ]),
     prizes: JSON.stringify([
       state.serverEpoch, state.version, state.selectedPrizeId, state.currentRoundPrizeId,
-      state.voidPrompt, round, ui.prizeFilter, state.stats?.prizes
+      state.voidPrompt, Boolean(state.drawKeyLocked), round, ui.prizeFilter, state.stats?.prizes
     ]),
     records: JSON.stringify([
       state.serverEpoch, state.version, state.selectedPrizeId, state.voidPrompt,
-      ui.recordFilter, ui.recordQuery, recordsSig
+      Boolean(state.drawKeyLocked), ui.recordFilter, ui.recordQuery, recordsSig
     ]),
     csvMeta: JSON.stringify([
       state.serverEpoch, state.hasHistory, state.datasetSummary,
@@ -3307,14 +3308,22 @@ function renderAll({ force = false } = {}) {
 }
 
 const redrawLockText = "補抽提示播完或停聲後才可更改下一輪";
+const drawKeyLockText = "舞台鍵盤已鎖，請先解除鎖定再更改下一輪";
+function selectionLockReason(state) {
+  if (state?.drawKeyLocked) return drawKeyLockText;
+  if (state?.voidPrompt === "auto") return redrawLockText;
+  return "";
+}
+
 function selectionGuard(state) {
-  return state.voidPrompt === "auto" ? `disabled title="${redrawLockText}"` : "";
+  const reason = selectionLockReason(state);
+  return reason ? `disabled title="${reason}"` : "";
 }
 
 function updateSelectionGuard(button) {
-  const held = ui.state?.voidPrompt === "auto";
-  button.disabled = held;
-  if (held) button.title = redrawLockText;
+  const reason = selectionLockReason(ui.state);
+  button.disabled = Boolean(reason);
+  if (reason) button.title = reason;
   else button.removeAttribute("title");
 }
 
@@ -3340,7 +3349,7 @@ function applyAdminState(data, forceRender = false) {
   updateSyncPill();
   renderMirrorStatus();
   renderAlertBanners({ force: reconnect });
-  if (prev.voidPrompt !== data.voidPrompt) {
+  if (prev.voidPrompt !== data.voidPrompt || Boolean(prev.drawKeyLocked) !== Boolean(data.drawKeyLocked)) {
     document.querySelectorAll('[data-action="select-prize"]').forEach(updateSelectionGuard);
     delete ui.sectionKeys.prizes;
     delete ui.sectionKeys.records;
@@ -3921,7 +3930,7 @@ async function handleAvatarControl(payload) {
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "AI MC 控制指令失敗", "error");
-    return;
+    return false;
   }
   if (data.state) {
     applyAdminState(data.state);
@@ -3929,6 +3938,7 @@ async function handleAvatarControl(payload) {
   if (payload.action === "panic-hide") {
     showToast("已發出急停，請核對投影確認", "info", 2000);
   }
+  return data ?? true;
 }
 
 async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null } = {}) {

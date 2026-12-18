@@ -28,7 +28,14 @@ test("composition, typing, other modifiers and key repeats cannot send an MC com
   for (const code of ["KeyM","Digit1","KeyV","KeyC","KeyX","KeyN","KeyD"]) {
     for (const override of [{shiftKey:false},{ctrlKey:true},{altKey:true},{metaKey:true},{repeat:true},
       {isComposing:true},{keyCode:229},{defaultPrevented:true},{target:{isContentEditable:true}},
-      ...["TEXTAREA","INPUT","SELECT"].map(tagName=>({target:{tagName}}))]) assert.equal(press(code,override),null);
+      ...["TEXTAREA","INPUT","SELECT"].map(tagName=>({target:{tagName}})),
+      ...["text","search","email","password","url","tel","number"].map(type=>({target:{tagName:"INPUT",type}}))]) {
+      assert.equal(press(code,override),null);
+    }
+  }
+  for (const type of ["range","checkbox","radio","button","submit","reset","file","color"]) {
+    assert.deepEqual(press("KeyX",{target:{tagName:"INPUT",type}}),{action:"panic-hide"});
+    assert.deepEqual(press("KeyM",{target:{tagName:"INPUT",type}}),{action:"takeover"});
   }
   for (const code of ["Space","ArrowRight","ArrowLeft","Escape","Enter","Digit0"]) assert.equal(press(code),null);
 });

@@ -61,7 +61,10 @@ test("mountSfxRoutes serves SFX catalog and WAV bytes with strict MIME and secur
   mountSfxRoutes(app, { mountPath: "/api/sfx" });
   const server = http.createServer(app);
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  }));
   const { port } = server.address();
   const base = `http://127.0.0.1:${port}`;
 
