@@ -22,15 +22,44 @@ function code(index) {
 }
 const header = ['Voter ID', 'Nickname', 'Score', 'Correct answers'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+
+async function waitUntil(check, { timeoutMs = 5000, intervalMs = 15, label = 'condition' } = {}) {
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    const value = await check();
+    if (value) return value;
+    if (performance.now() >= deadline) {
+      assert.fail(`Timed out after ${timeoutMs}ms waiting for ${label}`);
+    }
+    await delay(intervalMs);
+  }
+}
+
 async function setup(t, count = 10) {
   const root = await mkdtemp(path.join(tmpdir(), 'interaction-quiz-'));
   const downloads = path.join(root, 'Downloads');
   const store = createStore(path.join(root, 'data'));
   let server, app;
+  const cleanups = [];
+  const onCleanup = fn => cleanups.push(fn);
   t.after(async () => {
-    await app?.locals.close();
-    if (server?.listening) await new Promise(resolve => server.close(resolve));
-    await rm(root, { recursive: true, force: true });
+    const errors = [];
+    async function attempt(fn) {
+      try {
+        await fn();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    for (const cleanup of cleanups.reverse()) await attempt(cleanup);
+    await attempt(() => app?.locals.close());
+    if (server?.listening) {
+      await attempt(() => server.closeAllConnections?.());
+      await attempt(() => new Promise(resolve => server.close(resolve)));
+    }
+    await attempt(() => t.mock?.reset?.());
+    await attempt(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }));
+    if (errors.length) throw errors[0];
   });
   await mkdir(downloads);
   await store.ready;
@@ -64,13 +93,36 @@ async function setup(t, count = 10) {
     }
     return { request, url, server, app };
   }
-  return { root, downloads, store, quiz, book, serve };
+  return { root, downloads, store, quiz, book, serve, onCleanup };
 }
 
+test('setup stops resources in reverse order before removing root and restores mocks', async t => {
+  // Run the hook before node:test can automatically restore the mock.
+  let teardown, root;
+  const resource = { stop() {} };
+  const original = resource.stop;
+  const calls = [];
+  try {
+    const fixture = await setup({ mock: t.mock, after(fn) { teardown = fn; } });
+    root = fixture.root;
+    t.mock.method(resource, 'stop', async () => {
+      assert.ok((await readdir(root)).includes('Downloads'));
+      calls.push('stop');
+    });
+    fixture.onCleanup(() => calls.push('first registered'));
+    fixture.onCleanup(() => resource.stop());
+  } finally {
+    await teardown?.();
+  }
+  assert.deepEqual(calls, ['stop', 'first registered']);
+  assert.equal(resource.stop, original);
+  await assert.rejects(readdir(root), { code: 'ENOENT' });
+});
+
 test('watcher and saved settings reject filesystem roots and repository ancestors', async t => {
-  const { quiz } = await setup(t);
+  const { quiz, onCleanup } = await setup(t);
   const watcher = createDownloadsWatcher({ onFileReady: async () => {} });
-  t.after(() => watcher.stop());
+  onCleanup(() => watcher.stop());
   const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
   for (const downloadsDir of [path.parse(process.cwd()).root, path.dirname(repoRoot)]) {
     await assert.rejects(quiz.updateSettings({ downloadsDir }), { code: 'WATCH_DIR_INVALID' });
@@ -191,10 +243,10 @@ test('700 players, ties through rank 53, exact scores, serialized draw and claim
 });
 
 test('watcher tracks stability across writes, ignores temporary files, deduplicates and stops', async t => {
-  const { downloads, book } = await setup(t);
+  const { downloads, book, onCleanup } = await setup(t);
   const events = [];
   const watcher = createDownloadsWatcher({ onFileReady: async file => events.push(file), pollIntervalMs: 60000, settleMs: 70 });
-  t.after(() => watcher.stop());
+  onCleanup(() => watcher.stop());
   for (const invalid of [process.cwd(), '', path.join(downloads, 'missing')]) {
     await assert.rejects(watcher.start(invalid), { code: 'WATCH_DIR_INVALID' });
   }
@@ -210,17 +262,23 @@ test('watcher tracks stability across writes, ignores temporary files, deduplica
   await writeFile(dest, buffer);
   await watcher.scanNow();
   assert.equal(events.length, 0);
-  await delay(100);
-  await watcher.scanNow();
-  assert.equal(events.length, 1);
+  await waitUntil(async () => {
+    await watcher.scanNow();
+    return events.length === 1;
+  }, { timeoutMs: 3000, intervalMs: 15, label: 'initial workbook settle' });
   assert.equal(events[0].sha256, hash(buffer));
   assert.equal(events[0].fileName, 'result.XLSX');
   await writeFile(path.join(downloads, 'duplicate.xlsx'), buffer);
   await watcher.scanNow();
-  await delay(100);
-  await watcher.scanNow();
+  const sentinel = await book([[code(2), 700, 1]]);
+  await writeFile(path.join(downloads, 'after-duplicate.xlsx'), sentinel.buffer);
+  await waitUntil(async () => {
+    await watcher.scanNow();
+    return events.length === 2;
+  }, { timeoutMs: 3000, intervalMs: 15, label: 'post-duplicate sentinel settle' });
   await watcher.stop();
-  assert.equal(events.length, 1);
+  assert.deepEqual(events.map(e => e.fileName), ['result.XLSX', 'after-duplicate.xlsx']);
+  assert.equal(events[1].sha256, hash(sentinel.buffer));
   assert.equal(watcher.status().running, false);
 });
 
@@ -253,14 +311,15 @@ function checkPublic(snapshot) {
 }
 
 test('HTTP settings, upload, lock, draw and claim publish only safe SSE snapshots and close live streams', async t => {
-  const { serve, book, store } = await setup(t, 15);
+  const { serve, book, store, onCleanup } = await setup(t, 15);
   const { request, url, server, app } = await serve();
   const html = await fetch(url + '/projection.html');
   assert.match(await html.text(), /id="raceStage"/);
   assert.match(html.headers.get('content-security-policy'), /default-src 'self'/);
   const events = await fetch(url + '/api/interaction/events', { signal: AbortSignal.timeout(10000) });
-  assert.match(events.headers.get('content-type'), /text\/event-stream/);
   const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
+  onCleanup(() => reader.cancel().catch(() => {}));
+  assert.match(events.headers.get('content-type'), /text\/event-stream/);
   let pending = '';
   async function next() {
     while (!pending.includes('\n\n')) {
@@ -337,7 +396,8 @@ test('Downloads HTTP watcher sees completed rename, imports once, and honors per
   await writeFile(path.join(downloads, 'already.xlsx'), first.buffer);
   await request('quiz/watcher/scan', {});
   await rename(temp, path.join(downloads, 'download.xlsx'));
-  for (let i = 0; i < 100 && (await store.read('quiz')).importedHashes.length < 2; i++) await delay(30);
+  await waitUntil(async () => (await store.read('quiz')).importedHashes.length >= 2,
+    { timeoutMs: 5000, intervalMs: 25, label: 'watcher import after rename' });
   const result = await request('quiz/state');
   assert.equal(result.lastImport.source, 'watcher');
   assert.deepEqual(result.importedHashes, [hash(first.buffer), hash(second.buffer)]);
@@ -350,7 +410,7 @@ test('Downloads HTTP watcher sees completed rename, imports once, and honors per
 });
 
 test('destroyed sockets and throwing SSE writes do not break subsequent clients or committed changes', async t => {
-  const { serve, store } = await setup(t);
+  const { serve, store, onCleanup } = await setup(t);
   const { request, server, url } = await serve();
   const responses = [];
   server.prependListener('request', (req, res) => {
@@ -359,6 +419,7 @@ test('destroyed sockets and throwing SSE writes do not break subsequent clients 
   async function connect() {
     const res = await fetch(url + '/api/interaction/events', { signal: AbortSignal.timeout(5000) });
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    onCleanup(() => reader.cancel().catch(() => {}));
     assert.match((await reader.read()).value, /"stageView":"standby"/);
     return reader;
   }
