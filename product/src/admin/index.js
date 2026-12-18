@@ -305,6 +305,16 @@ function showToast(message, type = "info", durationMs = 4200) {
   }, durationMs);
 }
 
+function formatAdminNetworkError(err) {
+  if (err?.name === "AbortError") return "連線已中斷，請重試";
+  if (err instanceof SyntaxError) return "伺服器回應格式異常";
+  const msg = String(err?.message || "").trim();
+  if (!msg || err instanceof TypeError || /failed to fetch|networkerror|load failed|network request failed|fetch failed/i.test(msg)) {
+    return "無法連線至伺服器";
+  }
+  return msg;
+}
+
 async function apiRequest(url, options = {}) {
   const read = ["GET", "HEAD"].includes((options.method || "GET").toUpperCase());
   const { timeoutMs = read ? 8000 : 12000, signal, ...rest } = options;
@@ -351,7 +361,7 @@ async function apiRequest(url, options = {}) {
       httpOk: false,
       status: 0,
       data: null,
-      networkError: err?.message || "無法連線至伺服器"
+      networkError: formatAdminNetworkError(err)
     };
   } finally {
     clearTimeout(timer);
@@ -529,7 +539,7 @@ function mountShell() {
 
       <div id="admin-sections" hidden>
         <!-- Top Live Stage Overview Strip -->
-        <section id="live-stage-banner" class="live-stage-banner" aria-label="大螢幕即時狀態總覽"></section>
+        <section id="live-stage-banner" class="live-stage-banner" aria-label="大屏幕即時狀態總覽"></section>
         <section id="mirror-status-bar" aria-label="USB 鏡像同步狀態" hidden style="margin-bottom:14px;"></section>
         <div id="stage-audio-unlock-banner" class="alert-banner is-error" role="alert" hidden style="margin-bottom:14px;border-width:2px;">
           <div class="alert-body">
@@ -619,7 +629,7 @@ function mountShell() {
                   <th class="num">人數 / 頁數</th>
                   <th>關聯影片（選填）</th>
                   <th>狀態</th>
-                  <th>大螢幕切換操作</th>
+                  <th>大屏幕切換操作</th>
                 </tr>
               </thead>
               <tbody id="awards-table-body"></tbody>
@@ -736,7 +746,7 @@ function mountShell() {
               <div class="panel-kicker">PRIZE QUEUE &amp; NEXT DRAW</div>
               <h2 class="panel-title">獎項輪次與下一輪控制</h2>
               <p class="panel-subtitle">
-                依實際開抽順序（第 1 輪 → 最後一輪）排列；此控台顯示內部資格層級（Tier），投影大螢幕則保持無分級顯示。
+                依實際開抽順序（第 1 輪 → 最後一輪）排列；此控台顯示內部資格層級（Tier），投影大屏幕則保持無分級顯示。
               </p>
             </div>
           </div>
@@ -2585,7 +2595,7 @@ function renderLiveStageBanner() {
 
   container.innerHTML = `
     <div class="live-banner-slot">
-      <div class="live-banner-label">大螢幕底層畫面</div>
+      <div class="live-banner-label">大屏幕底層畫面</div>
       <div class="live-banner-main">${stageSummary}</div>
       <div class="live-banner-actions">
         ${
@@ -2677,13 +2687,13 @@ function renderAwardsSection() {
                   `<span class="award-winner-chip ${idx === activeHl ? "is-speaking-chip" : ""}"><span data-voice-icon ${idx === activeHl ? "" : "hidden"}>🔊 </span>${escapeHtml(w.name)}${w.department ? ` <small>${escapeHtml(w.department)}</small>` : ""}</span>`
               )
               .join("")}</div>`
-          : `<div class="panel-subtitle" style="margin:6px 0 0;">目前大螢幕正顯示「獎項標題封面頁」（共 ${activeAward.totalWinners} 位得獎人，分 ${activeAward.totalPages} 頁）。準備好時請點擊「揭曉名單」。</div>`;
+          : `<div class="panel-subtitle" style="margin:6px 0 0;">目前大屏幕正顯示「獎項標題封面頁」（共 ${activeAward.totalWinners} 位得獎人，分 ${activeAward.totalPages} 頁）。準備好時請點擊「揭曉名單」。</div>`;
 
       spotlight.innerHTML = `
         <div class="spotlight-card is-award-live">
           <div class="spotlight-main">
             <div class="spotlight-kicker">
-              LIVE ON STAGE · 大螢幕頒獎進行中
+              LIVE ON STAGE · 大屏幕頒獎進行中
               <span class="badge badge-teal">${activeAward.step === "cover" ? "標題封面頁" : `名單第 ${activeAward.page + 1} / ${activeAward.totalPages} 頁`}</span>
             </div>
             <div class="spotlight-title">${escapeHtml(activeAward.title)}</div>
@@ -2719,7 +2729,7 @@ function renderAwardsSection() {
       spotlight.innerHTML = `
         <div class="spotlight-card is-award-standby">
           <div class="spotlight-main">
-            <div class="spotlight-kicker">STAGE STANDBY · 目前大螢幕位於抽獎舞台</div>
+            <div class="spotlight-kicker">STAGE STANDBY · 目前大屏幕位於抽獎舞台</div>
             <div class="spotlight-meta">點擊下方任一頒獎部分的「顯示標題封面」或「直接顯示名單」即可無縫切入；頒獎結束一鍵即可接續原本的抽獎輪次。</div>
           </div>
           ${
@@ -2747,7 +2757,7 @@ function renderAwardsSection() {
   tbody.innerHTML = sections
     .map(sec => {
       const statusBadge = sec.isActive
-        ? `<span class="badge badge-teal">大螢幕顯示中</span>`
+        ? `<span class="badge badge-teal">大屏幕顯示中</span>`
         : sec.presented
           ? `<span class="badge badge-ok">已頒發</span>`
           : `<span class="badge badge-neutral">未頒發</span>`;
@@ -3774,7 +3784,7 @@ async function handleResetAll() {
       },
       {
         title: "最終確認：清空所有抽獎紀錄",
-        message: "【再次確認】重置後無法復原！\n\n建議先點選「匯出稽核 CSV / Excel」留存備份。確定立即清空所有抽獎紀錄嗎？",
+        message: "【再次確認】重置後無法復原！\n\n建議先點擊「匯出稽核 CSV / Excel」留存備份。確定立即清空所有抽獎紀錄嗎？",
         confirmLabel: "確定立即重置",
         variant: "danger"
       }
@@ -3966,7 +3976,7 @@ async function handlePresentAward({ sectionId, skipCover = false, playLinkedVide
   showToast(
     data.state?.videos?.active?.active && !displayOnly
       ? `已切入頒獎「${title}」並同步於小角落播放關聯影片`
-      : `已將大螢幕切至頒獎「${title}」（${skipCover ? "名單頁" : "標題封面"}）`,
+      : `已將大屏幕切至頒獎「${title}」（${skipCover ? "名單頁" : "標題封面"}）`,
     "success",
     2600
   );
@@ -4243,7 +4253,7 @@ function uploadSingleVideoStream(file, onProgress) {
         reject(new Error(data?.error || `上傳失敗（HTTP ${xhr.status}）`));
       }
     };
-    xhr.onerror = () => reject(new Error("網路錯誤，影片上傳中斷"));
+    xhr.onerror = () => reject(new Error("網絡錯誤，影片上傳中斷"));
     xhr.send(file);
   });
 }

@@ -2106,10 +2106,11 @@ async function initialize() {
       }
     }, 1000);
   } catch (error) {
+    console.error("[stage] initialize failed:", error?.message || error);
     const shell = document.querySelector(".app-shell");
-    shell.innerHTML = `<main class="connection-error"><div class="panel-kicker">CONNECTION ERROR</div><h1 class="panel-title">無法載入抽獎資料</h1><p id="connectionErrorMessage"></p><button class="primary-button" type="button" id="connectionReloadBtn">重新載入</button></main>`;
+    shell.innerHTML = `<main class="connection-error"><div class="panel-kicker">連線異常</div><h1 class="panel-title">無法載入抽獎資料</h1><p id="connectionErrorMessage"></p><button class="primary-button" type="button" id="connectionReloadBtn">重新載入</button></main>`;
     const messageEl = shell.querySelector("#connectionErrorMessage");
-    if (messageEl) messageEl.textContent = error?.message || "請確認伺服器狀態後重試";
+    if (messageEl) messageEl.textContent = "未能連接抽獎系統，請稍候或通知工作人員";
     shell.querySelector("#connectionReloadBtn")?.addEventListener("click", () => window.location.reload());
   }
 }
