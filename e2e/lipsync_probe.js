@@ -50,7 +50,7 @@ async () => {
     if (event.source!==parent || m?.type!=="AVATAR_AUDIO_FRAME") return;
     const ms = now();
     if (m.status==="started") {
-      current = {id:m.cueId, seq:m.seq, live:!!m.live, started:ms, frames:[]};
+      current = {id:m.cueId, seq:m.seq, started:ms, frames:[]};
       cues.push(current);
     }
     if (!current || current.id!==m.cueId || current.seq!==m.seq) return;

@@ -26,7 +26,7 @@ figure{margin:0;display:grid;align-content:center;position:relative;background:#
 video{display:block;width:100%;height:auto;aspect-ratio:16/9;background:#0b221d}
 .caption{padding:11px 5%;font-size:13px;color:#dceadf;letter-spacing:.035em;font-variant-numeric:tabular-nums}
 {% if films %}.films{padding:0 5% 16px}
-.films div{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}
+.films div{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
 .films a{border:1px solid #568173;border-radius:8px;padding:9px 4px;text-align:center;font-weight:700;font-size:15px}
 .films a[aria-current]{color:var(--deep);background:#f5d490;border-color:#f5d490}
 .films small{display:block;color:#c3d9d0;margin-top:9px}
@@ -102,11 +102,10 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <div class="films">
   <div role="group" aria-label="揀片試睇">
    <a href="{{showcase}}/onigiri-rehearsal.mp4" aria-current="true" data-label="女聲倒數　／　十人抽獎　／　男聲讀名">一場抽獎</a>
-   <a href="{{film0}}" data-label="女聲、男聲輪流　／　接咪變聲　／　交回飯糰">即時變聲</a>
-   <a href="{{film1}}" data-label="女聲開獎　／　男聲補抽、頒獎、讀名">女聲先主持</a>
-   <a href="{{film2}}" data-label="男聲開獎　／　女聲補抽、頒獎、讀名">男聲先主持</a>
+   <a href="{{film0}}" data-label="女聲開獎　／　男聲補抽、頒獎、讀名">女聲先主持</a>
+   <a href="{{film1}}" data-label="男聲開獎　／　女聲補抽、頒獎、讀名">男聲先主持</a>
   </div>
-  <small id="film-note" role="status">揀片後按播放。全部用虛構名單，接咪片用合成聲經現場變聲器處理。</small>
+  <small id="film-note" role="status">揀片後按播放。全部用虛構名單。</small>
  </div>{% endif %}</figure>
  <section>
   <p class="eyebrow">年會 · 香港粵語</p>
@@ -141,12 +140,6 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
 {% endif %}{% if delivery %} <a class="go" href="{{delivery}}">盲聽 22 組同稿演繹 ↗</a>
  <small>試埋自動開獎、單人同多人祝賀、補抽同頒獎開場。另有兩款 AI、粵日混語、英文長獎名同虛構部門人名。兩段都聽完先可以睇稿同揭曉。合成試音未經核音，唔計入五席投票。</small>
 {% endif %} <a class="go" href="demo-speech-v1/demo-listening.html">聽 18 段試音 ↗</a></article>
- <article class="route">
- <b>主持交接</b><h3>接手前後似唔似同一角色？</h3>
- <p>先聽預製對白交畀變聲，再試固定音量補償。全部都係合成輸入，真人接咪要另外綵排。</p>
-{% if audition %} <a class="go" href="{{match}}">聽同一句經兩款模型變聲 ↗</a>
-{% endif %} <a class="go" href="whole-handoff-02/review.html">聽接咪前後三句 ↗</a>
- <a class="go" href="vc-audition-02/review.html">比較原音同變聲 ↗</a></article>
 </section>
 
 <div class="band" id="panel"><span class="number">02</span><h2>五位觀眾試評</h2></div>
@@ -189,7 +182,7 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
   <label><input type="radio" name="takes" id="auto">20 句全句 · 加埋自動抽獎、補抽同頒獎開場</label>{% endif %}
  </fieldset>
 {% else %} <label><input type="checkbox" id="whole">試用 6 句 AI 全句演繹</label>
-{% endif %} <label><input type="checkbox" id="devices">容許之後人手開咪及電腦鏡頭</label>
+{% endif %} <label><input type="checkbox" id="devices">容許之後人手開電腦鏡頭</label>
 {% if extra %} <label><input type="checkbox" id="noRig">只練應急 · 3A 備播、3B 影片、3C 真人主持</label>
 {% else %} <label><input type="checkbox" id="noRig">只練應急備播、影片同真人主持</label>
 {% endif %} <pre id="command"></pre>
@@ -202,12 +195,12 @@ footer{padding:35px 0 30px;font-size:13px;color:var(--dim)}
  <section class="guide">
  <p>喺控制台或主投影按住 <kbd>Shift</kbd> 配合以下按鍵。輸入緊文字就先移走焦點。呢頁唔會接收舞台快捷鍵。</p>
  <dl>
- <div><dt>主持</dt><dd><kbd>M</kbd> 要求接手　<kbd>B</kbd> 交回　<kbd>P</kbd> 停聲　<kbd>R</kbd> 繼續</dd></div>
+ <div><dt>主持</dt><dd><kbd>P</kbd> 停聲　<kbd>R</kbd> 繼續</dd></div>
  <div><dt class="urgent">緊急</dt><dd><kbd>X</kbd> 急停主持聲畫。確認現場情況，再喺後台揀「恢復至待命」。</dd></div>
  <div><dt>抽獎</dt><dd><kbd>D</kbd> 開抽　<kbd>G</kbd> 結果退場　<kbd>V</kbd> 只播補抽提示</dd></div>
  <div><dt>鏡頭</dt><dd><kbd>1</kbd> 面捕　<kbd>2</kbd> 上半身　<kbd>3</kbd> 全身</dd></div>
- <div><dt>無鏡頭</dt><dd><kbd>4</kbd> 即時變聲　<kbd>5</kbd> 手動聲卡　<kbd>6</kbd> 自動主持</dd></div>
- <div><dt>無角色</dt><dd><kbd>7</kbd> 備播　<kbd>8</kbd> 影片待選　<kbd>9</kbd> 真人主持</dd></div>
+ <div><dt>無鏡頭</dt><dd><kbd>4</kbd> 手動聲卡　<kbd>5</kbd> 自動主持</dd></div>
+ <div><dt>無角色</dt><dd><kbd>6</kbd> 備播　<kbd>7</kbd> 影片待選　<kbd>8</kbd> 真人主持</dd></div>
  <div><dt>聲卡</dt><dd><kbd>W</kbd> 歡迎　<kbd>C</kbd> 倒數　<kbd>H</kbd> 祝賀　<kbd>F</kbd> 領獎提示　<kbd>A</kbd> 加碼</dd></div>
  <div><dt>動作</dt><dd><kbd>L</kbd> 聆聽　<kbd>I</kbd> 引導名單　<kbd>N</kbd> 點頭　<kbd>O</kbd> 合照</dd></div>
  </dl>
@@ -227,17 +220,17 @@ const el = id => document.getElementById(id);
 {% if automatic %}  const auto=el('auto').checked;
 {% endif %}  const ten={% if automatic %}auto||{% endif %}el('extra').checked, whole=ten||el('whole').checked, use=el('devices').checked;
   const voices={% if automatic %}auto?' -DemoAuto':{% endif %}ten?' -DemoWhole -DemoExtra':whole?' -DemoWhole':'';
-  const options=bare?' -NoStudio -NoVoice{% if guide %} -DemoVideo{% endif %}':voices+(use?' -EnableDevices':'');
+  const options=bare?' -NoStudio{% if guide %} -DemoVideo{% endif %}':voices+(use?' -EnableDevices':'');
   const launch='.\\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup'+options;
   el('command').textContent=launch+' -CheckOnly\nif ($LASTEXITCODE -eq 0) { '+launch+' }';
   el('result').textContent='';
   const guide=whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀、A 加碼'+
     (ten?'、F 邀請合照、V 補抽提示':'')+'。讀名同備播維持原組。'{% if automatic %}+
-    (auto?'喺隔離綵排後台揀 Shift + 6 自動主持。試十人抽獎，申請換角，結果退場後再補抽或開頒獎頁。':''){% endif %}:'';
-{% if guide %}  el('hint').textContent=bare?'呢場唔開角色、咪同鏡頭。按 Shift + 7 揀 3A 備播、8 揀 3B 影片待選、9 揀 3C 真人主持。揀咗 3B，請喺後台手動選播 3B-practice.webm，核對 6 秒字卡、進度同輕聲提示音。':
-    guide+(use?'戴耳機，關閉原咪直通。由 0 dB 試接咪。用鏡頭就先預載模型，Shift + 1、2、3 會要求開鏡。按 Shift + M 接咪，或者按 Shift + 4 切換到無鏡頭變聲兼直接要求接咪。等到「可以講嘢」先講，尾音播完先按 Shift + B。':'咪同鏡頭預設鎖定，只用現成對白同動作。');
-{% else %}  el('hint').textContent=bare?'已關閉角色、咪同鏡頭。按 Shift + 7 揀 3A 備播、8 揀 3B 影片待選、9 揀 3C 真人主持。':
-    guide+(use?'戴耳機，關閉原咪直通。由 0 dB 試接咪。用鏡頭就先預載追蹤模型，再手動開鏡。按 Shift + M，等到「可以講嘢」先講，尾音播完先按 Shift + B。':'咪同鏡頭預設鎖定，只用現成對白同動作。');
+    (auto?'喺隔離綵排後台揀 Shift + 5 自動主持。試十人抽獎，申請換角，結果退場後再補抽或開頒獎頁。':''){% endif %}:'';
+{% if guide %}  el('hint').textContent=bare?'呢場唔開角色同鏡頭。按 Shift + 6 揀 3A 備播、7 揀 3B 影片待選、8 揀 3C 真人主持。揀咗 3B，請喺後台手動選播 3B-practice.webm，核對 6 秒字卡、進度同輕聲提示音。':
+    guide+(use?'先預載追蹤模型，Shift + 1、2、3 會要求開鏡。':'鏡頭預設鎖定，只用現成對白同動作。');
+{% else %}  el('hint').textContent=bare?'已關閉角色同鏡頭。按 Shift + 6 揀 3A 備播、7 揀 3B 影片待選、8 揀 3C 真人主持。':
+    guide+(use?'先預載追蹤模型，再手動開鏡。':'鏡頭預設鎖定，只用現成對白同動作。');
 {% endif %}}
 for(const id of ['standard','whole','extra',{% if automatic %}'auto',{% endif %}'devices','noRig'])el(id).onchange=command;
 {% else %}function command(){
@@ -248,10 +241,10 @@ for(const id of ['standard','whole','extra',{% if automatic %}'auto',{% endif %}
   }
   const whole=el('whole').checked;
   const use=el('devices').checked;
-  const launch='.\\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup'+(whole?' -DemoWhole':'')+(bare?' -NoStudio -NoVoice':use?' -EnableDevices':'');
+  const launch='.\\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup'+(whole?' -DemoWhole':'')+(bare?' -NoStudio':use?' -EnableDevices':'');
   el('command').textContent=launch+' -CheckOnly\nif ($LASTEXITCODE -eq 0) { '+launch+' }';
   el('result').textContent='';
-  el('hint').textContent=(whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀同 A 加碼。讀名同備播保留原聲。':'')+(bare?'用後台人手揀備播、影片或真人主持。':use?'戴耳機，關閉原咪直通。每把聲先由 0 dB 試接咪。用鏡頭就先預載追蹤模型，再手動開鏡。按 Shift + M，等到「可以講嘢」先講，尾音播完先按 Shift + B。':'只用現成對白及動作，咪同鏡頭預設鎖定。');
+  el('hint').textContent=(whole?'先揀「元氣」同「興奮」，試 Shift + C 倒數、H 祝賀同 A 加碼。讀名同備播保留原聲。':'')+(bare?'用後台人手揀備播、影片或真人主持。':use?'先預載追蹤模型，再手動開鏡。':'只用現成對白及動作，鏡頭預設鎖定。');
 }
 el('whole').onchange=el('devices').onchange=el('noRig').onchange=command;
 {% endif %}el('copy').onclick=async()=>{

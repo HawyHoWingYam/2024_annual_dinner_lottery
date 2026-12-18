@@ -29,8 +29,7 @@ def put(path, value=b"placeholder"):
 
 class RealTreeTests(unittest.TestCase):
     def test_allowlisted_files(self):
-        for folder, names in [(tool.ROOT, tool.CORE + tool.TEMPLATES), (tool.ROOT / "e2e", tool.SUITE),
-                              (tool.ROOT / "server/scripts", tool.VOICE)]:
+        for folder, names in [(tool.ROOT, tool.CORE + tool.TEMPLATES), (tool.ROOT / "e2e", tool.SUITE)]:
             for name in names:
                 self.assertTrue((folder / name).is_file(), name)
         studio = tool.ROOT.parent / "langcore-live2d-studio"
@@ -64,21 +63,20 @@ class CompareInputsTests(unittest.TestCase):
         temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         small = {k: (*spec[:3], 1, 1) for k, spec in tool.PACKS.items()}
         for key, value in {
-            "PACKS": small, "MODELS": {"weight.onnx": sha(b"model")},
-            "FIXTURES": {"pose.jpg": sha(b"sample")}, "PILOT_SHA": {sha(b"auto"), sha(b"explicit")},
+            "PACKS": small,
+            "FIXTURES": {"pose.jpg": sha(b"sample")},
         }.items():
             self.stack.enter_context(patch.object(tool, key, value))
         self.a = self.fixture(temp / "PRIVATE first" / "checkout")
         self.b = self.fixture(temp / "PRIVATE second" / "different")
         self.reference = Path("artifacts/inputs-TEST.json")
         self.options = ["--studio", "../studio", "--dist", "artifacts/test-build",
-                        "--mic-wav", "artifacts/voice-pilot-v1/matched/" + "2"*64 + ".wav",
                         "--standing-sha", sha(b"synthetic")]
 
     def fixture(self, root):
         assets, studio = root / "artifacts", root.parent / "studio"
         for folder, names in [(root, tool.CORE), (root / "e2e", tool.SUITE), (root, tool.TEMPLATES),
-                              (root / "server/scripts", tool.VOICE), (assets / "test-build", tool.DIST),
+                              (assets / "test-build", tool.DIST),
                               (studio, tool.STUDIO), (studio / "public/mediapipe", tool.TASKS)]:
             for name in names:
                 put(folder / name, b"PRIVATE\r\n")
@@ -89,11 +87,8 @@ class CompareInputsTests(unittest.TestCase):
         put(character / "rig.json", {"schema": 2, "version": "2.0", "modelName": "onigiri-mc",
                                     "parts": [{"src": "./characters/onigiri_mc/parts/a.png"}]})
         put(character / "parts/a.png")
-        put(assets / "llvc/weight.onnx", b"model")
         put(assets / "detector-fixtures/pose.jpg", b"sample")
         put(assets / "detector-fixtures/standing.png", b"synthetic")
-        for c, sample in [("1", b"auto"), ("2", b"explicit")]:
-            put(assets / "voice-pilot-v1/matched" / (c*64 + ".wav"), sample)
         for version, channel, ext, _, _ in tool.PACKS.values():
             put(assets / version / "manifest.json", {
                 "synthetic": True, "version": version, "demoModel": version, "roles": [],
@@ -102,7 +97,7 @@ class CompareInputsTests(unittest.TestCase):
             })
             put(assets / version / "audio" / (sha(b"take") + "." + ext), b"take")
         for name in ("demo-speech-v1/demo-listening.html", "voice-picks-01.json", "onigiri-voice.html", "onigiri-voice-v2.html",
-                     "onigiri-whole.html", "rehearsal-room-02.html", "whole-handoff-02/review.html"):
+                     "onigiri-whole.html", "rehearsal-room-02.html"):
             put(assets / name)
         folder = assets / "pose-capture-admin-01/clips"
         clips = {}
@@ -113,14 +108,6 @@ class CompareInputsTests(unittest.TestCase):
                 put(folder / (key + ".mp4"), key.encode())
         put(folder / "pose-capture.json", {"format": "admin-no-props-v2", "synthetic": True,
                                           "run": str(root), "clips": clips})
-        folder = assets / "whole-handoff-02"
-        put(folder / "metrics.json", {"synthetic": True, "format": "whole-handoff-v1", "source": "demo-whole-v1"})
-        for role in ("female_lively", "male_host"):
-            for scene in ("countdown", "congrats", "bonus_hype"):
-                put(folder / "stage48" / f"{role}-{scene}-whole.wav")
-                for source in ("female_lively", "male_host"):
-                    for rate in ("wet16", "stage48"):
-                        put(folder / rate / f"{role}-{scene}-wet-{source}.wav")
         return root
 
     def run_tool(self, root, status, mode="--against", extra=()):
@@ -137,9 +124,8 @@ class CompareInputsTests(unittest.TestCase):
             ("studio", self.b.parent / "studio", tool.STUDIO,
              ["src/engine/stageOrigin.ts", "src/engine/stageRegistration.ts",
               "src/engine/stageCameraPreview.ts", "src/engine/petEmbedGuard.ts"]),
-            ("voice", self.b / "server/scripts", tool.VOICE,
-             ["meanvc_engine.py", "rvc_engine.py", "requirements-voice-gpu.txt"]),
-            ("suite", self.b / "e2e", tool.SUITE, ["handoff_video.py", "showcase.py"]),
+            ("core", self.b, tool.CORE, ["server/scripts/offline_audio_utils.py"]),
+            ("suite", self.b / "e2e", tool.SUITE, ["showcase.py"]),
         ):
             for name in names:
                 with self.subTest(name=name):
@@ -170,16 +156,15 @@ class CompareInputsTests(unittest.TestCase):
         self.run_tool(self.a, 2, "--out")
         self.assertEqual((self.a / self.reference).read_bytes(), text)
 
-    def test_detects_input_substitution_and_distinct_auto_microphone(self):
+    def test_detects_input_substitution(self):
         self.reference_copy()
         put(self.b / "artifacts/test-build/admin.js", b"another build")
         put(self.b.parent / "studio/public/characters/onigiri_mc/parts/a.png", b"another pose")
-        (self.b / "artifacts/voice-pilot-v1/matched" / ("1"*64 + ".wav")).unlink()
         path = self.b / "artifacts/demo-whole-v1/manifest.json"
         manifest = json.loads(path.read_bytes())
         manifest["entries"][0]["key"] = "different line, same bytes"
         put(path, manifest)
-        self.assertEqual(self.run_tool(self.b, 1)["changed"], ["dist", "rig", "auto_mic", "whole"])
+        self.assertEqual(self.run_tool(self.b, 1)["changed"], ["dist", "rig", "whole"])
 
     def test_default_voice_page_matches_programme_and_explicit_v2_selects_only_v2(self):
         self.reference_copy()
@@ -194,7 +179,7 @@ class CompareInputsTests(unittest.TestCase):
 
     def test_same_pages_do_not_mask_renderer_source_changes(self):
         self.reference_copy()
-        for stem in ("scripts/rehearsal_room", "scripts/pose_panel", "server/scripts/whole_handoff"):
+        for stem in ("scripts/rehearsal_room", "scripts/pose_panel"):
             for extension in ("py", "html"):
                 file = self.b / f"{stem}.{extension}"
                 original = file.read_bytes()
@@ -224,11 +209,9 @@ class CompareInputsTests(unittest.TestCase):
 
     def test_missing_changed_or_unapproved_inputs_never_create_output(self):
         for name, value, expected in [
-            ("artifacts/llvc/weight.onnx", b"other", "weights"),
             ("artifacts/detector-fixtures/standing.png", b"other", "pictures"),
             ("artifacts/demo-speech-v1/audio/" + sha(b"take") + ".wav", b"bad", "speech"),
             ("artifacts/demo-backup-v1/manifest.json", {"synthetic": False}, "backup"),
-            ("artifacts/voice-pilot-v1/matched/" + "2"*64 + ".wav", b"unknown", "mic"),
             ("server/server.js", None, "core")
         ]:
             target = self.a / name
@@ -242,7 +225,7 @@ class CompareInputsTests(unittest.TestCase):
             put(target, before)
 
     def test_unlisted_locations_and_rig_references_are_not_followed(self):
-        for switch in ["--mic-wav", "--room-page", "--pose-clips", "--dist", "--studio"]:
+        for switch in ["--room-page", "--pose-clips", "--dist", "--studio"]:
             self.run_tool(self.a, 2, "--out", [switch, "server/PRIVATE"])
         path = self.a.parent / "studio/public/characters/onigiri_mc/rig.json"
         model = json.loads(path.read_bytes())

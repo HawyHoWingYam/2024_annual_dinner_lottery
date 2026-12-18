@@ -67,7 +67,7 @@ async function postJson(url, body, status = 200) {
   return result;
 }
 
-test("video control passes the current live revision and preserves rejection details", async t => {
+test("video control passes the current playback revision and preserves rejection details", async t => {
   const { api } = await fixture(t);
   const url = api + "/admin/videos/control";
   const avatar = api + "/admin/avatar/control";
@@ -76,9 +76,9 @@ test("video control passes the current live revision and preserves rejection det
   async function checkConflict(director) {
     const { state, ...failure } = await postJson(url, { action: "stop" }, 409);
     assert.deepEqual(failure, stale);
-    assert.ok(director.liveRevision);
-    assert.deepEqual(control.mock.calls.at(-1).arguments[3], { liveRevision: director.liveRevision });
-    assert.equal(state.director.liveRevision, director.liveRevision);
+    assert.ok(director.playbackRevision);
+    assert.deepEqual(control.mock.calls.at(-1).arguments[3], { playbackRevision: director.playbackRevision });
+    assert.equal(state.director.playbackRevision, director.playbackRevision);
     assert.equal(state.director.panicRevision, director.panicRevision);
   }
   const initial = await (await fetch(api + "/admin/state")).json();
@@ -87,7 +87,7 @@ test("video control passes the current live revision and preserves rejection det
   const restored = await postJson(avatar, {
     action: "restore", panicRevision: panic.state.director.panicRevision
   });
-  assert.notEqual(restored.state.director.liveRevision, initial.director.liveRevision);
+  assert.notEqual(restored.state.director.playbackRevision, initial.director.playbackRevision);
   control.mock.mockImplementation(() => stale);
   await checkConflict(restored.state.director);
 

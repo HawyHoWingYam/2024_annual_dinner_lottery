@@ -6,7 +6,6 @@ import io
 import math
 import os
 from pathlib import Path, PureWindowsPath
-import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -16,14 +15,12 @@ import wave
 
 if __package__:
     from . import cosy_pilot as cosy, demo_listening as demo, expressive_challenge as challenge
-    from . import expressive_compare as compare, host_capture as capture, host_pairs as pairs
+    from . import expressive_compare as compare
 else:
     import cosy_pilot as cosy
     import demo_listening as demo
     import expressive_challenge as challenge
     import expressive_compare as compare
-    import host_capture as capture
-    import host_pairs as pairs
 
 try:
     import numpy as np
@@ -64,7 +61,7 @@ except ImportError:
 
 
 BAD = (math.nan, math.inf, -math.inf)
-MODULES = (compare, challenge, demo, cosy, capture, pairs)
+MODULES = (compare, challenge, demo, cosy)
 
 
 def wav(stream, samples, rate, **kwargs):
@@ -78,9 +75,8 @@ class Workspace(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ))
         self.enterContext(redirect_stdout(io.StringIO()))
-        self.err = self.enterContext(redirect_stderr(io.StringIO()))
+        self.enterContext(redirect_stderr(io.StringIO()))
         self.enterContext(patch.object(compare, "ARTIFACTS", self.root))
-        self.enterContext(patch.object(pairs, "ARTIFACTS", self.root))
         self.enterContext(patch.object(cosy.h, "ART", self.root))
         self.enterContext(patch.object(cosy, "MODEL", self.root / "model"))
 
@@ -104,30 +100,21 @@ class ConsoleAndPaths(Workspace):
             module._configure_utf8_stdio()  # redirected to StringIO
 
     def check_paths(self, root):
-        private = root / "host-takes-private123.json"
-        with patch.object(cosy, "MODEL", root / "model"), patch.object(cosy, "FILES", {}), \
-                patch.object(capture, "ASSETS", {"/": root / "desk.html"}):
+        with patch.object(cosy, "MODEL", root / "model"), patch.object(cosy, "FILES", {}):
             for function, args in (
                 (compare.local, (root / "file",)),
                 (challenge.destination, (root / "expressive-challenge-01",)),
                 (cosy.destination, (root / "cosy3-demo-01",)),
                 (cosy.check_models, ()),
-                (capture.content, (1234, True)),
             ):
                 with self.subTest(function=function), self.assertRaises(ValueError):
                     function(*args)
-            with self.assertRaises(pairs.Invalid) as caught:
-                pairs.read_export(private)
-            self.assertEqual(pairs.main([str(private)]), 1)
-            for secret in (private.name, str(root)):
-                self.assertNotIn(secret, str(caught.exception))
-                self.assertNotIn(secret, self.err.getvalue())
 
     def test_unc(self):
         self.check_paths(Path(r"\\server\share\private"))
 
     def test_remote_drive(self):
-        for module in (compare, cosy, capture, pairs):
+        for module in (compare, cosy):
             drive = self.enterContext(patch.object(module, "_win_drive_type", return_value=4))
             self.assertTrue(module._is_remote_path(PureWindowsPath("Z:/private")))
             drive.assert_called_with("Z:\\")
@@ -145,7 +132,6 @@ class ConsoleAndPaths(Workspace):
             kernel.assert_called_once_with(self.root.anchor)
 
     def test_ancestor_only(self):
-        (self.root / "host-takes-private123.json").write_text("{}")
         with patch.object(Path, "is_symlink", lambda path: path == self.root):
             self.check_paths(self.root)
             with self.assertRaises(ValueError):
@@ -153,28 +139,10 @@ class ConsoleAndPaths(Workspace):
 
     def test_leaf(self):
         path = self.root / "file"
-        path.write_bytes(b"{{PORT}}{{TEST}}{{LABEL}}")
-        with patch.object(Path, "is_symlink", lambda candidate: candidate == path), \
-                patch.object(capture, "ASSETS", {"/": path}):
+        path.write_bytes(b"sample")
+        with patch.object(Path, "is_symlink", lambda candidate: candidate == path):
             with self.assertRaises(ValueError):
                 compare.local(path)
-            with self.assertRaises(ValueError):
-                capture.content(1024, False)
-
-    def test_linked_child_script(self):
-        script = capture.SCRIPTS / "live_voice.py"
-        with patch.object(Path, "is_symlink", lambda path: path == script), patch.object(subprocess, "Popen") as spawn:
-            with self.assertRaises(ValueError):
-                capture.run(1200, 1300, True)
-            spawn.assert_not_called()
-
-    def test_ports(self):
-        for port in (True, False, "1234", 1234., 1023, 65536, None):
-            with self.assertRaises(ValueError):
-                capture.content(port, True)
-            for args in ((port, 2345), (2345, port), (2345, 2345)):
-                with self.assertRaises(ValueError):
-                    capture.run(*args, True)
 
 
 class Publishing(Workspace):
@@ -249,25 +217,6 @@ class Publishing(Workspace):
             self.assertEqual(link.call_count, 5)
             self.assertEqual(sleep.call_count, 4)
         self.assert_clean(path)
-
-    def test_capture_shutdown(self):
-        server = self.enterContext(patch.object(capture, "ThreadingHTTPServer")).return_value.__enter__.return_value
-        server.handle_request.side_effect = KeyboardInterrupt
-        self.enterContext(patch.object(capture.threading, "Thread"))
-        self.enterContext(patch.object(capture.queue, "Queue")).return_value.get.return_value = True
-        self.enterContext(patch.object(capture, "content", return_value={}))
-        for failure in (OSError(), subprocess.TimeoutExpired("voice", 5)):
-            with patch.object(subprocess, "Popen") as popen:
-                proc = popen.return_value
-                proc.poll.return_value = None
-                proc.wait.side_effect = [failure, None]
-                proc.stdout.close.side_effect = OSError
-                with self.assertRaises(KeyboardInterrupt):
-                    capture.run(1200, 1300, True)
-                proc.terminate.assert_called_once()
-                proc.kill.assert_called_once()
-                proc.stdout.close.assert_called_once()
-                self.assertEqual(proc.wait.call_count, 2)
 
 
 def transient_once(operation):
@@ -390,27 +339,6 @@ class Audio(Workspace):
                 metrics[key] = bad
                 with patch.object(compare, "measure", return_value=metrics), self.assertRaisesRegex(ValueError, "量度"):
                     demo.match(self.groups)
-
-    def test_pair_levels(self):
-        with self.assertRaises(pairs.Invalid):
-            pairs.target_level([])
-        for bad in (*BAD, True, False):
-            for values in ((bad, -3.), (-23., bad)):
-                with self.assertRaises(pairs.Invalid):
-                    pairs.target_level(iter([values]))
-
-    def test_pair_measurement(self):
-        audio = Mock(np=np)
-        audio.loudness.Meter.return_value.integrated_loudness.return_value = -23.
-        self.enterContext(patch.object(pairs, "tools", return_value=(None, audio)))
-        for bad in BAD:
-            invalid = np.asarray([bad])
-            for signal, oversampled in ((invalid, self.signal), (self.signal, invalid)):
-                audio.resample_poly.return_value = oversampled
-                with patch.object(pairs, "references", return_value={str(self.root): signal}), \
-                        self.assertRaises(pairs.Invalid) as caught:
-                    list(pairs.matched({}))
-                self.assertNotIn(str(self.root), str(caught.exception))
 
 
 if __name__ == "__main__":

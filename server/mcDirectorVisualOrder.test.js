@@ -7,7 +7,7 @@ const { createDirector } = require("./mcDirector");
 const { createDefaultShowState } = require("./showController");
 const { buildAvatarPartsPatch } = require("./avatarBridge");
 
-// Virtual metadata only. No file, microphone, server or audio engine.
+// Virtual metadata only. No file, server or audio engine.
 function setup(t) {
   let state = createDefaultShowState();
   const sent = [];
@@ -34,7 +34,7 @@ for (const [part,visible,selected] of [
   ["opening","prop_matsuri_fan",[]],
   ["congrats","prop_golden_onigiri",["prop_headband_ganbatte"]]
 ]) {
-  test("the mic after "+part+" restores the chosen outfit and releases automatic props only at handoff", t => {
+  test("manual mode waits for "+part+" before the next gesture replaces its props", t => {
     const {director, sent, latest, ack, control} = setup(t);
     const data = { roundId:"demo", round:{attempt:1}, winners:[{name:"示例"}],
       prize:{prizeId:"sample",itemName:"測試",displayLabel:"第一輪"} };
@@ -49,22 +49,17 @@ for (const [part,visible,selected] of [
     const line = latest("play");
     assert.equal(line.props[visible],true);
     ack("started",line);
-    control("takeover");
-    assert.equal(latest("live-start"),undefined);
-    assert.equal(director.view().pendingLive,true);
+    control("set-mode", {mode:"manual"});
+    assert.equal(director.view().pendingMode, "manual");
     ack("ended",line);
-    const mic = latest("live-start");
-    assert.deepEqual(mic.props,buildAvatarPartsPatch(selected));
-    assert.equal(mic.props[visible],false);
-    assert.equal(mic.props.arm_L_cheer,false);
-    assert.equal(mic.props.arm_L,true);
-    assert.equal(mic.voiceId,line.voiceId);
-    assert.equal(mic.personality,line.personality);
+    const mode = latest("config");
+    assert.equal(mode.config.mode, "manual");
+    assert.equal(mode.config.voiceId,line.voiceId);
+    assert.equal(mode.config.personality,line.personality);
     control("set-expression",{expression:"happy",props:["prop_trophy"],motionPreset:"greet_wave"});
     const next = latest("config");
-    assert.ok(next.seq>mic.seq && next.config.replaceGesture && next.config.props.prop_trophy);
-    ack("live-started",mic);
-    assert.equal(sent.filter(m=>m.type==="live-start").length,1);
-    assert.equal(director.view().live,"on");
+    assert.ok(next.seq > mode.seq && next.config.replaceGesture);
+    assert.deepEqual(next.config.props, buildAvatarPartsPatch(["prop_trophy"]));
+    assert.equal(next.config.props[visible], false);
   });
 }

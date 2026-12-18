@@ -15,13 +15,12 @@ OUTPUT = ROOT / "artifacts"
 TEMPLATE = Path(__file__).with_name("rehearsal_room.html")
 DEFAULTS = dict(showcase="showcase-01", comparison="expressive-compare-01",
                 listening="listening-panel", gestures="pose-panel-01")
-EXTRA = {**DEFAULTS, "comparison":"expressive-compare-02", "listening":"listening-whole",
+EXTRA = {**DEFAULTS, "comparison":"expressive-compare-02",
          "gestures":"pose-panel-admin-01"}
-REPORT = "report-live-03/index.html"
-MATCH = "voice-match-01/index.html"
+REPORT = "machine-report-03/index.html"
 DELIVERY = "delivery-lab-02/index.html"
 FILM_DIR = "mc-films-01"
-FILMS = tuple(f"{FILM_DIR}/{title}.mp4" for title in ("handoff", "auto-first-female", "auto-first-male"))
+FILMS = tuple(f"{FILM_DIR}/{title}.mp4" for title in ("auto-first-female", "auto-first-male"))
 FILM_INDEX = f"{FILM_DIR}/films.json"
 EXTRA_NAME = "rehearsal-room-03.html"
 
@@ -135,7 +134,7 @@ def opening_page(folder):
     return folder + "/index.html"
 
 
-def render_html(template, folders, *, extra=False, hardware=False, audition=False, delivery=False,
+def render_html(template, folders, *, extra=False, hardware=False, delivery=False,
                 films=False, guide=True, opening=None):
     """Expand the selected local variant before checking individual assets."""
     if set(folders) != set(DEFAULTS):
@@ -143,17 +142,16 @@ def render_html(template, folders, *, extra=False, hardware=False, audition=Fals
     page = opening_page(opening)
     if page and not extra:
         raise ValueError("開獎試音只適用於 --extra。")
-    flags = {"opening":bool(page), "extra":extra, "hardware":extra and hardware, "audition":extra and audition,
+    flags = {"opening":bool(page), "extra":extra, "hardware":extra and hardware,
              "delivery":extra and delivery, "guide":extra and guide,
              "automatic":extra and delivery and guide, "films":extra and films}
     def variant(match):
         on, _, off = match[2].partition("{% else %}")
         return on if flags[match[1]] else off
-    # Expand the new command inside the ten-line block first. The earlier
-    # 21/23-link templates remain reproducible for offline verification.
+    # Expand nested options before the outer sections.
     html = re.sub(r"{% if (guide|automatic|films) %}(.*?){% endif %}", variant, template, flags=re.S)
-    html = re.sub(r"{% if (extra|hardware|audition|delivery|opening) %}(.*?){% endif %}", variant, html, flags=re.S)
-    html = html.replace("{{report}}", REPORT).replace("{{match}}", MATCH).replace("{{delivery}}", DELIVERY)
+    html = re.sub(r"{% if (extra|hardware|delivery|opening) %}(.*?){% endif %}", variant, html, flags=re.S)
+    html = html.replace("{{report}}", REPORT).replace("{{delivery}}", DELIVERY)
     html = html.replace("{{opening}}", page)
     for i, name in enumerate(FILMS):
         html = html.replace("{{film"+str(i)+"}}", name)
@@ -164,7 +162,7 @@ def render_html(template, folders, *, extra=False, hardware=False, audition=Fals
     return html
 
 
-def render(folders, root=None, *, extra=False, hardware=None, audition=None, delivery=None, films=None, guide=True,
+def render(folders, root=None, *, extra=False, hardware=None, delivery=None, films=None, guide=True,
            opening=None):
     root = (OUTPUT if root is None else root).absolute()
     check_local_path(root)
@@ -172,8 +170,6 @@ def render(folders, root=None, *, extra=False, hardware=None, audition=None, del
     # the expected contents of an existing file during browser verification.
     if hardware is None:
         hardware = extra and (root / REPORT).exists()
-    if audition is None:
-        audition = extra and (root / MATCH).exists()
     if delivery is None:
         delivery = extra and (root / DELIVERY).exists()
     if films is None:
@@ -181,7 +177,7 @@ def render(folders, root=None, *, extra=False, hardware=None, audition=None, del
     if films and extra:
         film_hashes(root)
     html = render_html(TEMPLATE.read_text(encoding="utf-8"), folders, extra=extra,
-                       hardware=hardware, audition=audition, delivery=delivery, films=films, guide=guide, opening=opening)
+                       hardware=hardware, delivery=delivery, films=films, guide=guide, opening=opening)
     parser = LocalLinks()
     parser.feed(html)
     parser.close()

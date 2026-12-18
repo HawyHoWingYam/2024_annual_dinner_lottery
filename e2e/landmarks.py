@@ -192,12 +192,12 @@ def probe(show,mode):
     assert settings["width"]==1280 and settings["height"]==720,settings
     assert rig.evaluate("captureLog.length===1 && cameraTracks[0].readyState==='live'")
     before=show.api()["director"]
-    assert before["mode"]==mode and before["live"]=="off"
+    assert before["mode"]==mode
     show.note("Required regions observed together",mode=mode,regions=required,settings=settings)
     stage.wait_for_function("""f=>trackSeries.some(s=>!s[f] && s.rearm.includes(f) && s.frameAgeMs<250)""",
                             arg=latch,timeout=16500)
     state=show.wait_mc(lambda d:d["stage"].get("cameraWarning"),5,"visible operator warning")
-    assert state["mode"]==mode and state["live"]=="off" and not state["pendingMode"]
+    assert state["mode"]==mode and not state["pendingMode"]
     hidden=stage.evaluate("f=>trackSeries.find(s=>!s[f] && s.rearm.includes(f)).at", latch)
     lost=stage.evaluate("f=>trackSeries.filter(s=>!s[f] && s.rearm.includes(f)).at(-1)",latch)
     assert all(not lost[k] for k in required), lost
@@ -295,11 +295,11 @@ def main():
                 prepare_camera(video,picture,mode)
                 args=SimpleNamespace(out=a.out/mode,dist=a.dist,studio=a.studio,
                                      suite="landmarks",gpu="default",normal=True,
-                                     camera_fixture=video,mic_wav=None,inference="cpu",standing=a.standing)
+                                     camera_fixture=video,inference="cpu",standing=a.standing)
                 show=Show(args,temp)
                 ok=False
                 try:
-                    show.launch(pw,with_rig=True,voice=False)
+                    show.launch(pw,with_rig=True)
                     probe(show,mode)
                     assert not show.errors,show.errors[:4]
                     ok=True

@@ -61,8 +61,8 @@ test("keep the same timing, arms and return to neutral without changing the orig
   }
 });
 
-test("camera, names, live audio and unrelated gestures need no layout reads", () => {
-  for (const input of [{ ...visual, nameReading: true }, { ...visual, live: true },
+test("camera, names, and unrelated gestures need no layout reads", () => {
+  for (const input of [{ ...visual, nameReading: true },
     { motionPreset: "photo", keyframes: MOTION_PRESETS.photo }, {}, { ...visual, keyframes: [] }]) {
     assert.equal(presentationKeyframes(input, null, false), input.keyframes);
   }

@@ -5,8 +5,7 @@ const { MODES, isEditableTarget, mcShortcut, cueAllowed } = require("./mcKeys.cj
 const admin = require("../admin/directorStatus.cjs");
 
 const phases = ["standby", "drawing", "animating", "lockout", "holding", "fading"];
-const modes = ["face", "upper", "full", "live", "manual", "auto", "audio", "video", "human"];
-const liveStates = ["off", "starting", "on", "stopping", "returning"];
+const modes = ["face", "upper", "full", "manual", "auto", "audio", "video", "human"];
 const targets = [
   ...["", "text", "search", "email", "password", "url", "tel", "number", "date"]
     .map(type => ({ tagName: "input", type })),
@@ -21,7 +20,8 @@ const targets = [
 const panic = { action: "panic-hide" };
 const shortcuts = [
   ["KeyX", "X", panic],
-  ...modes.map((mode, i) => ["Digit" + (i + 1), "!@#$%^&*("[i], { action: "set-mode", mode }]),
+  ...modes.map((mode, i) => ["Digit" + (i + 1), "!@#$%^&*"[i], { action: "set-mode", mode }]),
+  ["Digit9", "(", null], ["Numpad9", "9", null], ["KeyM", "M", null], ["KeyB", "B", null],
   ["KeyV", "V", { action: "speak-preset", presetId: "void_redraw" }]
 ];
 const controls = ["Space", "Enter", "Escape", "ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"];
@@ -153,7 +153,7 @@ function checkMachine(machine, regression) {
   assert.equal(JSON.stringify(machine), before);
 }
 
-function checkUI(machine, subStage, focus, disconnected, draft, pick, hit) {
+function checkUI(machine, subStage, focus, disconnected, pick, hit) {
   const { phase, stageState: s } = machine;
   const full = machine.pendingStageState ?? s;
   const effective = sm.getEffectiveAvatarStageState(machine);
@@ -173,23 +173,18 @@ function checkUI(machine, subStage, focus, disconnected, draft, pick, hit) {
   const view = sm.resolveAvatarStageViewModel({
     stageState: effective, phase, revealSubStage: subStage, revealWinnerCount: pick([1, 3])
   });
-  const guide = admin.liveVoiceGuide(full, draft);
   const context = admin.showContext(d, disconnected);
   if (disconnected) assert.deepEqual(context, { kind: "unknown", label: "場次待核對" });
   const outputs = [sm.formatNextDrawViewModel(s, phase), sm.formatRevealViewModel(s.nextPrize),
-    view, admin.roundNotice(full), context, guide];
+    view, admin.roundNotice(full), context];
   assert.doesNotMatch(JSON.stringify(outputs), forbidden);
 
   assert.equal(cueAllowed(full, panic), true);
-  if (["audio", "video", "human"].includes(d.mode)) {
-    assert.equal(cueAllowed(full, { action: "takeover" }), false);
-  }
   if (!avatar.enabled) {
     if (avatar.mode === "manual") hit("manual panic");
     assert.equal(view.shouldMountIframe, false);
     assert.equal(cueAllowed(full, { action: "speak-preset" }), false);
     assert.equal(cueAllowed(full, { action: "set-expression" }), false);
-    assert.deepEqual([guide.tone, guide.action, guide.disabled], ["blocked", null, true]);
   }
   if (!avatar.enabled || !avatar.online || d.noRig || video.active ||
       avatar.suppressedByVideo || subStage === "rain") {
@@ -200,16 +195,9 @@ function checkUI(machine, subStage, focus, disconnected, draft, pick, hit) {
       s.award.winners.length === 1 ? "reveal-single-side" : "corner-right");
   }
 
-  const { input, output } = stage.selected;
-  const effectiveInput = draft.input ?? input;
-  // Empty draft input with a changed output is tracked separately at directorStatus.cjs:202.
-  const mismatch = effectiveInput && (effectiveInput !== input || (draft.output ?? output) !== output);
-  if (!stage.connected || !avatar.enabled || full.videos.active.active || d.voiceDisabled ||
-      (d.rehearsal && !d.rehearsal.enableDevices) || !stage.audioReady || d.noRig ||
-      !input || !stage.liveReady || mismatch) {
-    assert.notEqual(guide.action, "takeover");
+  if (!stage.connected || video.active || ["human", "video"].includes(d.mode)) {
+    assert.equal(cueAllowed(full, { action: "speak-preset" }), false);
   }
-  if (guide.action === "takeover") hit("takeover");
   checkRoles(d, pick);
 }
 
@@ -227,9 +215,9 @@ test("1,000 seeded show steps preserve stage, MC and director invariants", () =>
     round: { roundId: "round-01", attempt: 2, status: "completed" },
     drawKeyLocked: false, video: { active: false }, videos: { active: { active: false } },
     avatar: { enabled: true, online: true, mode: "auto", suppressedByVideo: false },
-    director: { revision: 10, mode: "face", live: "off", offline: false, pack: { roles },
-      stage: { revision: 10, connected: true, audioReady: true, liveReady: true,
-        selected: { input: "mic", output: "pa" } } }
+    director: { revision: 10, mode: "face", offline: false, pack: { roles },
+      stage: { revision: 10, connected: true, audioReady: true,
+        selected: { camera: "cam", output: "pa" } } }
   });
 
   function receive(next) {
@@ -279,16 +267,16 @@ test("1,000 seeded show steps preserve stage, MC and director invariants", () =>
           speakingText: "Hello", activeAwardHighlightIndex: 0
         };
         const director = {
-          revision: s.director.revision + 1, mode: pick(modes), live: pick(["off", "off", ...liveStates]),
-          offline: random() < 0.5, noRig: random() < 0.12, pendingLive: random() < 0.2,
+          revision: s.director.revision + 1, mode: pick(modes),
+          offline: random() < 0.5, noRig: random() < 0.12,
           readingName: random() < 0.3, active: pick([null, { kind: "name" }, { kind: "preset" }]),
-          studioDisabled: random() < 0.2, voiceDisabled: random() < 0.12,
+          studioDisabled: random() < 0.2,
           rehearsal: pick([null, null, { enableDevices: true }, { enableDevices: false, demoVoices: true }]),
           pack: { roles: pick([roles, roles.slice(1), []]), edgeRoles: pick([[], roles.slice(0, 1)]) },
           stage: {
             revision: s.director.stage.revision + 1, connected: random() > 0.1,
-            audioReady: random() > 0.1, liveReady: random() > 0.2,
-            selected: { input: random() < 0.15 ? "" : "mic", output: "pa" }
+            audioReady: random() > 0.1,
+            selected: { camera: "cam", output: "pa" }
           }
         };
         const next = {
@@ -319,15 +307,12 @@ test("1,000 seeded show steps preserve stage, MC and director invariants", () =>
       checkMachine(machine, stale);
       const focus = pick(targets);
       const disconnected = random() < 0.2;
-      const draft = pick([{}, { input: "mic" }, { output: "pa" }, { input: "other" },
-        { output: "" }, { input: "", output: "other-pa" }]);
-      checkUI(machine, subStage, focus, disconnected, draft, pick, hit);
+      checkUI(machine, subStage, focus, disconnected, pick, hit);
 
       const { director, avatar, video, award, drawKeyLocked } = machine.stageState;
       hit(machine.phase);
       hit(subStage);
       hit(director.mode);
-      hit("live " + director.live);
       hit("stale " + stale);
       hit(focus.editable ? "editable" : "noneditable");
       if (drawKeyLocked) hit("locked");
@@ -343,12 +328,12 @@ test("1,000 seeded show steps preserve stage, MC and director invariants", () =>
     }
   }
 
-  for (const key of [...phases, ...modes, ...liveStates.map(v => "live " + v),
+  for (const key of [...phases, ...modes,
     ...Object.keys(regressions).map(v => "stale " + v), ...phases.slice(1).map(v => "cancel " + v),
     "roof", "rain", "cards", "idle panic", "idle restore", "busy panic", "busy restore",
     "manual panic", "locked", "busy lock only", "busy mixed lock", "fullscreen", "corner",
     "cover", "page 1", "page 2", "offline", "noRig", "stage disconnected", "disconnected",
-    "editable", "noneditable", "takeover"]) {
+    "editable", "noneditable"]) {
     assert.ok(counts.get(key) > 0, "Missing coverage for " + key);
   }
 });

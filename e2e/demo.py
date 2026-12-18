@@ -20,7 +20,7 @@ TRAITS = ("lively", "playful", "warm", "calm", "formal")
 MOODS = ("neutral", "happy", "excited", "surprised", "tense", "touched", "playful")
 ROLES = set(itertools.product(VOICES, TRAITS, MOODS))
 AUDIO = "/api/avatar/audio/"
-NOTICE = ("隔離綵排", "男女聲 70 組試聽", "備援為測試音", "咪及鏡頭已鎖定")
+NOTICE = ("隔離綵排", "男女聲 70 組試聽", "備援為測試音", "音訊輸出及鏡頭已鎖定")
 
 
 def role(row):
@@ -182,7 +182,6 @@ def run_demo(show):
     for selector, choices in (("#aimc-voice-select", VOICES), ("#mc-personality", TRAITS), ("#mc-emotion", MOODS)):
         actual = show.admin.locator(selector + " option").evaluate_all("opts=>opts.map(o=>o.value)")
         assert sorted(actual) == sorted(choices), (selector, actual)
-    assert show.admin.locator('#mc-controls [data-direct="takeover"]').is_disabled()
     assert not show.stage.locator("#rehearsalNotice:visible").count()
     assert show.admin.locator("#mc-offline").is_visible()
     assert not show.admin.locator('[data-action="avatar-prebake"]:visible').count()

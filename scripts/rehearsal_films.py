@@ -25,28 +25,19 @@ def load(folder, filename, ceiling):
     return path.read_bytes()
 
 
-def movie(folder, first=None):
+def movie(folder, first):
     report = json.loads(load(folder, "summary.json", 2 * 1024**2))
     stats = json.loads(load(folder, "recording.json", 16384))
     if (report.get("success") is not True or report["errors"] or stats.get("synthetic") is not True
             or stats["audibleGaps"] != 0 or (stats["width"], stats["height"]) != (1440, 810)
             or stats["channels"] != 1 or stats["rate"] != 48000 or not 10 < stats["seconds"] < 85):
         raise ValueError("需要已通過的合成投影試演 " + folder.name)
-    if first is None:
-        output = report["metrics"]["handoffs"]
-        rows = output["segments"]
-        if (output.get("synthetic") is not True or len(output["sha256"]) != 4 or
-                [(r["voice"], r["inputVoice"]) for r in rows] != list(zip(VOICES, VOICES[::-1])) or
-                any(r["graph"]["peak"] != 1 or r["graph"]["workerSamples"] <= 0 or
-                    r["graph"].get("review") for r in rows)):
-            raise ValueError("接咪片欠缺兩次即時變聲驗證")
-    else:
-        rows = report["metrics"]["autoCues"]
-        second, = set(VOICES) - {first}
-        if (not any(e["step"] == "Automatic trial" and e["devices"] == 0 and e["filmed"] is True
-                    for e in report["events"]) or [r["voice"] for r in rows] != [first] * 2 + [second] * 5 or
-                tuple(r["key"] for r in rows[:-1]) != AUTO or rows[-1]["motion"] != "name_read"):
-            raise ValueError("自動主持片欠缺換角或讀名驗證")
+    rows = report["metrics"]["autoCues"]
+    second, = set(VOICES) - {first}
+    if (not any(e["step"] == "Automatic trial" and e["devices"] == 0 and e["filmed"] is True
+                for e in report["events"]) or [r["voice"] for r in rows] != [first] * 2 + [second] * 5 or
+            tuple(r["key"] for r in rows[:-1]) != AUTO or rows[-1]["motion"] != "name_read"):
+        raise ValueError("自動主持片欠缺換角或讀名驗證")
     data = load(folder, "onigiri-rehearsal.mp4", 128 * 1024**2)
     if data[4:8] != b"ftyp" or sha256(data).hexdigest() != stats["sha256"]:
         raise ValueError("試演影片與錄製結果不符")
@@ -60,11 +51,10 @@ def _write_synced(path, data):
         os.fsync(stream.fileno())
 
 
-def stage(root, handoff, automatic):
+def stage(root, automatic):
     room.check_local_path(root)
-    if (not re.fullmatch("handoff-run-[0-9]+", handoff)
-            or not re.fullmatch("automatic-[0-9]+", automatic)):
-        raise ValueError("請指定兩個隔離試演資料夾名稱")
+    if not re.fullmatch("automatic-[0-9]+", automatic):
+        raise ValueError("請指定隔離試演資料夾名稱")
     destination = root / room.FILM_DIR
     if destination.exists() or destination.is_symlink():
         raise FileExistsError("試演影片已存在，保留原檔。")
@@ -72,8 +62,8 @@ def stage(root, handoff, automatic):
         work = Path(parent)
         (work / room.FILM_DIR).mkdir()
         hashes = {}
-        for name, voice in zip(room.FILMS, (None, *VOICES), strict=True):
-            content = movie(root / automatic / voice, voice) if voice else movie(root / handoff)
+        for name, voice in zip(room.FILMS, VOICES, strict=True):
+            content = movie(root / automatic / voice, voice)
             hashes[name] = sha256(content).hexdigest()
             _write_synced(work / name, content)
         _write_synced(work / room.FILM_INDEX, json.dumps(dict(synthetic=True, films=hashes)).encode("utf-8"))
@@ -87,11 +77,10 @@ def stage(root, handoff, automatic):
 def main(argv=None):
     room._configure_utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--handoff", required=True, help="e.g. handoff-run-01")
     p.add_argument("--automatic", required=True, help="e.g. automatic-01")
     args = p.parse_args(argv)
     try:
-        for filename in stage(room.OUTPUT, args.handoff, args.automatic):
+        for filename in stage(room.OUTPUT, args.automatic):
             print(filename)
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
         p.error(str(exc))

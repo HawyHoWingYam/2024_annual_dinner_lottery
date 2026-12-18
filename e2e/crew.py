@@ -1,4 +1,4 @@
-"""A13/A15/A17. Both operator configurations run all nine modes with synthetic speech."""
+"""A13/A15/A17. Both operator configurations run all eight modes with synthetic speech."""
 import argparse
 from collections import Counter
 from hashlib import sha256
@@ -15,7 +15,7 @@ from rehearsal import ROOT, Show
 
 
 BACKUP = "demo-backup-v1"
-MODES = {"face", "upper", "full", "live", "manual", "auto", "audio", "video", "human"}
+MODES = {"face", "upper", "full", "manual", "auto", "audio", "video", "human"}
 
 
 def index(show):
@@ -79,7 +79,6 @@ def crew(show):
     assert "粵語備播" in show.admin.locator("#mc-controls").inner_text()
     recordings = index(show)
     show.preload_tracking()
-    show.fake_mic()
     show.prepare_video()
     sessions = show.measurements["crew"] = []
     stage = show.stage
@@ -114,15 +113,6 @@ def crew(show):
             show.present("B2")
             show.wait_playing("name",12,0)
             stage.wait_for_function("document.querySelector('#awardGrid .is-speaking-highlight .winner-name')?.textContent==='小青'")
-            if not backup:
-                key("M")
-                queued=show.wait_mc(lambda d:d["pendingLive"], 2,"takeover while reading first name")
-                assert queued["progress"]["next"]==0
-                speaking=show.wait_mc(lambda d:d["live"]=="on",12,"live after first name")
-                assert speaking["progress"]["next"]==1 and not speaking["active"]
-                assert show.api()["avatar"]["activeAwardHighlightIndex"]==-1
-                stage.wait_for_function("measurements.levels.at(-1)?.audible===true")
-                key("B")
             show.wait_playing("name",14,1)
             stage.wait_for_function("document.querySelector('#awardGrid .is-speaking-highlight .winner-name')?.textContent==='天天'")
             if backup:
@@ -150,16 +140,13 @@ def crew(show):
 
         show.wait_mc(lambda d:d["stage"]["rigReady"], 20, "visible portrait")
         before=show.rig().evaluate("captureLog.length")
-        mode("live")
-        stage.wait_for_function("measurements.levels.at(-1)?.audible===true")
         for area in ("face","upper","full"):
             mode(area)
             assert show.rig().evaluate("cameraTracks.filter(t=>t.readyState==='live').length")==1
             state=show.api()["director"]
-            assert state["live"]=="on" and state["stage"]["cameraActive"]
+            assert state["stage"]["cameraActive"]
         assert show.rig().evaluate("captureLog.length")==before+1
         mode("manual")
-        stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
         show.rig().wait_for_function("cameraTracks.every(t=>t.readyState==='ended')")
         key("C")
         show.wait_playing("insert")
@@ -177,7 +164,6 @@ def crew(show):
         show.until(lambda s:not s["videos"]["active"]["active"])
         mode("human")
         show.awards_still("B1",1)
-        show.api("/admin/avatar/control",{"action":"takeover"},400)
         assert not show.get_log("levels")[-1]["audible"]
         show.clean_exit()
         mode("manual")
@@ -190,7 +176,7 @@ def crew(show):
         stage.wait_for_function("measurements.levels.at(-1)?.audible===false")
         show.click("restore",operator)
         state=show.until(lambda s:s["avatar"]["enabled"] and s["director"]["paused"])
-        assert not state["director"]["active"] and state["director"]["live"]=="off"
+        assert not state["director"]["active"]
         summary["panic"]+=1
         mode("auto")
         show.wait_mc(lambda d:d["stage"]["rigReady"],20,"manual restoration")
@@ -200,8 +186,7 @@ def crew(show):
             if page!=stage:
                 assert not show.get_log("media",page) and not show.get_log("levels",page)
                 assert page.evaluate("!window.masterMonitor"),label
-        assert "DRY BYPASS" not in show.get_log("media")
-        show.note("Nine modes, one camera open, handover, spoken backup, movie, panic and restore",
+        show.note("Eight modes, one camera open, spoken backup, movie, panic and restore",
                   consoles=n, actualVoice=voice, roleNames=summary["reads"], backupNames=summary["backup"])
 
 
@@ -210,18 +195,17 @@ def main():
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--dist",type=Path,default=ROOT/"artifacts/e2e-static")
     parser.add_argument("--studio",type=Path,default=ROOT.parent/"langcore-live2d-studio")
-    parser.add_argument("--voice-python",type=Path,default=ROOT/"artifacts/mc-onnx/Scripts/python.exe")
     args=parser.parse_args()
     if not __debug__ or (ROOT/"artifacts").resolve() not in args.out.resolve().parents or args.out.resolve()!=args.out.absolute():
         raise ValueError("Use a new folder under artifacts with checks enabled")
     args.out.mkdir(exist_ok=False)
     options=SimpleNamespace(**vars(args),suite="crew",gpu="default",normal=True,
-                            mic_wav=None,inference="cpu",default_camera=False)
+                            inference="cpu",default_camera=False)
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp,sync_playwright() as pw:
         show=Show(options,temp)
         ok=False
         try:
-            show.launch(pw,with_rig=True,voice=True)
+            show.launch(pw,with_rig=True)
             crew(show)
             assert not show.errors,show.errors[:3]
             ok=True

@@ -65,10 +65,10 @@ class CounterTest(unittest.TestCase):
 class ProcessGrouping(unittest.TestCase):
     def test_venv_child_process_and_studio_subprocesses_belong_to_their_service(self):
         parents = {91:81, 81:71, 71:1, 31:21, 21:1, 1:0, 44:45, 45:44}
-        services = {71:"vc", 21:"studio"}
+        services = {71:"show", 21:"studio"}
         group = lambda pid:process_group(pid,parents,services,1)
-        self.assertEqual(group(91), "vc")
-        self.assertEqual(group(71), "vc")
+        self.assertEqual(group(91), "show")
+        self.assertEqual(group(71), "show")
         self.assertEqual(group(31), "studio")
         self.assertEqual(group(1), "runner")
         self.assertEqual(group(44), "browserAndTools")
@@ -77,21 +77,20 @@ class ProcessGrouping(unittest.TestCase):
 
 def chunk():
     return dict(frames=[16.6,16.7,16.7], elapsedMs=50, firstMs=1, tailMs=2,
-                hidden=False, changes=[], routes=[], worker=[], tracking=[], renders=[],
+                hidden=False, changes=[], routes=[], tracking=[], renders=[],
                 cameraTracks=1, cameraOpens=1,
-                output=dict(primary=True, state="running", routes=1, mic=1, cards=10, highlights=0))
+                output=dict(primary=True, state="running", routes=1, cards=10, highlights=0))
 
 
 def row(t):
     stage = chunk()
     stage["renders"] = [dict(mode="face", fps=60, p95=17)]
-    stage["worker"] = [dict(vcMs=7, glitches=0)]
     stage["tracking"] = [dict(frameAgeMs=24, fps=30, faceFps=30, faceAgeMs=None, dropped=1)]
     load = dict(cpuPercent=10, rssMiB=100+t)
     if t:
         load["gpuPeakEnginePercent"] = 7
     return dict(t=t, stage=stage, rig=chunk(), load=load,
-                mode="face", pendingMode=None, live="on", active=None, failed=False,
+                mode="face", pendingMode=None, active=None, failed=False,
                 ok=True, video=False, stageMode="award", page=0,
                 health=dict(connected=True, rigReady=True, audioReady=True, cameraActive=True))
 
@@ -149,13 +148,10 @@ class Metrics(unittest.TestCase):
         errors, review = set(), set()
         rows = [row(0),row(2),row(4)]
         rows[1]["stage"]["frames"].append(150)
-        rows[1]["stage"]["worker"][0]["glitches"] = 2
-        rows[2]["stage"]["worker"][0]["glitches"] = 2
         rows[2]["stage"]["tracking"][0]["frameAgeMs"] = 500
         result = summarize(rows, "face", errors, review)
         self.assertFalse(errors)
         self.assertIn("stage stalled over 100 ms", review)
-        self.assertEqual(result["glitches"], 2)
         self.assertEqual(result["camera"]["frameAgeMs"]["over250ms"], 1)
 
     def test_transient_mode_and_camera_change(self):

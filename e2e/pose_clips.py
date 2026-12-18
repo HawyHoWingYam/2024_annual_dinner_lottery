@@ -221,11 +221,11 @@ def main():
     if not args.encode_only:
         output.mkdir(exist_ok=False)
         options = SimpleNamespace(suite="stage", studio=args.studio.resolve(), out=output, dist=args.dist.resolve(),
-                                  normal=True, gpu="default", mic_wav=None, inference="cpu")
+                                  normal=True, gpu="default", inference="cpu")
         with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
             show, done = Show(options, temp), False
             try:
-                show.launch(pw, with_rig=True, voice=False)
+                show.launch(pw, with_rig=True)
                 capture(show, output)
                 done = True
             finally:

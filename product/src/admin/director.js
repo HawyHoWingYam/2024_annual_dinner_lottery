@@ -1,38 +1,12 @@
 import "./director.css";
 import { classifyTrackingRegions, createCameraPreviewController } from "./cameraPreview";
 const {
-  guideActionGuard, effectiveRole, formatPackInfo,
-  QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable, trimSuggestionKey, formatTrimSuggestionLabel,
-  liveVoiceGuide, voiceLatencyNotice, cameraNotice, stageWarningNotice, roleNotice, roundNotice, editingField, roleChoices
+  effectiveRole, formatPackInfo, formatTrackingCues, monitorSession,
+  QUICK_PRESETS, installedRoles, selectInstalledRole, presetAvailable,
+  cameraNotice, stageWarningNotice, roleNotice, roundNotice, editingField, roleChoices
 } = require("./directorStatus.cjs");
 const { MODES, mcShortcut, cueAllowed } = require("../lottery/mcKeys.cjs");
 const { createRoundClient } = require("../lottery/roundClient.cjs");
-
-const TRIM_STORAGE_KEY = "onigiri.admin.voiceTrimSuggestions.v1";
-const isValidTrimDb = db => Number.isFinite(db) && Math.abs(db) <= 6 && Number.isInteger(db * 2);
-
-function readTrimSuggestions() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(TRIM_STORAGE_KEY) || "{}");
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeTrimSuggestion(key, db) {
-  if (!key || !isValidTrimDb(db)) return;
-  try {
-    const map = readTrimSuggestions();
-    if (map[key] === db) return;
-    map[key] = db;
-    const keys = Object.keys(map);
-    if (keys.length > 40) {
-      for (const old of keys.slice(0, keys.length - 40)) delete map[old];
-    }
-    localStorage.setItem(TRIM_STORAGE_KEY, JSON.stringify(map));
-  } catch { /* Storage unavailable in private mode */ }
-}
 
 const $ = id => document.getElementById(id);
 const text = (id, label) => {
@@ -41,20 +15,14 @@ const text = (id, label) => {
 };
 const display = (id, visible) => { if ($(id)) $(id).hidden = !visible; };
 const format = n => Number.isFinite(n) ? String(Math.round(n * 10) / 10) : "—";
-const dbLabel = db => `${db > 0 ? "+" : ""}${db} dB`;
-const trimSteps = Array.from({length: 25}, (_, i) => {
-  const db = (i - 12) / 2;
-  return [String(db), dbLabel(db)];
-});
-const micStates = { starting: "準備變聲中", on: "可以講嘢", returning: "交回中" };
 const muteStates = { pending: "已發急停，等候確認", confirmed: "投影已確認靜音", unknown: "未能確認靜音，請核對輸出" };
 const voice = { male_host: "男聲 · 雲龍", female_warm: "女聲 · 曉曼", female_lively: "女聲 · 曉佳" };
 const mood = (list, key) => list?.find(m => m.id === key)?.label || "—";
 const modeName = key => MODES.find(([id]) => id === key)?.[1] || "—";
-const modeGroup = (from, title) => `
+const modeGroup = (from, count, title) => `
   <div class="mc-modes">
     <h3>${title}</h3>
-    ${MODES.slice(from, from + 3).map(([id, label, info], idx) => `
+    ${MODES.slice(from, from + count).map(([id, label, info], idx) => `
       <button class="mc-mode" type="button" data-direct="set-mode" data-mode="${id}" aria-pressed="false">
         <kbd>⇧ ${idx + from + 1}</kbd><span>${label}</span><small>${info}</small>
       </button>`).join("")}
@@ -63,8 +31,6 @@ const key = label => `<kbd>⇧ ${label}</kbd>`;
 const action = (id, label, extra = "", variant = "secondary") => `
   <button type="button" class="btn btn-${variant} btn-sm" data-direct="${id}" ${extra}>${label}</button>`;
 const transport = () => `
-  ${action("takeover", "接手 " + key("M"), "", "accent")}
-  ${action("return", "交回 " + key("B"))}
   ${action("panic-hide", "急停 " + key("X"), "", "danger")}`;
 
 function mount(root) {
@@ -96,15 +62,15 @@ function mount(root) {
     <div class="mc-summary" aria-label="舞台狀態">
       <span id="mc-key-lock-status" role="status" hidden>鍵盤已鎖 · 防誤抽</span>
       <span id="mc-owner"></span><span id="mc-engine"></span><span id="mc-rig"></span>
-      <span id="mc-unlock"></span><span id="mc-vc"></span>
+      <span id="mc-unlock"></span>
       <span id="mc-offline" class="mc-good" hidden>語音 · 限本機</span>
     </div>
     <p class="mc-notice" id="mc-notice" role="status" hidden></p>
     <div class="mc-performance">
       <div class="mc-mode-grid">
-        ${modeGroup(0, "鏡頭追蹤")}
-        ${modeGroup(3, "Plan 2　無鏡頭")}
-        ${modeGroup(6, "Plan 3　無角色")}
+        ${modeGroup(0, 3, "鏡頭追蹤")}
+        ${modeGroup(3, 2, "Plan 2　無鏡頭")}
+        ${modeGroup(5, 3, "Plan 3　無角色")}
       </div>
       <div class="mc-roles">
         <label>聲線<select id="aimc-voice-select" class="inline-select"></select></label>
@@ -132,19 +98,19 @@ function mount(root) {
           <small class="mc-sfx-note">播音時自動壓低 −8 dB</small>
         </div>
       </div>
-      <section id="mc-live-guide" aria-labelledby="mc-live-guide-title" data-tone="blocked">
-        <div class="mc-guide-heading">
-          <strong id="mc-live-guide-title">現場變聲引導</strong>
-          <span id="mc-live-guide-step">等待主投影</span>
+      <section class="mc-recorded-clips" id="mc-recorded-clips" aria-labelledby="mc-recorded-clips-title">
+        <div class="mc-recorded-heading">
+          <h3 id="mc-recorded-clips-title">自訂預錄聲音（手動觸發）</h3>
+          <button type="button" class="btn btn-secondary btn-sm" id="mc-recorded-rescan">重新掃描</button>
         </div>
-        <div class="mc-guide-meta">
-          <span id="mc-guide-voice-active"></span>
-          <span id="mc-guide-voice-next" hidden></span>
-          <span id="mc-guide-engine"></span>
-          <span id="mc-guide-mic"></span>
+        <div class="mc-recorded-upload">
+          <label for="mc-recorded-file">音檔（上限 20 MB、120 秒）</label>
+          <input id="mc-recorded-file" type="file" accept=".wav,.mp3,.ogg,audio/wav,audio/mpeg,audio/ogg">
+          <input id="mc-recorded-label" type="text" maxlength="80" placeholder="顯示名稱（可留空）" aria-label="預錄聲音顯示名稱">
+          <button type="button" class="btn btn-primary btn-sm" id="mc-recorded-upload">上傳</button>
         </div>
-        <p id="mc-live-guide-summary" role="status">請先開啟主投影分頁</p>
-        ${action("live-guide-action", "等待主投影", 'id="mc-live-guide-btn" aria-describedby="mc-live-guide-summary" disabled', "primary")}
+        <div id="mc-recorded-status" role="status" aria-live="polite"></div>
+        <div id="mc-recorded-list"></div>
       </section>
       <section id="mc-camera-monitor" aria-labelledby="mc-camera-title" hidden>
         <div class="mc-camera-heading">
@@ -157,7 +123,55 @@ function mount(root) {
             <div id="mc-camera-regions"></div>
             <p id="mc-camera-hint" role="status"></p>
             <small id="mc-camera-meta"></small>
+            <div id="mc-camera-cues" role="status" aria-atomic="true">
+              <span id="mc-gesture">手勢：待命</span><span id="mc-face-cue">臉部：常態</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="mc-camera-preview-mode"
+              data-direct="toggle-preview-mode" aria-pressed="false" disabled>切換原鏡頭畫面</button>
           </div>
+          <div class="mc-mocap-toggles">
+            <label><input type="checkbox" id="mc-auto-gesture-swap" checked>自動手勢／表情聯動</label>
+            <label><input type="checkbox" id="mc-mic-locked">右手握麥鎖定（純視覺姿勢）</label>
+          </div>
+          <details class="mc-cheat-sheet" id="mc-cheat-sheet">
+            <summary>真人手勢與表情聯動對照表</summary>
+            <p>預設純黑骨架。架機才切原畫面，調好立即返回。收合、退出鏡頭模式、斷線或急停會重設為純黑骨架。</p>
+            <p>面捕跟隨頭、眼眉及嘴型，上半身加軀幹和雙臂，全身再加重心和雙腳。關閉聯動仍會連續跟隨，停用離散手勢與彩蛋。切換聯動不會開啟或重啟鏡頭。</p>
+            <table>
+              <caption>上半身／全身 · 穩定保持約 0.28s，須有連續新鮮觀測。雙手合體優先，比耶優先於舉拳。</caption>
+              <thead><tr><th>手勢</th><th>動作要領</th><th>角色反應</th></tr></thead>
+              <tbody>
+                <tr><th>🍙 雙手三角飯糰</th><td>胸前指尖碰頂，拇指平接</td><td>三角手、星芒眼，嘴型自由。鎖麥時停用</td></tr>
+                <tr><th>🫶 雙手空心大比心</th><td>指尖拱起，拇指向下相接</td><td>愛心眼、飄浮愛心音符。鎖麥改左手比心</td></tr>
+                <tr><th>🫰 單手手指比心</th><td>拇指食指交叉，其餘收攏</td><td>左手比心、愛心眼</td></tr>
+                <tr><th>👍👍 雙手比讚</th><td>雙拇指豎起</td><td>雙手比讚、笑眼臉紅</td></tr>
+                <tr><th>👍 單手比讚</th><td>單側豎拇指</td><td>同側比讚、笑眼臉紅</td></tr>
+                <tr><th>✌️✌️ 雙手比耶</th><td>雙手剪刀 V 字</td><td>雙臂應援、星芒眼</td></tr>
+                <tr><th>✌️ 單手比耶</th><td>單手剪刀 V 字</td><td>同側舉手、單眼 Wink</td></tr>
+                <tr><th>👋👋 雙手擺手</th><td>雙掌張開過肩或揮動</td><td>雙手揮動、笑眼</td></tr>
+                <tr><th>👋 單手擺手</th><td>單掌張開過肩或揮動</td><td>同側擺手、自然表情</td></tr>
+                <tr><th>🙌 雙手歡呼</th><td>雙拳高舉過肩</td><td>雙臂歡呼、星芒眼</td></tr>
+                <tr><th>✊ 單手舉拳</th><td>單拳高舉過肩</td><td>同側應援、自然表情</td></tr>
+                <tr><th>😌 雙手放下</th><td>垂至肩下或新鮮觀測連續無手超過 1.2s</td><td>回待機，釋放手勢表情和愛心，還原合體時暫藏的道具</td></tr>
+              </tbody>
+            </table>
+            <p>鎖麥只固定右手握麥，左手照常，放下後右手仍握麥。絕不收音或變聲。</p>
+            <table>
+              <caption>六種臉部表情適用所有鏡頭模式，放鬆後淡出。身體彩蛋限指定模式。</caption>
+              <thead><tr><th>表情／動作</th><th>最短保持</th><th>角色反應</th></tr></thead>
+              <tbody>
+                <tr><th>😱 睜大眼、張大 O 嘴</th><td>0.25s</td><td>大白眼、禮帽彈飛，放鬆約 0.45s 復原</td></tr>
+                <tr><th>✨ 挑眉睜眼，無大 O 嘴</th><td>0.30s</td><td>星芒眼</td></tr>
+                <tr><th>😄 嘴角大幅上揚</th><td>0.28s</td><td>笑眼、臉紅、星光</td></tr>
+                <tr><th>😉 單眼閉緊，另一眼張開</th><td>0.28s</td><td>單側 Wink 和臉紅，另一眼可疊加特效</td></tr>
+                <tr><th>😗 鼓腮或閉嘴嘟唇</th><td>0.32s</td><td>嘟嘴、鼓腮臉紅</td></tr>
+                <tr><th>😢 深皺眉、嘴角下撇</th><td>0.38s</td><td>瀑布淚、波浪嘴</td></tr>
+                <tr><th>🎩 上半身／全身前傾超過 6°</th><td>0.25s</td><td>鞠躬脫帽，回正戴回</td></tr>
+                <tr><th>🦘 全身原地跳躍</th><td>快速向上</td><td>禮帽彈起，落地回落</td></tr>
+              </tbody>
+            </table>
+            <p>導播手動操作的通道各有約 3 秒保護，其餘繼續跟隨。預錄語音及唸名全程接管嘴型（包括句間靜默），結束才恢復。唸名期間鎖定手動動作及道具。</p>
+          </details>
         </div>
       </section>
       <div class="mc-reading">
@@ -178,17 +192,15 @@ function mount(root) {
       </div>
     </div>
     <details class="mc-setup" id="mc-setup">
-      <summary>咪高峰、鏡頭與演出監測 <span id="mc-perf"></span></summary>
+      <summary>音訊輸出、鏡頭與演出監測 <span id="mc-perf"></span></summary>
       <div class="mc-setup-body">
         <div class="mc-routes">
-          <label>咪高峰輸入<select id="mc-input" class="inline-select"></select></label>
           <label>MC 聲音輸出<select id="mc-output" class="inline-select"></select></label>
           <label>Studio 鏡頭<select id="mc-camera" class="inline-select"></select></label>
         </div>
         <div class="mc-actions">
-          ${action("refresh-devices", "授權咪高峰並列出裝置")}
+          ${action("refresh-devices", "重新整理裝置")}
           ${action("set-devices", "套用裝置", "", "primary")}
-          ${action("sound-check", "變聲自檢")}
           ${action("preload-tracking", "預載追蹤模型")}
           <button type="button" class="btn btn-secondary btn-sm" id="mc-camera-open" data-preview-action="open"
             aria-controls="mc-camera-monitor" disabled>開啟鏡頭預覽</button>
@@ -198,31 +210,13 @@ function mount(root) {
           ${action("retry-rig", "重試角色")}
         </div>
         <p id="mc-device-report" class="cell-sub"></p>
-        <div class="mc-aec-row">
-          <label class="mc-checkbox-label">
-            <input type="checkbox" id="mc-aec-ns" checked>
-            <span>啟用 WebRTC 回音消除與降噪（AEC/NS）</span>
-          </label>
-          <span id="mc-aec-status" class="cell-sub"></span>
-        </div>
-        <p class="cell-sub">耳麥建議：請使用有線 USB / 3.5mm 頭戴式耳麥或獨立聲卡；藍牙耳麥 HFP 通話模式可能降質，且瀏覽器無法單憑取樣率準確偵測。現場 PA 有回音時請保持開啟 AEC/NS；切換後須重新進行「變聲自檢」。</p>
-        <div class="mc-routes mc-calibration">
-          <label>接咪音量調整<select id="mc-trim" class="inline-select" aria-describedby="mc-trim-report"></select></label>
-          <div class="mc-actions">
-            ${action("set-live-trim", "套用接咪音量")}
-            <button type="button" class="btn btn-secondary btn-sm" id="mc-trim-recall" data-direct="apply-trim-suggestion" hidden></button>
-          </div>
-          <p class="mc-next" id="mc-trim-report" role="status"></p>
-        </div>
-        <p class="cell-sub">只調整目前聲線下次接咪的變聲音量。先由 0 dB 試聲，每格 0.5 dB。更換咪、輸出或重開主投影後要重新校準。</p>
         <div class="mc-telemetry">
           <div><b>投影畫面</b><span id="mc-stage-fps"></span></div>
           <div><b>角色畫面</b><span id="mc-actor-fps"></span></div>
           <div><b>追蹤模型</b><span id="mc-preload"></span></div>
           <div><b>鏡頭追蹤</b><span id="mc-tracking"></span></div>
-          <div><b>變聲回傳</b><span id="mc-voice-ms"></span></div>
         </div>
-        <p class="cell-sub">投影上按一下啟用聲音。變聲自檢只確認模型及輸入裝置可用，請先在綵排接手試聲。鏡頭需手動啟動，追蹤異常只會警告。數據為軟件量測。</p>
+        <p class="cell-sub">在主投影按一下啟用聲音。鏡頭需手動啟動，追蹤異常只會警告。數據為軟件量測。</p>
         <div class="mc-packs">
           <span id="mc-pack-info"></span>
           ${action("refresh-pack", "重新核對音庫")}
@@ -248,8 +242,6 @@ function phaseLabel(s) {
   if (!s.avatar.enabled) return muteStates[d.mute] || "急停維持中";
   if (s.videos?.active?.active) return "影片播放期間停聲";
   if (!d.stage.connected) return "未有主投影";
-  if (d.pendingLive) return "讀完當前一句就接手";
-  if (d.live !== "off") return micStates[d.live];
   if (s.voidPrompt === "auto" || (d.active?.kind === "void" && s.drawBlocked)) {
     return d.active?.kind === "void" ? "補抽提示中 · 播完再換獎或開抽" : "補抽提示已排隊 · 暫停換獎及開抽";
   }
@@ -261,8 +253,109 @@ function phaseLabel(s) {
   return "待命";
 }
 
+function setupRecordedClips({ state, request, refresh, confirm }) {
+  const endpoint = "/api/recorded-clips";
+  const list = $("mc-recorded-list");
+  const file = $("mc-recorded-file");
+  const label = $("mc-recorded-label");
+  const status = message => text("mc-recorded-status", message);
+  let signature, disabled;
+
+  function row(clip) {
+    const container = document.createElement("div");
+    const play = document.createElement("button");
+    play.type = "button";
+    play.className = "btn btn-secondary btn-sm";
+    play.dataset.recordedPlay = clip.id;
+    play.textContent = "播放　" + clip.label + "　" + (clip.durationMs / 1000).toFixed(1) + "s";
+    const badge = document.createElement("small");
+    badge.textContent = clip.ext.replace(/^\./, "").toUpperCase();
+    play.append(badge);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "btn btn-secondary btn-sm";
+    remove.dataset.recordedDelete = clip.id;
+    remove.setAttribute("aria-label", "刪除 " + clip.label);
+    remove.textContent = "刪除";
+    container.append(play, remove);
+    return container;
+  }
+
+  function render(s, clips = s.recordedClips || []) {
+    const { director: d, avatar: a } = s;
+    const locked = Boolean(!a.enabled || d.panicked || !d.stage.connected || a.suppressedByVideo ||
+      s.videos?.active?.active || s.video?.active || a.slotOverride === "hidden" || ["audio", "video", "human"].includes(d.mode) ||
+      d.pendingMode || d.failed?.kind === "name");
+    const key = JSON.stringify(clips.map(c => [c.id, c.label, c.durationMs, c.ext]));
+    if (key !== signature) {
+      const focus = list.contains(document.activeElement) ? document.activeElement.dataset : null;
+      list.replaceChildren(...clips.map(row));
+      if (!clips.length) list.textContent = "尚未加入預錄聲音";
+      signature = key;
+      disabled = undefined;
+      if (focus) {
+        const field = focus.recordedPlay ? "recordedPlay" : "recordedDelete";
+        Array.from(list.querySelectorAll("button")).find(b => b.dataset[field] === focus[field])?.focus();
+      }
+    }
+    if (disabled !== locked) {
+      list.querySelectorAll("[data-recorded-play]").forEach(b => { b.disabled = locked; });
+      disabled = locked;
+    }
+  }
+
+  $("mc-recorded-clips").addEventListener("click", async event => {
+    const button = event.target.closest("button");
+    if (!button || button.disabled) return;
+    const { recordedPlay, recordedDelete } = button.dataset;
+    const upload = button.id === "mc-recorded-upload";
+    let url = endpoint, options, success;
+    if (button.id === "mc-recorded-rescan") {
+      options = { method: "GET" };
+      success = "已重新掃描";
+    } else if (upload) {
+      const audio = file.files[0];
+      if (!audio) return status("請先選擇 WAV、MP3 或 OGG 音檔");
+      const headers = { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(audio.name) };
+      if (label.value.trim()) headers["X-Clip-Label"] = encodeURIComponent(label.value.trim());
+      options = { method: "POST", headers, body: audio, timeoutMs: 60000 };
+      success = "預錄聲音已上傳";
+      status("正在上傳及驗證音檔…");
+    } else if (recordedPlay) {
+      url = "/api/admin/avatar/control";
+      options = { method: "POST", body: JSON.stringify({
+        action: "play-recorded-clip", clipId: recordedPlay, expectedPlaybackRevision: state().director.playbackRevision
+      }) };
+      success = "已送出播放指令";
+    } else if (recordedDelete) {
+      if (!await confirm({ title: "確認刪除預錄聲音", message: button.getAttribute("aria-label") + "？",
+        confirmLabel: "確認刪除", variant: "danger" })) return;
+      url += "/" + encodeURIComponent(recordedDelete);
+      options = { method: "DELETE" };
+      success = "已刪除預錄聲音";
+    } else return;
+    if (upload) button.disabled = file.disabled = label.disabled = true;
+    try {
+      const result = await request(url, options);
+      const { data } = result;
+      if (recordedDelete && result.status === 409) {
+        return status("此預錄聲音正在播放、排隊或等候重試，請先停聲或略過失敗插播再刪除");
+      }
+      if (!result.httpOk || !data?.ok) return status(data?.error || result.networkError || "操作失敗，請重試");
+      if (upload) file.value = label.value = "";
+      if (data.clips && state()?.director) render(state(), data.clips);
+      status(data.waiting ? "已排隊，等候插播" : success);
+      await refresh();
+    } finally {
+      if (upload) button.disabled = file.disabled = label.disabled = false;
+    }
+  });
+  return render;
+}
+
 export function setupDirector({ root, state, request, refresh, error, control, speak, blocked, confirm }) {
   mount(root);
+  const renderRecordedClips = setupRecordedClips({ state, request, refresh, confirm });
   function keyboardNotice(el) {
     const note = $("mc-keyboard-note");
     const hidden = String(!editingField(el));
@@ -325,12 +418,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     });
   }
   let previewStatus = { enabled: false };
+  const monitor = monitorSession();
+  const previewModeButton = $("mc-camera-preview-mode");
+  const swap = $("mc-auto-gesture-swap");
+  const lockMic = $("mc-mic-locked");
   const previewToggle = $("mc-camera-preview-toggle");
   const previewOpen = $("mc-camera-open");
   const preview = createCameraPreviewController({
     canvas: $("mc-camera-canvas"),
     onStatus(status) {
       previewStatus = status;
+      monitor.status(status);
       renderMonitor(state()?.director);
       if (status.reason === "unsupported") error("此瀏覽器未能開啟鏡頭預覽");
     }
@@ -342,8 +440,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     previewToggle.setAttribute("aria-expanded", String(enabled));
     text("mc-camera-preview-toggle", enabled ? "關閉鏡頭預覽" : "開啟鏡頭預覽");
     text("mc-camera-open", enabled ? "查看鏡頭監察" : "開啟鏡頭預覽");
-    if (!enabled) return;
     const active = !!d?.stage.cameraActive;
+    const video = previewStatus.previewMode === "video";
+    previewModeButton.disabled = !enabled || !active || !d?.stage.connected || !!d.panicked;
+    previewModeButton.setAttribute("aria-pressed", String(video));
+    text("mc-camera-preview-mode", video ? "返回純黑骨架" : "切換原鏡頭畫面");
+    const { gesture, face } = formatTrackingCues(enabled ? d?.stage : null, tracking);
+    text("mc-gesture", "手勢：" + (gesture || "待命"));
+    text("mc-face-cue", "臉部：" + (face || "常態"));
+    $("mc-gesture").dataset.active = String(!!gesture);
+    $("mc-face-cue").dataset.active = String(!!face);
+    if (!enabled) return;
     const { regions, hint } = classifyTrackingRegions(tracking?.mode || d?.mode, tracking, active);
     const row = $("mc-camera-regions");
     const states = { ok: "正常", stale: "未偵測", latched: "已鎖定", unused: "未使用" };
@@ -365,8 +472,12 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     }
     text("mc-camera-meta", receiving ? meta.join(" · ") : "");
   }
-  previewOpen.addEventListener("click", () => {
+  function openMonitor() {
+    monitor.open();
     preview.start();
+  }
+  previewOpen.addEventListener("click", () => {
+    openMonitor();
     if (previewStatus.enabled) {
       previewToggle.focus({ preventScroll: true });
       $("mc-camera-monitor").scrollIntoView({ block: "nearest" });
@@ -374,10 +485,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   });
   window.addEventListener("pagehide", () => preview.stop("pagehide"));
 
-  let guideOpening = false;
   $("mc-setup").addEventListener("toggle", event => {
-    if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: guideOpening ? "smooth" : "instant" });
-    guideOpening = false;
+    if (event.currentTarget.open) event.currentTarget.scrollIntoView({ block: "nearest", behavior: "instant" });
   });
   const rounds = createRoundClient({ onError: error, onRefresh: refresh });
   // Keep each operator's choice across telemetry updates, until the list or cursor changes.
@@ -388,45 +497,13 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const index = Number(select.value);
     return index < p.total && index < p.titles.length ? index : null;
   }
-  let guideBusy = false;
-  const guideGuard = guideActionGuard();
-  const guideBtn = $("mc-live-guide-btn");
-  guideBtn.addEventListener("pointerdown", event => {
-    if (event.isPrimary === false || (event.button && event.button !== 0)) return;
-    guideGuard.arm(guideBtn.dataset.guideAction, guideBtn.disabled);
-  });
-  guideBtn.addEventListener("keydown", event => {
-    if (event.repeat) return;
-    if (event.key === "Enter" || event.key === " " || event.code === "Space") {
-      guideGuard.arm(guideBtn.dataset.guideAction, guideBtn.disabled);
-    }
-  });
-  guideBtn.addEventListener("pointercancel", guideGuard.cancel);
-  guideBtn.addEventListener("blur", guideGuard.cancel);
-  let deviceEdit = 0;
-  const deviceDraft = () => ({
-    input: $("mc-input").value, output: $("mc-output").value, camera: $("mc-camera").value
-  });
-  function renderGuide(s) {
-    const guide = liveVoiceGuide(s, deviceDraft());
-    const btn = $("mc-live-guide-btn");
-    $("mc-live-guide").dataset.tone = guide.tone;
-    text("mc-live-guide-step", guide.step);
-    text("mc-live-guide-summary", guide.summary);
-    text("mc-live-guide-btn", guideBusy ? "套用並自檢中…" : guide.buttonLabel);
-    btn.dataset.guideAction = guide.action || "";
-    btn.disabled = guideBusy || guide.disabled;
-  }
-
   let deviceSignature = "";
   let previousDevices = "";
-  let trimSignature = "";
-  let lastTrimKey = null;
   let lastPress = 0;
   function render(s = state()) {
     if (!s?.director) {
       preview.stop("stopped");
-      return renderGuide(s);
+      return;
     }
     const { director: d, avatar: a } = s;
     const { stage: st, pack = {}, progress: p, pendingRole: pending } = d;
@@ -434,7 +511,14 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const noSound = ["video", "human"].includes(d.mode);
     const disabled = !a.enabled;
     const panic = disabled || d.panicked;
-    preview.syncContext({ cameraActive: !!st.cameraActive, panic, connected: st.connected });
+    renderRecordedClips(s);
+    preview.syncContext({ cameraActive: camera && !!st.cameraActive, panic, connected: st.connected });
+    const transition = monitor.sync(camera, st.connected, panic);
+    if (transition === "close") preview.stop("closed");
+    if (transition === "open") preview.start();
+    swap.checked = d.autoGestureSwap !== false;
+    lockMic.checked = d.micLocked === true;
+    swap.disabled = lockMic.disabled = panic || !!d.studioDisabled;
     renderMonitor(d);
     previewOpen.disabled = panic || !st.connected;
     const devicesBlocked = d.rehearsal && !d.rehearsal.enableDevices;
@@ -449,8 +533,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     });
     text("aimc-adhoc-title", d.offline ? "本機預錄短句插播（離線音庫模式）" : "本機短句插播");
     text("aimc-adhoc-desc", d.offline
-      ? "僅播放已核對之本機音庫稿件（離線不即時合成）；現場即興發言請按「接手 ⇧ M」。"
-      : "輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。");
+      ? "離線時只播放已核對的本機音庫稿件。"
+      : "輸入已備妥音檔的台詞。未有對應音檔時留在本機。");
     const unlockNeeded = Boolean(st.connected && !st.audioReady && !noSound);
     const unlockBanner = $("stage-audio-unlock-banner");
     if (unlockBanner && unlockBanner.hidden === unlockNeeded) {
@@ -463,7 +547,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       ...(d.rehearsal.demoWhole ? ["全句試演 · 元氣＋興奮 · 倒數／祝賀／加碼" +
         (d.rehearsal.demoExtra ? "／合照／補抽" : "")] : []),
       ...(d.rehearsal.demoAuto ? ["自動主持 · 開獎／補抽／單人及多人祝賀／頒獎開場"] : []),
-      devicesBlocked ? "咪及鏡頭已鎖定。試用裝置請加 -EnableDevices 重開" : "按需要手動啟用裝置"
+      devicesBlocked ? "音訊輸出及鏡頭已鎖定。試用裝置請加 -EnableDevices 重開" : "按需要手動啟用裝置"
     ].join("　·　"));
     const backup = root.querySelector('[data-direct="set-mode"][data-mode="audio"]');
     if (backup) {
@@ -475,19 +559,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         if (node.textContent !== value) node.textContent = value;
       }
     }
-    const busy = Boolean(d.active || d.live !== "off");
+    const busy = Boolean(d.active);
     const active = Boolean(st.connected && a.enabled && !a.suppressedByVideo);
-    const pendingMic = d.pendingLive || d.pendingMode === "live";
-    const isLive = d.live === "on";
     const held = !!p?.needsReview;
-    document.querySelectorAll('[data-action="avatar-cmd"][data-cmd="set-expression"]').forEach(btn => {
+    document.querySelectorAll('[data-action="avatar-cmd"][data-cmd="set-expression"], [data-facial-channel], #aimc-facial-reset').forEach(btn => {
       btn.disabled = !cueAllowed(s, {action: "set-expression"});
       btn.title = d.active?.kind === "name" ? "讀名期間維持原有姿勢" : "";
     });
     const progress = p && p.next < p.total;
     const status = phaseLabel(s);
-    const live = $("mc-controls").querySelector(".mc-bus");
-    live.dataset.state = disabled ? "panic" : isLive ? "live" : "ready";
+    const bus = $("mc-controls").querySelector(".mc-bus");
+    bus.dataset.state = disabled ? "panic" : "ready";
     text("mc-callout", status);
     text("mc-dock-status", status);
     keyboardNotice(document.activeElement);
@@ -499,7 +581,6 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       ["mc-engine", "Studio", a.live2dHealth?.online, d.studioDisabled ? "已停用" : "離線"],
       ["mc-rig", "飯糰", st.rigReady, d.noRig || d.studioDisabled ? "已停用" : "未有首幀"],
       ["mc-unlock", "音訊", st.audioReady, "待解鎖"],
-      ["mc-vc", "變聲", st.liveReady, devicesBlocked ? "綵排鎖定" : d.voiceDisabled ? "已停用" : "未測試"]
     ];
     for (const [id, label, good, reason] of flags) {
       $(id).classList.toggle("mc-good", !!good);
@@ -511,10 +592,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       st.connected && !st.audioReady && !noSound && "請在主投影空白位置按一下啟用聲音",
       stageWarningNotice(st.warning), camera && (cameraNotice(st.cameraWarning) || (!st.cameraActive && "鏡頭未啟動，可手動重連")),
       d.pendingMode && "當句結束後切到" + modeName(d.pendingMode),
-      st.rigReady && !st.cameraActive && d.mode === "live" && d.live === "off" && "請設定變聲後按接手",
       pack.error, pack.pendingRefresh && "待環節完成後核對新音庫",
       roleNotice(d, a), d.mode === "audio" && !a.cacheCoverage?.verified && "核音備援未齊，缺檔時會停聲",
-      st.glitches > 0 && d.live === "on" && "即時變聲緩衝曾經中斷，請核對收音及電腦負荷",
       slow && "主投影幀時間偏高，請將投影移至獨立視窗並保持可見，再核對電腦負荷"
     ].filter(Boolean);
     text("mc-notice", [...new Set(warn)].join("　·　"));
@@ -547,8 +626,9 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const position = progress ? `位置 ${p.next + 1}` : "頁末";
     text("mc-step", p ? `本頁本次已完成 ${p.completed ?? 0} / ${p.total} · ${position}${p.displayOnly ? " · 只顯示" : ""}`
       : d.segment === "draw" ? "抽獎氣氛" : "播報");
-    text("mc-speech", d.active?.text || (isLive ? "真人接手中" : d.failed?.text ||
-      (progress ? "下一句　" + p.titles[p.next] : p ? "本頁完結" : "等候下一句")));
+    text("mc-speech", d.active?.kind === "recorded" ? "自訂預錄聲音" :
+      d.failed?.kind === "recorded" ? "自訂預錄聲音 · 待處理" : d.active?.text || d.failed?.text ||
+      (progress ? "下一句　" + p.titles[p.next] : p ? "本頁完結" : "等候下一句"));
     text("mc-last", d.queued ? "等候插播　" + d.queued : d.lastEnded ? "最後播畢　" + d.lastEnded : "");
     display("mc-pick", !!p?.total);
     display("mc-retry", !!d.failed);
@@ -569,12 +649,11 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const fingerprint = JSON.stringify(selected);
     if (devices !== previousDevices || deviceSignature !== fingerprint) {
       for (const [id, kind, first] of [
-        ["input", "audioinput", ["", "未選擇咪高峰"]],
         ["output", "audiooutput", ["", "系統預設輸出"]],
         ["camera", "videoinput", ["", "預設鏡頭"]]
       ]) {
         const el = "mc-" + id;
-        const rows = [first, ...(id === "input" ? [["default", "系統預設咪高峰"]] : []),
+        const rows = [first,
           ...byKind(kind).map((v, i) => [v.id, v.label || "裝置 " + (i + 1)])];
         const old = deviceSignature === fingerprint ? $(el).value : selected[id];
         setOptions(el, rows, rows.some(([key]) => key === old) ? old : "");
@@ -582,47 +661,6 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       deviceSignature = fingerprint;
       previousDevices = devices;
     }
-    const aecNs = selected.aecNs !== false;
-    const aecEl = $("mc-aec-ns");
-    if (aecEl) {
-      aecEl.disabled = !active || busy || pendingMic || devicesBlocked || d.voiceDisabled;
-      if (document.activeElement !== aecEl) aecEl.checked = aecNs;
-    }
-    text("mc-aec-status", aecNs ? "已開啟（防回音與環境降噪）" : "已關閉（直通原始收音，請先試聲）");
-    const applied = st.voiceTrim?.[a.voiceId] ?? 0;
-    const signature = JSON.stringify([a.voiceId, st.trimRevision, applied]);
-    const trimKey = trimSuggestionKey({ voiceId: a.voiceId, stage: st });
-    if (signature !== trimSignature) {
-      // Save a confirmed edit only on the same verified route. A new model can
-      // initially report the old session trim, which is not a calibration for it.
-      if (trimKey && trimKey === lastTrimKey && Object.hasOwn(st.voiceTrim || {}, a.voiceId)) {
-        writeTrimSuggestion(trimKey, st.voiceTrim[a.voiceId]);
-      }
-      trimSignature = signature;
-      setOptions("mc-trim", trimSteps, String(applied), signature);
-    }
-    lastTrimKey = trimKey;
-    const savedTrimDb = trimKey ? readTrimSuggestions()[trimKey] : undefined;
-    const routeMatches = () => ["input","output"].every(k => $("mc-" + k).value === (selected[k] || ""));
-    const trimEnabled = active && !devicesBlocked && !busy && !pendingMic && !d.voiceDisabled &&
-      !!selected.input && !!st.trimRevision && routeMatches();
-    const draft = Number($("mc-trim").value);
-    $("mc-trim").disabled = !trimEnabled;
-    const recallBtn = $("mc-trim-recall");
-    if (recallBtn) {
-      const showRecall = Boolean(trimKey && isValidTrimDb(savedTrimDb) && savedTrimDb !== applied);
-      recallBtn.hidden = !showRecall;
-      if (showRecall) {
-        recallBtn.dataset.trimDb = String(savedTrimDb);
-        const recallText = formatTrimSuggestionLabel(savedTrimDb);
-        if (recallBtn.textContent !== recallText) recallBtn.textContent = recallText;
-      } else {
-        delete recallBtn.dataset.trimDb;
-      }
-    }
-    const hint = !selected.input || !routeMatches() ? "請先套用裝置" : busy || pendingMic ? "停聲後可調整"
-      : draft !== applied ? "未套用 " + dbLabel(draft) : "已套用";
-    text("mc-trim-report", `${voice[a.voiceId]}　${dbLabel(applied)}　·　${hint}`);
     const fps = (f, pct, peak) => `${format(f)} fps · P95 ${format(pct)} ms · 最長 ${format(peak)} ms`;
     text("mc-stage-fps", fps(st.stageFps, st.stageP95, st.stageMax));
     text("mc-actor-fps", fps(st.fps, st.p95, st.maxFrame));
@@ -642,20 +680,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     text("mc-tracking", camera ? "鏡頭 " + format(st.cameraFps) + " fps　·　已略過 " + format(st.dropped) +
       " 幀　·　分析 fps　臉 " + format(st.faceFps) + "　身體 " + format(st.poseFps) + "　手 " + format(st.handFps) +
       "　·　有效樣本距今 ms　畫面 " + format(st.frameAgeMs) + "　臉 " + format(st.faceAgeMs) + bodyAge + delegateSummary : "鏡頭停用");
-    const latencyNotice = voiceLatencyNotice(st.engine);
-    text("mc-voice-ms", (st.engine || "LLVC") + " · 回傳 " + format(st.vcMs) + " ms · 近期最慢 " + format(st.vcPeakMs) +
-      " ms · 緩衝 " + format(st.reserveMs) + " ms · 預計輸出 " + format(st.audioLatencyMs) +
-      " ms · 緩衝中斷 " + format(st.glitches) + " 次" +
-      (st.glitches ? " · 最長空隙 " + format(st.maxGapMs) + " ms · 溢出 " + format(st.queueDrops) + " 段" : "") +
-      (latencyNotice ? " · ⚠ " + latencyNotice : ""));
-    const mic = st.voiceDevice || (selected.input ? "預設咪高峰" : "未選擇");
-    text("mc-guide-voice-active", "目前生效聲線 · " + (voice[a.voiceId] || a.voiceId || "—"));
-    text("mc-guide-voice-next", pending ? "下輪生效 · " + (voice[targetVoice] || targetVoice) : "");
-    display("mc-guide-voice-next", !!pending);
-    text("mc-guide-engine", "變聲引擎 · " + (st.engine || "待自檢") + (latencyNotice ? " · ⚠ " + latencyNotice : ""));
-    text("mc-guide-mic", "咪高峰 · " + mic);
-    renderGuide(s);
-    text("mc-device-report", `輸入　${mic}　　輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
+    text("mc-device-report", `輸出　${st.output || "系統預設"}　·　改鏡頭後請按重連`);
     text("mc-pack-info", formatPackInfo(d));
     const cov = a.cacheCoverage || {};
     text("mc-missing", cov.invalidAwards ? "頒獎名單待修正，未能核對本機音檔" :
@@ -685,20 +710,17 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       "panic-hide": true, restore: disabled, "cancel-role": true,
       draw: !locked && st.connected && !s.drawBlocked && !!prize && !rounds.busy && !blocked(),
       dismiss: r?.status === "started" && !!r.revealedAt && st.phase === "holding",
-      redisplay: !!opened && !rounds.busy && !!st.connected && !pendingMic && !d.pendingMode,
+      redisplay: !!opened && !rounds.busy && !!st.connected && !d.pendingMode,
       repair: !!s.auditPending,
       "set-mode": !disabled, "set-preset": !disabled, "toggle-sfx-mute": !disabled,
       "toggle-camera-preview": !previewOpen.disabled,
+      "toggle-preview-mode": previewStatus.enabled && st.cameraActive && !previewOpen.disabled,
       "stop-camera": !!st.connected && camera,
       "preload-tracking": active && !busy && !camera && !d.noRig && st.rigReady && !st.cameraActive &&
         !s.videos?.active?.active && !d.studioDisabled && st.trackerPreload !== "loading",
       calibrate: !!st.cameraActive && camera, "reconnect-camera": camera && active && !d.studioDisabled,
       "refresh-pack": !busy && !d.segment, "retry-rig": active && !d.noRig && !d.studioDisabled,
-      "set-live-trim": trimEnabled && applied !== draft,
-      "apply-trim-suggestion": trimEnabled && isValidTrimDb(savedTrimDb) && savedTrimDb !== applied,
-      "refresh-devices": active && !busy, "set-devices": active && !busy, "sound-check": active && !busy && !!selected.input && !d.voiceDisabled,
-      takeover: active && !d.noRig && d.live === "off" && !pendingMic && !d.voiceDisabled,
-      return: active && (pendingMic || ["on", "starting"].includes(d.live)),
+      "refresh-devices": active && !busy, "set-devices": active && !busy,
       pause: active && !noSound, resume: active && !busy && !noSound && !held && (progress || d.paused),
       "read-from": active && !busy && !noSound && readPosition(s, p) !== null,
       skip: active && !busy && !noSound && !held && canSkip,
@@ -706,7 +728,6 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     };
     root.querySelectorAll("[data-direct]").forEach(btn => {
       const id = btn.dataset.direct;
-      if (id === "live-guide-action") return;
       if (id === "set-mode") btn.setAttribute("aria-pressed", String(d.mode === btn.dataset.mode));
       let presetBlocked = false;
       if (id === "set-preset") {
@@ -716,91 +737,11 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         btn.setAttribute("aria-pressed", String(targetPersonality === p.personality && targetEmotion === p.emotion));
         btn.title = covered ? `${mood(d.personalities, p.personality)} · ${mood(d.emotions, p.emotion)}` : "目前音庫未安裝此聲線的預設組合";
       }
-      const needsDevice = ["takeover", "sound-check", "refresh-devices", "set-devices", "apply-trim-suggestion", "calibrate", "reconnect-camera", "preload-tracking"].includes(id) ||
-        (id === "set-mode" && ["live", "face", "upper", "full"].includes(btn.dataset.mode));
+      const needsDevice = ["refresh-devices", "set-devices", "calibrate", "reconnect-camera", "preload-tracking"].includes(id) ||
+        (id === "set-mode" && ["face", "upper", "full"].includes(btn.dataset.mode));
       btn.disabled = !allowed[id] || presetBlocked || (devicesBlocked && needsDevice) || (id === "set-mode" &&
-        ((d.voiceDisabled && btn.dataset.mode === "live") ||
-         (d.studioDisabled && ["face", "upper", "full"].includes(btn.dataset.mode))));
+        d.studioDisabled && ["face", "upper", "full"].includes(btn.dataset.mode));
     });
-  }
-
-  async function applyAndCheck(s, draft) {
-    const edit = deviceEdit;
-    const previous = s.director.stage.selected || {};
-    const { input, output, camera } = draft;
-    guideBusy = true;
-    renderGuide(s);
-    let timer, sleepTimer;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error("主投影未確認裝置，請核對後再試")), 3500);
-    });
-    timeout.catch(() => {});
-    const race = promise => {
-      const pending = Promise.resolve(promise);
-      pending.catch(() => {});
-      return Promise.race([pending, timeout]);
-    };
-    const sleep = ms => new Promise(resolve => {
-      clearTimeout(sleepTimer);
-      sleepTimer = setTimeout(() => {
-        sleepTimer = undefined;
-        resolve();
-      }, ms);
-    });
-    try {
-      // The control response alone cannot confirm that Stage applied the route.
-      const result = await race(control({ action: "set-devices", input, output, camera }));
-      if (result === false || result?.ok === false) return error("未能套用裝置，請核對後再試");
-      for (let tick = 1; ; tick++) {
-        const latest = state();
-        const d = latest?.director;
-        const current = deviceDraft();
-        const guide = liveVoiceGuide(latest, draft);
-        if (blocked() || guide.disabled || guide.action === "return" || d.active ||
-            latest.serverEpoch !== s.serverEpoch || d.panicRevision !== s.director.panicRevision ||
-            d.liveRevision !== s.director.liveRevision || latest.avatar.voiceId !== s.avatar.voiceId ||
-            deviceEdit !== edit || current.input !== input || current.output !== output || current.camera !== camera) {
-          return error("狀態或裝置已變更，已取消自檢");
-        }
-        const selected = d.stage.selected || {};
-        if (selected.input === input && (selected.output || "") === output) {
-          clearTimeout(timer);
-          await control({ action: "sound-check" });
-          return;
-        }
-        if ((selected.input || "") !== (previous.input || "") || (selected.output || "") !== (previous.output || "")) {
-          return error("主投影裝置已變更，已取消自檢");
-        }
-        await race(sleep(100));
-        if (tick % 5 === 0) await race(refresh());
-      }
-    } catch (err) {
-      error(err.message || "未能套用裝置或執行自檢");
-    } finally {
-      clearTimeout(timer);
-      clearTimeout(sleepTimer);
-      guideBusy = false;
-      renderGuide(state());
-    }
-  }
-
-  function runGuide(btn) {
-    const s = state();
-    const draft = deviceDraft();
-    const guide = liveVoiceGuide(s, draft);
-    // Never reinterpret a setup click as a takeover after a state update.
-    const action = guideGuard.consume(guide.action, btn.dataset.guideAction, guideBusy || guide.disabled);
-    if (!action) return renderGuide(s);
-    if (action === "apply-and-check") return applyAndCheck(s, draft);
-    if (action === "refresh-devices") {
-      const setup = $("mc-setup");
-      if (setup.open) setup.scrollIntoView({ block: "nearest", behavior: "smooth" });
-      else {
-        guideOpening = true;
-        setup.open = true;
-      }
-    }
-    return apply({ action });
   }
 
   async function apply(cmd) {
@@ -861,14 +802,11 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     }
     if (action === "restore") cmd.panicRevision = s.director.panicRevision;
     if (action === "cancel-role") cmd.expectedRoleId = s.director.pendingRoleId ?? null;
-    if (["return", "set-mode", "takeover"].includes(action)) {
-      cmd.expectedLiveRevision = s.director.liveRevision ?? null;
-    }
-    if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
-      cmd.expectedLive = s.director.live;
+    if (action === "set-mode") {
+      cmd.expectedPlaybackRevision = s.director.playbackRevision ?? null;
     }
     if (["skip", "resume", "retry", "read-from"].includes(action)) {
-      cmd.expectedLiveRevision = s.director.liveRevision ?? null;
+      cmd.expectedPlaybackRevision = s.director.playbackRevision ?? null;
       cmd.expectedFailure = s.director.failed?.id || null;
       cmd.expectedPosition = p?.next ?? null;
       cmd.revision = p?.revision ?? null;
@@ -884,23 +822,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     if (action === "toggle-sfx-mute") {
       return control({ action: "set-sfx", sfxMuted: !s.director.sfxMuted });
     }
-    if (action === "apply-trim-suggestion") {
-      const stage = s.director.stage, voiceId = s.avatar.voiceId;
-      const applied = stage.voiceTrim?.[voiceId] ?? 0;
-      const trimDb = Number(cmd.trimDb);
-      const key = trimSuggestionKey({ voiceId, stage });
-      if (!key || readTrimSuggestions()[key] !== trimDb) return render(s);
-      if (!isValidTrimDb(trimDb) || trimSignature !== JSON.stringify([voiceId, stage.trimRevision, applied])) return render(s);
-      return control({ action: "set-live-trim", voiceId, trimRevision: stage.trimRevision, trimDb });
-    }
-    if (action === "set-live-trim") {
-      const stage = s.director.stage, voiceId = s.avatar.voiceId;
-      const applied = stage.voiceTrim?.[voiceId] ?? 0;
-      if (trimSignature !== JSON.stringify([voiceId, stage.trimRevision, applied])) return render(s);
-      Object.assign(cmd, { voiceId, trimRevision: stage.trimRevision, trimDb: Number($("mc-trim").value) });
-    }
     if (action === "set-devices") {
-      for (const id of ["input", "output", "camera"]) cmd[id] = $("mc-" + id).value;
+      for (const id of ["output", "camera"]) cmd[id] = $("mc-" + id).value;
     }
     return control(cmd);
   }
@@ -909,14 +832,16 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const btn = event.target.closest("[data-direct]");
     if (!btn || btn.disabled) return;
     if (btn.dataset.direct === "toggle-camera-preview") {
-      return previewStatus.enabled ? preview.stop() : preview.start();
+      if (!previewStatus.enabled) return openMonitor();
+      return preview.stop("closed");
     }
-    if (btn.dataset.direct === "live-guide-action") return void runGuide(btn);
+    if (btn.dataset.direct === "toggle-preview-mode") {
+      return preview.setPreviewMode(preview.getPreviewMode() === "video" ? "skeleton" : "video");
+    }
     const cmd = { action: btn.dataset.direct };
     if (btn.dataset.mode) cmd.mode = btn.dataset.mode;
     if (btn.dataset.personality) cmd.personality = btn.dataset.personality;
     if (btn.dataset.emotion) cmd.emotion = btn.dataset.emotion;
-    if (btn.dataset.trimDb !== undefined) cmd.trimDb = btn.dataset.trimDb;
     void apply(cmd);
   });
   root.addEventListener("input", event => {
@@ -927,8 +852,9 @@ export function setupDirector({ root, state, request, refresh, error, control, s
   });
   root.addEventListener("change", event => {
     const { id, value } = event.target;
-    if (id === "mc-aec-ns") {
-      void apply({ action: "set-aec-ns", aecNs: Boolean(event.target.checked) });
+    if (event.target === swap || event.target === lockMic) {
+      void apply({ action: "set-mocap-config", autoGestureSwap: swap.checked, micLocked: lockMic.checked })
+        .finally(() => render());
       return;
     }
     if (id === "mc-sfx-volume") {
@@ -936,8 +862,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
       if (Number.isFinite(pct)) void apply({ action: "set-sfx", sfxVolume: Math.max(0, Math.min(1, pct / 100)) });
       return;
     }
-    if (["mc-input", "mc-output", "mc-camera"].includes(id)) deviceEdit++;
-    if (["mc-trim","mc-input","mc-output","mc-position"].includes(id)) return render();
+    if (id === "mc-position") return render();
     if (!value) return;
     if (id === "aimc-voice-select") void choose(id, value, { action: "set-voice", voiceId: value });
     if (id === "mc-personality") void choose(id, value, { action: "set-role", personality: value });
@@ -951,5 +876,5 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     const btn = root.querySelector(`[data-direct="${cmd.action}"]` + choice);
     if (!btn?.disabled) void apply(cmd);
   });
-  return { render, transport };
+  return { render, transport, disconnect: () => preview.stop("stopped") };
 }

@@ -2007,7 +2007,7 @@ function bindEvents() {
       if (shortcut.action === "speak-preset") {
         void postJson("/api/admin/avatar/speak", {
           presetId: shortcut.presetId,
-          expectedLiveRevision: state.machine.stageState?.director?.liveRevision ?? null
+          expectedPlaybackRevision: state.machine.stageState?.director?.playbackRevision ?? null
         }, { headers: stageAvatarHeaders(projection.stageId) }).catch(() => {});
         return;
       }
@@ -2028,11 +2028,8 @@ function bindEvents() {
         shortcut.expectedPosition = view?.director?.position ?? null;
         shortcut.expectedFailure = view?.director?.failureId ?? null;
       }
-      if (["return", "set-mode", "takeover", "resume"].includes(shortcut.action)) {
-        shortcut.expectedLiveRevision = view?.director?.liveRevision ?? null;
-      }
-      if (shortcut.action === "takeover" || (shortcut.action === "set-mode" && shortcut.mode === "live")) {
-        shortcut.expectedLive = view?.director?.live;
+      if (["set-mode", "resume"].includes(shortcut.action)) {
+        shortcut.expectedPlaybackRevision = view?.director?.playbackRevision ?? null;
       }
       void postJson("/api/admin/avatar/control", shortcut, {
         headers: stageAvatarHeaders(projection.stageId)

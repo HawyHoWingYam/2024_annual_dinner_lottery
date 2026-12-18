@@ -144,7 +144,7 @@ src/lottery/storyboard                  → dist/lottery/storyboard
 
 以虛構名單驗證，依序揭曉 1、2、3、4、5、10 位得主時，飯糰寬度為 405、330、272、226、194、152 px。10 位得主分成五欄兩列；設定抽 10 人但實得 3 人時是 272 px；6 人仍採自適應排列。一般動畫速度下也驗證了 30 顆滿架、換上空架、開獎及補貨恢復。
 
-截圖：[待機](../../../artifacts/desktop-lottery/idle.png) · [1 人](../../../artifacts/desktop-lottery/winner-1.png) · [10 人](../../../artifacts/desktop-lottery/winners-10.png)。
+本機驗收截圖保存在 `artifacts/desktop-lottery/`，待機為 `idle.png`，1 人及 10 人揭曉分別為 `winner-1.png` 和 `winners-10.png`。
 
 ## 驗證結果（2026-11-05）
 

@@ -39,7 +39,6 @@ html { scroll-padding-block:80px 150px; }
 .mc-call strong { font-size:20px; line-height:1.25; letter-spacing:.02em; overflow-wrap:anywhere; }
 #mc-voice-now { font-weight:500; color:#e1eae3; font-size:13px; overflow-wrap:anywhere; }
 .mc-led { display:block; flex:none; width:10px; height:10px; border-radius:50%; background:#f3c776; box-shadow:0 0 0 5px #f3c77621; }
-.mc-bus[data-state=live] .mc-led { background:#7ff2ac; box-shadow:0 0 0 5px #6efaae2e; }
 .mc-bus[data-state=panic] .mc-led { background:#ffd1bc; }
 .mc-summary { display:flex; flex-wrap:wrap; gap:8px 20px; padding:10px 22px; background:#e9e2d0; border-radius:0 0 12px 12px; color:#764b0f; }
 .mc-summary span { font-size:12px; font-weight:700; }
@@ -51,6 +50,7 @@ html { scroll-padding-block:80px 150px; }
 #mc-key-lock-status { border-radius:12px; padding:2px 8px; border:1px solid #a36414; }
 .mc-notice { color:#734008; font-size:13px; font-weight:700; padding:9px 13px; margin:12px 0 4px; border-left:3px solid #ca8b32; background:#fff3db; border-radius:0 9px 9px 0; overflow-wrap:anywhere; }
 .mc-mode-grid, .mc-routes, .mc-roles { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }
+.mc-routes { grid-template-columns:repeat(2,minmax(0,1fr)); }
 .mc-mode-grid { margin:18px 0; }
 .mc-modes { display:grid; gap:6px; }
 .mc-modes h3 { font-size:13px; letter-spacing:.04em; margin:0 0 2px; color:var(--ink-soft); }
@@ -91,7 +91,7 @@ html { scroll-padding-block:80px 150px; }
   border:1px solid var(--edge);
   border-radius:10px;
 }
-.mc-quick-presets, .mc-sfx-controls, .mc-aec-row {
+.mc-quick-presets, .mc-sfx-controls {
   display:flex;
   flex-wrap:wrap;
   align-items:center;
@@ -117,21 +117,32 @@ html { scroll-padding-block:80px 150px; }
 }
 .mc-sfx-slider input[type=range] { width:96px; accent-color:var(--teal); }
 .mc-sfx-note { color:var(--ink-soft); font-size:12px; }
-.mc-checkbox-label {
-  display:inline-flex;
-  align-items:center;
-  gap:7px;
-  font-size:13px;
-  font-weight:700;
-  cursor:pointer;
-}
-#mc-camera-monitor {
+.mc-recorded-clips, #mc-camera-monitor {
   margin-top:12px;
   padding:10px 16px;
   border:1px solid var(--edge);
   border-radius:12px;
   background:#fffdf7;
 }
+.mc-recorded-heading, .mc-recorded-upload, #mc-recorded-list > div {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px;
+}
+.mc-recorded-heading { justify-content:space-between; }
+.mc-recorded-heading h3 { margin:0; font-size:15px; }
+.mc-recorded-upload, #mc-recorded-list, #mc-recorded-status:not(:empty) {
+  margin-top:10px;
+  font-size:13px;
+  color:var(--ink-soft);
+}
+.mc-recorded-upload input { flex:1 1 180px; min-width:0; max-width:100%; }
+#mc-recorded-label { padding:8px; border:1px solid #787065; border-radius:6px; color:var(--ink); }
+#mc-recorded-label::placeholder { color:#645e56; }
+#mc-recorded-list { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr)); }
+#mc-recorded-list [data-recorded-play] { flex:1; min-width:0; white-space:normal; overflow-wrap:anywhere; }
+#mc-recorded-list small { padding:2px 5px; margin-left:6px; border-radius:4px; background:#e0f1ea; color:#174d42; }
 .mc-camera-heading, #mc-camera-regions {
   display:flex;
   align-items:center;
@@ -146,8 +157,15 @@ html { scroll-padding-block:80px 150px; }
   gap:16px;
   margin-top:10px;
 }
-#mc-camera-canvas { width:100%; height:auto; border-radius:8px; background:#142b29; }
-#mc-camera-regions span {
+#mc-camera-canvas { width:100%; height:auto; border-radius:8px; background:#000000; }
+#mc-camera-cues, .mc-mocap-toggles, .aimc-facial {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:8px 14px;
+  margin:10px 0;
+}
+#mc-camera-cues span, #mc-camera-regions span {
   padding:4px 9px;
   border-radius:16px;
   font-size:12px;
@@ -158,45 +176,27 @@ html { scroll-padding-block:80px 150px; }
 #mc-camera-regions [data-state=ok] { color:#17583a; background:#daf4e4; }
 #mc-camera-regions [data-state=stale] { color:#7a4903; background:#ffedc2; }
 #mc-camera-regions [data-state=latched] { color:#952b26; background:#ffe1dc; }
+#mc-camera-cues span { overflow-wrap:anywhere; }
+#mc-camera-cues [data-active=true] { color:#174d42; background:#daf4e4; }
+#mc-camera-preview-mode[aria-pressed=true] { color:#ffffff; background:#952b26; border-color:#952b26; }
+.mc-mocap-toggles, .mc-cheat-sheet { grid-column:1 / -1; color:#253c38; font-size:14px; }
+.mc-mocap-toggles label, .aimc-facial label { display:flex; gap:6px; align-items:center; min-height:36px; }
+.mc-mocap-toggles input { width:18px; height:18px; accent-color:#17583a; }
+.aimc-facial select { padding:7px; border:1px solid #686259; border-radius:6px; color:#253c38; background:#fff; }
+.mc-cheat-sheet { line-height:1.6; border-top:1px solid var(--edge); }
+.mc-cheat-sheet summary { padding:10px 0; cursor:pointer; font-weight:700; }
+.mc-cheat-sheet table { width:100%; min-width:0; table-layout:fixed; border-collapse:collapse; }
+.mc-cheat-sheet caption { padding:8px 0; text-align:left; font-weight:700; }
+.mc-cheat-sheet th, .mc-cheat-sheet td {
+  padding:6px; text-align:left; white-space:normal; overflow-wrap:anywhere; border:1px solid #c8d5cf;
+}
+.mc-cheat-sheet thead th { color:#174d42; background:#e0f1ea; }
 #mc-camera-hint { margin:10px 0 4px; font-weight:700; line-height:1.5; }
 #mc-camera-meta { color:var(--ink-soft); }
 @media (max-width:760px) {
   #mc-camera-monitor-body:not([hidden]) { grid-template-columns:minmax(0,1fr); gap:10px; }
   #mc-camera-canvas { max-width:320px; justify-self:center; }
 }
-#mc-live-guide {
-  display:grid;
-  grid-template-columns:minmax(0,1fr) auto;
-  align-items:center;
-  gap:8px 16px;
-  margin-top:14px;
-  padding:14px 16px;
-  background:#fffdf7;
-  border:1px solid var(--edge);
-  border-left:4px solid var(--guide-color);
-  border-radius:12px;
-}
-#mc-live-guide[data-tone=blocked] { --guide-color:#815036; background:#fcf4e8; }
-#mc-live-guide[data-tone=setup] { --guide-color:var(--teal); }
-#mc-live-guide[data-tone=ready] { --guide-color:#1e664c; background:var(--teal-soft); }
-#mc-live-guide[data-tone=pending] { --guide-color:#86590f; background:#fff6df; }
-#mc-live-guide[data-tone=live] { --guide-color:#9c372f; background:#fff2ed; }
-.mc-guide-heading, .mc-guide-meta { display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
-.mc-guide-heading { font-size:15px; min-width:0; overflow-wrap:anywhere; }
-#mc-live-guide-step, .mc-guide-meta span {
-  padding:3px 9px;
-  border-radius:12px;
-  font-size:12px;
-  line-height:1.5;
-  font-weight:700;
-}
-#mc-live-guide-step { background:var(--guide-color); color:white; }
-.mc-guide-meta span { background:#f2ecdf; color:var(--ink-soft); overflow-wrap:anywhere; }
-#mc-guide-voice-active { background:#d7ede4; color:#174d42; }
-#mc-guide-voice-next { background:#ffebbb; color:#70450b; }
-#mc-live-guide-summary { margin:0; font-weight:700; line-height:1.5; min-width:0; overflow-wrap:anywhere; }
-#mc-live-guide-btn { grid-area:1 / 2 / 4 / 3; min-height:42px; padding-inline:16px; font-size:14px; }
-#mc-live-guide-btn:disabled { background:#ebe5d8; color:var(--ink-soft); box-shadow:none; opacity:1; }
 .mc-reading { margin-top:18px; background:#f2ecdf; border-radius:12px; padding:14px 16px; border:1px solid var(--edge); }
 .mc-label { font-size:12px; font-weight:800; color:var(--teal-deep); }
 .mc-spot strong { font-size:16px; overflow-wrap:anywhere; }
@@ -206,9 +206,6 @@ html { scroll-padding-block:80px 150px; }
 #mc-perf { float:right; color:var(--ink-soft); font:600 12px/1.75 system-ui,sans-serif; }
 .mc-setup-body { display:grid; gap:12px; padding:4px 16px 16px; }
 .mc-setup-body p { margin:0; overflow-wrap:anywhere; }
-.mc-calibration { padding:10px 12px; align-items:end; background:#f4f6f1; border-radius:10px; }
-.mc-calibration .mc-actions { margin:0; }
-.mc-calibration #mc-trim-report { align-self:center; }
 .mc-telemetry { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
 .mc-telemetry > div { display:grid; gap:3px; padding:11px 14px; background:var(--teal-soft); color:var(--teal-deep); font-size:13px; border-radius:10px; font-variant-numeric:tabular-nums; }
 .mc-packs { font-size:13px; font-weight:700; }
@@ -223,8 +220,6 @@ html { scroll-padding-block:80px 150px; }
   .live-dock-inner { gap:6px 12px; }
 }
 @media(max-width:760px) {
-  #mc-live-guide { grid-template-columns:minmax(0,1fr); padding:12px; }
-  #mc-live-guide-btn { grid-area:auto; }
   .mc-mode-grid, .mc-roles, .mc-routes, .mc-telemetry { grid-template-columns:1fr; }
   .mc-mode { padding:7px 11px; }
   .mc-bus, .mc-summary { padding:14px; }

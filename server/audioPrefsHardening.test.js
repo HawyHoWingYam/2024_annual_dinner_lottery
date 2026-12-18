@@ -11,6 +11,8 @@ const { once } = require("node:events");
 const express = require("express");
 const { audioInfo, languageChunks, timedSegments, validateSegments, MAX_AUDIO_BYTES } = require("./audioFormat");
 const { preferences, FILE, decode, clampVolume } = require("./mcPreferences");
+const eventBackup = require("./scripts/eventBackup.cjs");
+const { writeFileAtomic } = require("./help");
 const { normalizeSfxName, resolveSfxFile, readVerifiedSfxFile, listSfxFiles, verifySfxCatalog,
   SFX_CATALOG, createSfxRouter } = require("./sfxStore");
 
@@ -194,6 +196,53 @@ test("strict preference schema, BOM, byte budget and volume normalization", () =
     json({ sfxVolume: 123 }).replace("123", "1e999")]) assert.throws(() => decode(bad));
   for (const v of [NaN, Infinity, -Infinity, "1", null]) assert.throws(() => clampVolume(v), /Invalid MC volume/);
   assert.deepEqual([-1, 0.123, 2].map(clampVolume), [0, 0.12, 1]);
+});
+
+const legacy = { ...muted, mode: "live", slotOverride: "corner-left", awardPresenterMode: "video",
+  lotteryVoiceMuted: true, sfxMuted: true, sfxVolume: 0.42 };
+
+test("schema 1 live settings migrate only the mode, retaining the stop and validating all fields", () => {
+  const { mode, sfxMuted, sfxVolume, ...savedAvatar } = legacy;
+  assert.deepEqual(decode(json(legacy)), {
+    ...director, mode: "manual", sfxMuted, sfxVolume, avatar: { ...savedAvatar, mode: "manual" }
+  });
+  for (const patch of [...invalidFields, { schema: 2 }, { voiceId: undefined }, { sfxVolume: 1.1 }, { other: true }]) {
+    assert.throws(() => decode(json({ mode, ...patch })), /Invalid MC settings/);
+  }
+});
+
+test("live migration writes atomically once after startup, deferring unchanged disabled settings", t => {
+  const dir = temp(t), file = path.join(dir, FILE);
+  for (const [enabled, change] of [[true, {}], [false, { enabled: true }], [false, { lotteryVoiceMuted: false }]]) {
+    const original = json({ ...legacy, enabled });
+    fs.writeFileSync(file, original);
+    const writeAtomic = t.mock.fn(writeFileAtomic);
+    const p = preferences(dir, { writeAtomic });
+    assert.equal(p.warning(), "");
+    assert.equal(p.initial.mode, "manual");
+    assert.equal(p.initial.avatar.enabled, enabled);
+    p.remember(p.initial.avatar, p.initial);
+    if (!enabled) p.remember(p.initial.avatar, p.initial);
+    assert.equal(writeAtomic.mock.callCount(), 0);
+    assert.equal(fs.readFileSync(file, "utf8"), original);
+    const next = { ...p.initial.avatar, ...change };
+    p.remember(next, p.initial);
+    p.remember(next, p.initial);
+    assert.equal(writeAtomic.mock.callCount(), 1);
+    assert.equal(p.warning(), "");
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { ...JSON.parse(original), ...change, mode: "manual" });
+  }
+});
+
+test("event backup accepts legacy live settings without rewriting them", t => {
+  const data = temp(t), cache = temp(t);
+  for (const name of ["participants.csv", "prizes.csv", "pool_quotas.csv"]) {
+    fs.copyFileSync(path.join(__dirname, "data", name), path.join(data, name));
+  }
+  const file = path.join(cache, FILE);
+  fs.writeFileSync(file, json(legacy));
+  assert.equal(eventBackup.status({ data, cache }).initial, true);
+  assert.equal(fs.readFileSync(file, "utf8"), json(legacy));
 });
 
 test("unverified settings stay muted and byte-identical until explicit restore", t => {

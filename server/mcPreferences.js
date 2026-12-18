@@ -18,6 +18,10 @@ function clampVolume(value) {
 }
 
 function decode(bytes) {
+  return decodeSettings(bytes).settings;
+}
+
+function decodeSettings(bytes) {
   if (!(Buffer.isBuffer(bytes) || typeof bytes === "string") || Buffer.byteLength(bytes) > 65536) {
     throw Error("Invalid MC settings");
   }
@@ -25,7 +29,9 @@ function decode(bytes) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
       !Object.getOwnPropertyNames(raw).every(k => ALLOWED.has(k)) ||
       !REQUIRED.every(k => Object.hasOwn(raw, k))) throw Error("Invalid MC settings");
-  return validate(raw);
+  const migrated = raw.schema === 1 && raw.mode === "live";
+  if (migrated) raw.mode = "manual";
+  return { settings: validate(raw), migrated };
 }
 
 function validate(raw) {
@@ -93,11 +99,11 @@ function preferences(dir, options = {}) {
     }
   }
 
-  let initial, warning = "", invalid = false;
+  let initial, warning = "", invalid = false, migrated = false;
   try {
     checkTarget();
     const bytes = readOptional(file);
-    if (bytes !== null) initial = decode(bytes);
+    if (bytes !== null) ({ settings: initial, migrated } = decodeSettings(bytes));
   } catch {
     invalid = true;
     initial = {avatar:{enabled:false}};
@@ -109,8 +115,10 @@ function preferences(dir, options = {}) {
     try {
       const bytes = encode(a, d);
       if (previous === undefined) { previous = bytes; return; }
-      if (bytes === previous || (invalid && !a.enabled)) return;
+      if (invalid && !a.enabled) return;
+      if (bytes === previous && !(migrated && a.enabled)) return;
       save(bytes);
+      migrated = false;
       warning = "";
       invalid = false;
       previous = bytes;

@@ -4,8 +4,6 @@ param(
     [ValidateSet('front', 'back')][string]$CameraFacing = 'front',
     [ValidatePattern('^[1-9]\d{2,3}x[1-9]\d{2,3}$')][string]$Resolution = '1280x720',
     [ValidateRange(1, 240)][int]$Fps = 30,
-    [switch]$WithMic,
-    [ValidateNotNullOrEmpty()][string]$AudioDevice = 'CABLE Input (VB-Audio Virtual Cable)',
     [switch]$NoObsLaunch,
     [switch]$CheckOnly
 )
@@ -13,7 +11,6 @@ param(
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 if ($Serial -and $Serial -notmatch '^[A-Za-z0-9._:-]+\z') { throw 'Invalid ADB serial.' }
-if ([string]::IsNullOrWhiteSpace($AudioDevice)) { throw 'AudioDevice cannot be blank.' }
 $CameraFacing = $CameraFacing.ToLowerInvariant()
 $Resolution = $Resolution.ToLowerInvariant()
 
@@ -73,8 +70,6 @@ function Start-BridgeProcess($File, [string[]]$Tokens, $Environment, [switch]$Ca
         $info.Arguments = '/d /v:off /s /c ""%BRIDGE_BATCH%" ' + $info.Arguments + '"'
     }
     if ($Directory) { $info.WorkingDirectory = $Directory }
-    # Never inherit a caller's SDL routing preference in a non-mic child.
-    $info.EnvironmentVariables.Remove('SDL_AUDIODEVICE')
     foreach ($key in $Environment.Keys) { $info.EnvironmentVariables[$key] = $Environment[$key] }
     if ($Capture) {
         $info.RedirectStandardOutput = $true
@@ -137,66 +132,6 @@ function Read-Cameras($OutputText) {
     }
 }
 
-function ConvertTo-AudioDevice($Name, $Status, $Kind) {
-    if (![string]::IsNullOrWhiteSpace($Name)) {
-        [ordered]@{ name = [string]$Name; status = [string]$Status; kind = [string]$Kind }
-    }
-}
-
-function Get-AudioDevices {
-    if ($env:XIAOMI_BRIDGE_AUDIO_JSON) {
-        foreach ($item in (ConvertFrom-Json -InputObject $env:XIAOMI_BRIDGE_AUDIO_JSON)) {
-            $kind = $item.kind
-            if (!$kind) { $kind = 'endpoint' }
-            ConvertTo-AudioDevice $item.name $item.status $kind
-        }
-        return
-    }
-    try {
-        Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue -WarningAction SilentlyContinue |
-            ForEach-Object { ConvertTo-AudioDevice $_.FriendlyName $_.Status 'endpoint' }
-    } catch {}
-    try {
-        Get-CimInstance -ClassName Win32_SoundDevice -ErrorAction SilentlyContinue |
-            ForEach-Object { ConvertTo-AudioDevice $_.Name $_.Status 'driver' }
-    } catch {}
-}
-
-function Get-VbCableFormats {
-    if ($env:XIAOMI_BRIDGE_AUDIO_FORMATS_JSON) {
-        return ConvertFrom-Json -InputObject $env:XIAOMI_BRIDGE_AUDIO_FORMATS_JSON
-    }
-    if ($env:XIAOMI_BRIDGE_AUDIO_JSON) { return $null }
-
-    $root = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio'
-    $formats = @{}
-    foreach ($flow in 'Render', 'Capture') {
-        $key = 'cableInput'
-        $expected = 'CABLE Input'
-        if ($flow -eq 'Capture') { $key = 'cableOutput'; $expected = 'CABLE Output' }
-        foreach ($endpoint in (Get-ChildItem -LiteralPath "$root\$flow" -ErrorAction SilentlyContinue)) {
-            try {
-                $props = Get-ItemProperty -LiteralPath ($endpoint.PSPath + '\Properties')
-                $name = $props.'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
-                $adapter = $props.'{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
-                if ($name -ne $expected -or $adapter -ne 'VB-Audio Virtual Cable') { continue }
-                $fmt = $props.'{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0'
-                if ($fmt -isnot [byte[]] -or $fmt.Length -lt 24) { continue }
-                $active = $endpoint.GetValue('DeviceState') -eq 1
-                # The binary property has an 8-byte header before WAVEFORMATEX.
-                $formats[$key] = [ordered]@{
-                    name = $name; active = $active
-                    channels = [BitConverter]::ToUInt16($fmt, 10)
-                    sampleRateHz = [BitConverter]::ToUInt32($fmt, 12)
-                    bitsPerSample = [BitConverter]::ToUInt16($fmt, 22)
-                }
-                if ($active) { break }
-            } catch { continue }
-        }
-    }
-    return $formats
-}
-
 $winget = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'
 $scrcpy = Find-ApplicationPath $env:XIAOMI_BRIDGE_SCRCPY_PATH 'scrcpy.exe' @(
     Join-Path $winget 'Links\scrcpy.exe'
@@ -241,18 +176,14 @@ if ($adb) {
 
 $version = $null
 $sdlVersion = $null
-$scrcpyMajor = 0
-$sdlMajor = 0
 if ($scrcpy) {
     $probe = Invoke-Probe $scrcpy @('--version') $childEnv
     if ($probe.ok) {
         if ($probe.text -match 'scrcpy\s+(\d+)(?:\.\d+)*') {
             $version = $Matches[0]
-            $scrcpyMajor = [int]$Matches[1]
         }
         if ($probe.text -match 'SDL:\s*([0-9.]+)') {
             $sdlVersion = $Matches[1]
-            $sdlMajor = [int]($sdlVersion.Split('.')[0])
         }
     }
 } else { $issues += 'Install scrcpy.exe.' }
@@ -283,59 +214,17 @@ if ($checked) {
     } else { $issues += "Camera enumeration failed: $($scan.text)" }
 }
 
-$audioDevices = @(Get-AudioDevices)
-$active = @($audioDevices | Where-Object { $_.status -eq 'OK' })
-$cable = [bool]($active | Where-Object { $_.name -match 'VB-Audio Virtual Cable|CABLE (Input|Output)' })
-$target = $active.name -contains $AudioDevice
-if ($WithMic) {
-    if (!$target) { $issues += "Audio device unavailable: $AudioDevice" }
-    if (!$cable -and $AudioDevice -match 'VB-Audio|CABLE') { $issues += 'Install VB-Audio Virtual Cable.' }
-}
 if (!$NoObsLaunch) {
     if (!$obs) { $issues += 'Install OBS Studio (obs64.exe).' }
     if (!$dll) { $issues += 'Install the OBS Virtual Camera module.' }
 }
 
-$hints = @('Set Windows Sound playback CABLE Input and recording CABLE Output to 48000 Hz to match scrcpy Opus 48 kHz and browser WebAudio / voiceInput.js.')
-$warnings = @('Acoustic feedback / howling risk with phone mic: use closed-back headphones and mute desk speakers/PA. For show day use a close-talking wired headset mic instead.')
-$mixer = "Windows Settings -> System -> Sound -> Volume mixer -> Apps -> scrcpy.exe -> $AudioDevice"
-$routing = 'windows-volume-mixer'
-$supported = $false
-if ($sdlMajor -ge 3 -or $scrcpyMajor -ge 3) {
-    $build = $version
-    if (!$build) { $build = 'scrcpy' }
-    $warnings += "$build (SDL3.dll) ignores SDL_AUDIODEVICE (silent no-op) and opens the Windows default playback device unless routed per-app."
-} elseif ($sdlMajor -eq 2) {
-    $supported = $true
-    $routing = 'sdl-audiodevice'
-}
-$hints += 'SDL_AUDIODEVICE is set only for the mic child as a legacy SDL2 fallback.'
-$hints += "For phone mic audio, set this persistent per-app route once without changing the global PA default output: $mixer"
-
-$formats = Get-VbCableFormats
-$inRate = $formats.cableInput.sampleRateHz
-$outRate = $formats.cableOutput.sampleRateHz
-$mismatch = $null
-if (($inRate -and $inRate -ne 48000) -or ($outRate -and $outRate -ne 48000)) {
-    $mismatch = $true
-    $detected = @()
-    if ($inRate) { $detected += "CABLE Input=$inRate Hz" }
-    if ($outRate) { $detected += "CABLE Output=$outRate Hz" }
-    $warnings += "VB-Cable sample rate mismatch: $($detected -join ', '). Set both CABLE Input (Playback) and CABLE Output (Recording) under Properties -> Advanced to 48000 Hz, 24-bit to avoid 48 -> 44.1 -> 16 kHz double resampling."
-} elseif ($inRate -and $outRate) {
-    $mismatch = $false
-}
 $steps = @(
     '1. In OBS, add Window Capture and select Xiaomi-13U-Cam.'
     "2. Set the canvas to $Resolution and use Transform -> Fit to Screen."
     '3. Click Start Virtual Camera.'
     '4. Select OBS Virtual Camera in Live2D Studio / Admin Console.'
 )
-if ($WithMic) {
-    if ($AudioDevice -eq 'CABLE Input (VB-Audio Virtual Cable)') {
-        $steps += '5. Select CABLE Output (VB-Audio Virtual Cable) as the microphone.'
-    } else { $steps += '5. Select the recording endpoint paired with your custom audio device.' }
-}
 
 $serialArg = $selected.serial
 if (!$serialArg) { $serialArg = $Serial }
@@ -345,12 +234,7 @@ $plan = [ordered]@{
     camera = @{ path = $scrcpy; args = $selector + @('--video-source=camera',
         "--camera-facing=$CameraFacing", "--camera-size=$Resolution", "--camera-fps=$Fps",
         '--no-audio', '--window-title=Xiaomi-13U-Cam'); env = $childEnv }
-    mic = $null
     obs = $null
-}
-if ($WithMic) {
-    $plan.mic = @{ path = $scrcpy; args = $selector + @('--no-video', '--audio-source=mic',
-        '--audio-buffer=20', '--audio-output-buffer=5'); env = @{ ADB = $adb; SDL_AUDIODEVICE = $AudioDevice } }
 }
 if (!$NoObsLaunch) {
     $plan.obs = @{ path = $obs; args = @(); env = @{}; workingDirectory = $(if ($obs) { Split-Path -Parent $obs }) }
@@ -362,8 +246,8 @@ if ($CheckOnly) {
         powershellVersion = $PSVersionTable.PSVersion.ToString()
         config = @{
             serial = $Serial; serialSelected = $selected.serial; cameraFacing = $CameraFacing
-            resolution = $Resolution; fps = $Fps; withMic = [bool]$WithMic
-            audioDevice = $AudioDevice; noObsLaunch = [bool]$NoObsLaunch
+            resolution = $Resolution; fps = $Fps
+            noObsLaunch = [bool]$NoObsLaunch
         }
         tools = @{
             adb = @{ found = [bool]$adb; path = $adb }
@@ -374,13 +258,7 @@ if ($CheckOnly) {
         adb = @{ found = [bool]$adb; commandOk = [bool]$listing.ok; devices = $devices
             selectedDevice = $selected; selectionStatus = $selection }
         cameras = @{ checked = $checked; commandOk = [bool]$scan.ok; facingAvailable = $available; entries = $cameras }
-        audio = @{
-            vbCableInstalled = $cable; targetDeviceFound = $target; devices = $audioDevices
-            routingMethod = $routing; sdlAudioDeviceSupported = $supported; volumeMixerInstruction = $mixer
-            recommendedSampleRateHz = 48000; sampleRateMismatch = $mismatch
-            cableInputFormat = $formats.cableInput; cableOutputFormat = $formats.cableOutput
-        }
-        plannedCommands = $plan; obsInstructions = $steps; hints = $hints; warnings = $warnings; issues = $issues
+        plannedCommands = $plan; obsInstructions = $steps; issues = $issues
     } | ConvertTo-Json -Depth 8
     if ($ready) { exit 0 }
     exit 1
@@ -390,7 +268,6 @@ if (!$ready) {
     exit 1
 }
 
-if ($WithMic) { $warnings }
 foreach ($role in $plan.Keys) {
     $command = $plan[$role]
     if (!$command) { continue }
@@ -399,14 +276,7 @@ foreach ($role in $plan.Keys) {
         if ($existing) { "OBS already running (PID $($existing.Id))"; continue }
     }
     if ($role -eq 'obs' -and $command.path -notmatch '\.(cmd|bat)$') {
-        # ShellExecute has no child environment override in Windows PowerShell 5.1.
-        $inherited = $env:SDL_AUDIODEVICE
-        try {
-            $env:SDL_AUDIODEVICE = $null
-            $process = Start-Process -FilePath $command.path -WorkingDirectory $command.workingDirectory -PassThru
-        } finally {
-            $env:SDL_AUDIODEVICE = $inherited
-        }
+        $process = Start-Process -FilePath $command.path -WorkingDirectory $command.workingDirectory -PassThru
     } else {
         $process = Start-BridgeProcess $command.path $command.args $command.env -Directory $command.workingDirectory
     }
@@ -414,5 +284,4 @@ foreach ($role in $plan.Keys) {
     $process.Dispose()
 }
 $steps
-$hints
 exit 0

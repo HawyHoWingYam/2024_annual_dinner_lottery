@@ -1,4 +1,0 @@
-numpy==2.2.6
-onnxruntime==1.23.2
-soundfile==0.13.1
-websockets==15.0.1

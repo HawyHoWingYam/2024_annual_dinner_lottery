@@ -1,7 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createStageChannel, validTrim } = require("./stageChannel");
-const { VOICE_PROFILES } = require("./speechPlan");
+const { createStageChannel } = require("./stageChannel");
 
 const A = "stage-A", B = "stage-B";
 const rejected = { ok: false, primary: false };
@@ -86,14 +85,6 @@ function channelTest(name, run) {
     }
   });
 }
-
-test("validTrim accepts precisely the half-dB steps within ±6 dB", () => {
-  for (let i = -12; i <= 12; i++) assert.equal(validTrim(i / 2), true, String(i / 2));
-  assert.equal(validTrim(-0), true);
-  for (const db of [-6.5, 6.5, 0.25, -0.1, 1 / 3, NaN, Infinity, -Infinity, "0", "3", null, undefined, {}]) {
-    assert.equal(validTrim(db), false, String(db));
-  }
-});
 
 channelTest("lease duration defaults and UUIDs are independent per channel", ({ create }) => {
   const ids = new Set();
@@ -267,17 +258,18 @@ channelTest("invalid presence leaves empty and occupied channels unchanged", h =
   }
 });
 
-const flags = ["audioReady", "rigReady", "cameraActive", "liveReady", "silent"];
-const texts = ["warning", "cameraWarning", "output", "voiceDevice", "engine", "cameraState",
+const flags = ["audioReady", "rigReady", "cameraActive", "silent"];
+const texts = ["warning", "cameraWarning", "output", "cameraState",
   "cameraMode", "phase", "trackerPreload", "requestedDelegate"];
 const numbers = ["fps", "cameraFps", "frameAgeMs", "dropped", "audioLatencyMs", "p95", "maxFrame",
-  "stalls", "p99", "glitches", "vcMs", "vcPeakMs", "maxGapMs", "queueDrops", "reserveMs",
+  "stalls", "p99", "glitches",
   "faceAgeMs", "leftHandAgeMs", "rightHandAgeMs", "leftFootAgeMs", "rightFootAgeMs", "poseAgeMs",
   "stageFps", "stageP95", "stageP99", "stageMax", "stageStalls", "poseFps", "handFps", "faceFps"];
 const fill = (keys, value) => Object.fromEntries(keys.map(key => [key, value]));
 const defaults = {
+  activeGesture: "", activeGestureLabel: "", activeFaceCue: "", activeFaceCueLabel: "", previewMode: "",
   ...fill(flags, false), ...fill(texts, ""), devices: [],
-  selected: { input: "", output: "", camera: "" }, trimRevision: "", voiceTrim: {}
+  selected: { output: "", camera: "" }
 };
 
 function statsTest(name, run) {
@@ -301,7 +293,7 @@ statsTest("malformed stats reset prior values and unknown keys are stripped", ch
 });
 
 statsTest("flags require true and text is coerced and capped at 160", check => {
-  check(fill(flags, true), fill(flags, true));
+  check(fill(flags, true), { ...fill(flags, true), previewMode: "skeleton" });
   for (const value of ["true", 1, {}, [], null]) check(fill(flags, value));
   for (const value of [false, "", 0, null, undefined, NaN]) check(fill(texts, value));
   check(fill(texts, 42), fill(texts, "42"));
@@ -316,26 +308,23 @@ statsTest("metrics clamp, round to tenths and omit non-finite or non-numeric inp
 });
 
 const longId = "i".repeat(180);
-const mic = { kind: "audioinput", id: "mic", label: "Microphone" };
+const camera = { kind: "videoinput", id: "cam", label: "Camera" };
 statsTest("device validation precedes the 48-device cap and bounds IDs and labels", check => {
-  check({ devices: mic });
-  const valid = [mic, { kind: "audiooutput", id: "out", label: "" },
+  check({ devices: camera });
+  const valid = [camera, { kind: "audiooutput", id: "out", label: "" },
     { kind: "videoinput", id: longId, label: "l".repeat(80) }];
-  const extra = Array.from({ length: 48 }, (_, i) => ({ ...mic, id: String(i) }));
+  const extra = Array.from({ length: 48 }, (_, i) => ({ ...camera, id: String(i) }));
   check({ devices: [
-    null, false, 1, "mic", { ...mic, kind: "midi" }, { ...mic, kind: "speaker" }, { ...mic, id: 1 },
-    { ...mic, extra: true }, { kind: "audiooutput", id: "out" },
+    null, false, 1, "camera", { ...camera, kind: "midi" }, { ...camera, kind: "speaker" }, { ...camera, id: 1 },
+    { ...camera, extra: true }, { kind: "audiooutput", id: "out" },
     { kind: "videoinput", id: longId + "!", label: "l".repeat(81) }, ...extra
   ] }, { devices: [...valid, ...extra.slice(0, 45)] });
 });
 
-statsTest("selected IDs are bounded and only boolean aecNs survives", check => {
-  const keys = ["input", "output", "camera"];
-  for (const aecNs of [true, false, "true", 1, null]) {
-    const selected = fill(keys, longId);
-    if (typeof aecNs === "boolean") selected.aecNs = aecNs;
-    check({ selected: { ...fill(keys, longId + "!"), aecNs } }, { selected });
-  }
+statsTest("only output and camera IDs survive and are bounded", check => {
+  const keys = ["output", "camera"];
+  const selected = fill(keys, longId);
+  check({ selected: { ...fill(keys, longId + "!"), extra: "ignored" } }, { selected });
 });
 
 statsTest("delegates retain only known trackers with exact GPU or CPU values", check => {
@@ -348,44 +337,13 @@ statsTest("delegates retain only known trackers with exact GPU or CPU values", c
   }
 });
 
-const hash = "abc012ef".repeat(2);
-const invalidVoices = ["unknown", "toString", "constructor", "__proto__"];
-statsTest("voice IDs require an own profile and a 16–64 digit hex revision", check => {
-  for (const profileVoiceId of ["female_lively", "female_warm", "male_host"]) {
-    assert.ok(Object.hasOwn(VOICE_PROFILES, profileVoiceId));
-    for (const profileRevision of [hash, hash.repeat(2), hash.repeat(4)]) {
-      check({ profileRevision: profileRevision.toUpperCase(), profileVoiceId }, { profileRevision, profileVoiceId });
-    }
-  }
-  for (const profileRevision of [hash.slice(1), hash.repeat(4) + "a", "g".repeat(16), 123, null, [hash], undefined]) {
-    check({ profileRevision, profileVoiceId: "male_host" });
-  }
-  for (const profileVoiceId of [...invalidVoices, ["male_host"], 123]) {
-    check({ profileRevision: hash, profileVoiceId }, { profileRevision: hash });
-  }
-});
-
-const selected = { ...defaults.selected, input: "mic" };
-statsTest("voice trim requires a selected input, revision, known voice and valid gain", check => {
-  const voiceTrim = { female_lively: -6, female_warm: 0, male_host: 5.5 };
-  const base = { selected, trimRevision: "r".repeat(80) };
-  check({ selected, trimRevision: base.trimRevision + "!", voiceTrim: { ...voiceTrim, ...fill(invalidVoices, 1) } },
-    { ...base, voiceTrim });
-  for (const db of [-6.5, 6.5, 0.25, NaN, "3"]) {
-    check({ ...base, voiceTrim: { female_warm: 1, male_host: db } }, { ...base, voiceTrim: { female_warm: 1 } });
-  }
-  check({ ...base, selected: { input: "" }, voiceTrim }, { trimRevision: base.trimRevision });
-  check({ ...base, voiceTrim }, { ...base, voiceTrim });
-  for (const trimRevision of ["", 123, null]) check({ selected, trimRevision, voiceTrim }, { selected });
-});
-
 channelTest("each tracked field independently increments revision and signals status once", h => {
   const c = h.create();
   const stats = {};
   c.presence({ stageId: A, stats });
   const changes = {
-    ...fill(flags, true), ...fill(texts, "new"), devices: [mic], selected, delegates: { face: "GPU" },
-    profileRevision: hash, profileVoiceId: "male_host", trimRevision: "v1", voiceTrim: { male_host: -2 }
+    ...fill(flags, true), ...fill(texts, "new"), activeGesture: "v", activeGestureLabel: "比耶",
+    activeFaceCue: "wink", activeFaceCueLabel: "眨眼", previewMode: "video", micLocked: true, autoGestureSwap: false, devices: [camera], selected: { output: "pa" }, delegates: { face: "GPU" }
   };
   for (const [key, value] of Object.entries(changes)) {
     const revision = c.view().revision;
@@ -462,4 +420,41 @@ test("real Node intervals start and shut down cleanly across multiple channels",
   }
   for (const c of channels) assert.deepEqual(c.view(), offline(2));
   assert.equal(h.events.length, 10);
+});
+
+statsTest("camera telemetry is bounded and excludes images and coordinates", check => {
+  const live = { cameraActive: true, previewMode: "video", activeGesture: "wave_L", activeFaceCue: "wink-1",
+    micLocked: false, autoGestureSwap: true };
+  check({ ...live, activeGestureLabel: " \0揮\n手\x7f ", activeFaceCueLabel: "笑".repeat(70),
+    landmarks: [1], overlayLandmarks: [2], pose: [3], hands: [4], face: [5], bytes: [6], jpeg: {}, image: {},
+    cameraWarning: [7], cameraFps: [8] },
+    { ...live, activeGestureLabel: "揮手", activeFaceCueLabel: "笑".repeat(48) });
+  check({ ...live, activeGesture: "bad/id", activeFaceCue: "a".repeat(41), activeGestureLabel: "x",
+    activeFaceCueLabel: "x", micLocked: 1, autoGestureSwap: "true", previewMode: "raw" },
+    { cameraActive: true, previewMode: "skeleton" });
+});
+
+channelTest("fresh holds renew cues but stale frames, silence, camera stops and lease loss release them", h => {
+  const c = h.create();
+  const send = extra => c.presence({ stageId: A, stats: { cameraActive: true, frameAgeMs: 16,
+    activeGesture: "wave", activeGestureLabel: "揮手", activeFaceCue: "wink", activeFaceCueLabel: "眨眼", ...extra } });
+  send();
+  h.advance(2400);
+  send();
+  h.advance(2400);
+  assert.equal(c.view().activeGesture, "wave");
+  h.advance(601);
+  h.fireIntervals();
+  assert.equal(c.view().activeFaceCueLabel, "");
+  assert.equal(c.view().connected, true);
+  assert.equal(h.events.length, 2);
+  for (const extra of [{ frameAgeMs: 1501 }, { active: false }, { cameraActive: false },
+    { cameraState: "camera-error" }, { cameraState: "camera-stopped" }]) {
+    send();
+    send(extra);
+    for (const key of ["activeGesture", "activeGestureLabel", "activeFaceCue", "activeFaceCueLabel"]) assert.equal(c.view()[key], "");
+  }
+  send();
+  h.advance(5200);
+  assert.equal(c.view().activeGesture, undefined);
 });

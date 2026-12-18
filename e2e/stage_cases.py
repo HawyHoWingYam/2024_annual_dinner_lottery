@@ -1,6 +1,5 @@
 """Additional synthetic Playwright exercises for the production projection."""
 import contextlib
-import json
 import math
 import statistics
 import time
@@ -457,11 +456,11 @@ class StageCases:
         self.stage.wait_for_function("document.documentElement.dataset.stagePrimary==='true'")
         check_unlock()
         self.video("stop")
-        self.note("Initial autoplay fallback and takeover unlock telemetry verified")
+        self.note("Initial autoplay fallback and primary projection unlock telemetry verified")
 
     def preload_tracking(self):
         """Exercise the visible, manual warm-up button without requesting media."""
-        d = self.wait_mc(lambda x: x["stage"]["rigReady"] and not x["active"] and x["live"] == "off", 24)
+        d = self.wait_mc(lambda x: x["stage"]["rigReady"] and not x["active"], 24)
         assert not d["stage"]["cameraActive"] and d["mode"] not in ("face", "upper", "full")
         assert not d["stage"].get("trackerPreload")
         rig = self.rig()
@@ -476,7 +475,7 @@ class StageCases:
                             23, "tracking model preload without opening devices")
         duration = self.stage.evaluate("Date.now()") - start
         assert done["stage"]["trackerPreload"] == "ready", done["stage"].get("trackerPreload")
-        assert d["mode"] == done["mode"] and done["live"] == "off" and not done["stage"]["cameraActive"]
+        assert d["mode"] == done["mode"] and not done["stage"]["cameraActive"]
         assert before == (rig.evaluate("captureLog.length"), self.get_log("media"))
         self.admin.wait_for_function("document.querySelector('#mc-preload').textContent.includes('已預載')")
         if not was_open:
@@ -485,19 +484,12 @@ class StageCases:
         self.note("preloaded tracker without capture", ms=duration)
         return duration
 
-    def fake_mic(self):
-        self.control("set-devices", input="default")
-        self.wait_mc(lambda d: d["stage"]["selected"]["input"] == "default")
-        self.control("sound-check")
-        self.wait_mc(lambda d: d["stage"]["liveReady"], 8, "mic and LLVC")
-
     def panic_case(self):
         repeats = self.args.samples
         if not isinstance(repeats, int) or repeats < 1:
             raise ValueError("--samples must be >= 1")
-        self.fake_mic()
         times = self.measurements["panic"] = {}
-        for path in ["audio", "auto", "converted"]:
+        for path in ["audio", "auto"]:
             self.note("A05 measuring post-gain mute", path=path, n=repeats)
             points = []
             self.control("set-mode", mode="audio" if path == "audio" else "auto")
@@ -507,22 +499,16 @@ class StageCases:
                 voice = ["female_lively","male_host"][i%2]
                 self.control("set-voice", voiceId=voice)
                 assert self.api()["avatar"]["voiceId"] == voice
-                if path == "converted":
-                    self.control("takeover")
-                    self.wait_mc(lambda d:d["live"]=="on", 9, "converted stream")
-                else:
-                    self.present()
-                    self.wait_playing("name", next_index=0)
+                self.present()
+                self.wait_playing("name", next_index=0)
                 self.stage.wait_for_function("measurements.levels.at(-1)?.audible===true", timeout=5000)
                 admin = self.assistant if i%2 else self.admin
                 self.spin("Shift+X", admin)
                 state = self.until(lambda s: not s["avatar"]["enabled"] and s["director"]["mute"]=="confirmed", 4,"panic")
                 actor = state["director"]
-                assert not actor["active"] and actor["live"]=="off" and actor["paused"]
+                assert not actor["active"] and actor["paused"]
                 assert state["avatar"]["activeAwardHighlightIndex"] == -1
                 self.stage.wait_for_function("measurements.levels.at(-1)?.audible===false && !!measurements.muted.at(-1)?.zero")
-                if path == "converted":
-                    self.stage.wait_for_function("window.testTracks.every(t=>t.readyState==='ended')")
                 press = admin.evaluate("measurements.events.filter(e=>e.key==='KeyX').at(-1).ms")
                 detail = self.stage.evaluate("""press=>{
                   const {events,muted,levels}=measurements;
@@ -548,8 +534,7 @@ class StageCases:
                     assert not self.api()["avatar"]["enabled"]
                     self.stage.wait_for_timeout(280)
                     self.shot("panic-"+path, admin)
-                if path != "converted":
-                    self.clean_exit()
+                self.clean_exit()
                 state = self.control("restore")
                 assert state["director"]["paused"] and not state["director"]["active"]
                 self.stage.wait_for_timeout(170)
@@ -557,7 +542,7 @@ class StageCases:
                 if (i+1)%5==0:
                     self.note("quiet", path=path, measured=i+1, gain=times[path]["gain"], seen=times[path]["observed"])
             assert len(points) == repeats and len(points) > 0
-        assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media", self.preview)
+        assert not self.get_log("media") and not self.get_log("media", self.preview)
         self.note("A05 double panic and stale mute acknowledgments rejected")
 
     def stage_online(self, online):
@@ -643,7 +628,6 @@ class StageCases:
         self.video("stop")
         self.wait_mc(lambda d:d["paused"] and not d["active"])
         self.control("set-mode",mode="human")
-        self.api("/admin/avatar/control", {"action":"takeover"},400)
         self.spin("ArrowRight")
         self.until(lambda s:s["awards"]["active"]["page"]==1)
         self.stage.wait_for_timeout(550)
@@ -667,30 +651,12 @@ class StageCases:
         self.control("set-mode",mode="auto")
         self.stage_online(True)
         assert self.api()["director"]["active"] is None
-        self.fake_mic()
-        self.control("takeover")
-        self.wait_mc(lambda d:d["live"]=="on")
-        self.service("vc", False)
-        failed=self.wait_mc(lambda d:d["live"]=="off" and d["paused"] and d["message"])
-        assert failed["mode"]=="auto" and not failed["active"]
-        self.stage.wait_for_function("window.testTracks.every(t=>t.readyState==='ended')")
-        self.service("vc", True)
-        self.stage.wait_for_timeout(1100)
-        assert self.api()["director"]["live"]=="off"
-        self.fake_mic()
-        self.control("takeover")
-        self.wait_mc(lambda d:d["live"]=="on")
-        self.stage.evaluate("testTracks[0].dispatchEvent(new Event('ended'))")
-        self.wait_mc(lambda d:d["paused"] and d["live"]=="off")
-        self.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
-        assert "DRY BYPASS" not in self.get_log("media")
-        self.note("A07 VC process loss, restart and simulated unplug, no automatic reactivation")
 
     def rig(self):
         return next(f for f in self.stage.frames if str(self.studio_port) in f.url and "stage=1" in f.url)
 
     def change_mode(self, mode, source=None, wait_image=True):
-        names = ["face","upper","full","live","manual","auto","audio","video","human"]
+        names = ["face","upper","full","manual","auto","audio","video","human"]
         start = time.perf_counter()
         origin = self.stage if source == "stage" else self.admin if source == "admin" else getattr(self, "assistant", None)
         if source:
@@ -705,12 +671,11 @@ class StageCases:
             button = self.assistant.locator('[data-direct="set-mode"][data-mode="'+mode+'"]')
             button.evaluate("el=>el.scrollIntoView({behavior:'instant',block:'center'})")
             # This is a form-free SPA control. Its acknowledgement is the
-            # matching POST and live state, never an unrelated navigation
+            # matching POST and updated state, never an unrelated navigation
             # in a background frame. Keep the normal actionability checks.
             button.click(no_wait_after=True)
         camera = mode in names[:3]
-        goal = self.wait_mc(lambda d:d["mode"]==mode and not d["pendingMode"] and
-                ((d["live"]=="on") if mode=="live" else (camera or d["live"]=="off")), 12, "mode "+mode)
+        goal = self.wait_mc(lambda d: d["mode"] == mode and not d["pendingMode"], 12, "mode "+mode)
         switch = (time.perf_counter()-start)*1000
         timing = {}
         pressed = sent = None
@@ -742,12 +707,11 @@ class StageCases:
             timing["dispatchedAt"] = sent
             timing["dispatchToReadyMs"] = max(0, int(time.time()*1000)-sent)
         return {"mode":mode,"control":source or "api","ms":round(switch,2),
-                "ready":round((time.perf_counter()-start)*1000,2),"live":goal["live"],**timing}
+                "ready":round((time.perf_counter()-start)*1000,2),**timing}
 
     def modes_case(self):
-        self.note("A12 A13 A14 A15 six modes, two operators and one camera")
-        self.fake_mic()
-        names = ["face","upper","full","live","manual","auto"]
+        self.note("A12 A13 A14 A15 five rig modes, two operators and one camera")
+        names = ["face","upper","full","manual","auto"]
         cam = set(names[:3])
         seq = ["auto"]
         graph = {a:[b for b in names if a!=b] for a in names}
@@ -759,7 +723,8 @@ class StageCases:
             else:
                 order.append(seq.pop())
         order.reverse()
-        assert len(order)==31 and len(set(zip(order,order[1:])))==30
+        assert len(order) == len(names) * (len(names) - 1) + 1
+        assert len(set(zip(order, order[1:]))) == len(order) - 1
         assert self.rig().evaluate("window.captureLog.length")==0
         transitions = self.measurements["switches"] = []
         for i, (a,b) in enumerate(zip(order,order[1:])):
@@ -772,9 +737,6 @@ class StageCases:
                 assert self.rig().evaluate("cameraTracks.filter(t=>t.readyState==='live').length")==1
             if b not in cam:
                 self.rig().wait_for_function("cameraTracks.every(t=>t.readyState==='ended')")
-            if b in cam and record["live"]=="on":
-                self.control("return")
-                self.wait_mc(lambda d:d["mode"]==b and d["live"]=="off")
             state = self.api()
             assert state["director"]["mode"]==b and state["avatar"]["voiceId"]=="female_lively"
             assert state["records"]==[] and not state["director"]["active"]
@@ -798,7 +760,7 @@ class StageCases:
         assert warning["stage"]["cameraWarning"] not in self.stage.locator("body").inner_text()
         self.rig().evaluate("cameraTracks.at(-1).dispatchEvent(new Event('ended'))")
         after = self.wait_mc(lambda d:d["stage"]["cameraState"]=="camera-error" and not d["stage"]["cameraActive"])
-        assert after["mode"]=="full" and after["live"]=="off"
+        assert after["mode"]=="full"
         length = self.rig().evaluate("captureLog.length")
         await_time = 3700
         self.stage.wait_for_timeout(await_time)
@@ -810,7 +772,7 @@ class StageCases:
         self.wait_idle()
         assert self.rig().evaluate("captureLog.length")==length
         assert self.api()["director"]["mode"]=="manual"
-        assert "DRY BYPASS" not in self.get_log("media") and not self.get_log("media",self.preview)
+        assert not self.get_log("media") and not self.get_log("media",self.preview)
         self.note("reload the active camera iframe only, no automatic reopening")
         self.change_mode("face","second")
         old = self.stage.evaluate("measurements.visuals.length")
@@ -995,7 +957,7 @@ class StageCases:
         self.service("show",True)
         loaded = self.api()
         assert not loaded["avatar"]["enabled"] and loaded["director"]["mode"]=="human"
-        assert loaded["director"]["live"]=="off" and not loaded["director"]["active"]
+        assert not loaded["director"]["active"]
         assert loaded["round"]["status"]=="interrupted"
         replay = self.api("/draw",request)
         assert replay["replayed"] and replay["winners"]==first["winners"] and replay["roundId"]==rid
@@ -1024,71 +986,19 @@ class StageCases:
         self.note("A19 A22 same ten rows after reload and restart, manual restore stayed silent")
 
     def consistency(self):
-        self.note("A05 A07 A22 lost ACKs, invalidated device checks and independent emergency keys")
+        self.note("A05 A07 A22 independent fallback keys")
         assert self.api()["director"]["studioDisabled"]
         assert self.admin.locator('[data-mode="face"][data-direct]').is_disabled()
-        for key, mode in (("7","audio"), ("8","video"), ("9","human"), ("6","auto")):
+        for key, mode in (("6","audio"), ("7","video"), ("8","human"), ("5","auto")):
+            revision = self.api()["director"]["playbackRevision"]
             with self.admin.expect_response(lambda r: r.request.method == "POST" and
                                             r.url.endswith("/api/admin/avatar/control")) as res:
                 self.spin("Shift+" + key, self.admin)
             assert res.value.status == 200 and res.value.json()["ok"]
+            assert res.value.request.post_data_json["expectedPlaybackRevision"] == revision
             self.wait_mc(lambda d: d["mode"] == mode)
-            # The next shortcut uses the live revision from Admin's applied state.
+            # The next shortcut uses the playback revision from Admin's applied state.
             self.admin.wait_for_function("""m => document.querySelector(
                 '[data-direct="set-mode"][data-mode="'+m+'"]')?.getAttribute('aria-pressed') === 'true'
             """, arg=mode)
-        self.fake_mic()
-        self.control("set-role",voiceId="male_host")
-        self.wait_mc(lambda d:not d["stage"]["liveReady"])
-        self.fake_mic()
-        self.control("set-devices",input="")
-        self.wait_mc(lambda d:not d["stage"]["liveReady"] and not d["stage"]["selected"]["input"])
-        self.stage.wait_for_timeout(1350)
-        assert not self.api()["director"]["stage"]["liveReady"]
-        self.fake_mic()
-        self.note("sound check invalidated by changing role, then by changing device")
-        route_pattern = "**/api/stage/mc"
-        lost = []
-        def drop(route):
-            data = route.request.post_data_json
-            event = data.get("event")
-            lost.append(event)
-            if event == "live-started" and lost.count(event) == 1:
-                # The server saw the report. Only the acknowledgement is lost.
-                reply = route.fetch().json()
-                assert reply["accepted"]
-                route.abort()
-            elif event == "live-error":
-                route.abort()
-            else:
-                route.continue_()
-        self.stage.route(route_pattern, drop)
-        self.control("takeover")
-        self.wait_mc(lambda d:d["live"]=="on")
-        self.until(lambda s:lost.count("live-started")==2)
-        self.stage.wait_for_timeout(1700)
-        assert self.api()["director"]["live"]=="on" and self.stage.evaluate("testTracks[0].readyState==='live'")
-        self.stage.evaluate("testTracks[0].dispatchEvent(new Event('ended'))")
-        stopped = self.wait_mc(lambda d:d["live"]=="off" and d["paused"], 5, "heartbeat after two lost errors")
-        self.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
-        assert "中斷" in stopped["message"] and lost.count("live-error")==2
-        self.admin.wait_for_function("document.querySelector('#mc-controls .mc-bus').dataset.state!=='live'")
-        self.stage.unroute(route_pattern,drop)
-        self.note("recovered live acknowledgement, missing error caught by heartbeat")
-        def lose_started(route):
-            if route.request.post_data_json["event"]=="live-started":
-                route.fetch()
-                route.abort()
-            else:
-                route.continue_()
-        self.stage.route(route_pattern,lose_started)
-        self.control("takeover")
-        self.wait_mc(lambda d:d["paused"] and d["live"]=="off" and d["message"],6,"unacknowledged start closed")
-        self.stage.unroute(route_pattern, lose_started)
-        self.stage.wait_for_function("testTracks.every(t=>t.readyState==='ended')")
-        self.control("takeover")
-        self.wait_mc(lambda d:d["live"]=="on")
-        self.control("return")
-        self.wait_idle()
-        assert "DRY BYPASS" not in self.get_log("media") and not self.api()["records"]
-        self.note("twice-lost live-start response closed route, manual restart successful")
+        assert not self.api()["records"]

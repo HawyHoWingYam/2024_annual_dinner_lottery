@@ -122,7 +122,7 @@ test('Admin dialogs reference headings and icon buttons have accessible names', 
 test('Critical Admin feedback is exposed to assistive technology', () => {
   for (const id of [
     'show-context', 'sync-live-status', 'alert-stack', 'stage-audio-unlock-banner', 'toast-stack',
-    'mc-callout', 'mc-notice', 'mc-key-lock-status', 'mc-live-guide-summary',
+    'mc-callout', 'mc-notice', 'mc-key-lock-status',
   ]) {
     const tag = byId(id);
     assert.ok(['status', 'alert'].includes(attr(tag, 'role')) || attr(tag, 'aria-live') === 'polite', id);
@@ -183,13 +183,14 @@ function checkContrast(label, style, tokens) {
   assert.ok(ratio >= 4.5, label + ' has contrast ' + ratio.toFixed(2) + ':1');
 }
 
-test('Live guide steps meet WCAG AA for every tone', () => {
+test('Director styles have balanced braces and telemetry meets WCAG AA', () => {
+  assert.equal(director.split('{').length, director.split('}').length);
   const tokens = rule(admin, ':root');
-  const step = rule(director, '#mc-live-guide-step');
-  for (const tone of ['blocked', 'setup', 'ready', 'pending', 'live']) {
-    const guide = rule(director, '#mc-live-guide[data-tone=' + tone + ']');
-    checkContrast(tone, step, { ...tokens, ...guide });
+  for (const selector of ['.mc-bus', '.mc-summary', '.mc-notice', '.mc-mode', '.mc-mode[aria-pressed=true]',
+    '#mc-sfx-mute[aria-pressed=true]', '#mc-key-lock-status', '.mc-telemetry > div']) {
+    checkContrast(selector, rule(director, selector), tokens);
   }
+  checkContrast('panic', { ...rule(director, '.mc-bus'), ...rule(director, '.mc-bus[data-state=panic]') }, tokens);
 });
 
 test('Camera region pills meet WCAG AA in every state', () => {
@@ -200,4 +201,43 @@ test('Camera region pills meet WCAG AA in every state', () => {
     const pill = rule(director, '#mc-camera-regions [data-state=' + state + ']');
     checkContrast(state, { ...base, ...pill }, tokens);
   }
+});
+
+test('Monitor defaults to black and both live cue states and video warning meet AA', () => {
+  assert.equal(rule(director, '#mc-camera-canvas').background, '#000000');
+  for (const selector of ['#mc-camera-cues span', '#mc-camera-cues [data-active=true]', '#mc-camera-preview-mode[aria-pressed=true]']) {
+    checkContrast(selector, rule(director, selector), rule(admin, ':root'));
+  }
+  assert.match(sources['admin/director.js'], /<summary>真人手勢與表情聯動對照表<\/summary>/);
+  for (const id of ['aimc-left-eye', 'aimc-right-eye', 'aimc-mouth']) {
+    assert.match(byId(id), /data-facial-channel=/);
+  }
+});
+
+test('Face buttons preserve props and structural updates retain the original facial controls', () => {
+  const source = sources['admin/index.js'];
+  const start = source.indexOf('function syncFacialControls()');
+  const end = source.indexOf('function renderLiveDock()', start);
+  const { REACTIONS, SPEECH_KEYS } = require('./mcKeys.cjs');
+  const ui = { state: { avatar: { enabled: true, leftEye: 'heart' } } };
+  const parts = { '.aimc-header': {}, '.aimc-soundboard': {} };
+  const deck = { classList: { toggle() {} }, querySelector: key => parts[key] };
+  const container = { querySelector: () => container.innerHTML ? deck : null };
+  const select = { dataset: { facialChannel: 'leftEye' }, value: '' };
+  const document = { getElementById: () => container, querySelectorAll: () => [select], activeElement: select };
+  const render = require('node:vm').runInNewContext(source.slice(start, end) +
+    '\n() => { renderAimcSection(); syncFacialControls(); }', { document, ui, REACTIONS, SPEECH_KEYS, escapeHtml: String, URL });
+  render();
+  const buttons = [...container.innerHTML.matchAll(/<button [^>]*data-cmd="set-expression"[^>]*>[^<]*/g)].map(m => m[0]);
+  assert.equal(buttons.filter(tag => tag.includes('data-clear-props')).length, 1);
+  assert.match(buttons.find(tag => tag.includes('清空道具')), /data-clear-props="true"/);
+  for (const expr of ['default', 'happy', 'wink', 'starry', 'pout', 'focused', 'smug', 'sleepy']) {
+    assert.ok(buttons.some(tag => tag.includes('data-expression="' + expr + '"') && !/data-(prop|clear|motion)/.test(tag)), expr);
+  }
+  assert.equal(select.value, 'heart');
+  Object.freeze(container);
+  ui.state.avatar.leftEye = null;
+  render();
+  assert.equal(select.value, '');
+  assert.equal(document.activeElement, select);
 });

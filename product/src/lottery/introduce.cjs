@@ -59,7 +59,7 @@ function aimIntroduction(frames, actor, labels, width, height) {
 
 function presentationKeyframes(visual, iframe, tracking) {
   const frames = visual?.keyframes;
-  if (!visual || visual.motionPreset !== "introduce" || !frames?.length || tracking || visual.nameReading || visual.live) {
+  if (!visual || visual.motionPreset !== "introduce" || !frames?.length || tracking || visual.nameReading) {
     return frames;
   }
   const doc = iframe?.ownerDocument;

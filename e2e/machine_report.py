@@ -14,9 +14,9 @@ else:
 TEMPLATE = Path(__file__).with_suffix(".html")
 TOKEN = "__MC_ANONYMOUS_ROWS__"
 STATUS = ("passed", "review", "failed", "blocked", "missing")
-MODES = ("face", "upper", "full", "live", "manual", "auto")
+MODES = ("face", "upper", "full", "manual", "auto")
 FIELDS = ("seconds", "stageFps", "rigFps", "p95", "p99", "max", "cpu95", "rss95",
-          "glitches", "drops", "togetherPct", "maxSpacingMs", "gpu95", "gapMs")
+          "togetherPct", "maxSpacingMs", "gpu95")
 LIMIT = 65536
 
 
@@ -35,8 +35,8 @@ def validate(report):
             if n is not None and (type(n) not in (float, int) or not 0 <= n <= 1e9 or not math.isfinite(n)):
                 raise ValueError("量測欄位只接受有效數字或空值。")
 
-    keys(report, ("schema", "cases", "soak", "tracked", "latency", "motion", "lipsync", "dress"))
-    if type(report["schema"]) is not int or report["schema"] != 2:
+    keys(report, ("schema", "cases", "soak", "tracked", "motion", "lipsync", "dress"))
+    if type(report["schema"]) is not int or report["schema"] != 3:
         raise ValueError("不支援的報告版本。")
     keys(report["cases"], LOCAL_SHOW)
     if any(x not in STATUS for x in report["cases"].values()):
@@ -45,12 +45,9 @@ def validate(report):
         keys(report[kind], modes)
         for item in report[kind].values():
             row(item, FIELDS, status=True)
-    keys(report["latency"], ("female_lively", "male_host"))
-    for item in report["latency"].values():
-        row(item, ("p95", "glitches", "missing", "browserOutput"))
     row(report["motion"], ("p95", "missed"))
-    row(report["lipsync"], ("name", "live"))
-    row(report["dress"], ("seconds", "loops", "gaps"))
+    row(report["lipsync"], ("name",))
+    row(report["dress"], ("seconds", "loops"))
     return report
 
 

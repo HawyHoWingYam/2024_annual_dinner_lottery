@@ -14,7 +14,7 @@ const ENTRY = path.join(ROOT, "server/scripts/startShow.cjs");
 const PS = path.join(ROOT, "start-show.ps1");
 const HOST = "127.0.0.1";
 const local = port => "http://" + HOST + ":" + port;
-const offline = ["--no-studio", "--no-voice"];
+const offline = ["--no-studio"];
 const integration = process.env.RUN_LAUNCHER_SERVICES === "1";
 const cwd = { cwd: ROOT, windowsHide: true };
 function fixture(t) {
@@ -37,13 +37,11 @@ function distFixture(t) {
   const files = {
     "index.html": "<!doctype html><title>stage</title>\n",
     "admin.html": "<!doctype html><title>admin</title>\n",
-    "lottery.js": "// vcPort noRig stage/presence\n",
-    "admin.js": "// voiceDisabled studioDisabled rehearsalNotice mc-offline panicRevision expectedFailure demoWhole demoExtra demoAuto\n",
+    "lottery.js": "// noRig stage/presence\n",
+    "admin.js": "// studioDisabled rehearsalNotice mc-offline panicRevision expectedFailure demoWhole demoExtra demoAuto\n",
     "img/onigiri-winner.svg": "<svg></svg>\n",
     "worker/female-walk-01.webp": "RIFF0000WEBPVP8 ",
-    "worker/male-walk-01.webp": "RIFF0000WEBPVP8 ",
-    "mc-voice-worker.js": "// onigiri.llvc.1\n",
-    "mc-voice-worklet.js": "// onigiri-converter\n"
+    "worker/male-walk-01.webp": "RIFF0000WEBPVP8 "
   };
   for (const [name, content] of Object.entries(files)) {
     fs.writeFileSync(path.join(dist, name), content, { flag: "wx" });
@@ -56,7 +54,7 @@ async function listen(port = 0) {
   await once(server, "listening");
   return server;
 }
-async function available(ports = [0, 0, 0]) {
+async function available(ports = [0, 0]) {
   const servers = [];
   try {
     for (const port of ports) servers.push(await listen(port));
@@ -66,9 +64,9 @@ async function available(ports = [0, 0, 0]) {
   }
 }
 
-const options = ([lottery, studio, voice], dir, args) => [
+const options = ([lottery, studio], dir, args) => [
   "--rehearsal", "--lottery-port", String(lottery), "--studio-port", String(studio),
-  "--voice-port", String(voice), "--rehearsal-dir", dir, ...args
+  "--rehearsal-dir", dir, ...args
 ];
 
 function invoke(args, code = 1, ps = false) {
@@ -82,7 +80,7 @@ function invoke(args, code = 1, ps = false) {
 async function launch(ports, dir, args, action) {
   const child = spawn(process.execPath, [ENTRY, ...options(ports, dir, args)], {
     ...cwd, stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, MC_NO_VOICE: "1", MC_NO_STUDIO: "1" }
+    env: { ...process.env, MC_NO_STUDIO: "1" }
   });
   const done = once(child, "close");
   const timer = setTimeout(() => child.kill(), 180000);
@@ -109,8 +107,7 @@ async function launch(ports, dir, args, action) {
           redirect: "error", signal: AbortSignal.timeout(3000)
         });
         assert.equal(res.status, 200, route);
-        const policy = args.includes("--enable-devices") ? (args.includes("--no-voice") ? "microphone=()" : null) :
-          "camera=(), microphone=()";
+        const policy = args.includes("--enable-devices") ? "microphone=()" : "camera=(), microphone=()";
         assert.equal(res.headers.get("permissions-policy"), policy);
         assert.equal(res.headers.get("x-content-type-options"), "nosniff");
         return res.json();
@@ -140,12 +137,15 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
   const before = snapshot();
   const checked = invoke([...base, "--dist-dir", dist, "--check-only"], 0);
   assert.equal(checked.event, "check");
+  assert.deepEqual(checked.ports, [p[0]]);
+  assert.equal(checked.inference, "auto");
   assert.equal(checked.build.mode, "external");
   assert.equal(checked.build.dir, dist);
   if (process.platform === "win32") {
-    const event = invoke(["-Rehearsal", "-CheckOnly", "-NoVoice", "-NoStudio", "-RehearsalDir", dir,
+    const event = invoke(["-Rehearsal", "-CheckOnly", "-NoOpen", "-Inference", "cpu", "-NoStudio", "-RehearsalDir", dir,
       "-LotteryPort", String(p[0]), "-DistDir", dist], 0, true);
     assert.equal(event.rehearsal, true);
+    assert.equal(event.inference, "cpu");
     assert.deepEqual(event.ports, [p[0]]);
     assert.equal(event.build.mode, "external");
     assert.equal(event.build.dir, dist);
@@ -157,10 +157,10 @@ test("CLI and PowerShell check-only use no runtime files and reject conflicting 
   assert.match(invoke([...base, "--demo-backup"]).reason, /--demo-voices/);
   assert.match(invoke([...base, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
   assert.match(invoke([...base, "--rebuild", "--no-build"]).reason, /Rebuild/);
-  assert.match(invoke([...base, "--profiles", dir]).reason, /profiles/);
+  assert.match(invoke([...base, "--inference", "bad"]).reason, /Invalid --inference/);
   assert.match(invoke([...base, "--dist-dir", dir]).reason, /front-end/);
-  assert.match(invoke(options([p[0], p[0], p[2]], dir, [])).reason, /different/);
-  assert.match(invoke(options([0, p[1], p[2]], dir, offline)).reason, /Invalid/);
+  assert.match(invoke(options([p[0], p[0]], dir, [])).reason, /different/);
+  assert.match(invoke(options([0, p[1]], dir, offline)).reason, /Invalid/);
   assert.deepEqual(fs.readdirSync(dir), []);
   fs.writeFileSync(path.join(dir, "owner.txt"), "keep", { flag: "wx" });
   assert.match(invoke([...base, "--check-only"]).reason, /isolated/);
@@ -241,7 +241,7 @@ test("whole-phrase playback rejects missing rehearsal opt-ins before accessing a
   const args = [...offline, "--rehearsal", "--demo-voices", "--demo-whole", "--check-only"];
   assert.match(invoke([...args, "--data-dir", dir, "--cache-dir", dir]).reason, /forbids/);
   if (process.platform === "win32") {
-    const check = ["-Rehearsal", "-DemoWhole", "-CheckOnly", "-NoStudio", "-NoVoice"];
+    const check = ["-Rehearsal", "-DemoWhole", "-CheckOnly", "-NoStudio"];
     assert.match(invoke(check, 1, true).reason, /--demo-voices/);
   }
   const { prepareFixture } = require("./show-server.cjs");
@@ -284,39 +284,13 @@ test("occupied ports are never reused or stopped", async t => {
   t.after(() => new Promise(resolve => other.close(resolve)));
   const dir = fixture(t);
   const p = await available();
-  for (const i of [0, 1, 2]) {
+  for (const i of [0, 1]) {
     const selected = [...p];
     selected[i] = other.address().port;
     assert.match(invoke(options(selected, dir, [])).reason, /Cannot bind/);
     assert.ok(other.listening);
   }
   assert.deepEqual(fs.readdirSync(dir), []);
-});
-
-test("explicit profile errors stop startup without reverting to the bundled reference", async t => {
-  const dir = fixture(t);
-  const p = await available();
-  const file = path.join(fixture(t), "voice profiles.json");
-  const args = options(p, dir, ["--no-studio", "--profiles", file]);
-  assert.match(invoke(args).reason, /Missing -Profiles JSON/);
-  if (process.platform === "win32") {
-    assert.match(invoke(["-Rehearsal", "-NoStudio", "-LotteryPort", String(p[0]), "-VoicePort", String(p[2]),
-      "-RehearsalDir", dir, "-Profiles", file], 1, true).reason, /Missing -Profiles JSON/);
-  }
-  fs.writeFileSync(file, "[", { flag: "wx" });
-  assert.match(invoke(args).reason, /Cannot parse -Profiles/);
-  if (integration) {
-    for (const [spec, pattern] of [
-      [{ file: "missing.onnx" }, /Missing local LLVC/],
-      [{ file: graph, ratio: 100 }, /pitch ratio/],
-      [{ file: graph, sha256: "0".repeat(64) }, /checksum/]
-    ]) {
-      fs.writeFileSync(file, JSON.stringify({ male_host: spec }));
-      assert.match(invoke(args).reason, pattern);
-    }
-  }
-  assert.deepEqual(fs.readdirSync(dir), []);
-  await available(p);
 });
 
 test("isolated offline draw survives stop/start, duplicate cache ownership is refused", async t => {
@@ -365,8 +339,6 @@ test("isolated offline draw survives stop/start, duplicate cache ownership is re
     assert.match((await bake.json()).error,/離線播放/);
     assert.equal(stage.director.rehearsal, undefined);
     assert.equal(admin.director.studioDisabled, true);
-    assert.equal(admin.director.voiceDisabled, true);
-    assert.equal(stage.director.vcPort, null);
     assert.equal(stage.director.noRig, true);
     const round = await api("draw", {
       prizeId: stage.selectedPrizeId, roundId: stage.nextRoundId,
@@ -400,7 +372,7 @@ test("3B installs only in the selected rehearsal, waits for manual playback and 
     const preflight = options(p, dir, [...video, "--check-only"]);
     assert.equal(invoke(preflight, 0).demoVideo, true);
     if (process.platform === "win32") {
-      const checked = invoke(["-Rehearsal", "-DemoVideo", "-NoStudio", "-NoVoice", "-CheckOnly",
+      const checked = invoke(["-Rehearsal", "-DemoVideo", "-NoStudio", "-CheckOnly",
         "-LotteryPort", String(p[0]), "-RehearsalDir", dir], 0, true);
       assert.equal(checked.demoVideo, true);
       assert.equal(checked.enableDevices, false);
@@ -433,12 +405,11 @@ test("3B installs only in the selected rehearsal, waits for manual playback and 
         assert.equal(response.status, 206);
         assert.match(response.headers.get("content-type"), /^video\/webm/);
         assert.deepEqual(Buffer.from(await response.arrayBuffer()), original.subarray(0, 32));
-        await api("admin/avatar/control", { action:"set-mode", mode:"video", expectedLiveRevision: admin.director.liveRevision });
+        await api("admin/avatar/control", { action:"set-mode", mode:"video", expectedPlaybackRevision: admin.director.playbackRevision });
         const waiting = await api("state");
         assert.equal(waiting.director.mode, "video");
         assert.equal(waiting.director.rehearsal, undefined);
         assert.equal(waiting.video.active, false);
-        assert.equal(waiting.director.live, "off");
         for (const mode of ["fullscreen", "corner"]) {
           await api("admin/videos/control", { action:"load-play", mode, filename:name });
           const { video: clip } = await api("state");
@@ -502,7 +473,7 @@ test("a synthetic Cantonese rehearsal can restart, but cannot become a tone or e
         };
         assert.match(await control({action:"set-voice",voiceId:"female_warm"}), /試聽包/);
         if (!devices) {
-          for (const mode of ["live","face","upper","full"])
+          for (const mode of ["face","upper","full"])
             assert.match(await control({action:"set-mode", mode}), /EnableDevices/);
         }
       });
@@ -615,46 +586,26 @@ test("local Studio Vite script sets exact headers and filters development plugin
   }
 });
 
-const graph = path.join(ROOT, "artifacts/llvc/KoeAI-LLVC.llvc.onnx");
-test("real local Studio and LLVC combinations, no browser or device", { skip: !integration }, async t => {
+test("real local Studio enabled and disabled, no browser or device", { skip: !integration }, async t => {
   let dist;
-  const file = path.join(fixture(t), "voice profiles.json");
-  const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(graph)).digest("hex");
-  fs.writeFileSync(file, JSON.stringify({ male_host: { file: graph, sha256, ratio: 0.87 } }), { flag: "wx" });
-  for (const [studio, voice] of [[true, true], [true, false], [false, true]]) {
+  for (const studio of [true, false]) {
     const dir = fixture(t);
     const ports = await available();
     const args = dist ? ["--dist-dir", dist] : [];
-    if (!voice) args.push("--no-voice");
-    if (!studio) args.push("--no-studio", "--profiles", file);
+    if (!studio) args.push("--no-studio");
     await launch(ports, dir, args, async (info, api) => {
       dist = info.build.dir;
       const stage = await api("state");
       const admin = await api("state?view=admin");
       assert.equal(admin.director.studioDisabled, !studio);
-      assert.equal(admin.director.voiceDisabled, !voice);
       assert.equal(stage.director.noRig, !studio);
-      assert.equal(stage.director.vcPort, voice ? ports[2] : null);
       assert.equal(!!info.studio, studio);
-      assert.equal(!!info.voice, voice);
       if (studio) {
         const res = await fetch(local(ports[1]) + "/", { signal: AbortSignal.timeout(3000) });
         assert.equal(res.status, 200);
         assert.equal(res.headers.get("permissions-policy"), "camera=(), microphone=()");
         assert.equal(res.headers.get("x-content-type-options"), "nosniff");
       } else await available([ports[1]]);
-      if (voice) {
-        assert.equal(info.voice.protocol, "onigiri.llvc.1");
-        assert.equal(info.voice.reference, studio);
-        const status = await (await fetch(local(ports[2])+"/health")).json();
-        assert.equal(status.reference,studio);
-        assert.equal(status.blockSize,studio ? 416 : 832);
-        if (studio) assert.match(status.referenceGraphSha256, /^[0-9a-f]{64}$/);
-        else assert.equal(status.referenceGraphSha256, null);
-        assert.equal(status.referenceGraphSha256,info.voice.referenceGraphSha256);
-        assert.equal(status.blockMs,studio ? 26 : 52);
-        assert.deepEqual(info.voice.profiles, studio ? ["female_lively", "female_warm", "male_host"] : ["male_host"]);
-      } else await available([ports[2]]);
     });
   }
 });
@@ -710,7 +661,7 @@ test("H9 launcher wires --mirror-dir / MIRROR_DIR / -MirrorDir cleanly and enfor
 
   // PowerShell -MirrorDir forwards cleanly on Windows
   if (process.platform === "win32") {
-    const psChk = invoke(["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice",
+    const psChk = invoke(["-Offline", "-CheckOnly", "-NoStudio",
       "-LotteryPort", String(ports[0]), "-DataDir", data, "-CacheDir", cache, "-MirrorDir", mirror, "-DistDir", dist], 0, true);
     assert.equal(psChk.mirror.path, mirror);
     assert.equal(fs.existsSync(mirror), false);
@@ -841,7 +792,7 @@ test("PowerShell preserves spaced event paths and drive roots in native argv", w
   fs.writeFileSync(stub, "console.log(JSON.stringify(process.argv.slice(2))); process.exit(0)");
   const root = path.parse(ROOT).root;
   for (const suffix of ["\\", "/"]) {
-    const args = ["-Offline", "-CheckOnly", "-NoStudio", "-NoVoice", "-LotteryPort", String((await available())[0]),
+    const args = ["-Offline", "-CheckOnly", "-NoStudio", "-LotteryPort", String((await available())[0]),
       "-DataDir", dirs[0] + suffix, "-CacheDir", dirs[1] + suffix, "-MirrorDir", dirs[2] + suffix];
     const info = invoke([...args, "-DistDir", dist], 0, true);
     assert.equal(info.mirror.path, dirs[2]);
@@ -856,20 +807,9 @@ test("PowerShell preserves spaced event paths and drive roots in native argv", w
   }
 });
 
-test("PowerShell rejects embedded quotes in voice arguments", windowsOnly, () => {
-  for (const param of ["VoiceEngine", "MeanvcSteps"]) {
-    const result = spawnSync("powershell.exe", ["-NoProfile", "-Command",
-      "& ./start-show.ps1 -Offline -CheckOnly -" + param + " ('a' + [char]34 + 'b')"],
-      { ...cwd, encoding: "utf8", timeout: 10000 });
-    assert.ifError(result.error);
-    assert.notEqual(result.status, 0);
-    assert.ok(result.stderr.includes("Invalid " + param + " (embedded quote)"), result.stderr);
-  }
-});
-
 test("PowerShell rejects embedded quotes", windowsOnly, () => {
   const result = spawnSync("powershell.exe", ["-NoProfile", "-Command",
-    "& ./start-show.ps1 -Offline -CheckOnly -NoStudio -NoVoice -DataDir ('a' + [char]34 + 'b')"],
+    "& ./start-show.ps1 -Offline -CheckOnly -NoStudio -DataDir ('a' + [char]34 + 'b')"],
   { ...cwd, encoding: "utf8" });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /embedded quote/i);
@@ -894,39 +834,9 @@ test("verifyData compares audit bytes and distinguishes absent audits with and w
   verify(true, false, true);
 });
 
-test("LLVC requires CPU inference and reports optional CUDA independently", t => {
-  const profiles = path.join(fixture(t), "profiles.json");
-  const file = path.join(path.dirname(profiles), "dummy.onnx");
-  fs.writeFileSync(file, "model");
-  const sha256 = require("node:crypto").createHash("sha256").update("model").digest("hex");
-  fs.writeFileSync(profiles, JSON.stringify({ male_host: { file, sha256 } }));
-  const versions = Object.fromEntries(fs.readFileSync(path.join(path.dirname(ENTRY), "requirements-voice.txt"), "utf8")
-    .split(/\r?\n/).filter(line => line.includes("==")).map(line => line.split("==")));
-  const cpu = "CPUExecutionProvider", cuda = "CUDAExecutionProvider";
-  function run(inference, cpuOk, cudaOk) {
-    return require(ENTRY).voiceInfo({ profiles, python: process.execPath, voiceEngine: "llvc", inference }, (_, args) => {
-      const provider = args.at(-1);
-      const value = [cpu, cuda].includes(provider) ? { ok: provider === cpu ? cpuOk : cudaOk, providers: [provider] }
-        : { importsOk: true, versions, providers: [cuda, cpu] };
-      return { status: 0, stdout: JSON.stringify(value) };
-    });
-  }
-  for (const mode of ["cpu", "auto"]) assert.throws(() => run(mode, false, true), /LLVC CPU inference probe failed/);
-  for (const ok of [false, true]) {
-    const info = run("auto", true, ok);
-    assert.equal(info.inferenceProbeOk, true);
-    assert.equal(info.inferenceProbe.provider, cpu);
-    assert.equal(info.gpuProbe.provider, cuda);
-    assert.equal(info.gpuProbe.ok, ok);
-    assert.equal(info.cudaProbeOk, ok);
-  }
-});
-
-test("voice startup budgets and service timeout are enforced", async t => {
-  const { service, voiceStartupTimeoutMs } = require(ENTRY);
-  assert.equal(voiceStartupTimeoutMs("llvc"), 45000);
-  assert.equal(voiceStartupTimeoutMs("meanvc2-cuda"), 120000);
-  assert.equal(voiceStartupTimeoutMs("rvc-cuda"), 120000);
+test("service startup timeout is enforced", async t => {
+  const { service, SERVICE_STARTUP_TIMEOUT_MS } = require(ENTRY);
+  assert.equal(SERVICE_STARTUP_TIMEOUT_MS, 45000);
   const children = [];
   const ready = service("silent", process.execPath, ["-e", "process.stdin.resume()"], ROOT, children,
     { startupTimeoutMs: 100 });
@@ -989,57 +899,6 @@ test("primitive JSON leases suspend pruning without blocking a new launcher", as
   }
 });
 
-test("legacy wrapper falls back to -NoVoice with a broken python.exe", {skip:process.platform !== "win32"}, t => {
-  const root = fixture(t);
-  const wrapper = path.join(root, "start-with-aimc.ps1");
-  fs.copyFileSync(path.join(ROOT, path.basename(wrapper)), wrapper);
-  fs.writeFileSync(path.join(root, "start-show.ps1"),
-    "param([int]$LotteryPort,[switch]$NoStudio,[switch]$NoVoice,[switch]$CheckOnly,[switch]$Offline,[string]$VoicePython)\n" +
-    "if ($NoVoice -and $CheckOnly -and $Offline) { exit 0 }; exit 2");
-  const python = path.join(root, "artifacts/mc-onnx/Scripts/python.exe");
-  fs.mkdirSync(path.dirname(python), {recursive:true});
-  fs.writeFileSync(python, "broken interpreter");
-  const result = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly"],
-    {...cwd, timeout:15000, encoding:"utf8"});
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /-NoVoice/);
-});
-
-test("legacy wrapper forwards -VoicePython when probe succeeds and falls back when broken", {skip:process.platform !== "win32"}, t => {
-  const root = fixture(t);
-  const wrapper = path.join(root, "start-with-aimc.ps1");
-  fs.copyFileSync(path.join(ROOT, path.basename(wrapper)), wrapper);
-  fs.writeFileSync(path.join(root, "start-show.ps1"),
-    "param([int]$LotteryPort,[switch]$NoStudio,[switch]$NoVoice,[switch]$CheckOnly,[switch]$Offline,[string]$VoicePython)\n" +
-    "Write-Output \"FORWARD:$NoVoice|$VoicePython\"\n" +
-    "exit 0\n");
-  const broken = path.join(root, "custom-broken.exe");
-  fs.writeFileSync(broken, "not an exe");
-  const fallback = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly", "-VoicePython", broken],
-    {...cwd, timeout:15000, encoding:"utf8"});
-  assert.equal(fallback.status, 0, fallback.stderr);
-  assert.match(fallback.stdout, /FORWARD:True\|/);
-
-  const empty = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly", "-VoicePython", "   "],
-    {...cwd, timeout:15000, encoding:"utf8"});
-  assert.notEqual(empty.status, 0);
-  assert.match(empty.stderr, /Empty path: VoicePython/);
-
-  const pyLookup = spawnSync("where.exe", ["python.exe"], {...cwd, timeout:5000, encoding:"utf8"});
-  const sysPython = pyLookup.status === 0 ? pyLookup.stdout.trim().split(/\r?\n/)[0]?.trim() : "";
-  if (sysPython && fs.existsSync(sysPython)) {
-    const stubs = path.join(root, "py-stubs");
-    fs.mkdirSync(stubs);
-    for (const mod of ["numpy", "onnxruntime", "soundfile", "websockets"]) {
-      fs.writeFileSync(path.join(stubs, mod + ".py"), "");
-    }
-    const forwarded = spawnSync("powershell.exe", ["-NoProfile", "-File", wrapper, "-Offline", "-CheckOnly", "-VoicePython", sysPython],
-      {...cwd, timeout:15000, encoding:"utf8", env: { ...process.env, PYTHONPATH: stubs }});
-    assert.equal(forwarded.status, 0, forwarded.stderr);
-    assert.ok(forwarded.stdout.includes(`FORWARD:False|${sysPython}`), forwarded.stdout);
-  }
-});
-
 test("check-only distinguishes manifest coverage from missing and corrupt WAV files", async t => {
   const { data, cache } = eventFixture(t);
   const dist = distFixture(t);
@@ -1094,99 +953,6 @@ test("check-only distinguishes manifest coverage from missing and corrupt WAV fi
   fs.writeFileSync(path.join(folder, "manifest.json"), wrongLength);
   fs.writeFileSync(path.join(packs, "roles.json"), JSON.stringify({active:{version:"test",hash:digest(wrongLength)}}));
   assert.equal(check().corruptFiles, 1);
-});
-
-const voicePython = path.join(ROOT, "artifacts/mc-onnx/Scripts/python.exe");
-const meanArgs = ["--no-studio", "--voice-engine", "meanvc2-cuda"];
-function meanAvailable() {
-  if (![voicePython, "artifacts/meanvc2-pilot/content_80ms.onnx", "artifacts/meanvc2-pilot/dit_40ms.onnx",
-    "artifacts/meanvc2-pilot/vocoder.onnx", "artifacts/mc-two-01/anchors.json"]
-    .every(file => fs.existsSync(path.resolve(ROOT, file)))) return false;
-  return cudaAvailable();
-}
-
-function cudaAvailable() {
-  return spawnSync(voicePython, ["-B", "-c",
-    "import onnxruntime as ort, sys; sys.exit(int('CUDAExecutionProvider' not in ort.get_available_providers()))"],
-  { ...cwd, timeout: 10000 }).status === 0;
-}
-
-test("GPU CLI rejects conflicting engines, CPU overrides and invalid steps", () => {
-  for (const [args, pattern] of [
-    [["--voice-engine", "unsupported"], /Unsupported --voice-engine/],
-    [[...meanArgs, "--inference", "cpu"], /requires CUDA inference/],
-    [["--voice-engine", "rvc-cuda"], /pinned -Profiles/],
-    [["--voice-engine", "llvc", "--meanvc-steps", "1"], /requires --voice-engine/],
-    [["--no-voice", "--meanvc-steps", "1"], /requires --voice-engine/],
-    [[...meanArgs, "--meanvc-steps", "3"], /steps 1 or 2/],
-    [[...meanArgs, "--meanvc-anchors", ".", "--profiles", "voices.json"], /--meanvc-anchors.*--profiles/]
-  ]) assert.match(invoke([...args, "--check-only"]).reason, pattern);
-});
-
-test("GPU manifest probe accepts leading diagnostics and reports effective MeanVC2 steps", () => {
-  const { gpuProfiles } = require(ENTRY);
-  const config = { voiceEngine: "meanvc2-cuda", meanvcSteps: 2 };
-  const blockSizes = { female_lively: 640, male_host: 640 };
-  for (const stepsByVoice of [{ female_lively: 1, male_host: 1 }, { female_lively: 1, male_host: 2 }]) {
-    const stdout = "provider diagnostics\r\n" + JSON.stringify({ blockSizes, stepsByVoice }) + "\r\n";
-    const info = gpuProfiles(config, () => ({ status: 0, stdout }));
-    assert.deepEqual(info.steps, stepsByVoice.male_host === 1 ? 1 : stepsByVoice);
-  }
-  assert.throws(() => gpuProfiles(config, () => ({ status: 0, stdout: "invalid JSON\n" })),
-    { reason: "Verify GPU voice interpreter, numpy, soundfile and websockets" });
-});
-
-test("torch-only preflight reports CUDA and cuDNN only after a successful probe", () => {
-  const { gpuProfiles } = require(ENTRY);
-  const config = { voiceEngine: "rvc-cuda" };
-  const stdout = JSON.stringify({ blockSizes: { male_host: 640 }, tuning: { male_host: { format: "rvc-pth-v2" } } });
-  const probe = status => (_, args, opts) => {
-    if (args[4].includes("torch.cuda.is_available")) {
-      assert.match(args[4], /from rvc import load_cuda_synthesizer/);
-      assert.ok(args[4].includes('(torch.ones((2, 2), device="cuda") @ torch.ones((2, 2), device="cuda")).sum().item()'));
-      assert.equal(opts.timeout, 90000);
-      assert.equal(opts.env.CUDA_CACHE_DISABLE, process.env.CUDA_CACHE_DISABLE);
-      return { status, stderr: status ? "sm_120: no kernel image" : "" };
-    }
-    return { status: 0, stdout };
-  };
-  assert.throws(() => gpuProfiles(config, probe(1)), /rvc\.load_cuda_synthesizer.*torch CUDA with cuDNN/);
-  const info = gpuProfiles(config, probe(0));
-  assert.equal(info.runtime, "torch");
-  assert.equal(info.cudaAvailable, true);
-  assert.equal(info.cudnnAvailable, true);
-  assert.equal(info.inferenceProbeOk, true);
-});
-
-test("probeInference allows NVIDIA PTX cache and uses 90s timeout for CUDA probes", t => {
-  const { probeInference } = require(ENTRY);
-  const prevCacheDisable = process.env.CUDA_CACHE_DISABLE;
-  delete process.env.CUDA_CACHE_DISABLE;
-  t.after(() => {
-    if (prevCacheDisable === undefined) delete process.env.CUDA_CACHE_DISABLE;
-    else process.env.CUDA_CACHE_DISABLE = prevCacheDisable;
-  });
-
-  const calls = [];
-  const spy = (python, args, opts) => {
-    calls.push({ python, args, opts });
-    const provider = args.at(-1);
-    return { status: 0, stdout: JSON.stringify({ ok: true, providers: [provider] }) + "\n" };
-  };
-
-  const cuda = probeInference("python.exe", "CUDAExecutionProvider", spy);
-  assert.deepEqual(cuda, { provider: "CUDAExecutionProvider", providers: ["CUDAExecutionProvider"], ok: true });
-  assert.equal(calls[0].opts.timeout, 90000);
-  assert.notEqual(calls[0].opts.env.CUDA_CACHE_DISABLE, "1");
-  assert.equal(calls[0].opts.env.CUDA_CACHE_DISABLE, undefined);
-
-  const cpu = probeInference("python.exe", "CPUExecutionProvider", spy);
-  assert.deepEqual(cpu, { provider: "CPUExecutionProvider", providers: ["CPUExecutionProvider"], ok: true });
-  assert.equal(calls[1].opts.timeout, 15000);
-  assert.notEqual(calls[1].opts.env.CUDA_CACHE_DISABLE, "1");
-
-  const failed = probeInference("python.exe", "CUDAExecutionProvider", () => ({ status: 1, stdout: "" }));
-  assert.deepEqual(failed, { provider: "CUDAExecutionProvider", ok: false, providers: [] });
 });
 
 test("formatErrorReason surfaces missing module detail and npm ci hint on MODULE_NOT_FOUND", () => {
@@ -1276,115 +1042,6 @@ test("verifyData separates media/pack I/O failures from lottery dataset mismatch
   }
 });
 
-test("PowerShell rejects empty and whitespace MeanvcSteps", { skip: process.platform !== "win32" }, () => {
-  for (const value of ["", "   "]) {
-    const result = spawnSync("powershell.exe", ["-NoProfile", "-Command",
-      "& './start-show.ps1' -Offline -CheckOnly -VoiceEngine meanvc2-cuda -MeanvcSteps '" + value + "'"],
-      { ...cwd, timeout: 10000, encoding: "utf8" });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Empty MeanvcSteps/);
-  }
-});
-
-test("RVC preflight rejects tampered weights", { skip: !fs.existsSync(voicePython) }, async t => {
-  const dir = fixture(t);
-  const profiles = path.join(dir, "voices.json");
-  fs.writeFileSync(path.join(dir, "model.onnx"), "tampered");
-  fs.writeFileSync(profiles, JSON.stringify({ male_host: { file: "model.onnx", sha256: "0".repeat(64) } }));
-  const args = options(await available(), fixture(t), ["--no-studio", "--voice-engine", "rvc-cuda",
-    "--profiles", profiles, "--check-only"]);
-  assert.match(invoke(args).reason, /SHA-256 mismatch/);
-});
-
-test("MeanVC2 check-only leaves local models and rehearsal untouched", async t => {
-  if (!meanAvailable()) return t.skip("Local CUDA and MeanVC2 required");
-  const dir = fixture(t);
-  const snapshot = () => ["meanvc2-pilot", "mc-two-01", "show-dist"].map(name => {
-    const folder = path.join(ROOT, "artifacts", name);
-    return fs.existsSync(folder) ? fs.readdirSync(folder).map(f => [f, fs.lstatSync(path.join(folder, f)).mtimeMs]) : [];
-  });
-  const before = snapshot();
-  const ports = await available();
-  const info = invoke(options(ports, dir, [...meanArgs, "--check-only", "--meanvc-steps", "1"]), 0);
-  assert.equal(info.voice.provider, "CUDAExecutionProvider");
-  assert.equal(info.voice.steps, 1);
-  assert.equal(info.voice.inferenceProbeOk, true);
-  assert.deepEqual(fs.readdirSync(dir), []);
-  assert.deepEqual(snapshot(), before);
-  await available(ports);
-});
-
-test("real MeanVC2 CUDA launcher health", { skip: !integration }, async t => {
-  if (!meanAvailable()) return t.skip("Local CUDA and MeanVC2 required");
-  const ports = await available();
-  await launch(ports, fixture(t), meanArgs, async info => {
-    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
-    assert.equal(health.engine, "MeanVC2");
-    assert.equal(health.provider, "CUDAExecutionProvider");
-    assert.equal(health.blockSize, 640);
-    assert.equal(health.backstageLatencyWarning, true);
-    assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
-  });
-});
-
-test("custom MeanVC2 launcher health matches per-voice step overrides", { skip: !integration }, async t => {
-  if (!meanAvailable()) return t.skip("Local CUDA and MeanVC2 required");
-  const dir = fixture(t);
-  const ports = await available();
-  const profiles = path.join(dir, "profiles.json");
-  const voices = {};
-  for (const role of ["female_lively", "male_host"]) {
-    const file = path.join(ROOT, "artifacts/mc-two-01", role + ".f32");
-    const sha256 = require("node:crypto").createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-    voices[role] = { file, sha256 };
-  }
-  voices.female_lively.steps = 1;
-  fs.writeFileSync(profiles, JSON.stringify(voices));
-  await launch(ports, fixture(t), [...meanArgs, "--profiles", profiles], async info => {
-    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
-    assert.deepEqual(info.voice.steps, { female_lively: 1, male_host: 2 });
-    assert.deepEqual(health.steps, info.voice.steps);
-    assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
-  });
-});
-
-test("default LLVC launcher health without Studio", { skip: !integration }, async t => {
-  const ports = await available();
-  await launch(ports, fixture(t), ["--no-studio"], async info => {
-    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
-    assert.equal(info.voice.engine, "llvc");
-    assert.equal(health.engine, "LLVC");
-    assert.equal(health.provider, "CPUExecutionProvider");
-    assert.equal(health.blockSize, 416);
-    assert.equal(health.referenceGraphSha256, info.voice.referenceGraphSha256);
-  });
-});
-
-test("synthetic RVC CUDA launcher health", { skip: !integration }, async t => {
-  if (!cudaAvailable()) return t.skip("Local CUDA required");
-  const dir = fixture(t);
-  const ports = await available();
-  const model = spawnSync(voicePython, ["-B", "-c",
-    "from server.scripts.test_gpu_live_voice import onnx_fixture; import sys; " +
-    "sys.stdout.buffer.write(onnx_fixture([('pcm', [1, 4160])], 'audio', [1, 4160], 'Sigmoid'))"],
-    { ...cwd, timeout: 10000 });
-  assert.equal(model.status, 0, model.stderr.toString());
-  fs.writeFileSync(path.join(dir, "stream.onnx"), model.stdout);
-  const sha256 = require("node:crypto").createHash("sha256").update(model.stdout).digest("hex");
-  const manifest = path.join(dir, "profiles.json");
-  fs.writeFileSync(manifest, JSON.stringify({ male_host: { file: "stream.onnx", sha256, blockSize: 1600 } }));
-  await launch(ports, fixture(t), ["--no-studio", "--voice-engine", "rvc-cuda", "--profiles", manifest], async info => {
-    const health = await (await fetch(local(ports[2]) + "/health", { signal: AbortSignal.timeout(4000) })).json();
-    assert.equal(health.engine, "RVC");
-    assert.equal(health.provider, "CUDAExecutionProvider");
-    assert.equal(health.blockSize, 1600);
-    assert.equal(health.tuning.male_host.pitchShift, 7);
-    assert.deepEqual(health.profileRevisions, info.voice.profileRevisions);
-  });
-});
-
-
-
 test("PowerShell rejects network, device and URI mirror arguments", windowsOnly, () => {
   for (const value of [String.raw`\\server\share\usb`, String.raw`\\?\C:\usb`, "file://server/share"]) {
     const res = spawnSync("powershell.exe", ["-NoProfile", "-File", PS, "-MirrorDir", value, "-CheckOnly"],
@@ -1445,12 +1102,12 @@ test("mirror preflight rejects links at the root, ancestor and state.json", t =>
   assert.throws(() => require(ENTRY).verifyMirror({ mirrorDir: dest }), /regular file, not a link/i);
 });
 
-test("offline environment strips mixed-case proxies without changing CUDA cache or input", () => {
+test("offline environment strips mixed-case proxies without changing Studio settings or input", () => {
   const { buildChildEnv } = require(ENTRY);
   const keys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "Ftp_Proxy",
     "GIT_HTTP_PROXY", "NPM_CONFIG_PROXY", "npm_config_https_proxy", "NODE_USE_ENV_PROXY"];
   const base = Object.freeze({ ...Object.fromEntries(keys.map(k => [k, "proxy"])),
-    NO_PROXY: "example.org", CUDA_CACHE_DISABLE: "0", Agent_Driver_Allow_Lan: "1" });
+    NO_PROXY: "example.org", VITE_STAGE_PARENT_PORT: "18889", Agent_Driver_Allow_Lan: "1" });
   const env = buildChildEnv(base, { offline: true });
   for (const key of keys) assert.ok(!Object.hasOwn(env, key));
   for (const key of ["MC_OFFLINE", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE",
@@ -1458,8 +1115,8 @@ test("offline environment strips mixed-case proxies without changing CUDA cache 
   assert.equal(env.NO_PROXY, "127.0.0.1,localhost,::1");
   assert.equal(env.no_proxy, env.NO_PROXY);
   assert.equal(env.AGENT_DRIVER_ALLOW_LAN, "0");
-  assert.equal(env.CUDA_CACHE_DISABLE, "0");
-  assert.equal(buildChildEnv({}, { offline: true }).CUDA_CACHE_DISABLE, undefined);
+  assert.equal(env.VITE_STAGE_PARENT_PORT, "18889");
+  assert.equal(buildChildEnv({}, { offline: true }).VITE_STAGE_PARENT_PORT, undefined);
   assert.equal(buildChildEnv(base).no_proxy, env.NO_PROXY + ",example.org");
   assert.equal(buildChildEnv(base).HTTP_PROXY, "proxy");
 });
@@ -1530,7 +1187,7 @@ test("Studio pins the custom lottery port through offline child startup", async 
 });
 
 for (const abort of [false, true]) {
-  test(abort ? "abort while Studio starts closes the process before fetch or Voice"
+  test(abort ? "abort while Studio starts closes the process before fetch"
     : "Studio status failure closes the ready process before rejection", async t => {
     const { service, startDependencies, closeChildren } = require(ENTRY);
     const children = [], calls = [], unhandled = [];
@@ -1542,8 +1199,8 @@ for (const abort of [false, true]) {
       await closeChildren(children);
     });
     const buildRoot = fixture(t);
-    const c = { studio: true, voice: true, studioPort: 5173, studioDir: ROOT, offline: true };
-    const details = { studio: { viteCacheName: "stub", vite: "test" }, voice: {} };
+    const c = { studio: true, studioPort: 5173, studioDir: ROOT, offline: true };
+    const details = { studio: { viteCacheName: "stub", vite: "test" } };
     const script = `require("fs").writeFileSync("pid", String(process.pid));
       process.stdin.resume();
       if (!${abort}) console.log(JSON.stringify({ ready: true, engine: "Vite", port: 5173, version: "test" }));`;
@@ -1573,44 +1230,3 @@ for (const abort of [false, true]) {
     assert.deepEqual(unhandled, []);
   });
 }
-
-test("CUDA probe diagnostics are private and propagate through MeanVC2 and torch offline probes", () => {
-  const { classifyCudaProbeFailure, probeInference, gpuProfiles, voiceInfo } = require(ENTRY);
-  const provider = "CUDAExecutionProvider";
-  const versions = Object.fromEntries(fs.readFileSync(path.join(path.dirname(ENTRY), "requirements-voice-gpu.txt"), "utf8")
-    .split(/\r?\n/).filter(line => line.includes("==")).map(line => line.split("==")));
-  const manifest = { blockSizes: { male_host: 640 }, stepsByVoice: { male_host: 1 },
-    tuning: { male_host: { format: "rvc-pth-v2" } } };
-  const imports = { importsOk: true, versions, providers: [provider], cudnnAvailable: true };
-  const config = { offline: true, python: process.execPath };
-  for (const [failure, code, hint] of [
-    [{ stderr: String.raw`C:\Users\secret\venv\torch.py sm_120: no kernel image` }, "CUDA_KERNEL_INCOMPATIBLE", /sm_120.*cu128/],
-    [{ error: { code: "ETIMEDOUT" } }, "CUDA_PROBE_TIMEOUT", /PTX JIT.*ComputeCache/],
-    [{ stderr: "cudnn64_9.dll not found" }, "CUDA_LIBRARY_MISSING", /DLLs/],
-    [{ stderr: "CUDA driver version is insufficient" }, "CUDA_DRIVER_OR_DEVICE", /nvidia-smi/],
-    [{ stderr: "CUDA out of memory" }, "CUDA_OUT_OF_MEMORY", /out of memory/],
-    [{ stderr: "secret" }, "CUDA_PROBE_FAILED", /preflight probe failed/],
-    [{ stdout: "" }, null, /probe failed/]
-  ]) {
-    const res = { status: 1, ...failure };
-    const diagnostic = classifyCudaProbeFailure(res);
-    if (code) {
-      assert.equal(diagnostic.code, code);
-      assert.match(diagnostic.hint, hint);
-      assert.doesNotMatch(JSON.stringify(diagnostic), /secret|Users|torch\.py/);
-    } else assert.equal(diagnostic, null);
-    assert.deepEqual(probeInference("python.exe", provider, () => res),
-      { provider, ok: false, providers: [], ...(diagnostic ? { diagnostic } : {}) });
-    function sequence(...values) {
-      return (_, args, opts) => {
-        assert.equal(opts.env.MC_OFFLINE, "1");
-        assert.equal(opts.env.HTTP_PROXY, undefined);
-        const value = values.shift();
-        assert.equal(opts.env.CUDA_CACHE_DISABLE, value === manifest ? "1" : process.env.CUDA_CACHE_DISABLE);
-        return value ? { status: 0, stdout: JSON.stringify(value) } : res;
-      };
-    }
-    assert.throws(() => gpuProfiles({ ...config, voiceEngine: "rvc-cuda" }, sequence(manifest)), hint);
-    assert.throws(() => voiceInfo({ ...config, voiceEngine: "meanvc2-cuda" }, sequence(manifest, imports)), hint);
-  }
-});

@@ -1,14 +1,12 @@
-"""A10/A11. Hold a synthetic cover fetch and interrupt WebGL during one converted handoff."""
+"""A10/A11. Hold a synthetic cover fetch and interrupt WebGL during playback."""
 import argparse
-from hashlib import sha256
 from pathlib import Path
 import tempfile
 import time
 from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright
 
-from programme import PILOT_SHA, mic_sample
+from resync import extended_tone
 from rehearsal import ROOT, Show
 from whole import ACTOR
 
@@ -24,7 +22,7 @@ OBSERVE = """() => {
       trophy:!!m.props?.prop_trophy, camera:!!m.startCamera
     });
     if (m.type==='AVATAR_AUDIO_FRAME' && m.status==='started') visualOrder.starts.push({
-      id:m.cueId, ms:m.timeMs, rejoin:!!m.rejoin, live:!!m.live, name:!!m.nameReading,
+      id:m.cueId, ms:m.timeMs, rejoin:!!m.rejoin, name:!!m.nameReading,
       face:'expression' in m || 'emotion' in m, acted:!!(m.props || m.motionPreset || m.keyframes)
     });
   },true);
@@ -33,23 +31,21 @@ OBSERVE = """() => {
 
 def exercise(show):
     root = show.temp.resolve(strict=True)
-    if (not __debug__ or show.args.suite != "voice" or urlsplit(show.url).hostname != "127.0.0.1"
+    if (not __debug__ or show.args.suite != "visual_order" or urlsplit(show.url).hostname != "127.0.0.1"
             or root.parent != Path(tempfile.gettempdir()).resolve() or not root.name.startswith("mc-e2e-")
             or (root / "synthetic.only").read_text() != "isolated"):
         raise RuntimeError("Use the temporary synthetic voice fixture only")
-    assert sha256(show.args.mic_wav.read_bytes()).hexdigest() in PILOT_SHA
     initial = show.api()
     assert initial["director"]["pack"]["activeVersion"] == "synthetic-1"
     assert not initial["records"] and not initial["round"]
-    show.fake_mic()
     stage, rig = show.stage, show.rig()
     rig.evaluate(ACTOR)
     rig.evaluate(OBSERVE)
     rig.wait_for_function("wholeActor.draws>=3")
 
     def hold_line(kind):
-        # Release the original bytes only after the operator config reaches
-        # Studio. Never substitute an audio buffer or change a playback rate.
+        # Delay the fixture until the operator config reaches Studio.
+        # Only the recovery exercise extends the synthetic tone.
         pending = []
         stage.route(show.url + "/api/avatar/audio/**", lambda route: pending.append(route), times=1)
         show.present("B1", skipCover=kind == "name")
@@ -79,14 +75,13 @@ def exercise(show):
     def wave():
         show.control("set-expression", expression="wink", props=["prop_trophy"], motionPreset="greet_wave")
 
-    show.note("Delayed cover, newer emotion, then one queued microphone request")
+    show.note("Delayed cover with a newer emotion")
     request = hold_line("cover")
     show.control("set-emotion", emotion="excited")
     rig.wait_for_function("visualOrder.config.at(-1)?.emotion==='excited'", timeout=3000)
-    assert show.control("takeover")["director"]["pendingLive"]
     request.continue_()
-    show.wait_mc(lambda d: d["live"] == "on" and d["progress"]["completed"] == 1, 12, "cover to mic")
-    rig.wait_for_function("wholeActor.cues[1]?.open>1", timeout=8000)
+    show.wait_mc(lambda d: not d["active"] and d["progress"]["completed"] == 1, 12, "cover finished")
+    rig.wait_for_function("wholeActor.cues[0]?.ended==='ended'")
     cover = rig.evaluate("wholeActor.cues[0]")
     assert cover["starsMax"] > .5 and cover["fan"] > 0 and cover["ended"] == "ended"
     assert not rig.evaluate("visualOrder.starts[0].face")
@@ -94,7 +89,14 @@ def exercise(show):
     assert "prop_matsuri_fan" not in visible and "arm_L_cheer" not in visible and "arm_L" in visible
     assert not rig.evaluate("captureLog.length")
     before = show.get_log("media")
-    assert before and set(before) == {"audio"}
+    assert not before
+    show.clean_exit()
+    show.control("set-emotion", emotion="neutral")
+    stage.route(show.url + "/api/avatar/audio/**", lambda route: extended_tone(route, 6), times=1)
+    show.api("/admin/avatar/speak", {"presetId": "countdown"})
+    show.wait_playing("insert")
+    show.control("set-emotion", emotion="excited")
+    rig.wait_for_function("wholeActor.cues[1]?.open>1 && visualOrder.config.at(-1)?.emotion==='excited'")
 
     show.note("Lose the actual renderer, request a wave, restore after the gesture expired")
     rig.evaluate("""() => {
@@ -104,13 +106,13 @@ def exercise(show):
       ext.loseContext();
     }""")
     stage.wait_for_function("measurements.visuals.some(m=>m.status==='context-lost')")
-    show.wait_mc(lambda d: not d["stage"]["rigReady"] and d["live"] == "on")
+    show.wait_mc(lambda d: not d["stage"]["rigReady"] and d["active"])
     at = rig.evaluate("visualOrder.config.length")
     wave()
     stage.wait_for_timeout(3000)
     assert rig.evaluate("visualOrder.config.length") == at
     rig.evaluate("ext.restoreContext()")
-    show.wait_mc(lambda d: d["stage"]["rigReady"] and d["live"] == "on", 15, "restore without reconnect")
+    show.wait_mc(lambda d: d["stage"]["rigReady"] and d["active"], 15, "restore without reconnect")
     rig.wait_for_function("wholeActor.cues[2]?.open>1", timeout=8000)
     restored = rig.evaluate("at=>visualOrder.config.slice(at)", at)
     assert restored and all(m["emotion"] == "excited" and not m.get("expression")
@@ -118,8 +120,7 @@ def exercise(show):
                             and not m["trophy"] and not m["camera"] for m in restored), restored
     assert not {"prop_trophy", "prop_matsuri_fan"}.intersection(parts())
     assert show.get_log("media") == before
-    show.control("return")
-    show.wait_idle()
+    show.wait_idle(15)
     show.clean_exit()
 
     show.note("An already running manual pose joins the next mouth clock once")
@@ -152,13 +153,11 @@ def exercise(show):
     entries = rig.evaluate("visualOrder.starts")
     assert len(entries) == 5 and entries[4]["name"]
     assert [s["rejoin"] for s in entries] == [False, False, True, True, False]
-    assert [s["live"] for s in entries] == [False, True, True, False, False]
     assert entries[1]["id"] == entries[2]["id"] and entries[2]["ms"] >= 3000 and entries[3]["ms"] == 0
     assert all(not s["face"] and not s["acted"] for s in entries[2:4])
     events = show.get_log()
     assert [e["event"] for e in events if e.get("event") and not e.get("retry")] == [
-        "started", "ended", "live-started", "live-ended", "started", "ended", "started", "ended"]
-    assert sum(e.get("type") == "live-start" for e in events) == 1
+        "started", "ended"] * 4
     assert not show.errors and not rig.evaluate("captureLog.length")
     assert not show.api()["records"]
     show.measurements["visualOrder"] = dict(synthetic=True, stars=cover["starsMax"], fanFrames=cover["fan"],
@@ -166,26 +165,23 @@ def exercise(show):
 
 
 def main():
+    from playwright.sync_api import sync_playwright
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, default=ROOT / "artifacts/visual-order-01")
     parser.add_argument("--dist", type=Path, default=ROOT / "artifacts/e2e-static")
     parser.add_argument("--studio", type=Path, default=ROOT.parent / "langcore-live2d-studio")
-    parser.add_argument("--voice-python", type=Path, default=ROOT / "artifacts/mc-onnx/Scripts/python.exe")
     args = parser.parse_args()
     if (not __debug__ or any(p.drive.startswith("\\\\") for p in vars(args).values())
             or ROOT / "artifacts" not in args.out.absolute().parents or args.out.resolve() != args.out.absolute()
             or args.out.exists()):
         parser.error("Use Python checks, local paths and a new output under artifacts")
-    args.mic_wav = mic_sample(ROOT, None)
-    if not args.mic_wav:
-        parser.error("A verified synthetic Cantonese WAV is required under artifacts/voice-pilot-v1/matched")
-    args.suite, args.normal, args.gpu, args.inference = "voice", True, "default", "cpu"
+    args.suite, args.normal, args.gpu, args.inference = "visual_order", True, "default", "cpu"
     args.out.mkdir(exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
         show = Show(args, temp)
         ok = False
         try:
-            show.launch(pw, with_rig=True, voice=True)
+            show.launch(pw, with_rig=True)
             exercise(show)
             ok = True
         finally:

@@ -22,6 +22,45 @@ const CAMERA_MODES = new Set(["face", "upper", "full"]);
 const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
 const hidden = new Set(["audio", "video", "human"]);
 
+const EMPTY_CUES = { activeGesture: "", activeGestureLabel: "", activeFaceCue: "", activeFaceCueLabel: "" };
+const trackingMetrics = ["fps", "frameAgeMs", "dropped", "faceAgeMs", "poseAgeMs", "leftHandAgeMs",
+  "rightHandAgeMs", "leftFootAgeMs", "rightFootAgeMs", "faceFps", "poseFps", "handFps"];
+const regions = ["face", "pose", "leftHand", "rightHand", "leftFoot", "rightFoot"];
+const boundedText = (value, limit = 160) => typeof value === "string"
+  ? value.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, limit) : "";
+
+function sanitizeTrackingTelemetry(tr, cameraActive) {
+  const result = { ...EMPTY_CUES,
+    previewMode: cameraActive ? (tr.previewMode === "video" ? "video" : "skeleton") : "",
+    autoGestureSwap: cameraActive && typeof tr.autoGestureSwap === "boolean" ? tr.autoGestureSwap : undefined,
+    micLocked: cameraActive && typeof tr.micLocked === "boolean" ? tr.micLocked : undefined
+  };
+  if (cameraActive && tr.active !== false && !(Number.isFinite(tr.frameAgeMs) && tr.frameAgeMs > 1500)) {
+    for (const key of ["activeGesture", "activeFaceCue"]) {
+      const id = tr[key];
+      if (typeof id !== "string" || !/^[a-z0-9_-]{1,40}$/i.test(id)) continue;
+      result[key] = id;
+      result[key + "Label"] = boundedText(tr[key + "Label"], 48);
+    }
+  }
+  return result;
+}
+
+function sanitizeTracking(tr) {
+  const safe = { warning: boundedText(tr.warning), mode: CAMERA_MODES.has(tr.mode) ? tr.mode : "" };
+  for (const key of trackingMetrics) if (Number.isFinite(tr[key])) safe[key] = tr[key];
+  for (const key of [...regions, "active", "recalibrateRequired"]) {
+    if (typeof tr[key] === "boolean") safe[key] = tr[key];
+  }
+  if (Array.isArray(tr.rearm)) safe.rearm = ["frame", ...regions].filter(key => tr.rearm.includes(key));
+  for (const key of ["face", "hand", "pose"]) {
+    const value = tr.delegates?.[key];
+    if (value === "GPU" || value === "CPU") (safe.delegates ??= {})[key] = value;
+  }
+  if (["GPU", "CPU"].includes(tr.requestedDelegate)) safe.requestedDelegate = tr.requestedDelegate;
+  return safe;
+}
+
 const { frameMeter } = require("./frameMeter.cjs");
 
 export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss, onTakeoverState, onPanic, isVideoQuiet = () => true, audioUnlocked, phase,
@@ -60,7 +99,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     sessionStorage.removeItem(primaryTab);
   } catch { /* Storage can be unavailable in a private window. */ }
   let latest;
-  let selected = { input: "", output: "", camera: "", aecNs: true };
+  let selected = { output: "", camera: "" };
   let isPanicked = false;
   let resumeAudio = false;
   let panicWatermark = null;
@@ -78,7 +117,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let recheckTimer;
   let cameraConfig = null;
   // Server sequence numbers order choices against the original play request,
-  // not the eventual completion of fetch/decode or microphone priming.
+  // not the eventual completion of fetch/decode.
   let faceSeq = 0;
   let poseSeq = 0;
   let lastVisual = {};
@@ -88,14 +127,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   let deviceWarning = "";
   let activeVisual;
   let rejoinCue;
-  const newRevision = () => crypto.randomUUID?.() || (Date.now().toString(36) + Math.random().toString(36).slice(2));
-  const stats = { audioReady: false, liveReady: false, silent: true, cameraActive: false,
-    voiceTrim: {}, trimRevision: newRevision(), profileRevision: "" };
-  function resetTrim() {
-    stats.voiceTrim = {};
-    stats.trimRevision = newRevision();
-    audio.invalidateCheck();
-  }
+  const stats = { audioReady: false, silent: true, cameraActive: false };
   function owns() {
     if (primary && performance.now() >= leaseDeadline) lose();
     return primary && online;
@@ -113,7 +145,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   }
   const audio = createMcAudio({
     report, frame, isOutput: owns, audioUnlocked,
-    selected: () => ({ ...selected, port: latest?.director?.vcPort, voiceTrim: stats.voiceTrim }),
+    selected: () => selected,
     status: info => { Object.assign(stats, info); announce(); }
   });
   // The current meter schedules its own frames and returns no disposer.
@@ -144,7 +176,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!owns()) return false;
     const body = { cueId: cue.cueId, seq: cue.seq, event, ...extra };
     // Retry delivery of a lost acknowledgement only. Never replay the cue.
-    const attempts = event.startsWith("live-") || event === "started" ? 2 : 1;
+    const attempts = event === "started" ? 2 : 1;
     for (let i = 0; i < attempts && owns(); i++) {
       try {
         const r = await send("/api/stage/mc", i ? { ...body, retry:true } : body, attempts === 2 ? 850 : 1800);
@@ -171,10 +203,17 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
   // Keep the local preview separate from presence, renderer stats and public output.
   let previewChannel;
   let previewToken = "";
+  let previewMode = "skeleton";
+  let lastTrackingAt;
+  function clearTracking() {
+    lastTrackingAt = undefined;
+    Object.assign(stats, { cameraActive: false }, sanitizeTrackingTelemetry({}, false));
+  }
   let previewExpiry;
   const canPreview = () => owns() && rigReady && stats.cameraActive && !isPanicked && latest?.avatar?.enabled !== false;
   function stopPreview(reason) {
     clearTimeout(previewExpiry);
+    previewMode = "skeleton";
     if (!previewToken) return;
     const token = previewToken;
     previewToken = "";
@@ -191,9 +230,10 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (enabled !== true || typeof token !== "string" || token.length < 8 || token.length > 128 || !canPreview()) return;
     if (previewToken && token !== previewToken) stopPreview("replaced");
     previewToken = token;
+    previewMode = data.previewMode === "video" ? "video" : "skeleton";
     clearTimeout(previewExpiry);
     previewExpiry = setTimeout(() => stopPreview("expired"), 2200);
-    post({ type: "AVATAR_STAGE_PREVIEW", enabled: true, token });
+    post({ type: "AVATAR_STAGE_PREVIEW", enabled: true, token, previewMode });
   }
   if (typeof BroadcastChannel !== "undefined") {
     try {
@@ -216,10 +256,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       lastVisual.emotion = cue.emotion;
       delete lastVisual.expression;
     }
-    // WebGL restoration can retain the old renderer's parts even if the
-    // microphone or a name started during the outage. Restore the neutral
-    // reading hands / live outfit, never a previous line's temporary prop.
-    if (cue.live || cue.nameReading) lastVisual.props = cue.props;
+    // Restore neutral reading hands after a WebGL outage, clearing temporary props.
+    if (cue.nameReading) lastVisual.props = cue.props;
     else delete lastVisual.props;
     if (!rigReady) return;
     // A newer face also cancels the redraw's concern animation. Without
@@ -262,7 +300,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       : rawSegments;
     const start = status === "started" ? {
       text: isName || cue.blankNameSpeechText ? "" : (cue.text || ""),
-      live: !!cue.live, silent: !!cue.silent, nameReading: isName,
+      silent: !!cue.silent, nameReading: isName,
       // A replacement renderer may rejoin the current mouth clock. Do not
       // start its gesture again or send a second playback acknowledgement.
       segments,
@@ -279,16 +317,30 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     faceSeq = poseSeq = 0;
     lastVisual = {};
     post({ type: "AVATAR_STAGE_STOP", seq: ++localSeq, stopCamera, ...(panic ? { panic: true } : {}) });
-    if (stopCamera) stats.cameraActive = false;
+    if (stopCamera) clearTracking();
   }
   function config(data, seq) {
-    const { startCamera, stopCamera, calibrate, ...visual } = data;
+    const { startCamera, stopCamera, calibrate, mappingOnly, ...visual } = data;
+    for (const key of ["autoGestureSwap", "micLocked"]) {
+      if ((seq || mappingOnly) && typeof visual[key] === "boolean") lastVisual[key] = visual[key];
+    }
+    // Mapping changes do not participate in the ordering of speech, face or pose.
+    if (mappingOnly === true) {
+      if (owns() && rigReady) post({
+        type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, mode: visual.mode || latest?.director?.mode || "auto",
+        autoGestureSwap: lastVisual.autoGestureSwap, micLocked: lastVisual.micLocked
+      });
+      return;
+    }
     if (seq) {
       // Keep only durable choices for READY. A nod, wave or wink issued
       // while the renderer is absent must not start when it returns.
       const transient = visual.motionPreset || visual.keyframes?.length;
       const { mode, personality, emotion, expression } = visual;
       Object.assign(lastVisual, { mode, personality, emotion });
+      for (const key of ["leftEye", "rightEye", "mouth"]) {
+        if (Object.hasOwn(visual, key)) lastVisual[key] = visual[key] ?? "inherit";
+      }
       faceSeq = seq;
       if (!transient && expression !== "amused") lastVisual.expression = expression;
       else delete lastVisual.expression;
@@ -299,6 +351,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
       }
     }
     if (stopCamera) {
+      clearTracking();
       cameraConfig = null;
       stopPreview("stopped");
     }
@@ -306,14 +359,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!owns()) return;
     if (!rigReady) {
       if (stopCamera) {
-        stats.cameraActive = false;
         post({ mode: visual.mode || latest?.director?.mode || "manual",
           type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, stopCamera: true });
         announce();
       }
       return;
     }
-    post({ ...visual, keyframes: directedFrames(visual), type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
+    if (visual.keyframes || visual.motionPreset) visual.keyframes = directedFrames(visual);
+    post({ ...visual, type: "AVATAR_STAGE_CONFIG", seq: ++localSeq, startCamera, stopCamera,
       calibrate, deviceId: selected.camera || undefined });
   }
   function finishPreload(state = "") {
@@ -345,7 +398,8 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     cameraConfig = null;
     // Do not carry old tracking success, timings or a request to open
     // the camera into the next renderer.
-    Object.assign(stats, { cameraActive: false, cameraState: "", cameraMode: "",
+    clearTracking();
+    Object.assign(stats, { cameraState: "", cameraMode: "",
       cameraWarning: "", cameraFps: null, faceFps: null, handFps: null, poseFps: null, frameAgeMs: null,
       faceAgeMs: null, poseAgeMs: null, leftHandAgeMs: null, rightHandAgeMs: null,
       leftFootAgeMs: null, rightFootAgeMs: null, dropped: null, delegates: null, requestedDelegate: "",
@@ -361,10 +415,13 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     markRig(true);
     const startCamera = !!cameraConfig && cameraConfig.mode === d.mode && cameraConfig.until > performance.now();
     cameraConfig = null;
-    config({ mode: d.mode || "auto", personality: d.personality, emotion: d.emotion,
+    const av = latest.avatar;
+    config({ mode: d.mode || "auto", autoGestureSwap: d.autoGestureSwap ?? true, micLocked: d.micLocked ?? false,
+      leftEye: av.leftEye ?? "inherit", rightEye: av.rightEye ?? "inherit", mouth: av.mouth ?? "inherit",
+      personality: d.personality, emotion: d.emotion,
       ...lastVisual, startCamera });
     const item = audio.active();
-    if (item && !item.done && !item.checking && !item.cue.silent && !item.cue.noRig &&
+    if (item && !item.done && !item.cue.silent && !item.cue.noRig &&
         Number.isFinite(item.start)) rejoinCue = item.cue;
   }
   function retry() {
@@ -395,7 +452,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     activeVisual = null;
     rejoinCue = null;
     attempts = 0;
-    stats.cameraActive = false;
+    clearTracking();
     if (!url && prev) {
       rigWarning = latest?.avatar?.online === false && !latest?.director?.noRig ? "Studio 未連線" : "";
       cameraConfig = null;
@@ -419,9 +476,13 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
           // Drop late frames without sending any preview traffic from an expired lease.
           performance.now() < leaseDeadline && previewToken && m.token === previewToken && m.bytes instanceof ArrayBuffer &&
           m.bytes.byteLength > 0 && m.bytes.byteLength <= 262144 && canPreview()) {
+        if (previewMode === "skeleton" && m.tracking?.previewMode === "video") return;
+        const tr = m.tracking || {};
         previewChannel.postMessage({
-          type: "preview-frame", token: m.token, width: m.width, height: m.height,
-          mime: m.mime, bytes: m.bytes, at: m.at, tracking: m.tracking
+          type: "preview-frame", token: m.token, width: Number.isFinite(m.width) ? m.width : 0,
+          height: Number.isFinite(m.height) ? m.height : 0, mime: "image/jpeg", bytes: m.bytes,
+          at: Number.isFinite(m.at) ? m.at : 0,
+          tracking: { ...sanitizeTracking(tr), ...sanitizeTrackingTelemetry(tr, true) }
         });
       }
       return;
@@ -469,72 +530,56 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     } else if (m.status === "camera-devices" && Array.isArray(m.devices)) {
       // Camera identifiers are scoped to the Studio origin.
       stats.devices = (stats.devices || []).filter(d => d.kind !== "videoinput")
-        .concat(m.devices.filter(d => d.kind === "videoinput"));
+        .concat(m.devices.filter(d => d?.kind === "videoinput" && typeof d.id === "string").slice(0, 48)
+          .map(d => ({ kind: d.kind, id: d.id.slice(0, 180), label: boundedText(d.label, 80) })));
       announce();
     } else if (m.status === "render") {
       if (!rigReady) return;
       lastRender = performance.now();
-      Object.assign(stats, { fps: m.fps, p95: m.p95Ms, maxFrame: m.maxMs, p99: m.p99Ms, stalls: m.stalls });
+      for (const [key, value] of Object.entries({
+        fps: m.fps, p95: m.p95Ms, maxFrame: m.maxMs, p99: m.p99Ms, stalls: m.stalls
+      })) stats[key] = Number.isFinite(value) ? value : undefined;
     } else if (["camera-error", "camera-started", "camera-stopped", "tracking"].includes(m.status)) {
+      if ((!rigReady || isPanicked) && (m.status === "tracking" || m.status === "camera-started")) return;
       if (m.status !== "tracking") {
         finishPreload();
         stats.cameraActive = m.status === "camera-started";
         if (!stats.cameraActive) stopPreview(m.status);
       }
-      const tr = m.tracking || {};
-      const problem = m.detail || tr.warning || "";
+      const tr = sanitizeTracking(m.tracking || {});
+      const telemetry = sanitizeTrackingTelemetry(m.tracking || {}, stats.cameraActive);
+      const telemetryChanged = Object.keys(telemetry).some(key => telemetry[key] !== stats[key]);
+      lastTrackingAt = stats.cameraActive ? performance.now() : undefined;
+      const problem = boundedText(m.detail) || tr.warning;
       const changed = stats.cameraWarning !== problem;
-      const nextDelegates = tr.delegates && typeof tr.delegates === "object"
-        ? Object.fromEntries(["face", "hand", "pose"]
-            .filter(k => tr.delegates[k] === "GPU" || tr.delegates[k] === "CPU")
-            .map(k => [k, tr.delegates[k]]))
-        : null;
-      const delegatesPayload = nextDelegates && Object.keys(nextDelegates).length > 0
-        ? nextDelegates
-        : (m.status === "camera-stopped" ? (stats.delegates || null) : null);
-      const nextRequestedDelegate = tr.requestedDelegate === "GPU" || tr.requestedDelegate === "CPU"
-        ? tr.requestedDelegate
-        : (m.status === "camera-stopped" ? (stats.requestedDelegate || "") : "");
+      const delegatesPayload = tr.delegates || (m.status === "camera-stopped" ? stats.delegates || null : null);
+      const nextRequestedDelegate = tr.requestedDelegate || (m.status === "camera-stopped" ? stats.requestedDelegate || "" : "");
       const delegatesChanged = JSON.stringify(stats.delegates || null) !== JSON.stringify(delegatesPayload) ||
         stats.requestedDelegate !== nextRequestedDelegate;
       Object.assign(stats, {
-        cameraWarning: problem, cameraFps: tr.fps, leftFootAgeMs: tr.leftFootAgeMs, rightFootAgeMs: tr.rightFootAgeMs,
-        cameraState: m.status, cameraMode: m.mode, frameAgeMs: tr.frameAgeMs, dropped: tr.dropped,
+        ...telemetry, cameraWarning: problem, cameraFps: tr.fps, leftFootAgeMs: tr.leftFootAgeMs, rightFootAgeMs: tr.rightFootAgeMs,
+        cameraState: m.status, cameraMode: boundedText(m.mode, 16), frameAgeMs: tr.frameAgeMs, dropped: tr.dropped,
         faceAgeMs: tr.faceAgeMs, poseAgeMs: tr.poseAgeMs, leftHandAgeMs: tr.leftHandAgeMs,
         rightHandAgeMs: tr.rightHandAgeMs, faceFps: tr.faceFps, poseFps: tr.poseFps, handFps: tr.handFps,
         delegates: delegatesPayload, requestedDelegate: nextRequestedDelegate
       });
-      if (m.status !== "tracking" || changed || delegatesChanged) announce();
+      if (m.status !== "tracking" || changed || delegatesChanged || telemetryChanged) announce();
     }
   }
   window.addEventListener("message", onWindowMessage);
 
-  async function devices(ask = false) {
+  async function devices() {
     try {
       if (!navigator.mediaDevices?.enumerateDevices) throw new Error("請用本機瀏覽器");
-      if (ask) {
-        const test = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-        test.getTracks().forEach(t => t.stop());
-      }
       const list = await navigator.mediaDevices.enumerateDevices();
-      // The OS default microphone/output can change without a different
-      // selected id. Invalidate the next takeover, never scale an open one.
-      if (selected.input && stats.devices) {
-        const route = devices => ["audioinput", "audiooutput"].map(kind => {
-          const id = (kind === "audioinput" ? selected.input : selected.output) || "default";
-          const match = devices.find(d => d.kind === kind && d.deviceId === id);
-          return match ? [match.deviceId, match.label] : null;
-        });
-        const before = stats.devices.map(d => ({...d, deviceId: d.id}));
-        if (JSON.stringify(route(before)) !== JSON.stringify(route(list))) resetTrim();
-      }
-      stats.devices = list.filter(d => d.deviceId && d.kind !== "videoinput").map(d => ({
+      // Only Studio can supply camera IDs valid for its origin.
+      stats.devices = list.filter(d => d.deviceId && d.kind === "audiooutput").map(d => ({
         id: d.deviceId, kind: d.kind, label: d.label
       })).concat((stats.devices || []).filter(d => d.kind === "videoinput"));
       post({ type: "AVATAR_STAGE_DEVICES" });
-      if ([selected.input, selected.output].some(id => id && id !== "default" &&
-          !stats.devices.some(d => d.id === id))) audio.deviceLost();
-      if (ask) deviceWarning = "";
+      if (selected.output && selected.output !== "default" &&
+          !stats.devices.some(d => d.kind === "audiooutput" && d.id === selected.output)) audio.deviceLost();
+      deviceWarning = "";
     } catch { deviceWarning = "未能讀取裝置，請核對本機權限"; }
     announce();
   }
@@ -602,7 +647,6 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     // hide() also suspends the AudioContext. Only resume previously unlocked audio.
     resumeAudio ||= stats.audioReady;
     audio.hide();
-    resetTrim();
     stopVisual(true);
     embed("");
     onOwner(false);
@@ -622,14 +666,15 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (claimingManually) lastManualClaimBeatAt = performance.now();
     posting = true;
     try {
-      const route = audio.active();
       const timeoutMs = claimingManually
         ? Math.min(1800, Math.max(250, claimDeadlineWall - Date.now()))
         : 1800;
       const genAtSend = revokeGen;
       const sentAt = performance.now();
-      const r = await send("/api/stage/presence", { claim: true, instanceId: epoch, receivedSeq: lastSeq,
-        activeLive: route?.live && !route.checking ? route.cue.cueId : null, stats: {
+      if (stats.cameraActive && lastTrackingAt !== undefined && sentAt - lastTrackingAt > 2500) {
+        Object.assign(stats, EMPTY_CUES);
+      }
+      const r = await send("/api/stage/presence", { claim: true, instanceId: epoch, stats: {
         ...stats, rigReady, selected, phase: phase(),
         warning: [document.hidden && "主投影分頁已隱藏，請切回舞台畫面", deviceWarning, stats.warning, rigWarning].filter(Boolean).join(" · ")
       } }, timeoutMs);
@@ -704,7 +749,9 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (rigReady && mounted && owns() && !renderPaused && !document.hidden &&
         performance.now() - lastRender > 4500) {
       renderStalled = true;
+      // A stalled renderer may still own the device. Keep stop-camera available.
       activeVisual = rejoinCue = cameraConfig = null;
+      Object.assign(stats, sanitizeTrackingTelemetry({}, false));
       markRig(false, "未收到角色畫面更新，請手動重試飯糰");
     }
     if (!primary && isManualClaimActive()) {
@@ -795,53 +842,19 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         announce();
         break;
       case "refresh-devices":
-        await devices(latest?.director?.vcPort !== null);
-        break;
-      case "set-live-trim":
-        // Two consoles can submit before the next presence heartbeat.
-        // An older confirmation must never overwrite the newer setting.
-        if (!selected.input || cue.trimRevision !== stats.trimRevision ||
-            audio.active() || !Number.isFinite(cue.trimDb) || Math.abs(cue.trimDb) > 6 ||
-            !Number.isInteger(cue.trimDb * 2)) {
-          deviceWarning = "接咪音量未套用，請停聲並核對最新設定";
-        } else {
-          stats.voiceTrim = { ...stats.voiceTrim, [cue.voiceId]: cue.trimDb };
-          stats.trimRevision = newRevision();
-          audio.invalidateCheck(cue.voiceId, { trimOnly: true });
-          deviceWarning = "";
-        }
-        announce();
+        await devices();
         break;
       case "set-devices": {
-        const nextAecNs = typeof cue.aecNs === "boolean" ? cue.aecNs : selected.aecNs;
-        if (cue.input !== selected.input || cue.output !== selected.output || nextAecNs !== selected.aecNs) resetTrim();
-        selected = { input: cue.input, output: cue.output, camera: cue.camera, aecNs: nextAecNs };
-        stats.voiceDevice = stats.devices?.find(d => d.id === cue.input)?.label || "";
-        stats.output = stats.devices?.find(d => d.id === cue.output)?.label || "";
-        audio.invalidateCheck();
+        selected = { output: cue.output || "", camera: cue.camera || "" };
+        stats.output = stats.devices?.find(d => d.kind === "audiooutput" && d.id === selected.output)?.label || "";
         deviceWarning = "";
         try { await audio.route(); } catch (err) { deviceWarning = formatPaRouteError(err); }
         announce();
         break;
       }
-      case "set-aec-ns":
-        if (typeof cue.aecNs !== "boolean") break;
-        if (cue.aecNs !== selected.aecNs) {
-          selected = { ...selected, aecNs: cue.aecNs };
-          resetTrim();
-          audio.invalidateCheck();
-          deviceWarning = "";
-        }
-        announce();
-        break;
       case "set-sfx":
         if (typeof cue.sfxMuted === "boolean") audio.setSfxMuted(cue.sfxMuted);
         if (Number.isFinite(cue.sfxVolume)) audio.setSfxVolume(cue.sfxVolume);
-        break;
-      case "sound-check":
-        if (isPanicked) break;
-        deviceWarning = "";
-        await audio.live(cue, true);
         break;
     }
   }
@@ -969,19 +982,14 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
           enterPanic(m.showSeq);
           void report(m, audio.quiet() && isVideoQuiet() ? "muted" : "mute-failed");
         } else {
-          audio.cut(m.keepLive);
-          if (!(m.keepLive && audio.active()?.live)) stopVisual(false);
+          audio.cut();
+          stopVisual(false);
         }
         break;
       case "config":
         if (m.config.noRig) stopVisual(true);
         else config(m.config, m.seq);
         break;
-      case "live-start":
-        cancelPendingAwardPlay();
-        if (!isPanicked) void audio.live(m);
-        break;
-      case "live-end": audio.endLive(m); break;
       case "play": play(m); break;
       case "operator": void operator(m); break;
     }
@@ -1023,7 +1031,6 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
     if (!owns()) return;
     if (speechBlocked(view)) cancelPendingAwardPlay();
     else checkPendingAwardPlay(true);
-    audio.invalidateCheck(view.avatar?.voiceId);
     if (typeof view.director?.sfxMuted === "boolean" && audio.sfxState().muted !== view.director.sfxMuted) {
       audio.setSfxMuted(view.director.sfxMuted);
     }

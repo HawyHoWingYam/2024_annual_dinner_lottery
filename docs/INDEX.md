@@ -11,17 +11,18 @@
 ## 演出操作員（Show Operator）
 
 - [show-day-checklist.md](show-day-checklist.md) — 年會演出日主控 Go / No-Go 總核對清單（T−24h／T−2h／T−30m、急停階梯、PDPO 三處清理）
-- [operator-card.md](operator-card.md) — 飯糰主持現場操作卡（急停、鍵盤鎖、三步變聲、鏡頭監察、音效）
-- [start-show.md](start-show.md) — Windows 本機演出啟動（完整參數、Blackwell 雙環境、90 秒 PTX 預熱）
+- [operator-card.md](operator-card.md) — 飯糰主持現場操作卡（急停、鍵盤鎖、八種模式、鏡頭監察、音效）
+- [mocap-gesture-expression-guide.md](mocap-gesture-expression-guide.md) — 純黑骨架監察、真人手勢與表情速查
+- [start-show.md](start-show.md) — Windows 本機演出啟動（完整參數、離線音庫、鏡頭預檢）
 - [event-backup.md](event-backup.md) — 場次備份、隔離還原、即時 USB 鏡像與備用碟熱插拔
 - [lottery-recovery.md](lottery-recovery.md) — 抽獎資料核對、雙控台競態與主檔復原
-- [audio-recovery.md](audio-recovery.md) — 本機音庫回退、安裝鎖處理、Xiaomi 桌測橋接與演出日有線耳麥規則
+- [audio-recovery.md](audio-recovery.md) — 本機音庫回退、安裝鎖處理、Xiaomi 桌測橋接（只傳影像）
 - [rehearsal-room.md](rehearsal-room.md) — 飯糰主持離線綵排室入口與私人試演包
 - [dress.md](dress.md) — A18 半小時連續綵排與實機轉場指引
 - [shortcut-tests.md](shortcut-tests.md) — 主持快捷鍵、非文字輸入與正式抽獎鍵盤鎖驗證
-- [pa-latency.md](pa-latency.md) — A07 現場咪高峰至 PA 的離線雙軌延遲量度
+- [pa-latency.md](pa-latency.md) — A07 外部參考訊號至 PA 的離線雙軌延遲量度
 - [automatic-host.md](automatic-host.md) — 自動主持 20 句 AI 粵語綵排流程
-- [showcase.md](showcase.md) — 錄製飯糰主持示範與換角／即時變聲短片
+- [showcase.md](showcase.md) — 錄製飯糰主持示範與換角短片
 
 ## 語音與 GPU 工程師（Voice / GPU Engineer）
 
@@ -29,9 +30,6 @@
 - [voice-origin.md](voice-origin.md) — 本機 AI 整句錄音 H3 來源核對與審計收據
 - [voice-candidate.md](voice-candidate.md) — 選中 AI 全句導入獨立待核候選版本
 - [voice-preview.md](voice-preview.md) — 飯糰離線試音室（70 組聲線／性格／情緒對照）
-- [live-voice-blocks.md](live-voice-blocks.md) — LLVC 參考聲線分塊（416 樣本／26 ms）與延遲分析
-- [meanvc-trial.md](meanvc-trial.md) — 角色即時音色轉換（MeanVC2／LLVC）本機試驗
-- [whole-handoff.md](whole-handoff.md) — 飯糰接咪聲線對照、音量補償與靜音閘說明
 - [audio-transport.md](audio-transport.md) — 本機語音傳輸、Web Audio 停止延遲與 `transport_probe.py`
 - [demo-speech.md](demo-speech.md) — 隔離示範粵語人聲與 3A 示範備播
 - [demo-whole.md](demo-whole.md) — 飯糰粵語 6 句／10 句全句試演包
@@ -40,7 +38,6 @@
 - [expressive-pilot.md](expressive-pilot.md) — 本機 CPU 粵語整句表現力試音
 - [expressive-comparison.md](expressive-comparison.md) — 全句粵語與節奏版試音比較
 - [opening-readings.md](opening-readings.md) — 同一句開獎粵語的 70 種演繹對照
-- [host-audition.md](host-audition.md) — 主持人私人試咪、響度配平與交接盲聽
 - [listening.md](listening.md) — 飯糰五席獨立盲聽聆聽室
 
 ## Live2D 骨架與動捕（Live2D Rig / Mocap）
@@ -48,6 +45,7 @@
 - [rig-rehearsal.md](rig-rehearsal.md) — 飯糰主持 v2／v2.1 離線重製與確定性雜湊驗收
 - [rig-recovery.md](rig-recovery.md) — A25 飯糰投影中斷與 WebGL 復原綵排
 - [pose-panel.md](pose-panel.md) — A10 飯糰動作辨識盲測與姿勢擷取
+- [mocap-gesture-expression-guide.md](mocap-gesture-expression-guide.md) — 追蹤範圍、手勢觸發、獨立通道與排錯
 - [detector-fixtures.md](detector-fixtures.md) — 飯糰面捕與動捕三種隔離合成測試
 - [character-sheets/README.md](character-sheets/README.md) — 年會角色標準設定圖與熱替換規範
   - [飯糰主持](character-sheets/onigiri_mc_sheet.png) · [女店員](character-sheets/staff_female_sheet.png) · [男店員](character-sheets/staff_male_sheet.png)
@@ -64,8 +62,8 @@
 ## 開發者、效能基準與 CI（Developer / CI）
 
 - [ci.md](ci.md) — GitHub Actions 四項自動檢查（Node 22/24、Chromium 舞台與控制台、Interaction Node 24、Windows 2025 PS 5.1）與本地乾淨副本重現
-- [e2e-matrix.md](e2e-matrix.md) — 本機離線綵排測試清單（6／27／33／41 項矩陣與獨立套件）
-- [soak-test.md](soak-test.md) — 六種飯糰主持模式長時間負荷綵排與單機遮擋測試
+- [e2e-matrix.md](e2e-matrix.md) — 本機離線綵排測試清單（6／24／30／36 項矩陣與獨立套件）
+- [soak-test.md](soak-test.md) — 五種飯糰主持模式長時間負荷綵排與單機遮擋測試
 - [console-load.md](console-load.md) — A09 單、雙控制台投影幀率與焦點負荷對照
 - [machine-report.md](machine-report.md) — 演出電腦同負載匿名比較報告
 - [container-rehearsal.md](container-rehearsal.md) — Docker 容器隔離綵排說明

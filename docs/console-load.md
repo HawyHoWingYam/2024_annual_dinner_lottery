@@ -1,6 +1,6 @@
 # A09 單、雙控制台的投影負荷對照
 
-這個短測在一個後台按「開啟獨立投影」，核對開啟的視窗、網址和音訊就緒，再加第二個後台，沿用同一投影和場次。兩組都不開預覽頁，以免多一個渲染頁面影響比較。預設有飯糰角色，無變聲服務。所有人名、名單和提示音均來自新建的臨時測試場次。瀏覽器靜音，測試不會要求開咪或鏡頭。
+這個短測在一個後台按「開啟獨立投影」，核對開啟的視窗、網址和音訊就緒，再加第二個後台，沿用同一投影和場次。兩組都不開預覽頁，以免多一個渲染頁面影響比較。預設有飯糰角色。所有人名、名單和提示音均來自新建的臨時測試場次。瀏覽器靜音，測試不會要求開啟鏡頭。
 
 ## 投影要用獨立視窗
 
@@ -24,7 +24,7 @@
 python -B -X utf8 -m unittest e2e/console_focus_test.py
 ```
 
-實測則在抽獎專案根目錄用 PowerShell，沿用 [綵排環境](soak-test.md) 的 Node、Python 3.12、Playwright、Edge 或 Chromium 和已安裝依賴的相鄰 Studio。`--dist` 預設為 `artifacts/e2e-static`，須指向已建置好的前端，當中要有 `mc-voice-worklet.js`。程式不會自行安裝或建置。預留約兩分鐘，實際時間受本機啟動及渲染速度影響。
+實測則在抽獎專案根目錄用 PowerShell，沿用 [綵排環境](soak-test.md) 的 Node、Python 3.12、Playwright、Edge 或 Chromium 和已安裝依賴的相鄰 Studio。`--dist` 預設為 `artifacts/e2e-static`，須指向已建置好的前端。程式不會自行安裝或建置。預留約兩分鐘，實際時間受本機啟動及渲染速度影響。
 
 ```powershell
 $run = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -69,7 +69,7 @@ python -B -X utf8 e2e/console_load.py --headed --dist artifacts/e2e-static --stu
 - `stage` 記錄主投影的 requestAnimationFrame 間距，包括 P50、P95、P99、最長一幀及超過 100 毫秒的次數。`wallFps` 用整段經過時間計算，`firstMs` 和 `tailMs` 可找出兩端沒有取到幀的時段。正常演出以穩定 60 fps、P95 不超過 20 毫秒和零次超過 100 毫秒停格為目標。沒有幀間距、P95 超過 20 毫秒、有超過 100 毫秒的長幀或首尾取樣空隙超過 100 毫秒，都要覆核。急停和故障測試另列，避免混入正常播放結論。
 - `longFrames` 按頁面列出瀏覽器可觀察的長工作和長動畫幀。原始 `slow` 項目包含起始時間、耗時，以及瀏覽器有提供的程式和排版時間。兩種指標可能重疊，不能直接相加。未提供這些 API 時仍會保留逐幀資料。
 - `stateResponseMs` 來自各頁的瀏覽器 Resource Timing，包含定時輪詢和事件觸發的狀態請求。`controlHttpMs` 只計後台指令的 HTTP 耗時。`changeToResponseMs` 從選單 change 事件算至回應收完。`changeToStageConfigMs` 算至主投影收到設定事件。若兩端事件數對不上會標示缺測，不能據此推斷角色已畫到屏幕。
-- `panicMs` 從操作員視窗收到按鍵算起，`receive` 是投影收到指令，`gain` 是軟件音量歸零，`ackSent` 是投影發出確認，`observed` 是後級分析器首次觀察到無聲。分析器約每 8 毫秒取樣一次，判斷門檻為絕對振幅 0.001。請一併參考 `activeAtPress`。若按鍵剛好落在提示音間隙，該樣本不足以證實由急停令聲音消失。每次須確認 `mute` 為 `confirmed`、角色停用、接咪關閉，再送 `restore`，核對 3A 暫停待命。這裏量度 Web Audio 混音，未測影片或現場擴音。
+- `panicMs` 從操作員視窗收到按鍵算起，`receive` 是投影收到指令，`gain` 是軟件音量歸零，`ackSent` 是投影發出確認，`observed` 是後級分析器首次觀察到無聲。分析器約每 8 毫秒取樣一次，判斷門檻為絕對振幅 0.001。請一併參考 `activeAtPress`。若按鍵剛好落在提示音間隙，該樣本不足以證實由急停令聲音消失。每次須確認 `mute` 為 `confirmed`、角色停用，再送 `restore`，核對 3A 暫停待命。這裏量度 Web Audio 混音，未測影片或現場擴音。
 
 ## 分辨全庫重讀和正常播音
 

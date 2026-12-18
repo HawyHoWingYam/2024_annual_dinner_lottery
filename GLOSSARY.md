@@ -94,7 +94,7 @@ _Avoid_: 即時綁定付費金鑰語音
 
 **`CC0 hk-qwen3-tts`（CC0 香港粵語離線語音後端）**：
 以 `render_voice_gpu.py --backend hk-qwen3-tts` 製作香港粵語語音。此配置將 CC0 授權的 LoRA 權重合併至 `Qwen3-TTS-12Hz-1.7B`，內置 `hk_voice_343`、`hk_voice_777` 兩把聲線，使用前須核對模型及授權。文字按子句自動切分，每段最多 45 字。在 `HF_HUB_OFFLINE=1` 及 `local_files_only=True` 下以 CUDA BF16 與 SDPA 離線推理，輸出單聲道 24 kHz PCM16，響度及真峰值目標為 `-16.0 LUFS / -1.0 dBTP`。參見 [voice-production.md](docs/voice-production.md)。
-_Avoid_: 整個基礎模型均屬 CC0、即場變聲
+_Avoid_: 整個基礎模型均屬 CC0
 
 **`CTC Jyutping OOV Fallback`（CTC 粵拼同音缺字回退）**：
 `server/scripts/align_visemes.py --backend ctc` 呼叫 `build_jyutping_homophone_index`，以 `pycantonese` 為粵語 wav2vec2 CTC 詞表建立粵拼同音字索引。遇上詞表以外的香港粵語口語字，先找同音同調字，再找聲韻相同的字。只替換送入 Viterbi 強制對齊的代碼，保留原文與 `timingSource: "aligned"` 的口型時序，避免漏字或退回音量包絡估時。參見 [voice-production.md](docs/voice-production.md)。
@@ -130,16 +130,16 @@ _Avoid_: 自動失焦鎖、全機靜音
 按收集個人資料聲明（PICS）指定的日期，在會後 14–30 日內完成三處清理，逐處由兩人核對及簽署。（一）停機後執行 `node interaction/scripts/interactionBackup.mjs purge --confirm-owner <負責人> --out-receipt <收據檔>` 清除本機互動資料，另清下載、匯出、列印佇列、印件及備份與復原副本。（二）刪除 Mentimeter 簡報、回應及匯出檔。（三）撤銷 Cloudflare 的 `PLAYER_HMAC_SECRET` 與 `ADMIN_BEARER_SECRET`，清理 Worker 及 `RaceRoom` SQLite DO 儲存資料，核查請求日誌並清除可識別資料。`POST /api/admin/reset` 會保留撤銷紀錄。參見 [operator-interaction-runbook.md](interaction/docs/operator-interaction-runbook.md#停機復原與-pdpo-三處清理)。
 _Avoid_: 以重設回合代替清理、以本機收據證明三處已清
 
-## 即場變聲與製作硬件
+## 離線製作與鏡頭橋接
 
-**`MeanVC2 Hybrid`（MeanVC2 混合推理即時變聲引擎）**：
-以 `-VoiceEngine meanvc2-cuda` 啟動的雙路 ONNX 變聲引擎，每塊 640 個樣本（40 ms）。預設由 CPU 編碼語音內容，CUDA 執行流模型及聲碼器，配合合成音色向量轉換咪高峰訊號，並以靜音閘抑制無人說話時的底噪。現場擴音（PA）延遲估計約 230 ms，須另行實測。限後台無返聽模式，勿開耳機返聽。參見 [start-show.md](docs/start-show.md)。
-_Avoid_: 離線文字轉語音、40 毫秒端到端延遲
+**`playbackRevision`（播放版本）**：
+控台及主投影使用當前版本發出受保護的指令，透過 `expectedPlaybackRevision` 防止舊操作在急停及恢復後生效。
+_Avoid_: 以輪次編號代替播放版本
 
 **`Blackwell sm_120`（NVIDIA Blackwell GPU 架構 `sm_120`）**：
-RTX 5060 Ti 16 GB 等顯示卡的 CUDA 運算能力 12.0 編譯目標。各用途使用獨立的 Python 3.12 虛擬環境。即場變聲用 `artifacts\mc-onnx`，安裝 `onnxruntime-gpu==1.23.2` 及 CUDA 12／cuDNN 9 DLL，不裝 PyTorch。離線語音合成與 CTC 對齊用 `artifacts\voice-gpu-py312`（PyTorch 2.7+、`cu128`，原生支援 `sm_120`），亦可為 Qwen 另設 `artifacts\qwen-tts-py312`。切勿複製手提電腦的 CUDA 12.4 環境。首次 ONNX CUDA 探測需約 30 秒進行 PTX 即時編譯，結果存於 `%APPDATA%\NVIDIA\ComputeCache`。啟動器保留 NVIDIA PTX 快取，探測逾時設為 90 秒，快取命中後通常不到 1 秒。參見 [start-show.md](docs/start-show.md)。
+RTX 5060 Ti 等顯示卡的 CUDA 運算能力 12.0 編譯目標。離線合成與 CTC 對齊按 [GPU 清單](server/scripts/requirements-offline-tts-gpu.txt)建立獨立 Python 3.12 環境。
 _Avoid_: CUDA 版本號、沿用舊機 CUDA 12.4 環境
 
 **`A08 Xiaomi 13 Ultra Bridge`（A08 手機鏡頭與桌測橋接）**：
-在 Windows PowerShell 5.1 執行 [start-xiaomi-bridge.ps1](scripts/start-xiaomi-bridge.ps1)，以 USB 連接手機。由 `scrcpy` 輸出 720p30 的 `Xiaomi-13U-Cam` 視窗，經 OBS Window Capture 及 `OBS Virtual Camera` 送入 Studio，控台可選開「鏡頭監察 · 只限後台」。僅限桌測時加上 `-WithMic`，經 `VB-Audio Virtual Cable` 傳送手機咪聲。`CABLE Input` 與 `CABLE Output` 均設為 48000 Hz、24-bit。因 `scrcpy 5.x` 的 `SDL3.dll` 會忽略 `SDL_AUDIODEVICE`，須在 Windows 音量混音器將 `scrcpy.exe` 的輸出指定為 `CABLE Input`。正式演出必須使用近嘴式有線 USB 或 3.5 mm 耳麥。參見 [audio-recovery.md](docs/audio-recovery.md)。
-_Avoid_: 正式演出用手機收音、依賴預設喇叭路由
+用 USB 接駁手機，在 Windows PowerShell 5.1 執行[橋接腳本](scripts/start-xiaomi-bridge.ps1)。`scrcpy --no-audio` 產生 `Xiaomi-13U-Cam` 視窗，經 OBS Window Capture 及 OBS Virtual Camera 將畫面送往 Studio。詳見[鏡頭橋接](docs/audio-recovery.md)。
+_Avoid_: 把鏡頭當成音訊來源

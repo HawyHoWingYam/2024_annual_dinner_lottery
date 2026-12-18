@@ -285,3 +285,12 @@ test("avatarBridge resolves primary client via primaryClientId (clientId/id) / c
     characterId: "onigiri_mc"
   });
 });
+
+test("Studio facial channels and sleepy keep the exact accessory contract", () => {
+  const { EYE_CHANNEL_VALUES, MOUTH_CHANNEL_VALUES } = require("./avatarBridge");
+  assert.deepEqual(EYE_CHANNEL_VALUES, ["normal", "closed", "starry", "heart", "surprised", "cry", "money"]);
+  assert.deepEqual(MOUTH_CHANNEL_VALUES, ["normal", "smile", "open", "pout", "yawn", "cry_wavy", "feast_drool"]);
+  assert.ok(Object.isFrozen(EYE_CHANNEL_VALUES) && Object.isFrozen(MOUTH_CHANNEL_VALUES));
+  assert.equal(mapLogicalExpressionToStudio("sleepy"), "sleepy");
+  assert.equal(ALL_AVATAR_PROPS.length, 15);
+});

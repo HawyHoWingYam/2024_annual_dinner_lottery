@@ -18,7 +18,7 @@
 | 配搭 | 必須明確選擇原工作已有的 `personality` 和 `emotion`。同一個配搭的同一聲卡只可指定一次，同一個錄音只可選用一次。一般聲卡和自動對白合計上限 24 項，可另選最多 70 項獨立開獎配搭。每批至少 1 項 |
 | 輸出 | `--version` 用全新版本名，最多 64 個英數、連字號或底線字元，以英數開頭。`--out` 指向 `artifacts/` 直下或原工作同層的全新目錄，保留足夠空間存放完整副本。請用實體目錄和檔案，勿用連結 |
 
-使用已裝好伺服器依賴的 Node.js 和[比較頁所需的本機混音 Python 環境](expressive-comparison.md)。預設的 `python` 請用已裝 `numpy`、`scipy`、`soundfile` 和 `pyloudnorm` 的 Python 3.12，亦可指定 `--python .\artifacts\voice-gpu-py312\Scripts\python.exe`。`artifacts\mc-onnx` 留給即場變聲。無須載入合成模型、連線或開啟 Studio。
+使用已裝好伺服器依賴的 Node.js 和[比較頁所需的本機混音 Python 環境](expressive-comparison.md)。預設的 `python` 請用已裝 `numpy`、`scipy`、`soundfile` 和 `pyloudnorm` 的 Python 3.12，亦可指定 `--python .\artifacts\voice-gpu-py312\Scripts\python.exe`。音訊處理共用 `offline_audio_utils.py`。無須載入合成模型、連線或開啟 Studio。
 
 `voice_pack.js candidate` 只把比較中選定的錄音放入獨立待核工作。要整批製作角色聲庫（包括 `hk-qwen3-tts` 的 CC0 香港粵語自訂聲線），請按[GPU 離線批量製作](voice-production.md#gpu-離線批量製作)另用 `voice_pack.js prepare` 開新工作，再用 `render_voice_gpu.py` 合成，逐段核音後才封裝。
 

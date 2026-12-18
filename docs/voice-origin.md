@@ -32,7 +32,7 @@ node server/scripts/voice_pack.js review --work $work --out "$work/review.html"
 
 兩個工具都沿用 H3 來源紀錄。用 `voice_pack.js prepare` 開工作，每批揀定一個工具。合成後如要對口型，用 `align_visemes.py --backend ctc`，再用 `voice_pack.js coverage` 查缺漏、`review` 逐段聽。人手核准先做 `build`、`install`、`verify`，用 `status` 查現行版本，按需要 `export` 或 `rollback`。主聲庫嘅 WAV 同 CTC 時間軸要配對，Plan 3A 嘅 `--edge` 備援另做。
 
-Python 3.12 嘅 `artifacts\voice-gpu-py312` 用嚟做 GPU 合成同 CTC。RTX 5060 Ti（`sm_120`）用 PyTorch 2.7+（`cu128`），唔好搬用舊 CUDA 12.4 環境。即場變聲用嘅 `artifacts\mc-onnx` 唔好裝 PyTorch。`hk-qwen3-tts` 同 `qwen3-tts` 另用 `artifacts\qwen-tts-py312`，避開 `qwen-tts` 同 CTC 嘅 `transformers` 版本衝突。
+Python 3.12 嘅 `artifacts\voice-gpu-py312` 用嚟做 GPU 合成同 CTC。RTX 5060 Ti（`sm_120`）用 PyTorch 2.7+（`cu128`），唔好搬用舊 CUDA 12.4 環境。依賴版本見 `server/scripts/requirements-offline-tts-gpu.txt`。`hk-qwen3-tts` 同 `qwen3-tts` 另用 `artifacts\qwen-tts-py312`，避開 `qwen-tts` 同 CTC 嘅 `transformers` 版本衝突。
 
 揀 CC0 香港粵語自訂聲線 `--backend hk-qwen3-tts` 時，先備齊本機模型，離線載入用 `HF_HUB_OFFLINE=1` 同 `local_files_only=True`。單一角色預設用 `--hk-speaker hk_voice_343`。多個角色就逐個加 `--hk-voice-speaker role=speaker`，用工作入面嘅聲線編號代入 `role`。如果兩角撞聲，工具預設會截停。實際配對會計入設定摘要，改配對就另開新批次。
 

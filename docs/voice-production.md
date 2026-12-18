@@ -1,12 +1,12 @@
 # 飯糰主持的粵語製作與核音
 
-[開始試聽](#打開現成檔案)　[核音和續審](#逐句核音和續審)　[檢查缺項](#在命令列查缺項或改稿)　[封裝與部署](#封裝與離線部署)　[匯出及回滾](#匯出及回滾)　[重製錄音](#在本機製作新一批)　[雙環境](#blackwell-雙環境與離線準備)　[GPU 製作](#gpu-離線批量製作)　[口型](#粵語-ctc-口型對齊)　[模型目錄](#rtx-5060-ti-16gb-開源模型目錄)　[即場變聲](#即場粵語變聲與對照)
+[開始試聽](#打開現成檔案)　[核音和續審](#逐句核音和續審)　[檢查缺項](#在命令列查缺項或改稿)　[封裝與部署](#封裝與離線部署)　[匯出及回滾](#匯出及回滾)　[重製錄音](#在本機製作新一批)　[離線環境](#blackwell-雙環境與離線準備)　[GPU 製作](#gpu-離線批量製作)　[口型](#粵語-ctc-口型對齊)　[模型目錄](#rtx-5060-ti-16gb-開源模型目錄)
 
-[22 組同稿比較](delivery-lab.md)用全合成示範比較語氣、混語、長句和[自動主持的五種用途](automatic-host.md)。[私人試咪台](host-audition.md)可另外試本人變聲接咪及五人盲聽。兩項都不會開啟活動場次或改動安裝版本。選定聲卡或自動對白後，請按[獨立候選工作](voice-candidate.md)核對新音檔和共用用途。
+[22 組同稿比較](delivery-lab.md)用全合成示範比較語氣、混語、長句和[自動主持的五種用途](automatic-host.md)。比較頁不會開啟活動場次或改動安裝版本。選定聲卡或自動對白後，請按[獨立候選工作](voice-candidate.md)核對新音檔和共用用途。
 
 ## 打開現成檔案
 
-已取得本機工作目錄的話，可直接在 Edge 開啟以下檔案，毋須啟動伺服器、咪高峰或變聲。位置均相對於 `artifacts/hk-show-review-01/`。這個目錄只保留在本機，從 Git 下載原始碼不會附帶這批素材。**要正式核准，請先按表格下方的命令建立新版核音頁。**
+已取得本機工作目錄的話，可直接在 Edge 開啟以下檔案，毋須啟動伺服器。位置均相對於 `artifacts/hk-show-review-01/`。這個目錄只保留在本機，從 Git 下載原始碼不會附帶這批素材。**要正式核准，請先按表格下方的命令建立新版核音頁。**
 
 | 想做的事 | 開啟檔案 | 範圍 |
 | --- | --- | --- |
@@ -14,7 +14,6 @@
 | 核對 70 組完整候選 | `roles-70/review-indexed.html` | 打開後選 `roles-70/takes`。770 段公開對白及 28 段讀名，共 798 段 |
 | 先核一批常用組合 | `roles/review-indexed.html` | 明亮女聲、男聲 × 元氣、親切 × 自然、開心，共 8 組，連穩定讀名共 116 段 |
 | 核對舊版備援 | `backup/review-indexed.html` | 明亮女聲、溫暖女聲、男聲，共 441 段，備援只按聲線選擇 |
-| 對照即場變聲 | `../vc-audition-02/review.html` | 六組固定測試句，另見下方即場變聲一節 |
 
 **私隱提醒**　上表的三份核音頁及下文另建的 `review-scoped.html` 均含私有資料，8 組版和備援更內嵌了錄音。工作表、進度檔、備註、封裝及匯出的備份亦可能識別個人。只在受控本機使用，勿上傳、公開分享、存入同步資料夾或提交 Git。核音頁不會上載資料、代為核准或啟用任何音庫。初次交付全數待核。
 
@@ -114,7 +113,7 @@ node server/scripts/voice_pack.js build --work $backup --review "$backup/approve
 
 `--fixture` 只供獨立的虛構試音。使用全新本機快取，避免活動 CSV 所在位置或既有的正式聲庫。匯入及回退會檢查版別，勿把測試檔改名放入正式目錄。演出使用 `--data` 並按本場名單核對。
 
-如需搬機，只經受控離線方式搬運各封裝的 `manifest.json` 及完整 `audio/`。現場機需有相同版本程式、當晚的獎項及頒獎資料。請先完成正在進行的抽獎、頒獎及咪高峰互動，在排練空檔操作。每行確認完成後才執行下一行。
+如需搬機，只經受控離線方式搬運各封裝的 `manifest.json` 及完整 `audio/`。現場機需有相同版本程式、當晚的獎項及頒獎資料。請先完成正在進行的抽獎及頒獎，在排練空檔操作。每行確認完成後才執行下一行。
 
 ```powershell
 $cache = "server/data/audio_cache"
@@ -173,46 +172,24 @@ node server/scripts/voice_pack.js verify --edge --data server/data --cache $cach
 
 `awards.csv` 可加 `winner_id` 及 `pronunciation`。前者是在同一頒獎部分內穩定而唯一的識別碼，同名同部門時必須填。後者只寫姓名的讀法替代字，部門照舊。畫面保留 `name` 原文。調序可沿用原錄音，改名、改部門或改讀音會令舊對應失效。
 
-### 本機節拍和依賴
+### 準備本機工作目錄
 
-這部電腦已備有原始節拍和混音依賴。每次開新 PowerShell 視窗先設定以下變數。
+先設定 `$cache = 'server/data/audio_cache'`。共用的 [offline_audio_utils.py](../server/scripts/offline_audio_utils.py) 供 Python 工具匯入，沒有混音命令列。完成 `prepare` 後，依 `jobs.json` 放入完整音檔，才執行 `coverage` 或 `review`。若要自行合成，見[離線批量製作](#gpu-離線批量製作)。
 
-```powershell
-$cache = "server/data/audio_cache"
-$source = "artifacts/voice-beats-demo1"
-$py = "python"
-$env:PYTHONPATH = (Resolve-Path -LiteralPath "artifacts/voice-tools").Path
-$env:OPENBLAS_NUM_THREADS = "1"
-$env:OMP_NUM_THREADS = "1"
-```
-
-其他製作機可用下方「先比較同一句」的獨立 Python 3.12 環境和依賴代替 `artifacts/voice-tools`。只要 `$source` 中有相同聲線、語言及文字的原始 `phrases.json` 與 `phrases/`，`--reuse` 就在本機選擇最接近的節拍。缺少來源會停止，不會連線。請使用直接合成的原始節拍，已調整過的批次不能再當來源。
-
-如沒有原有節拍，可在取得語音服務使用授權後，選擇另行產生少量固定公開句。先看 `--dryRun` 的數量，確定同意連線才移除最後一行的 `#` 並執行該行。切勿用全套 70 組向網上服務發送大量要求。
-
-```powershell
-$source = "artifacts/voice-source-02"
-node server/scripts/voice_pack.js prepare --fixture --public-only --edge-beats --version source-02 --out $source --voices female_lively,male_host --personalities lively --emotions neutral
-node server/scripts/edge_beats.js --work $source --dryRun
-# node server/scripts/edge_beats.js --work $source --publicEdge
-```
-
-`--publicEdge` 只會發送程式內固定的公開句。CSV、姓名、部門、讀音及自訂文字都留在本機。中斷時，可在相同工作目錄沿用已取得的有效節拍。`--publicEdge` 和 `--reuse` 不能同時使用。以下各組完全在本機完成。
+若已有分句素材，可用 `node server/scripts/edge_beats.js --work $roles --reuse $source --delivery --dryRun` 核對重用計劃。`$roles` 指下方 `prepare` 建立的工作目錄，`$source` 須包含同聲線、語言及文字的原始 `phrases.json` 與 `phrases/`。移除 `--dryRun` 後會準備分句素材，仍須另備完整錄音。`--publicEdge` 只供獲准連線合成固定公開句時使用，不能與 `--reuse` 合用。正式名單、部門及讀音均應留在本機。
 
 ### 方案一　8 組正式候選
 
 ```powershell
 $roles = "artifacts/hk-roles-02"
 node server/scripts/voice_pack.js prepare --edge-beats --data server/data --cache $cache --version roles-02 --out $roles --voices female_lively,male_host --personalities lively,warm --emotions neutral,happy
-node server/scripts/edge_beats.js --work $roles --reuse $source --delivery --dryRun
-node server/scripts/edge_beats.js --work $roles --reuse $source --delivery
-& $py -B server/scripts/pilot_mix.py --work $roles --pack
+# 按 jobs.json 備齊 takes 中各編號的錄音。
 node server/scripts/voice_pack.js coverage --work $roles --data server/data
 node server/scripts/voice_pack.js review --work $roles --data server/data --inline-local --out "$roles/review-scoped.html"
 ```
 
 - `--edge-beats` 使用 `server/edgeScripts.js` 的通用短句。開場分為粵、日、粵三段。抽獎、補抽、祝賀及頒獎開場以畫面呈現完整項目。需要朗讀完整獎品名可用下方本機長稿流程。
-- `--delivery` 只適用於 `--reuse`，按情緒調整分句強弱和快慢，不改粵語逐字音高。上述 8 組保留原演繹。混音會量度分句邊界和響度，`metrics.json` 列出公開音檔的原設定、目標和估算結果。音高變化有保守上限，實際偏移可能與目標有差距。請在核音頁展開分句設定細聽。
+- 使用 [離線音訊工具](../server/scripts/offline_audio_utils.py) 的製作程式可核對響度及峰值。請在核音頁細聽各段停頓及粵語字音。
 - `missingLocalNames` 是欠缺的讀名數量。工具只取用本機舊快取中聲線與完整讀法吻合的 MP3，未齊時需以獲授權的本機錄音補上，再執行 `coverage` 和 `review`。原有 `prebake_tts.js` 遇到需要在網上合成的名單或動態稿件會回報缺句。
 - `--inline-local` 只容許在專案 `artifacts/` 下原工作目錄建立單檔核音頁。省略時會產生較小的頁面，開啟後選同一工作目錄的 `takes` 資料夾。
 
@@ -223,9 +200,7 @@ node server/scripts/voice_pack.js review --work $roles --data server/data --inli
 ```powershell
 $demo = "artifacts/public-70-02"
 node server/scripts/voice_pack.js prepare --fixture --public-only --edge-beats --version public-70-02 --out $demo --voices female_lively,male_host --personalities lively,playful,warm,calm,formal --emotions neutral,happy,excited,surprised,tense,touched,playful
-node server/scripts/edge_beats.js --work $demo --reuse $source --delivery --dryRun
-node server/scripts/edge_beats.js --work $demo --reuse $source --delivery
-& $py -B server/scripts/pilot_mix.py --work $demo --pack
+# 按 jobs.json 備齊 takes 中各編號的錄音。
 node server/scripts/voice_pack.js review --work $demo --public-preview
 ```
 
@@ -234,9 +209,7 @@ node server/scripts/voice_pack.js review --work $demo --public-preview
 ```powershell
 $roles = "artifacts/hk-full-02"
 node server/scripts/voice_pack.js prepare --edge-beats --data server/data --cache $cache --version full-02 --out $roles --voices female_lively,male_host --personalities lively,playful,warm,calm,formal --emotions neutral,happy,excited,surprised,tense,touched,playful
-node server/scripts/edge_beats.js --work $roles --reuse $source --delivery --dryRun
-node server/scripts/edge_beats.js --work $roles --reuse $source --delivery
-& $py -B server/scripts/pilot_mix.py --work $roles --pack
+# 按 jobs.json 備齊 takes 中各編號的錄音。
 node server/scripts/voice_pack.js coverage --work $roles --data server/data
 node server/scripts/voice_pack.js review --work $roles --data server/data --out "$roles/review-scoped.html"
 ```
@@ -270,20 +243,7 @@ node server/scripts/voice_pack.js review --work $backup --data server/data --inl
 
 每句播畢才開放評分。六組完成後按「揭曉並儲存評分」，下載 `pilot-ratings.json`。每個檔案只代表當次聆聽，保留不同聽眾的獨立檔案。按同一句、同性別比較三個分數，先剔除讀錯及切尾的版本，再看語氣與感情有沒有穩定改善。沒有評分時不能聲稱新版更自然。試聽頁不會將評分傳出，也不會啟用音庫。
 
-如要重做這六組，先確認本機有 `female_lively`、`male_host` 各自的 `countdown`、`congrats`、`bonus_hype` 原版快取。所有輸出選新路徑。以下 Python 依賴供本機混音使用，只需安裝一次。
-
-```powershell
-py -3.12 -m venv artifacts/voice-env
-$py = ".\artifacts\voice-env\Scripts\python.exe"
-& $py -m pip install numpy scipy soundfile==0.13.1 pyloudnorm==0.1.1 future==1.0.0
-$cache = "server/data/audio_cache"
-$work = "artifacts/voice-pilot-02"
-node server/scripts/pilot_edge.js --cache $cache --out $work --publicEdge
-& $py server/scripts/pilot_mix.py --work $work
-node server/scripts/voice_pack.js review --work $work
-```
-
-`--publicEdge` 代表同意用現有 `node-edge-tts` 連線合成三句固定公開預設稿。男女聲用同一套字句。原版只取本機檔案。節拍版分句調整速度、音高、音量與停頓，再在本機校正響度。`metrics.json` 有每句毫秒、綜合 LUFS、4 倍取樣估算峰值及 SHA-256。目標為 −23 LUFS，同組配對峰值預留至少 1.5 dB。網上服務可用性及輸出會變動，請保存已核實的成品。需要自行核對所用服務、聲線及錄音的活動使用權。
+若要安排獨立匿名評審，使用[離線五席盲聽](listening.md)。保留固定批次的錄音和摘要，切勿以其他檔案改名替代。
 
 ## 本機 AI 原創聲線與長稿
 
@@ -295,21 +255,21 @@ node server/scripts/voice_pack.js review --work $work
 $work = "artifacts/local-hk-01"
 node server/scripts/voice_pack.js prepare --fixture --out $work --version local-hk-01 --model VoxCPM2-hk-r1 --voices female_lively,male_host --personalities lively --emotions neutral
 python -B server/scripts/render_voice.py --work $work --dry-run
-python -B server/scripts/render_voice.py --work $work --model-dir D:\Models\VoxCPM2 --anchors-only
-python -B server/scripts/render_voice.py --work $work --model-dir D:\Models\VoxCPM2 --limit 3
-python -B server/scripts/render_voice.py --work $work --model-dir D:\Models\VoxCPM2
+python -B server/scripts/render_voice.py --work $work --model-dir artifacts/models/VoxCPM2 --anchors-only
+python -B server/scripts/render_voice.py --work $work --model-dir artifacts/models/VoxCPM2 --limit 3
+python -B server/scripts/render_voice.py --work $work --model-dir artifacts/models/VoxCPM2
 ```
 
-先檢查 `anchors` 中的 AI 原創聲線。只有在已取得明確授權的情況下，才可另用真人參考錄音。換聲線、參考檔、引擎、處理設定或種子時，請換 `--model` 修訂編號及工作資料夾，避免混用新舊版本。這套工具只製作固定對白。即場變聲另有模型與驗收，不能假設兩種聲音會完全一致。
+先檢查 `anchors` 中的 AI 原創聲線。只有在已取得明確授權的情況下，才可另用真人參考錄音。換聲線、參考檔、引擎、處理設定或種子時，請換 `--model` 修訂編號及工作資料夾，避免混用新舊版本。這套工具只製作固定對白。
 
-預設使用短版開獎、補抽，以及帶獎品名的祝賀。`--original` 保留較長原稿。`--pilot --cache server/data/audio_cache` 可取代 `--fixture` 準備六組原稿作比對。六個試音檔齊備後，執行 `& $py server/scripts/pilot_mix.py --work $work` 製作響度配平的副本，再執行 `review`。先確認音高變化沒有改變粵語字音。`--split-languages` 會分開合成中、英、日語段並量度時間。整句模式較連貫，語段邊界會標成估算。請在台上先驗收口型，特別看混語、讀名、長句尾段。
+預設使用短版開獎、補抽，以及帶獎品名的祝賀。`--original` 保留較長原稿。`--pilot --cache server/data/audio_cache` 可取代 `--fixture` 準備六組原稿作比對。六個試音檔齊備後，核對響度，再執行 `review`。先確認音高變化沒有改變粵語字音。`--split-languages` 會分開合成中、英、日語段並量度時間。整句模式較連貫，語段邊界會標成估算。請在台上先驗收口型，特別看混語、讀名、長句尾段。
 
 ## Blackwell 雙環境與離線準備
 
 在 RTX 5060 Ti 16GB（Blackwell `sm_120`）用 64 位 Python 3.12 重建兩個環境。不要搬用舊機 CUDA 12.4 的環境。[根目錄說明](../README-ZH_CN.MD)有建置及啟動指令。
 
-- `artifacts\mc-onnx` 專供 `live_voice.py`。在 `server\scripts\` 選一份清單，CPU 用 `requirements-voice.txt`（`onnxruntime==1.23.2`），CUDA 引擎用 `requirements-voice-gpu.txt`（`onnxruntime-gpu==1.23.2` 及 CUDA 12 / cuDNN 9 DLL）。`live_voice.py --install` 只下載缺少的 LLVC 參考模型、校驗及製作參考圖。
-- 建議另設 `artifacts\voice-gpu-py312`，獨立安裝 PyTorch 2.7+（`cu128`）及所選後端依賴，供批量合成、CTC 對齊及 `rvc-pth-v2` 使用。上述清單不會安裝 PyTorch，請勿把 PyTorch 裝進 `mc-onnx`。用此環境跑即場 RVC 仍須符合 GPU 清單、備妥 RVC 執行程式，再用 `-VoicePython` 指定直譯器。
+- `artifacts\voice-gpu-py312` 供 GPU 合成及 CTC 對齊使用。依 [Blackwell GPU 清單](../server/scripts/requirements-offline-tts-gpu.txt)先安裝對應 `cu128` 的 PyTorch，再安裝其餘依賴。
+- `artifacts\qwen-tts-py312` 供需要獨立 `transformers` 版本的 `qwen-tts` 使用。
 
 連線時先取得授權，下載完整權重、設定、詞表及依賴到 Git 以外的本機目錄。離線製作前在同一個 PowerShell 視窗清除代理及設定環境變數。
 
@@ -356,7 +316,7 @@ CosyVoice3 內建指令為 `You are a helpful assistant. 请用广东话表达�
 $work = 'artifacts/gpu-yue-01'
 node server/scripts/voice_pack.js prepare --fixture --out $work --version gpu-yue-01 --model cosy2-yue-r1 --voices female_lively --personalities lively --emotions neutral
 $render = 'server/scripts/render_voice_gpu.py'
-$plan = @('--work', $work, '--backend', 'cosyvoice2-yue', '--model-dir', 'D:\models\CosyVoice2-Yue', '--anchor', 'female_lively=D:\refs\lively.wav', '--anchor-text-file', 'female_lively=D:\refs\lively.txt')
+$plan = @('--work', $work, '--backend', 'cosyvoice2-yue', '--model-dir', 'artifacts/models/CosyVoice2-Yue', '--anchor', 'female_lively=artifacts/refs/lively.wav', '--anchor-text-file', 'female_lively=artifacts/refs/lively.txt')
 & $gpu -B $render @plan --dry-run
 & $gpu -B $render @plan --anchors-only
 & $gpu -B $render @plan --limit 3
@@ -369,9 +329,9 @@ $plan = @('--work', $work, '--backend', 'cosyvoice2-yue', '--model-dir', 'D:\mod
 例如要比較真人原聲及離線 RVC，先用上面的 `prepare` 分別建立兩個單聲線工作，改用各自的版本及模型識別碼。以下各試一句，兩個工作共用已授權的原始錄音。
 
 ```powershell
-$human = @('--input-dir', 'D:\recordings', '--anchor', 'female_lively=D:\refs\lively.wav', '--limit', '1')
+$human = @('--input-dir', 'artifacts/recordings', '--anchor', 'female_lively=artifacts/refs/lively.wav', '--limit', '1')
 & $gpu -B $render --work artifacts/human-01 --backend human-ingest @human
-& $gpu -B $render --work artifacts/rvc-01 --backend human-rvc --model-dir D:\models\rvc --rvc-checkpoint D:\models\rvc\voice.pth @human
+& $gpu -B $render --work artifacts/rvc-01 --backend human-rvc --model-dir artifacts/models/rvc --rvc-checkpoint artifacts/models/rvc/voice.pth @human
 ```
 
 ## 粵語 CTC 口型對齊
@@ -380,7 +340,7 @@ $human = @('--input-dir', 'D:\recordings', '--anchor', 'female_lively=D:\refs\li
 
 ```powershell
 $align = 'server/scripts/align_visemes.py'
-$ctc = @('--work', $work, '--backend', 'ctc', '--model-dir', 'D:\models\w2v2-yue-ctc', '--device', 'cuda', '--min-confidence', '0.65')
+$ctc = @('--work', $work, '--backend', 'ctc', '--model-dir', 'artifacts/models/w2v2-yue-ctc', '--device', 'cuda', '--min-confidence', '0.65')
 & $gpu -B $align @ctc --dry-run
 & $gpu -B $align @ctc --limit 3
 & $gpu -B $align @ctc
@@ -397,62 +357,15 @@ Get-Content "$work\alignment-report.json" -Encoding UTF8
 
 | 用途及入口 | 模型及版本依據 | 格式及容量 | 建議本機位置 |
 | --- | --- | --- | --- |
-| 即場 `meanvc2-cuda` | `moonbox-dev/MeanVC2-ONNX` 固定 `efb0d9bcca3c96511e7a120d2f0f10d73d479610` | 4 個 ONNX 各有 SHA-256，約 455 MB | `artifacts/meanvc2-pilot` |
-| 即場 CPU `llvc` | `KoeAI-LLVC.llvc.onnx`，固定 SHA-256 前綴 `4ae5246f`，衍生 416 樣本圖 `d15a5fc3` | ONNX 原圖及衍生圖 | `artifacts/llvc/` |
-| `align_visemes.py --backend ctc` | 候選 `scottykwok/wav2vec2-large-xlsr-cantonese` | wav2vec2 CTC 推理檔約 1.28 GB（不含訓練用的 `optimizer.pt`） | `D:\models\w2v2-yue-ctc` |
-| `qwen3-tts` | 候選 `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | BF16，完整下載約 4.54 GB。`qwen-tts` 鎖定較舊的 `transformers` 版本，建議另設獨立 venv，避免與 CTC 環境衝突。 | `D:\models\Qwen3-TTS-1.7B-Base` |
-| `hk-qwen3-tts` | 自備香港粵語自訂模型，預設聲線 `hk_voice_343` | BF16，可配 LoRA | `D:\models\HK-Qwen3` |
-| `cosyvoice3-yue` | 候選 `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | BF16，完整下載約 9.75 GB（含完整權重與 BlankEN） | `D:\models\Fun-CosyVoice3-0.5B-2512` |
+| `align_visemes.py --backend ctc` | 候選 `scottykwok/wav2vec2-large-xlsr-cantonese` | wav2vec2 CTC 推理檔約 1.28 GB（不含訓練用的 `optimizer.pt`） | `artifacts/models/w2v2-yue-ctc` |
+| `qwen3-tts` | 候選 `Qwen/Qwen3-TTS-12Hz-1.7B-Base` | BF16，完整下載約 4.54 GB。`qwen-tts` 鎖定較舊的 `transformers` 版本，建議另設獨立 venv，避免與 CTC 環境衝突。 | `artifacts/models/Qwen3-TTS-1.7B-Base` |
+| `hk-qwen3-tts` | 自備香港粵語自訂模型，預設聲線 `hk_voice_343` | BF16，可配 LoRA | `artifacts/models/HK-Qwen3` |
+| `cosyvoice3-yue` | 候選 `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | BF16，完整下載約 9.75 GB（含完整權重與 BlankEN） | `artifacts/models/Fun-CosyVoice3-0.5B-2512` |
 | [CPU 對照](delivery-lab.md) | `moonbox-dev/Fun-CosyVoice3-0.5B-2512-ONNX` 對照版固定 `a5117fc99f951945b756191b7400727a48ba8392` | ONNX INT8 | `artifacts/cosy3-source` |
-| `cosyvoice2-yue` | 候選 `ASLP-lab/Cosyvoice2-Yue-ZoengJyutGaai`（Apache-2.0） | CosyVoice2 權重及 YAML | `D:\models\CosyVoice2-Yue` |
-| `voxcpm2-cuda` | 候選 `openbmb/VoxCPM2` | Python 模型目錄 | `D:\models\VoxCPM2` |
-| `voxcpm2-cuda` | `ggml-org/VoxCPM2-GGUF` [試音版](expressive-pilot.md)固定 `7ea3060b0878d56dc14325b24daadd18de7a943c` | `VoxCPM2-Q8_0.gguf` 約 1.57 GB 及 `mmproj-VoxCPM2-BF16.gguf` 約 2.01 GB | `D:\models\VoxCPM2-GGUF` |
-| 即場 `rvc-cuda`／離線 `human-rvc` | 自備 Streaming RVC v2，即場以 `-Profiles` 固定 SHA-256 | 模組式 `rvc-onnx-v1` 配 HuBERT、RMVPE，或 `rvc-pth-v2` | `D:\models\rvc` |
-
-## 即場粵語變聲與對照
-
-`server/scripts/live_voice.py --engine` 只接受 `llvc`、`meanvc2-cuda`、`rvc-cuda`，啟動器對應 `-VoiceEngine`。`-Inference` 只可用 `auto` 或 `cpu`，兩個 CUDA 引擎須用 `auto`。Blackwell `sm_120` 的 CUDA 探測時限為 90 秒，首次 PTX 即時編譯約 30 秒，命中 NVIDIA ComputeCache 後通常少於 1 秒。
-
-### LLVC 參考聲線
-
-預設 `llvc` 固定使用 `CPUExecutionProvider`。16 kHz 參考圖每塊 416 個樣本，即 26 毫秒。
-
-`server/scripts/live_voice.py` 只用經神經網絡轉換後的訊號調聲。預設的三把聲線共用一個本機 LLVC 參考模型。男女聲試音仍會帶有同一模型的音色。`--profiles` 配置的獨立模型保留各自的升降調設定，不會套用這套參考模型專用等化。
-
-- 內建明亮女聲、溫暖女聲及男聲的音高倍率分別為 0.93、0.89 及 0.61。這是相對神經模型輸出的倍率。處理保留每句原有的音高起伏。
-- 低頻按波形相似度對齊再疊加，男聲用較長的片段。聲道共鳴只作部分調整。較高頻的「聲」、「晒」等子音使用同一個模型的未降調輸出，避免變得含糊。這一段也沒有接入原咪聲。
-- 啟用前核對模型摘要和串流狀態，再以測試音確認可轉換。推理例外、回傳原聲、無效數值或次序錯誤會結束連線。新一輪接手使用新的串流狀態。現場仍需核實咪高峰硬件的直接監聽已關閉。
-- 模型通過檢查後可從同一台電腦讀 `http://127.0.0.1:19982/health`。回覆的 `id` 應為 `onigiri-llvc`，`ready` 為 `true`，`profiles` 只列當次載入的聲線。若啟動時另設連接埠，請改用對應數字。查詢不會佔用變聲連線，也不代表咪高峰及現場擴音已通過測試。
-
-### CUDA 即場引擎
-
-- **`meanvc2-cuda`**（`id: onigiri-meanvc2`）用雙路 CUDA ONNX，每塊 640 個樣本（40 毫秒）。按上表備齊四個固定摘要的模型，預設音色清單為 `artifacts/mc-two-01/anchors.json`（`onigiri-synthetic-timbres-v1`）。`--meanvc-steps` 可選 1 或 2，預設 2，每種步數預熱 6 塊。`/health` 會報 `backstageLatencyWarning: true` 及 `estimatedPaLatencyMs: 230`。每塊時長不能當作咪高峰到 PA 的總延遲。
-- **`rvc-cuda`**（`id: onigiri-rvc`）必須用 `-Profiles` 指定本機模型及配套檔的 SHA-256。`rvc-onnx-v1` 用 CUDA ONNX，`rvc-pth-v2` 用 PyTorch CUDA、cuDNN 及 `rvc.load_cuda_synthesizer`。即場預設 `pitchShift=7.0`、`formantShift=0.4`、`f0Method=rmvpe`、`indexRate=0.0`、`blockSize=640`、`crossfadeMs=20`、`extraContextMs=160`。離線 `human-rvc` 有獨立參數，兩者須分開試音。
-
-### 離線比對
-
-已製作的 `artifacts/vc-audition-02/review.html` 可直接在本機開啟。先聽預製參考，再按隨機次序聽舊版與調校版，按粵語咬字、自然程度及角色聲線一致性評分。聽完六組可下載 `vc-ratings.json`。HTML 內每組試聽按 RMS 配平，原始輸出保留在同一資料夾。沒有聽眾評分前，不應將量度數字當成主觀喜好。
-
-在已備妥 `server/scripts/requirements-voice.txt` 所列依賴及已核對參考模型的本機環境，可用以下命令重做。`--compare` 選用上次對照資料夾，程式會核對每句輸入的 SHA-256。首次試音可略去此選項，只產生預製與變聲對照。請選新輸出資料夾。命令不會開咪、播放聲音或下載權重。
-
-```powershell
-$vc = ".\artifacts\mc-onnx\Scripts\python.exe"
-& $vc -B -m unittest discover -s e2e -p test_live_voice.py
-& $vc -B e2e/test_live_voice.py --audition artifacts/voice-pilot-v1 --compare artifacts/vc-audition-01 --out artifacts/vc-audition-03
-```
-
-### 本次六句固定稿量度
-
-每把聲線分別以倒數、祝賀和加碼同字稿對照。下表用每句中位數與預製參考的絕對差，再取三句平均。基頻由短時間自相關估算，頻譜重心反映高低頻的分布。兩者都不能代替真人聽辨。
-
-| 量度 | 舊版 | 調校版 |
-| --- | ---: | ---: |
-| 女聲基頻差 | 19.9 Hz | 6.6 Hz |
-| 男聲基頻差 | 43.9 Hz | 18.2 Hz |
-| 女聲頻譜重心差 | 676.6 Hz | 150.0 Hz |
-| 男聲頻譜重心差 | 608.1 Hz | 42.3 Hz |
-
-調校後六句的 RMS 相對上一版最多相差 0.20 dB。這次單執行緒共量度 532 幀，模型每幀 832 個樣本，即 52 毫秒。每句處理耗時 P95 介乎 13.66 至 19.37 毫秒，最慢一幀約 25.72 毫秒。另有約 14 至 17 毫秒的調聲歷史窗口。這些數字只供這部電腦在本次離線測試時參考。現場延遲還包括咪高峰、收集輸入、瀏覽器緩衝、輸出裝置及場地混音。正式活動前應用實際主持試讀三句及測試字音相近的名字，另行量度由開口到喇叭出聲的延遲。
+| `cosyvoice2-yue` | 候選 `ASLP-lab/Cosyvoice2-Yue-ZoengJyutGaai`（Apache-2.0） | CosyVoice2 權重及 YAML | `artifacts/models/CosyVoice2-Yue` |
+| `voxcpm2-cuda` | 候選 `openbmb/VoxCPM2` | Python 模型目錄 | `artifacts/models/VoxCPM2` |
+| `voxcpm2-cuda` | `ggml-org/VoxCPM2-GGUF` [試音版](expressive-pilot.md)固定 `7ea3060b0878d56dc14325b24daadd18de7a943c` | `VoxCPM2-Q8_0.gguf` 約 1.57 GB 及 `mmproj-VoxCPM2-BF16.gguf` 約 2.01 GB | `artifacts/models/VoxCPM2-GGUF` |
+| 離線 `human-rvc` | 自備已授權的本機錄音及權重 | `rvc_python` | `artifacts/models/rvc` |
 
 ## 測試
 

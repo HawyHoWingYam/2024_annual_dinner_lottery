@@ -15,7 +15,7 @@ test("an automatic phrase is restricted to its exact spoken public line and auto
     const item = {kind,clipKey:key};
     const text = publicText({key,category});
     assert.equal(automaticPhrase(item,text),phrase);
-    for (const k of ["name","insert","live",""]) assert.equal(automaticPhrase({...item,kind:k},text),undefined);
+    for (const k of ["name","insert","other",""]) assert.equal(automaticPhrase({...item,kind:k},text),undefined);
     assert.equal(automaticPhrase({...item,silent:true},text),undefined);
     assert.equal(automaticPhrase({...item,clipKey:"lottery_congrats_"},text),undefined);
     assert.equal(automaticPhrase({...item,clipKey:"award_winner_A1"},text),undefined);

@@ -53,6 +53,7 @@ function setup(t, options = {}) {
     synthesizeToCache: options.synthesize || (() => { throw new Error("unexpected synthesis"); })
   };
   const director = createDirector({
+    recordedClips: options.recordedClips,
     service, channel, initial: options.initial, demoVoices: options.demoVoices, pauseMs: 150, startTimeout: 1300, synthesisTimeout: 3000,
     interruptedRoundId: options.interruptedRoundId, blankNameSpeechText: options.blankNameSpeechText,
     getShow: () => state, setShow: next => { state = next; }, getAwards: () => sections, changed() {}
@@ -97,6 +98,150 @@ function setup(t, options = {}) {
   };
 }
 
+const recording = {
+  id: "clip_0123456789abcdef", label: "Private label", filename: "internal.wav",
+  url: "/api/recorded-clips/files/internal.wav?v=123", version: "123", durationMs: 1500
+};
+const recordedClips = { getClip: id => id === recording.id ? recording : null };
+
+scenario("recordings bypass TTS, protect every playback phase and keep file metadata private", async t => {
+  const { id } = recording;
+  const synthesis = t.mock.fn();
+  const h = setup(t, {
+    synthesize: synthesis,
+    recordedClips(key) {
+      if (h.view().active?.status === "loading") assert.equal(h.director.isRecordedClipProtected(key), true);
+      return recordedClips.getClip(key);
+    }
+  });
+  const protectedNow = () => h.director.isRecordedClipProtected(id);
+  assert.equal(protectedNow(), false);
+  assert.equal((await h.director.playRecordedClip(id)).status, "sent");
+  const play = h.last();
+  assert.equal(h.view().active.kind, "recorded");
+  assert.equal(play.kind, "recorded");
+  assert.equal(play.text, "");
+  assert.deepEqual(play.segments, []);
+  assert.equal(play.durationMs, recording.durationMs);
+  assert.equal(play.audioUrl, "/api/recorded-clips/files/" + id + "?v=123");
+  assert.equal(play.silent, false);
+  assert.equal(play.noRig, false);
+  assert.doesNotMatch(JSON.stringify(play), /Private label|internal\.wav/);
+  assert.equal(protectedNow(), true);
+  h.ack("started");
+  assert.equal(protectedNow(), true);
+  h.control("pause");
+  assert.equal(h.last("stop").panic, false);
+  assert.equal(h.view().active, null);
+  assert.equal(h.view().failed.kind, "recorded");
+  assert.equal(protectedNow(), true);
+  h.control("retry");
+  h.ack("failed");
+  assert.equal(protectedNow(), true);
+  h.control("skip");
+  assert.equal(protectedNow(), false);
+  await h.director.playRecordedClip(id);
+  h.control("panic-hide");
+  assert.equal(h.last("stop").panic, true);
+  assert.equal(protectedNow(), false);
+  assert.deepEqual(h.lookups, []);
+  assert.equal(synthesis.mock.callCount(), 0);
+});
+
+scenario("queued recording remains protected through the gap and is rechecked before playback", async t => {
+  let clip = recording;
+  const h = setup(t, { recordedClips: () => clip });
+  const { id } = recording;
+  await h.director.speak(insert);
+  assert.equal((await h.director.playRecordedClip(id)).waiting, true);
+  assert.equal(h.director.isRecordedClipProtected(id), true);
+  h.finish();
+  h.tick(99);
+  assert.equal(h.director.isRecordedClipProtected(id), true);
+  clip = null;
+  h.tick(1);
+  assert.equal(h.events("play").length, 1);
+  assert.equal(h.view().failed.kind, "recorded");
+  assert.equal(h.director.isRecordedClipProtected(id), true);
+  clip = recording;
+  h.control("retry");
+  h.finish();
+  assert.equal(h.director.isRecordedClipProtected(id), false);
+  assert.equal(h.lookups.length, 1);
+});
+
+scenario("recordings with invalid metadata fail closed and retry cannot release a display-only list", async t => {
+  let clip;
+  const h = setup(t, { recordedClips: () => clip });
+  h.page({ displayOnly: true });
+  for (const change of [{ durationMs: 0 }, { durationMs: NaN }, { url: "https://example.org/sample.wav" }]) {
+    clip = { ...recording, ...change };
+    assert.equal((await h.director.playRecordedClip(clip.id)).ok, false);
+    assert.equal(h.director.isRecordedClipProtected(clip.id), true);
+    h.control("skip");
+  }
+  assert.equal(h.events("play").length, 0);
+  assert.deepEqual(h.lookups, []);
+  clip = recording;
+  await h.director.playRecordedClip(clip.id);
+  h.ack("failed");
+  h.control("retry");
+  h.finish();
+  h.tick(1000);
+  assert.equal(h.view().progress.displayOnly, true);
+  assert.equal(h.view().progress.next, 0);
+  assert.equal(h.view().active, null);
+  assert.equal(h.director.isRecordedClipProtected(clip.id), false);
+});
+
+scenario("recordings reject stale modes, hidden slots, video, panic, bad IDs and missing clips", async t => {
+  const h = setup(t, { recordedClips });
+  const play = () => h.director.playRecordedClip(recording.id);
+  for (const id of [null, 1, "file.wav", "clip_ABCD123456789012"]) {
+    assert.equal((await h.director.playRecordedClip(id)).code, "INVALID_CLIP_ID");
+  }
+  assert.equal((await h.director.playRecordedClip("clip_0000000000000000")).code, "NOT_FOUND");
+  for (const mode of ["audio", "human", "video"]) {
+    h.mode(mode);
+    const result = await play();
+    assert.equal(result.status, 409);
+    if (mode === "audio") assert.match(result.error, /3A/);
+  }
+  h.mode("auto");
+  h.video(true);
+  assert.equal((await play()).status, 409);
+  h.video(false);
+  h.control("set-slot", { slotOverride: "hidden" });
+  assert.equal((await play()).status, 409);
+  h.control("set-slot", { slotOverride: "auto" });
+  await h.director.speak(insert);
+  h.mode("face");
+  assert.equal((await play()).status, 409);
+  h.control("panic-hide");
+  assert.equal((await play()).status, 409);
+  assert.equal(h.events("play").length, 1);
+  h.director.close();
+  assert.equal((await play()).status, 503);
+});
+
+scenario("recording cannot replace an unresolved name failure or release the held page", async t => {
+  const h = setup(t, { recordedClips });
+  h.page();
+  h.ack("failed");
+  const before = h.view();
+  assert.equal(before.failed.kind, "name");
+  const result = await h.director.playRecordedClip(recording.id);
+  assert.equal(result.status, 409);
+  assert.equal(result.code, "UNRESOLVED_NAME_FAILURE");
+  assert.equal((await h.director.speak({ kind: "recorded", clipId: recording.id })).code, result.code);
+  h.tick(1000);
+  assert.deepEqual(h.view(), before);
+  assert.equal(h.events("play").length, 1);
+  h.control("retry", { expectedFailure: before.failed.id });
+  assert.equal(h.view().active.kind, "name");
+  assert.equal(h.view().progress.next, 0);
+});
+
 scenario("A02 a saved void prompt is protected until the exact ending, including the queued gap", async t=>{
   const h=setup(t);
   const item={kind:"void",clipKey:"soundboard_void_redraw",text:"補抽提示",motionPreset:"void_shrug"};
@@ -120,9 +265,9 @@ scenario("A02 a saved void prompt is protected until the exact ending, including
   assert.equal(h.director.handoffPending(),false);
 });
 
-scenario("A02 a void prompt does not inhibit panic, manual takeover, muted or failed playback", async t=>{
+scenario("A02 a void prompt does not inhibit panic, muted or failed playback", async t=>{
   const item={kind:"void",clipKey:"soundboard_void_redraw",text:"補抽提示",motionPreset:"void_shrug"};
-  for (const action of ["panic-hide","takeover","mute","failure"]) {
+  for (const action of ["panic-hide","mute","failure"]) {
     const h=setup(t);
     await h.director.onVoid({...item,silent:action==="mute"});
     const line=h.last("play");
@@ -130,16 +275,14 @@ scenario("A02 a void prompt does not inhibit panic, manual takeover, muted or fa
     if (action==="failure") h.ack("failed",line);
     else if (action==="panic-hide") h.control("panic-hide");
     else {
-      if (action==="takeover") h.control("takeover");
       h.finish(line);
-      if (action==="takeover") assert.ok(h.last("live-start"));
     }
     assert.equal(h.director.voidPromptPending(),false);
     h.director.close();
   }
 });
 
-scenario("A02 a manual redraw owns one slot through the gap, a repeated void and handback", async t => {
+scenario("A02 a manual redraw owns one slot through the gap and a repeated void", async t => {
   const h = setup(t);
   const card = {kind:"insert", clipKey:"soundboard_void_redraw", text:"補抽提示", motionPreset:"void_shrug"};
   const automatic = {...card, kind:"void"};
@@ -156,13 +299,8 @@ scenario("A02 a manual redraw owns one slot through the gap, a repeated void and
   h.ack("started", manual);
   await h.director.onVoid(automatic);
   assert.equal(h.view().queued, "");
-  h.control("takeover");
-  assert.equal(h.events("live-start").length, 0);
   h.ack("ended", manual);
   assert.equal(h.director.voidPrompt(), null);
-  h.ack("live-started", h.last("live-start"));
-  h.control("return");
-  h.ack("live-ended", h.last("live-end"));
   h.tick(1000);
   assert.equal(h.events("play").length, 2);
   assert.equal(h.director.voidPromptPending(), false);
@@ -229,39 +367,6 @@ scenario("A02 a silent or hidden host cannot block a draw, only an audible verif
   }
 });
 
-scenario("A07 trim requires an idle stage and a fresh confirmation for this microphone and current voice", t => {
-  const h = setup(t);
-  const cmd = {voiceId: h.avatar().voiceId, trimDb: 4, trimRevision: "route-A"};
-  const action = "set-live-trim";
-  const rejected = params => assert.equal(h.cmd(action, {...cmd, ...params}).ok, false);
-  rejected({});
-  const stats = {selected:{input:"usb-test"}, trimRevision:cmd.trimRevision,
-    voiceTrim:{female_lively:4, female_warm:22, male_host:-1.5, bogus:1}};
-  h.channel.presence({stageId:"main", stats});
-  assert.deepEqual(h.channel.view().voiceTrim, {female_lively:4, male_host:-1.5});
-  for (const trimDb of [true, "4", null, NaN, .3, 6.5, -6.5, Infinity, [], {}]) rejected({trimDb});
-  rejected({voiceId:"male_host"});
-  rejected({trimRevision:"other"});
-  assert.equal(h.events("operator").length,0);
-  for (const trimDb of [-6, 0, 4.5, 6]) {
-    h.control(action, {...cmd, trimDb});
-    assert.equal(h.last("operator").trimDb,trimDb);
-    assert.equal(h.last("operator").voiceId,cmd.voiceId);
-    assert.equal(h.last("operator").trimRevision,cmd.trimRevision);
-  }
-  h.channel.presence({stageId:"main", stats:{...stats,trimRevision:"route-B"}});
-  rejected({});
-  cmd.trimRevision = "route-B";
-  h.video(true);
-  rejected({});
-  h.video(false);
-  h.control("takeover");
-  rejected({});
-  h.ack("live-started", h.last("live-start"));
-  rejected({});
-  assert.equal(h.events("operator").length,4);
-});
-
 scenario("tracker preload is a device-free operator request only on the idle primary", t => {
   const h = setup(t);
   assert.equal(h.cmd("preload-tracking").ok, false);
@@ -270,7 +375,6 @@ scenario("tracker preload is a device-free operator request only on the idle pri
   const index = h.sent.length;
   h.control("preload-tracking");
   assert.equal(h.view().mode, before.mode);
-  assert.equal(h.view().live, "off");
   assert.deepEqual(h.sent.slice(index).map(e => [e.type, e.action]), [["operator","preload-tracking"]]);
   h.channel.presence({stageId:"main", stats:{rigReady:true, trackerPreload:"loading"}});
   assert.equal(h.cmd("preload-tracking").ok, false);
@@ -279,18 +383,14 @@ scenario("tracker preload is a device-free operator request only on the idle pri
   assert.equal(h.cmd("preload-tracking").ok, false);
 });
 
-scenario("A03 edited names during takeover stay on hold after handback until the operator confirms", t => {
+scenario("A03 edited names stay on hold until the operator confirms", t => {
   const h = setup(t);
   h.page();
   h.finish();
-  h.control("takeover");
-  h.ack("live-started", h.last("live-start"));
   const old = h.view().progress.revision;
   h.names.reverse();
   h.director.page({ edited: true });
   assert.equal(h.view().paused, true);
-  h.control("return");
-  h.ack("live-ended", h.last("live-end"));
   h.tick(500);
   assert.equal(h.events("play").length, 1);
   assert.equal(h.view().paused, true);
@@ -299,67 +399,46 @@ scenario("A03 edited names during takeover stay on hold after handback until the
   assert.equal(h.lookups.at(-1).winner.winnerId, "id-10");
 });
 
-scenario("A03 an old event sequence cannot authorize a live start, or release the mic before live-end", t => {
-  const h = setup(t);
-  h.control("takeover");
-  const start = h.last("live-start");
-  assert.equal(h.report("live-started", start, { seq: start.seq - 1 }), false);
-  assert.equal(h.view().live, "starting");
-  h.ack("live-started", start);
-  h.control("return");
-  assert.equal(h.report("live-ended", start), false);
-  assert.equal(h.view().live, "returning");
-  h.ack("live-ended", h.last("live-end"));
-  assert.equal(h.view().live, "off");
-});
-
-function micSnapshot(h) {
-  const { live, liveRevision } = h.view();
-  return { expectedLive: live, expectedLiveRevision: liveRevision };
+function playbackSnapshot(h) {
+  const { playbackRevision } = h.view();
+  return { expectedPlaybackRevision: playbackRevision };
 }
 
-scenario("A17 an idle move into any fallback fences an older Shift+4 without blocking a new one", t => {
+scenario("A17 an idle move into any fallback fences an older mode request without blocking a new one", t => {
   for (const mode of ["audio", "video", "human"]) {
     const h = setup(t);
-    const old = micSnapshot(h);
-    h.control("set-mode", { mode, expectedLiveRevision: old.expectedLiveRevision });
-    const current = micSnapshot(h);
-    assert.equal(current.expectedLive, "off");
-    assert.notEqual(current.expectedLiveRevision, old.expectedLiveRevision);
+    const old = playbackSnapshot(h);
+    h.control("set-mode", { mode, expectedPlaybackRevision: old.expectedPlaybackRevision });
+    const current = playbackSnapshot(h);
+    assert.notEqual(current.expectedPlaybackRevision, old.expectedPlaybackRevision);
     const before = h.view();
-    const stale = h.cmd("set-mode", { mode: "live", ...old });
+    const stale = h.cmd("set-mode", { mode: "manual", ...old });
     assert.equal(stale.ok, false);
-    assert.match(stale.error, /接手狀態已改變/);
+    assert.match(stale.error, /播報狀態已改變/);
     assert.deepEqual(h.view(), before);
-    assert.equal(h.events("live-start").length, 0);
-    h.control("set-mode", { mode: "live", ...current });
-    assert.equal(h.events("live-start").length, 1);
-    h.ack("live-started", h.last("live-start"));
-    h.control("return", micSnapshot(h));
-    h.ack("live-ended", h.last("live-end"));
-    assert.equal(h.view().live, "off");
+    h.control("set-mode", { mode: "manual", ...current });
+    assert.equal(h.view().mode, "manual");
     h.director.close();
   }
 });
 
-scenario("A17 a delayed Shift+4 cannot queue behind a newly started backup name", t => {
+scenario("A17 a delayed mode request cannot queue behind a newly started backup name", t => {
   const h = setup(t);
   h.mode("human");
-  const old = micSnapshot(h);
+  const old = playbackSnapshot(h);
   h.mode("audio");
   h.page();
   h.ack("started");
   const reading = h.view();
-  assert.equal(h.cmd("set-mode", { ...old, mode: "live" }).ok, false);
+  assert.equal(h.cmd("set-mode", { ...old, mode: "manual" }).ok, false);
   assert.deepEqual(h.view(), reading);
   h.ack("ended");
   h.tick(150);
   assert.equal(h.last().noRig, true);
   assert.equal(h.view().progress.next, 1);
-  assert.equal(h.events("live-start").length, 0);
 });
 
-scenario("A03 A15 old name controls cannot cross a full mic session at the same cursor", t => {
+scenario("A03 A15 old name controls cannot cross a fallback change at the same cursor", t => {
   for (const action of ["resume", "read-from", "skip", "retry"]) {
     const h = setup(t);
     const failure = action === "skip" || action === "retry";
@@ -368,58 +447,35 @@ scenario("A03 A15 old name controls cannot cross a full mic session at the same 
     const before = h.view();
     const command = {
       revision: before.progress.revision, expectedPosition: before.progress.next,
-      expectedFailure: before.failed?.id ?? null, expectedLiveRevision: before.liveRevision,
+      expectedFailure: before.failed?.id ?? null, expectedPlaybackRevision: before.playbackRevision,
       ...(action === "read-from" && { index: 2 })
     };
-    h.control("takeover", micSnapshot(h));
-    h.ack("live-started", h.last("live-start"));
-    h.control("return", micSnapshot(h));
-    h.ack("live-ended", h.last("live-end"));
+    h.mode("audio");
+    if (failure) {
+      h.control("resume");
+      h.ack("failed");
+      command.expectedFailure = h.view().failed.id;
+    }
     const held = h.view();
-    assert.equal(held.live, "off");
     assert.equal(held.paused, true);
-    assert.notEqual(held.liveRevision, before.liveRevision);
+    assert.notEqual(held.playbackRevision, before.playbackRevision);
     assert.deepEqual(held.progress, before.progress);
-    assert.deepEqual(held.failed, before.failed);
+    assert.equal(held.failed?.id ?? null, command.expectedFailure);
     const sent = h.sent.length;
-    for (const bad of [before.liveRevision, null]) {
-      const rejected = h.cmd(action, { ...command, expectedLiveRevision: bad });
+    for (const bad of [before.playbackRevision, null]) {
+      const rejected = h.cmd(action, { ...command, expectedPlaybackRevision: bad });
       assert.equal(rejected.ok, false);
-      assert.match(rejected.error, /接手狀態已改變/);
+      assert.match(rejected.error, /播報狀態已改變/);
       assert.deepEqual(h.view(), held);
       assert.equal(h.sent.length, sent);
     }
-    h.control(action, { ...command, expectedLiveRevision: held.liveRevision });
+    h.control(action, { ...command, expectedPlaybackRevision: held.playbackRevision });
     const expected = action === "read-from" ? 2 : action === "skip" ? 1 : 0;
     assert.equal(h.view().progress.next, expected);
     assert.equal(h.view().active.kind, "name");
     assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + expected);
     h.director.close();
   }
-});
-
-scenario("A03 A13 a delayed mode key cannot hand back another operator's mic", t => {
-  const h = setup(t);
-  const old = micSnapshot(h);
-  h.control("takeover", old);
-  h.ack("live-started", h.last("live-start"));
-  const current = h.view();
-  assert.notEqual(current.liveRevision, old.expectedLiveRevision);
-  const sent = h.sent.length;
-  for (const mode of ["manual", "auto", "face", "upper", "full", "human", "audio", "video"]) {
-    const stale = h.cmd("set-mode", { mode, expectedLiveRevision: old.expectedLiveRevision });
-    assert.equal(stale.ok, false);
-    assert.match(stale.error, /接手狀態已改變/);
-    assert.equal(h.sent.length, sent);
-    assert.equal(h.view().live, "on");
-    assert.equal(h.view().pendingMode, null);
-  }
-  h.control("set-mode", { mode: "manual", expectedLiveRevision: current.liveRevision });
-  assert.equal(h.view().live, "returning");
-  assert.equal(h.director.handoffPending(), true);
-  h.ack("live-ended", h.last("live-end"));
-  assert.equal(h.director.handoffPending(), false);
-  assert.equal(h.view().mode, "manual");
 });
 
 scenario("A04 cancellation targets the current pending choice even after reselecting the same voice", t => {
@@ -447,153 +503,6 @@ scenario("A04 cancellation targets the current pending choice even after reselec
   assert.equal(h.view().pendingRoleId, null);
 });
 
-scenario("A03 a new takeover request during handback is rejected and awaits a deliberate silent retry", t => {
-  for (const action of ["takeover", "set-mode"]) {
-    for (const recovery of ["takeover", "resume", "auto"]) {
-      const h = setup(t);
-      h.page();
-      h.ack("started");
-      if (action === "set-mode") h.mode("live");
-      else h.control("takeover");
-      h.ack("ended");
-      h.ack("live-started", h.last("live-start"));
-      h.control("return");
-      const ending = h.last("live-end");
-      const mode = h.view().mode;
-      const before = h.sent.length;
-      const again = h.cmd(action, { ...micSnapshot(h), mode: "live" });
-      assert.equal(again.ok, false);
-      assert.match(again.error, /停聲後重試/);
-      assert.equal(h.sent.length, before);
-      assert.equal(h.view().live, "returning");
-      h.ack("live-ended", ending);
-      h.tick(500);
-      assert.equal(h.view().mode, mode);
-      assert.equal(h.view().live, "off");
-      assert.equal(h.view().paused, true);
-      assert.equal(h.view().progress.next, 1);
-      assert.equal(h.events("play").length, 1);
-      assert.equal(h.events("live-start").length, 1);
-      if (recovery === "takeover") {
-        h.control("takeover", micSnapshot(h));
-        assert.equal(h.view().live, "starting");
-        assert.equal(h.events("live-start").length, 2);
-        assert.equal(h.events("play").length, 1);
-      } else {
-        if (recovery === "auto") h.mode("auto");
-        else h.control("resume");
-        assert.equal(h.events("play").length, 2);
-        assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
-      }
-    }
-  }
-});
-
-scenario("A03 duplicates cannot cut an active mic or block an ordinary handback, even in another session", t => {
-  const h = setup(t);
-  const stale = micSnapshot(h);
-  let priorReturn;
-  h.page();
-  for (let i = 0; i < 2; i++) {
-    h.ack("started");
-    h.control("takeover", micSnapshot(h));
-    h.ack("ended");
-    const mic = h.last("live-start");
-    h.control("takeover", micSnapshot(h));
-    h.ack("live-started", mic);
-    h.control("takeover", micSnapshot(h));
-    assert.equal(h.events("live-start").length, i + 1);
-    assert.equal(h.events("live-end").length, i);
-    assert.equal(h.view().live, "on");
-    const fromOn = micSnapshot(h);
-    h.control("return");
-    const ending = h.last("live-end");
-    for (const old of [stale, fromOn, priorReturn].filter(Boolean)) {
-      assert.equal(h.cmd("takeover", old).ok, false);
-      assert.equal(h.cmd("set-mode", { mode: "live", ...old }).ok, false);
-    }
-    priorReturn = micSnapshot(h);
-    h.ack("live-ended", ending);
-    assert.equal(h.view().live, "off");
-    assert.equal(h.view().paused, false);
-    assert.equal(h.events("play").length, i + 2);
-    assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + (i + 1));
-  }
-});
-
-scenario("A03 a return follows the same mic from queue to open, never a later operator's mic", t => {
-  for (const action of ["takeover", "set-mode"]) {
-    const h = setup(t);
-    h.page();
-    let previous;
-    for (let i = 0; i < 2; i++) {
-      h.ack("started");
-      const idle = micSnapshot(h);
-      h.control(action, { ...idle, mode: "live" });
-      const queued = { expectedLiveRevision: h.view().liveRevision };
-      assert.notEqual(queued.expectedLiveRevision, idle.expectedLiveRevision);
-      const stale = previous || idle;
-      assert.equal(h.cmd("return", stale).ok, false);
-      assert.ok(h.view().pendingLive || h.view().pendingMode === "live");
-      h.ack("ended");
-      assert.equal(h.view().live, "starting");
-      assert.equal(h.cmd("return", stale).ok, false);
-      h.ack("live-started", h.last("live-start"));
-      assert.equal(h.cmd("return", stale).ok, false);
-      assert.equal(h.cmd("return", { expectedLiveRevision: null }).ok, false);
-      assert.equal(h.view().live, "on");
-      assert.equal(h.events("live-end").length, i);
-      assert.equal(h.events("play").length, i + 1);
-      h.control("return", queued);
-      h.ack("live-ended", h.last("live-end"));
-      assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + (i + 1));
-      previous = queued;
-    }
-  }
-});
-
-scenario("A03 an off-phase key from a pending request cannot reopen the mic after handback or loss", t => {
-  for (const reason of ["return", "live-error", "pause"]) {
-    const h = setup(t);
-    h.page();
-    h.ack("started");
-    h.control("takeover", micSnapshot(h));
-    const old = micSnapshot(h);
-    assert.equal(old.expectedLive, "off");
-    h.ack("ended");
-    h.ack("live-started", h.last("live-start"));
-    if (reason === "return") {
-      h.control("return", { expectedLiveRevision: old.expectedLiveRevision });
-      h.ack("live-ended", h.last("live-end"));
-    } else if (reason === "live-error") h.ack("live-error", h.last("live-start"));
-    else h.control("pause");
-    assert.equal(h.view().live, "off");
-    assert.equal(h.cmd("takeover", old).ok, false);
-    assert.equal(h.cmd("set-mode", { ...old, mode: "live" }).ok, false);
-    assert.equal(h.view().pendingLive, false);
-    assert.equal(h.view().pendingMode, null);
-    assert.equal(h.events("live-start").length, 1);
-  }
-});
-
-scenario("A03 a refused takeover cannot survive panic or make a late handback acknowledgement valid", t => {
-  const h = setup(t);
-  h.control("takeover");
-  h.ack("live-started", h.last("live-start"));
-  h.control("return");
-  const ending = h.last("live-end");
-  assert.equal(h.cmd("takeover", micSnapshot(h)).ok, false);
-  h.control("panic-hide");
-  assert.equal(h.report("live-ended", ending), false);
-  assert.equal(h.view().live, "off");
-  h.control("restore", { panicRevision: h.view().panicRevision });
-  h.control("takeover", micSnapshot(h));
-  h.ack("live-started", h.last("live-start"));
-  h.control("return");
-  h.ack("live-ended", h.last("live-end"));
-  assert.equal(h.view().paused, false);
-});
-
 scenario("A03 a delayed resume from standby or a different position cannot release a display-only list", t => {
   const h = setup(t);
   h.control("pause");
@@ -613,29 +522,6 @@ scenario("A03 a delayed resume from standby or a different position cannot relea
   assert.equal(h.events("play").length, 1);
   h.control("resume", { ...current, expectedPosition: 1 });
   assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
-});
-
-scenario("A03 lost live reports cannot leave a closed microphone marked on", t => {
-  const h = setup(t);
-  h.control("takeover");
-  const first = h.last("live-start");
-  h.ack("live-started", first);
-  const revision = h.view().revision;
-  h.ack("live-started", first, { retry:true });
-  assert.equal(h.view().revision, revision);
-  h.director.observeOutput({receivedSeq:first.seq - 1,activeLive:null});
-  h.director.observeOutput({receivedSeq:first.seq,activeLive:first.cueId});
-  assert.equal(h.view().live, "on");
-  h.director.observeOutput({receivedSeq:first.seq,activeLive:null});
-  assert.equal(h.view().live, "off");
-  assert.equal(h.view().paused, true);
-  assert.match(h.view().message, /中斷/);
-  h.control("takeover");
-  const second = h.last("live-start");
-  h.ack("live-started", second);
-  h.director.observeOutput({receivedSeq:first.seq,activeLive:null});
-  assert.equal(h.report("live-started", first, { retry:true }), false);
-  assert.equal(h.view().live, "on");
 });
 
 scenario("A05 disconnected projection cannot turn an old panic acknowledgement into a confirmed mute", t => {
@@ -739,7 +625,7 @@ scenario("A02 leaving a round while its opening is audible suppresses late congr
 });
 
 scenario("A02 dismiss during delayed congratulations respects the current handoff and locked role", t => {
-  for (const request of ["takeover", "live", "manual"]) {
+  for (const request of ["face", "manual"]) {
     const h = setup(t);
     h.director.round("started", draw);
     h.finish();
@@ -747,29 +633,17 @@ scenario("A02 dismiss during delayed congratulations respects the current handof
     const line = h.last();
     assert.equal(h.view().active.status, "sent");
     h.control("set-role", {voiceId:"male_host", personality:"calm"});
-    if (request === "takeover") h.control("takeover");
-    else h.mode(request);
-    const revision = h.view().liveRevision;
+    h.mode(request);
+    const revision = h.view().playbackRevision;
     h.director.round("completed", draw);
     assert.equal(h.view().active.id, line.cueId);
     assert.equal(h.director.handoffPending(), true);
     assert.equal(h.avatar().voiceId, "female_lively");
-    assert.equal(h.events("live-start").length, 0);
+    assert.equal(h.view().playbackRevision, revision);
     h.ack("started", line);
-    assert.equal(h.events("live-start").length, 0);
     h.ack("ended", line);
     assert.equal(h.report("ended", line), false);
-    if (request === "manual") {
-      assert.equal(h.view().mode, "manual");
-      assert.equal(h.events("live-start").length, 0);
-    } else {
-      const mic = h.last("live-start");
-      assert.equal(mic.voiceId, "female_lively");
-      assert.equal(h.events("live-start").length, 1);
-      h.ack("live-started", mic);
-      h.control("return", {expectedLiveRevision:revision});
-      h.ack("live-ended", h.last("live-end"));
-    }
+    assert.equal(h.view().mode, request);
     assert.equal(h.director.handoffPending(), false);
     assert.equal(h.avatar().voiceId, "male_host");
     assert.equal(h.view().pendingRole, null);
@@ -777,24 +651,22 @@ scenario("A02 dismiss during delayed congratulations respects the current handof
   }
 });
 
-scenario("A02 failed or cancelled delayed handoffs never open a mic after a completed round", t => {
-  for (const action of ["return", "panic-hide", "failure", "timeout"]) {
+scenario("A02 failed or cancelled cues discard queued modes after a completed round", t => {
+  for (const action of ["pause", "panic-hide", "failure", "timeout"]) {
     const h = setup(t);
     h.director.round("started", draw);
     h.finish();
     h.director.round("revealed", draw);
     const line = h.last();
-    h.control("takeover");
+    h.mode("manual");
     h.director.round("completed", draw);
     if (action === "failure") h.ack("failed", line);
     else if (action === "timeout") h.tick(1301);
     else h.control(action);
-    if (action === "return") h.finish(line);
-    else assert.equal(h.report("started", line), false);
+    assert.equal(h.report("started", line), false);
     h.tick(3000);
-    assert.equal(h.events("live-start").length, 0);
+    assert.equal(h.view().mode, "auto");
     assert.equal(h.director.handoffPending(), false);
-    assert.equal(h.view().live, "off");
     h.director.close();
   }
 });
@@ -826,7 +698,7 @@ scenario("A02 failure, missing start or end, and duplicate reports leave the cur
   }
 });
 
-scenario("A03 twelve names, homonyms, queued insert, takeover during #3 and at the end", async t => {
+scenario("A03 twelve names, homonyms, queued insert, manual mode during #3 and at the end", async t => {
   for (const voiceId of ["male_host", "female_lively"]) {
     const h = setup(t);
     h.control("set-voice", { voiceId });
@@ -841,12 +713,10 @@ scenario("A03 twelve names, homonyms, queued insert, takeover during #3 and at t
       assert.equal(h.lookups.at(-1).winner.winnerId, "id-" + i);
       h.ack("started");
       assert.equal(h.avatar().activeAwardHighlightIndex, i % 6);
-      const takeover = i === 2 || i === 11;
-      if (takeover) {
-        const count = h.events("live-start").length;
-        h.control("takeover");
-        assert.equal(h.view().pendingLive, true);
-        assert.equal(h.events("live-start").length, count);
+      const hold = i === 2 || i === 11;
+      if (hold) {
+        assert.ok(h.mode("manual").waiting);
+        assert.equal(h.view().pendingMode, "manual");
         assert.equal((await h.director.speak(insert)).ok, false);
       }
       if (i === 0) {
@@ -861,21 +731,18 @@ scenario("A03 twelve names, homonyms, queued insert, takeover during #3 and at t
         h.finish();
         assert.equal(h.view().progress.next, 1);
       }
-      if (takeover) {
-        assert.equal(h.view().live, "starting");
-        h.ack("live-started", h.last("live-start"));
+      if (hold) {
+        assert.equal(h.view().mode, "manual");
         assert.equal(h.view().active, null);
-        h.control("return");
         h.tick(1000);
         assert.equal(h.view().active, null);
-        h.ack("live-ended", h.last("live-end"));
+        h.mode("auto");
       } else h.tick(150);
     }
     h.tick(1000);
     assert.equal(h.view().active, null);
     assert.equal(h.view().progress.next, 6);
     assert.equal(h.events("play").length, 13);
-    assert.equal(h.events("live-start").length, 2);
   }
 });
 
@@ -924,7 +791,6 @@ scenario("A04 an interrupted draw restores only the role lock, including during 
   assert.equal(h.view().personality, "formal");
   assert.equal(h.view().pendingRole, null);
   assert.equal(h.events("play").length, 0);
-  assert.equal(h.events("live-start").length, 0);
 });
 
 scenario("A04 role choices merge until both draw exit and its last audible line, emotion changes independently", t => {
@@ -958,15 +824,11 @@ scenario("A04 role choices merge until both draw exit and its last audible line,
   assert.equal(h.events("config").filter(c => c.config.voiceId === "male_host").length, 1);
 });
 
-scenario("A04 changing awards without exiting keeps the original MC, even after returning a live mic", t => {
+scenario("A04 changing awards without exiting keeps the original MC", t => {
   const h = setup(t, { anotherAward:true });
   h.page({ displayOnly:true });
   h.control("set-role", { voiceId:"male_host", personality:"calm" });
   const queued = h.view().pendingRoleId;
-  h.control("takeover");
-  h.ack("live-started", h.last("live-start"));
-  h.control("return");
-  h.ack("live-ended", h.last("live-end"));
   assert.equal(h.view().progress.displayOnly, true);
   h.page({}, true, "service");
   assert.equal(h.view().pendingRoleId, queued);
@@ -988,7 +850,7 @@ scenario("A04 changing awards without exiting keeps the original MC, even after 
   assert.equal(h.view().personality, "formal");
 });
 
-scenario("A04 preserve role from award cover through photos and takeover, without changing a name in progress", t => {
+scenario("A04 preserve role from award cover through photos, without changing a name in progress", t => {
   const h = setup(t);
   h.page({}, true);
   assert.equal(h.view().active.kind, "cover");
@@ -1003,14 +865,9 @@ scenario("A04 preserve role from award cover through photos and takeover, withou
   h.ack("ended");
   h.navigate("next");
   assert.equal(h.last().voiceId, "female_lively");
-  h.control("takeover");
   h.finish();
-  h.ack("live-started", h.last("live-start"));
   h.control("set-role", { personality: "warm" });
   h.leave();
-  assert.equal(h.avatar().voiceId, "female_lively");
-  h.control("return");
-  h.ack("live-ended", h.last("live-end"));
   assert.deepEqual(h.director.role(), { voiceId: "male_host", personality: "warm", emotion: "touched" });
   assert.equal(h.view().progress, null);
 });
@@ -1050,22 +907,18 @@ scenario("A05 old name commands cannot cross panic and manual restore on the sam
   }
 });
 
-scenario("A05 standby takeover keys before or during panic cannot reopen an off mic after restore", t => {
+scenario("A05 mode keys before or during panic are stale after restore", t => {
   const h = setup(t);
-  const before = micSnapshot(h);
+  const before = playbackSnapshot(h);
   h.control("panic-hide");
-  const muted = micSnapshot(h);
+  const muted = playbackSnapshot(h);
+  assert.notEqual(before.expectedPlaybackRevision, muted.expectedPlaybackRevision);
   h.control("restore", { panicRevision: h.view().panicRevision });
   for (const old of [before, muted]) {
-    assert.equal(old.expectedLive, "off");
-    assert.equal(h.cmd("takeover", old).ok, false);
-    assert.equal(h.cmd("set-mode", { mode: "live", ...old }).ok, false);
+    assert.equal(h.cmd("set-mode", { mode: "manual", ...old }).ok, false);
   }
-  assert.equal(h.view().live, "off");
   assert.equal(h.view().paused, true);
-  assert.equal(h.events("live-start").length, 0);
-  h.control("takeover", micSnapshot(h));
-  assert.equal(h.events("live-start").length, 1);
+  h.control("set-mode", { mode: "manual", ...playbackSnapshot(h) });
 });
 
 scenario("A05 repeated panic remains hidden, clears queued speech, accepts only the last mute ACK, restores silently", async t => {
@@ -1085,7 +938,6 @@ scenario("A05 repeated panic remains hidden, clears queued speech, accepts only 
   assert.equal(h.avatar().enabled, false);
   assert.equal(h.report("muted", first), false);
   assert.equal(h.report("ended", old), false);
-  assert.equal(h.cmd("takeover").ok, false);
   assert.equal(h.cmd("resume").ok, false);
   assert.equal(h.cmd("set-mode", { mode: "auto" }).ok, false);
   assert.equal((await h.director.speak(insert)).ok, false);
@@ -1099,7 +951,6 @@ scenario("A05 repeated panic remains hidden, clears queued speech, accepts only 
   assert.equal(h.view().paused, true);
   assert.equal(h.view().progress.next, 0);
   assert.equal(h.events("play").length, 1);
-  assert.equal(h.events("live-start").length, 0);
   assert.equal(h.last("config").config.stopCamera, true);
 });
 
@@ -1149,28 +1000,26 @@ scenario("A05 pending synthesis cannot outlive panic, video, timeout or a replac
   }
 });
 
-scenario("A05 video or emergency stop cuts active live speech, keeps the mic closed on return", t => {
+scenario("A05 video or emergency stop interrupts speech and ignores its late ACK", t => {
   for (const panic of [false, true]) {
     const h = setup(t);
     h.mode("full");
-    h.control("takeover");
-    const start = h.last("live-start");
-    h.ack("live-started", start);
+    h.page();
+    const start = h.last();
+    h.ack("started", start);
     if (panic) h.control("panic-hide");
     else h.video(true);
-    assert.equal(h.last("stop").keepLive, false);
-    assert.equal(h.view().live, "off");
+    assert.equal(h.view().active, null);
     if (panic) h.control("restore", { panicRevision: h.view().panicRevision });
     else h.video(false);
-    assert.equal(h.report("live-started", start), false);
+    assert.equal(h.report("ended", start), false);
     h.tick(20000);
-    assert.equal(h.events("live-start").length, 1);
-    assert.equal(h.events("play").length, 0);
+    assert.equal(h.events("play").length, 1);
   }
 });
 
-scenario("A13 all 30 directions between the six modes preserve confirmed position, role and pending changes", t => {
-  const modes = ["face", "upper", "full", "manual", "live", "auto"];
+scenario("A13 all 56 directions between the eight modes preserve confirmed position, role and pending changes", t => {
+  const modes = ["face", "upper", "full", "manual", "auto", "audio", "video", "human"];
   let transitions = 0;
   for (const from of modes) {
     for (const to of modes) {
@@ -1187,22 +1036,20 @@ scenario("A13 all 30 directions between the six modes preserve confirmed positio
       const pending = h.view().pendingRole;
       for (const mode of [from, to]) {
         h.mode(mode);
-        if (h.view().live === "starting") h.ack("live-started", h.last("live-start"));
-        if (h.view().live === "returning") h.ack("live-ended", h.last("live-end"));
         const label = from + " -> " + to;
         assert.equal(h.view().mode, mode, label);
         assert.equal(h.avatar().voiceId, "male_host", label);
         assert.equal(h.view().personality, "calm", label);
         assert.deepEqual(h.view().progress, before, label);
         assert.deepEqual(h.view().pendingRole, pending, label);
-        assert.ok(h.view().live === "off" || !h.view().active, label);
+        assert.ok(!h.view().active, label);
         const config = h.last("config").config;
         assert.equal(config.startCamera, ["face", "upper", "full"].includes(mode), label);
       }
       transitions++;
     }
   }
-  assert.equal(transitions, 30);
+  assert.equal(transitions, 56);
 });
 
 scenario("A13 camera position warnings, stalled frames, reconnection and ten full/auto cycles never change mode by themselves", t => {
@@ -1218,7 +1065,6 @@ scenario("A13 camera position warnings, stalled frames, reconnection and ten ful
       h.tick(10000);
       assert.equal(h.channel.view().cameraActive, cameraActive);
       assert.equal(h.view().mode, mode);
-      assert.equal(h.view().live, "off");
       assert.equal(h.sent.length, sent);
     }
     h.control("reconnect-camera");
@@ -1231,90 +1077,46 @@ scenario("A13 camera position warnings, stalled frames, reconnection and ten ful
     h.mode("full");
     assert.equal(h.last("config").config.startCamera, true);
   }
-  assert.equal(h.events("live-start").length, 0);
 });
 
-scenario("A13 changing to live or manual during speech waits for the current line and respects supersession", t => {
-  for (const target of ["live", "manual"]) {
+scenario("A13 changing to camera or manual during speech waits for the current line and respects supersession", t => {
+  for (const target of ["face", "manual"]) {
     const h = setup(t);
     h.page();
     h.ack("started");
     const initial = h.view().active;
-    h.mode(target === "live" ? "manual" : "live");
+    const old = playbackSnapshot(h);
+    h.mode(target === "face" ? "manual" : "face");
+    assert.notEqual(h.view().playbackRevision, old.expectedPlaybackRevision);
+    assert.equal(h.cmd("set-mode", { ...old, mode: target }).ok, false);
     h.mode(target);
     assert.deepEqual(h.view().active, initial);
     assert.equal(h.view().pendingMode, target);
-    assert.equal(h.events("live-start").length, 0);
     h.ack("ended");
+    assert.equal(h.view().active, null);
     h.tick(500);
     assert.equal(h.view().mode, target);
     assert.equal(h.view().progress.next, 1);
-    assert.equal(h.events("live-start").length, target === "live" ? 1 : 0);
-    assert.equal(h.events("play").length, 1);
+    assert.equal(h.events("play").length, target === "manual" ? 1 : 2);
   }
 });
 
-scenario("A13 manual mode after a line or live handback allows subsequent silent navigation", t => {
-  for (const live of [false, true]) {
-    const h = setup(t);
-    h.page();
-    h.ack("started");
-    if (live) {
-      h.control("takeover");
-      h.ack("ended");
-      h.ack("live-started", h.last("live-start"));
-    }
-    h.mode("manual");
-    assert.equal(h.view().pendingMode, "manual");
-    if (live) h.ack("live-ended", h.last("live-end"));
-    else h.ack("ended");
-    assert.equal(h.view().mode, "manual");
-    assert.equal(h.view().pendingMode, null);
-    h.navigate("next");
-    h.tick(1000);
-    assert.equal(h.view().progress.page, 1);
-    assert.equal(h.view().progress.next, 0);
-    assert.equal(h.events("play").length, 1);
-    h.control("resume");
-    assert.equal(h.lookups.at(-1).winner.winnerId, "id-6");
-  }
-});
-
-scenario("A13 handback can cancel an outstanding request and never starts a microphone later", t => {
-  for (const mode of [false, true]) {
-    const h = setup(t);
-    h.page();
-    h.ack("started");
-    if (mode) h.mode("live");
-    else h.control("takeover");
-    h.control("return");
-    h.ack("ended");
-    h.tick(200);
-    assert.equal(h.events("live-start").length, 0);
-    assert.equal(h.view().mode, "auto");
-    assert.equal(h.events("play").length, 2);
-    assert.equal(h.view().progress.next, 1);
-  }
-});
-
-scenario("A13 an old takeover cannot re-arm after cancellation, supersession or a restored panic", t => {
-  for (const cancel of ["return", "auto", "manual", "panic-hide"]) {
-    for (const action of ["takeover", "set-mode"]) {
-      const h = setup(t);
-      h.page();
-      h.ack("started");
-      const key = { ...micSnapshot(h), mode: "live" };
-      h.control(action, key);
-      if (cancel === "auto" || cancel === "manual") h.mode(cancel);
-      else h.control(cancel);
-      if (cancel === "panic-hide") h.control("restore", { panicRevision: h.view().panicRevision });
-      assert.equal(h.view().live, "off");
-      assert.equal(h.cmd(action, key).ok, false);
-      if (h.view().active) h.ack("ended");
-      h.tick(500);
-      assert.equal(h.events("live-start").length, 0);
-    }
-  }
+scenario("A13 manual mode after a line allows subsequent silent navigation", t => {
+  const h = setup(t);
+  h.page();
+  h.ack("started");
+  h.mode("manual");
+  assert.equal(h.view().pendingMode, "manual");
+  h.ack("ended");
+  assert.equal(h.view().mode, "manual");
+  assert.equal(h.view().pendingMode, null);
+  h.navigate("next");
+  h.tick(1000);
+  assert.equal(h.view().progress.page, 1);
+  assert.equal(h.view().progress.next, 0);
+  assert.equal(h.events("play").length, 1);
+  h.control("resume");
+  assert.equal(h.lookups.at(-1).winner.winnerId, "id-6");
 });
 
 scenario("A05 A21 panic does not trap a revealed round on the projection", t => {
@@ -1326,59 +1128,35 @@ scenario("A05 A21 panic does not trap a revealed round on the projection", t => 
   h.control("dismiss", { roundId: draw.roundId, attempt: 1 });
   assert.equal(h.last("operator").action, "dismiss");
   assert.equal(h.avatar().enabled, false);
-  assert.equal(h.cmd("takeover").ok, false);
   h.director.round("completed", draw);
   assert.equal(h.avatar().enabled, false);
   assert.equal(h.view().active, null);
 });
 
-scenario("A13 a failed live start or missing end confirmation never silently resumes the list", t => {
-  for (const failure of ["no-start", "no-end", "engine"]) {
-    const h = setup(t);
-    h.page();
-    h.finish();
-    h.control("takeover");
-    const mic = h.last("live-start");
-    if (failure !== "no-start") h.ack("live-started", mic);
-    if (failure === "no-end") h.control("return");
-    if (failure === "engine") h.ack("live-error", mic, { detail: "取樣中斷" });
-    h.tick(15000);
-    assert.equal(h.view().live, "off");
-    assert.equal(h.view().paused, true);
-    assert.equal(h.view().progress.next, 1);
-    assert.equal(h.events("play").length, 1);
-    assert.equal(h.report("live-started", mic), false);
-  }
-});
-
-scenario("A17 a rejected takeover or duplicate 3A selection preserves the current name and next insert", t => {
-  for (const action of ["takeover", "set-mode"]) {
-    const h = setup(t);
-    h.mode("audio");
-    h.page();
-    h.ack("started");
-    h.control("set-role", { voiceId: "male_host", personality: "calm" });
-    assert.equal(h.director.speak(insert).waiting, true);
-    const before = h.view();
-    assert.equal(before.paused, false);
-    assert.ok(before.pendingRoleId);
-    const result = h.cmd(action, action === "set-mode" ? { mode: "audio" } : micSnapshot(h));
-    assert.equal(result.ok, action === "set-mode");
-    assert.deepEqual(h.view(), before);
-    h.ack("ended");
-    h.tick(150);
-    assert.equal(h.view().active.kind, "insert");
-    h.finish();
-    h.tick(100);
-    assert.equal(h.view().active.kind, "name");
-    assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
-    assert.equal(h.events("live-start").length, 0);
-    assert.deepEqual(h.view().progress.completedIndexes, [0]);
-  }
+scenario("A17 a duplicate 3A selection preserves the current name and next insert", t => {
+  const h = setup(t);
+  h.mode("audio");
+  h.page();
+  h.ack("started");
+  h.control("set-role", { voiceId: "male_host", personality: "calm" });
+  assert.equal(h.director.speak(insert).waiting, true);
+  const before = h.view();
+  assert.equal(before.paused, false);
+  assert.ok(before.pendingRoleId);
+  h.mode("audio");
+  assert.deepEqual(h.view(), before);
+  h.ack("ended");
+  h.tick(150);
+  assert.equal(h.view().active.kind, "insert");
+  h.finish();
+  h.tick(100);
+  assert.equal(h.view().active.kind, "name");
+  assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
+  assert.deepEqual(h.view().progress.completedIndexes, [0]);
 });
 
 scenario("A17 keeping 3A while returning to the rig cancels just that request", t => {
-  for (const mode of ["manual", "auto", "live", "face", "upper", "full"]) {
+  for (const mode of ["manual", "auto", "face", "upper", "full"]) {
     const h = setup(t);
     h.mode("audio");
     h.page();
@@ -1390,13 +1168,12 @@ scenario("A17 keeping 3A while returning to the rig cancels just that request", 
     h.mode("audio");
     assert.deepEqual(h.view().active, cue);
     assert.equal(h.view().pendingMode, null);
-    if (mode === "live") assert.notEqual(h.view().liveRevision, queued.liveRevision);
+    assert.notEqual(h.view().playbackRevision, queued.playbackRevision);
     h.ack("ended");
     h.tick(150);
     assert.equal(h.last().noRig, true);
     assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
     assert.equal(h.view().mode, "audio");
-    assert.equal(h.events("live-start").length, 0);
   }
 });
 
@@ -1439,7 +1216,6 @@ scenario("A17 three explicit no-rig fallbacks at cold start and mid-name, no aut
       assert.equal(h.view().noRig, true);
       assert.equal(h.view().progress.next, offset);
       assert.equal(h.avatar().activeAwardHighlightIndex, -1);
-      assert.equal(h.cmd("takeover").ok, false);
       if (midName) assert.equal(h.report("ended"), false);
       if (mode === "audio") {
         h.control("resume");
@@ -1458,7 +1234,6 @@ scenario("A17 three explicit no-rig fallbacks at cold start and mid-name, no aut
       assert.equal(h.view().paused, true);
       assert.equal(h.view().progress.next, offset + Number(mode === "audio"));
       assert.equal(h.events("play").length, plays + Number(mode === "audio"));
-      assert.equal(h.events("live-start").length, 0);
     }
   }
 });
@@ -1476,23 +1251,6 @@ scenario("A02 a projector cannot report failure before a clip has actually been 
   assert.equal(early, false);
   assert.equal(result.ok, true);
   h.finish();
-});
-
-scenario("A03 takeover in the short gap after a name cancels the queued interjection just like mid-name takeover", async t => {
-  for (const duringGap of [false, true]) {
-    const h = setup(t);
-    h.page();
-    h.ack("started");
-    assert.equal((await h.director.speak(insert)).waiting, true);
-    if (duringGap) h.ack("ended");
-    h.control("takeover");
-    if (!duringGap) h.ack("ended");
-    h.ack("live-started", h.last("live-start"));
-    h.control("return");
-    h.ack("live-ended", h.last("live-end"));
-    assert.equal(h.view().active.kind, "name");
-    assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
-  }
 });
 
 scenario("A04 every supported role combination reaches the clip selector without overwriting another control", async t => {
@@ -1572,28 +1330,22 @@ scenario("A02 a reveal during a reserved gap does not jump in front of a queued 
   assert.deepEqual(h.lookups.map(row => row.clipKey), ["lottery_open_P1", "sample", "lottery_congrats_single_P1"]);
 });
 
-scenario("A13 manual or live handoff cancels a reserved card and leaves no deferred playback", async t => {
-  for (const target of ["manual", "live"]) {
-    for (const duringGap of [false, true]) {
-      const h = setup(t);
-      h.page();
-      h.ack("started");
-      await h.director.speak(insert);
-      if (duringGap) h.ack("ended");
-      h.mode(target);
-      assert.equal(h.view().queued, "");
-      if (!duringGap) {
-        assert.equal((await h.director.speak(insert)).ok, false);
-        h.ack("ended");
-      }
-      if (target === "live") {
-        h.ack("live-started", h.last("live-start"));
-        h.control("return");
-        h.ack("live-ended", h.last("live-end"));
-      } else h.mode("auto");
-      h.tick(300);
-      assert.deepEqual(h.lookups.map(row => row.winner?.winnerId), ["id-0", "id-1"]);
+scenario("A13 manual mode cancels a reserved card and leaves no deferred playback", async t => {
+  for (const duringGap of [false, true]) {
+    const h = setup(t);
+    h.page();
+    h.ack("started");
+    await h.director.speak(insert);
+    if (duringGap) h.ack("ended");
+    h.mode("manual");
+    assert.equal(h.view().queued, "");
+    if (!duringGap) {
+      assert.equal((await h.director.speak(insert)).ok, false);
+      h.ack("ended");
     }
+    h.mode("auto");
+    h.tick(300);
+    assert.deepEqual(h.lookups.map(row => row.winner?.winnerId), ["id-0", "id-1"]);
   }
 });
 
@@ -1663,7 +1415,7 @@ scenario("A03 only distinct acknowledged positions on the current page count as 
   assert.deepEqual(h.view().progress.completedIndexes, []);
 });
 
-scenario("A03 A13 display-only, stop and movie holds survive both microphone paths and another card", async t => {
+scenario("A03 A13 display-only, stop and movie holds survive mode changes and another card", async t => {
   for (const cause of ["display", "movie", "pause", "panic", "lost"]) {
     for (const changeMode of [false, true]) {
       const h = setup(t);
@@ -1681,11 +1433,7 @@ scenario("A03 A13 display-only, stop and movie holds survive both microphone pat
         h.channel.presence({stageId:"replacement"});
       }
       const before = h.view().progress;
-      if (changeMode) h.mode("live");
-      else h.control("takeover");
-      h.ack("live-started", h.last("live-start"));
-      h.control("return");
-      h.ack("live-ended", h.last("live-end"));
+      if (changeMode) h.mode("manual");
       assert.equal(h.view().paused, true, cause);
       h.mode("auto");
       assert.equal((await h.director.speak(insert)).ok, true);
@@ -1750,15 +1498,10 @@ scenario("A05 only the current emergency stop can be restored, even after restar
 });
 
 scenario("A04 stopped standalone performances release their pending role before the next cue", async t => {
-  for (const reason of ["pause", "manual", "movie", "lost", "live-error", "panic"]) {
+  for (const reason of ["pause", "manual", "movie", "lost", "panic"]) {
     const h = setup(t);
-    if (reason === "live-error") {
-      h.control("takeover");
-      h.ack("live-started", h.last("live-start"));
-    } else {
-      await h.director.speak(insert);
-      h.ack("started");
-    }
+    await h.director.speak(insert);
+    h.ack("started");
     h.control("set-voice", { voiceId:"male_host" });
     h.control("set-role", { personality:"warm" });
     assert.equal(h.avatar().voiceId, "female_lively");
@@ -1775,7 +1518,6 @@ scenario("A04 stopped standalone performances release their pending role before 
       h.channel.presence({ stageId:"main", release:true });
       h.channel.presence({ stageId:"backup" });
     }
-    if (reason === "live-error") h.ack("live-error", h.last("live-start"));
     if (reason === "panic") {
       h.control("panic-hide");
       assert.equal(h.avatar().voiceId, "female_lively");
@@ -1784,7 +1526,6 @@ scenario("A04 stopped standalone performances release their pending role before 
     h.tick(1500);
     assert.equal(h.view().active, null, reason);
     assert.equal(h.view().pendingRole, null, reason);
-    assert.equal(h.view().live, "off", reason);
     assert.equal((await h.director.speak(insert)).ok, true);
     assert.equal(h.last().voiceId, "male_host", reason);
     assert.equal(h.last().personality, "warm", reason);
@@ -1805,17 +1546,19 @@ scenario("A04 stopping an award keeps its role locked until the section exits", 
   assert.equal(h.avatar().voiceId, "male_host");
 });
 
-scenario("A13 an explicit switch to auto supersedes a second console's pending microphone", t => {
+scenario("A13 an explicit switch to auto supersedes a second console's pending manual mode", t => {
   const h = setup(t);
   h.page();
   h.ack("started");
-  h.control("takeover");
-  assert.equal(h.view().pendingLive, true);
+  const before = playbackSnapshot(h);
+  h.mode("manual");
+  const queued = playbackSnapshot(h);
+  assert.notDeepEqual(queued, before);
   h.mode("auto");
-  assert.equal(h.view().pendingLive, false);
+  assert.equal(h.view().pendingMode, null);
+  assert.notDeepEqual(playbackSnapshot(h), queued);
   h.ack("ended");
   h.tick(150);
-  assert.equal(h.events("live-start").length, 0);
   assert.equal(h.lookups.at(-1).winner.winnerId, "id-1");
 });
 
@@ -1849,6 +1592,7 @@ scenario("A10 a name keeps its pose through load and playback, then accepts the 
   const id = h.view().active.id;
   const before = h.events("config").length;
   assert.match(h.cmd("set-expression",photo).error,/讀名/);
+  assert.match(h.cmd("set-expression",{ leftEye: "closed" }).error,/讀名/);
   h.ack("started");
   assert.equal(h.cmd("set-expression",photo).ok,false);
   assert.equal(h.view().active.id,id);
@@ -1972,24 +1716,19 @@ scenario("H1+H2 director forwards canonical visemes, blanks optional top-level n
   assert.equal(playOpen.text, visemeClip.spokenText);
 });
 
-scenario("AEC/NS toggle plumbs cleanly through director and stageChannel while enforcing idle guard", t => {
+scenario("output and camera changes are forwarded only on an idle stage", t => {
   const h = setup(t);
-  h.control("set-devices", { input: "mic-1", output: "spk-1", camera: "", aecNs: false });
-  assert.equal(h.last("operator").aecNs, false);
-  h.control("set-aec-ns", { aecNs: true });
-  assert.equal(h.last("operator").action, "set-aec-ns");
-  assert.equal(h.last("operator").aecNs, true);
-  assert.equal(h.cmd("set-aec-ns", { aecNs: "yes" }).ok, false);
+  const selected = { output: "spk-1", camera: "cam-1" };
+  h.control("set-devices", selected);
+  for (const key of Object.keys(selected)) assert.equal(h.last("operator")[key], selected[key]);
 
   const beforeRev = h.channel.view().revision;
-  h.channel.presence({ stageId: "main", stats: { selected: { input: "mic-1", output: "spk-1", camera: "", aecNs: false } } });
-  assert.equal(h.channel.view().selected.aecNs, false);
+  h.channel.presence({ stageId: "main", stats: { selected } });
+  assert.deepEqual(h.channel.view().selected, selected);
   assert.ok(h.channel.view().revision > beforeRev);
 
-  // Blocked while live mic is active
-  h.control("takeover");
-  h.ack("live-started", h.last("live-start"));
-  assert.equal(h.cmd("set-aec-ns", { aecNs: true }).ok, false);
+  h.page();
+  assert.equal(h.cmd("set-devices", selected).ok, false);
 });
 
 scenario("installed roles guard partial mutations and recheck queued tuples on commit", async t => {
@@ -2024,4 +1763,52 @@ scenario("demo voice performances retain independent mood controls", async t => 
   h.control("set-role", { personality: "formal" });
   h.control("set-emotion", { emotion: "touched" });
   assert.equal(h.director.role().emotion, "touched");
+});
+
+scenario("mocap mapping changes are atomic and independent of camera, expression and pose", t => {
+  const h = setup(t);
+  assert.equal(h.view().autoGestureSwap, true);
+  assert.equal(h.view().micLocked, false);
+  for (const fields of [{}, { micLocked: 1 }, { autoGestureSwap: "false", micLocked: true },
+    { autoGestureSwap: false, micLocked: null }]) assert.equal(h.cmd("set-mocap-config", fields).ok, false);
+  assert.equal(h.events("config").length, 0);
+  h.control("set-expression", { expression: "sleepy", props: ["arm_R_wave", "prop_party_shades"] });
+  assert.equal(h.last("config").config.replaceGesture, true);
+  h.control("set-expression", { leftEye: "closed", rightEye: "heart", mouth: "normal" });
+  const face = h.last("config").config;
+  assert.equal(face.expression, "sleepy");
+  assert.equal(face.leftEye, "closed");
+  assert.equal(face.rightEye, "heart");
+  assert.equal(face.mouth, "normal");
+  for (const key of ["replaceGesture", "keyframes", "props", "motionPreset"]) assert.ok(!(key in face));
+  h.control("set-mocap-config", { micLocked: true });
+  h.control("set-mocap-config", { autoGestureSwap: false });
+  assert.deepEqual(h.last("config").config, { mode: h.view().mode, mappingOnly: true, micLocked: true, autoGestureSwap: false });
+  h.control("set-expression", { expression: "sleepy" });
+  const preset = h.last("config").config;
+  assert.equal(preset.leftEye, "inherit");
+  assert.equal(preset.mouth, "inherit");
+  assert.equal(preset.micLocked, true);
+  assert.equal(preset.autoGestureSwap, false);
+  assert.ok(!("props" in preset));
+});
+
+scenario("live toggles in camera modes never start a camera and defer while video or a fallback owns output", t => {
+  const h = setup(t);
+  h.mode("upper");
+  assert.equal(h.last("config").config.startCamera, true);
+  h.control("set-mocap-config", { micLocked: true });
+  assert.deepEqual(h.last("config").config, { mode: "upper", micLocked: true, autoGestureSwap: true, mappingOnly: true });
+  h.video(true);
+  const beforeVideo = h.events("config").length;
+  h.control("set-mocap-config", { autoGestureSwap: false });
+  assert.equal(h.events("config").length, beforeVideo);
+  h.video(false);
+  h.mode("human");
+  const beforeHuman = h.events("config").length;
+  h.control("set-mocap-config", { micLocked: false });
+  assert.equal(h.events("config").length, beforeHuman);
+  h.mode("manual");
+  assert.equal(h.last("config").config.autoGestureSwap, false);
+  assert.equal(h.last("config").config.micLocked, false);
 });

@@ -104,7 +104,7 @@ test("monitor is opt-in, renews at 900 ms, accepts only its token and clears sta
   assert.equal(h.timers.size, 0);
   h.start();
   h.start();
-  const beat = { type: "preview-heartbeat", enabled: true, token: "private-1" };
+  const beat = { type: "preview-heartbeat", enabled: true, token: "private-1", previewMode: "skeleton" };
   h.tick(899);
   assert.deepEqual(h.messages, [beat]);
   h.tick(1);
@@ -123,7 +123,7 @@ test("monitor is opt-in, renews at 900 ms, accepts only its token and clears sta
   assert.equal(h.status().receiving, false);
   assert.deepEqual(h.clears.at(-1), [0, 0, 320, 180]);
   h.stop();
-  assert.deepEqual(h.messages.at(-1), { ...beat, enabled: false });
+  assert.deepEqual(h.messages.at(-1), { type: beat.type, token: beat.token, enabled: false });
   assert.equal(h.timers.size, 0);
   assert.equal(h.closed(), 1);
 });
@@ -150,7 +150,7 @@ test("camera off pauses requests, resume rotates tokens, panic and disconnect in
   await next;
   assert.equal(closed, 2);
   assert.equal(h.draws.length, 0);
-  assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "stopped" });
+  assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "stopped", previewMode: "skeleton" });
   assert.deepEqual(h.clears.at(-1), [0, 0, 320, 180]);
   sync({});
   h.start();
@@ -182,7 +182,7 @@ test("an unavailable local channel leaves preview off without starting timers", 
     setInterval: () => assert.fail("unexpected heartbeat")
   });
   controller.start();
-  assert.deepEqual(status, { enabled: false, receiving: false, reason: "unsupported" });
+  assert.deepEqual(status, { enabled: false, receiving: false, reason: "unsupported", previewMode: "skeleton" });
 });
 
 const source = file => fs.readFileSync(path.join(__dirname, file), "utf8");
@@ -205,7 +205,7 @@ test("stop and panic invalidate frames even when channel and canvas teardown fai
     assert.equal(h.timers.size, 0);
     await receive({ data: { type: "preview-frame", token: "private-1", bytes: new ArrayBuffer(8) } });
     assert.equal(decoded, 0);
-    assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "stopped" });
+    assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "stopped", previewMode: "skeleton" });
   }
 });
 
@@ -216,7 +216,7 @@ test("lost drawing context releases the decoded bitmap and reports decode-error"
   h.canvas.getContext = () => null;
   await h.send();
   assert.equal(closed, 1);
-  assert.deepEqual(h.status(), { enabled: true, receiving: false, reason: "decode-error" });
+  assert.deepEqual(h.status(), { enabled: true, receiving: false, reason: "decode-error", previewMode: "skeleton" });
 });
 
 test("heartbeat failure on start, renewal or resume shuts down preview", () => {
@@ -230,7 +230,7 @@ test("heartbeat failure on start, renewal or resume shuts down preview", () => {
     if (phase === "renew") h.tick(900);
     assert.equal(h.closed(), 1);
     assert.equal(h.timers.size, 0);
-    assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "unsupported" });
+    assert.deepEqual(h.status(), { enabled: false, receiving: false, reason: "unsupported", previewMode: "skeleton" });
   }
 });
 
@@ -261,7 +261,7 @@ test("only the private relay handles preview bytes and no host opens a video dev
   for (const file of ["../admin/cameraPreview.js", "../admin/director.js"]) {
     assert.doesNotMatch(source(file), /getUserMedia/);
   }
-  assert.doesNotMatch(projection, /getUserMedia\([^)]*video:\s*true/);
+  assert.doesNotMatch(projection, /getUserMedia/);
 });
 
 // Run the real ownership, message and shutdown handlers with local browser doubles.
@@ -284,7 +284,7 @@ async function stageRelay() {
     },
     require: id => id === "./frameMeter.cjs" ? { frameMeter() {} } : require(id),
     createMcAudio: () => ({
-      active: () => null, quiet: () => true, invalidateCheck() {}, hide() {}, panicCut() {}
+      active: () => null, quiet: () => true, hide() {}, panicCut() {}
     }),
     async fetch(url, options) {
       requests.push(options.body);
@@ -304,8 +304,8 @@ async function stageRelay() {
     protocol: 2, characterId: "onigiri_mc", stageInstance: "rig", ...data
   }, ...event });
   const rig = (type, status) => send({ type, status, externalAudio: true, role: "stage_primary" });
-  const heartbeat = (value = token, enabled = true) =>
-    channel.onmessage({ data: { type: "preview-heartbeat", token: value, enabled } });
+  const heartbeat = (value = token, enabled = true, previewMode) =>
+    channel.onmessage({ data: { type: "preview-heartbeat", token: value, enabled, previewMode } });
   const frame = (fields, event) => send({
     type: "AVATAR_STAGE_CAMERA_PREVIEW", token, width: 320, height: 180, mime: "image/jpeg",
     bytes: new ArrayBuffer(8), tracking: fresh, at: 123, ...fields
@@ -330,6 +330,7 @@ test("relay filters origins, instances, leases, tokens and byte sizes before for
   assert.equal(enable.type, "AVATAR_STAGE_PREVIEW");
   assert.equal(enable.stageInstance, "rig");
   assert.equal(enable.enabled, true);
+  assert.equal(enable.previewMode, "skeleton");
   h.heartbeat("other-token", false);
   h.frame({}, { origin: "https://other.invalid" });
   h.frame({}, { source: {} });
@@ -341,7 +342,7 @@ test("relay filters origins, instances, leases, tokens and byte sizes before for
   h.frame();
   assert.equal(h.broadcasts.length, 1);
   assert.equal(h.broadcasts[0].type, "preview-frame");
-  assert.equal(h.broadcasts[0].tracking, fresh);
+  for (const key of Object.keys(fresh)) assert.equal(h.broadcasts[0].tracking[key], true);
   assert.equal(h.broadcasts[0].bytes.byteLength, 8);
   await h.timer(36)();
   assert.doesNotMatch(h.requests.join(""), /private-token|bytes|tracking|preview-frame/);
@@ -374,4 +375,105 @@ test("expiry, close, camera loss, renderer loss, panic, revoke and pagehide disa
     assert.equal(h.broadcasts[0].type, "preview-stopped");
     assert.equal(h.broadcasts[0].token, "private-token");
   }
+});
+
+test("switching modes rotates tokens, paints black and discards delayed video decodes", async () => {
+  let finish, decoded = 0, disposed = 0;
+  const h = monitor(() => { decoded++; return new Promise(resolve => { finish = resolve; }); });
+  const ctx = h.canvas.getContext();
+  const paints = [];
+  ctx.fillRect = (...args) => paints.push([ctx.fillStyle, ...args]);
+  assert.equal(h.getPreviewMode(), "skeleton");
+  h.start();
+  assert.equal(h.setPreviewMode("video"), "video");
+  assert.equal(h.messages[1].enabled, false);
+  assert.equal(h.messages[2].token, "private-2");
+  assert.equal(h.messages[2].previewMode, "video");
+  const pending = h.send({ token: "private-2", tracking: { previewMode: "video" } });
+  assert.equal(h.setPreviewMode("unknown"), "skeleton");
+  assert.equal(h.messages[3].enabled, false);
+  assert.equal(h.messages[4].token, "private-3");
+  assert.equal(h.messages[4].previewMode, "skeleton");
+  h.setPreviewMode("skeleton");
+  assert.equal(h.messages.length, 5);
+  assert.equal(paints.length, 3);
+  assert.deepEqual(paints.at(-1), ["#000000", 0, 0, 320, 180]);
+  finish({ close() { disposed++; } });
+  await pending;
+  await h.send({ token: "private-3", tracking: { previewMode: "video" } });
+  await h.send({ token: "private-2" });
+  assert.equal(decoded, 1);
+  assert.equal(disposed, 1);
+  assert.equal(h.draws.length, 0);
+  h.stop();
+});
+
+test("camera-stopped retires video before SSE catches up without an immediate heartbeat", async () => {
+  let finish, decoded = 0;
+  const bitmap = new Promise(resolve => { finish = resolve; });
+  const h = monitor(() => { decoded++; return bitmap; });
+  h.start();
+  h.setPreviewMode("video");
+  const { token } = h.messages.at(-1);
+  const before = h.messages.length;
+  const ctx = h.canvas.getContext();
+  const paints = [];
+  ctx.fillRect = (...args) => paints.push([ctx.fillStyle, ...args]);
+  const pending = h.send({ token, tracking: { previewMode: "video" } });
+
+  await h.send({ type: "preview-stopped", reason: "camera-stopped", token });
+  assert.equal(h.messages.length, before);
+  assert.equal(h.getPreviewMode(), "skeleton");
+  assert.deepEqual(h.status(), {
+    enabled: true, receiving: false, reason: "camera-stopped", previewMode: "skeleton"
+  });
+  assert.deepEqual(paints, [["#000000", 0, 0, 320, 180]]);
+  finish({ close() {} });
+  await pending;
+  // No mode tag, so only the retired token can block this late frame.
+  await h.send({ token });
+  assert.equal(decoded, 1);
+  assert.equal(h.draws.length, 0);
+  h.tick(900);
+  assert.equal(h.messages.length, before + 1);
+  assert.notEqual(h.messages.at(-1).token, token);
+  assert.equal(h.messages.at(-1).previewMode, "skeleton");
+  h.stop();
+});
+
+test("video never survives a stop, replacement, panic, camera exit or disconnection", async () => {
+  for (const stop of [h => h.stop(), h => h.send({ type: "preview-stopped", reason: "replaced", token: "private-2" }),
+    ...[{ panic: true }, { connected: false }, { cameraActive: false }].map(extra =>
+      h => h.syncContext({ connected: true, cameraActive: true, ...extra }))]) {
+    const h = monitor();
+    h.start();
+    h.setPreviewMode("video");
+    await stop(h);
+    assert.equal(h.getPreviewMode(), "skeleton");
+    assert.equal(h.status().previewMode, "skeleton");
+    assert.equal(h.timers.size, 0);
+    h.stop();
+  }
+  const h = monitor();
+  h.setPreviewMode("video");
+  h.stop();
+  assert.equal(h.status().previewMode, "skeleton");
+});
+
+test("relay blocks late video frames and forwards only safe preview tracking", async () => {
+  const h = await stageRelay();
+  h.heartbeat(undefined, true, "video");
+  assert.equal(h.posts.at(-1).previewMode, "video");
+  h.frame({ tracking: { previewMode: "video" } });
+  h.heartbeat(undefined, true, "invalid");
+  h.frame({ tracking: { previewMode: "video" } });
+  assert.equal(h.broadcasts.length, 1);
+  h.frame({ tracking: { landmarks: [1], pose: [2], overlayLandmarks: [3], hands: [], bytes: {}, face: true,
+    activeGesture: "thumbs_up", activeGestureLabel: "\n讚", rearm: ["pose", {}], delegates: { pose: "CPU", face: [] } } });
+  const tr = h.broadcasts.at(-1).tracking;
+  assert.equal(tr.face, true);
+  assert.equal(tr.activeGestureLabel, "讚");
+  assert.deepEqual([...tr.rearm], ["pose"]);
+  assert.deepEqual({ ...tr.delegates }, { pose: "CPU" });
+  for (const key of ["landmarks", "pose", "hands", "overlayLandmarks", "bytes"]) assert.ok(!(key in tr));
 });

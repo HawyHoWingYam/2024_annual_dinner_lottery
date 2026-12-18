@@ -2,7 +2,7 @@
 
 可用[本機示範錄影](showcase.md)把一段女聲倒數、十人抽獎、男聲讀名及邀請合照錄成有聲影片。
 
-`artifacts/demo-speech-v1/` 只供 `e2e/show-server.cjs` 的固定虛構場次。此目錄只在本機保留，Git 不包含音檔。已有 `manifest.json` 和 `audio/` 時，用 `-NoVoice` 播放示範不需安裝 Python、連網、下載語音或重新合成。
+`artifacts/demo-speech-v1/` 只供 `e2e/show-server.cjs` 的固定虛構場次。此目錄只在本機保留，Git 不包含音檔。已有 `manifest.json` 和 `audio/` 時，播放示範不需安裝 Python、連網、下載語音或重新合成。
 
 - 測試場次有 32 位虛構參加者、3 件獎品和 4 個頒獎部分。只有頒獎的 20 個位置會讀名，重複的部門和讀法會共用同一段。開獎和祝賀使用通用短句，獎品留在畫面。
 - 明亮女聲及男聲各有 5 種性格、7 種情緒，共 70 組。770 段角色對白加 32 段虛構讀名，合共 802 個 WAV，對應 1,580 個播報位置。讀名按聲線共用。額外的溫暖女聲不在這套示範人聲中。
@@ -11,7 +11,7 @@
 
 ## 直接試聽
 
-在抽獎專案執行 `.\start-show.ps1 -Rehearsal -DemoVoices -NoVoice`。等候 `ready`，開啟終端列出的 Stage 及 Admin 網址，在投影手動解鎖，管理台會顯示「隔離綵排」。試用聲卡及頒獎姓名時可切換性格和情緒。詳見 [Windows 啟動器](start-show.md)。
+在抽獎專案執行 `.\start-show.ps1 -Rehearsal -DemoVoices`。等候 `ready`，開啟終端列出的 Stage 及 Admin 網址，在投影手動解鎖，管理台會顯示「隔離綵排」。試用聲卡及頒獎姓名時可切換性格和情緒。詳見 [Windows 啟動器](start-show.md)。
 
 ## 示範備播
 
@@ -21,11 +21,11 @@
 
 ```powershell
 node server/scripts/demo_backup.cjs --check
-.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup -NoVoice -CheckOnly
-.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup -NoVoice
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup -CheckOnly
+.\start-show.ps1 -Rehearsal -DemoVoices -DemoBackup
 ```
 
-啟動後先確認後台顯示示範備播及裝置鎖定。先聽倒數，再手動揀 3A，試開獎及宣讀姓名。要測試即時變聲，須先備妥[變聲環境](whole-handoff.md#即場變聲與離線對照)，預檢及啟動都把 `-NoVoice` 換成 `-EnableDevices`，再手動接手。換掉任何一個示範選項時必須開新場次，避免沿用舊備播。缺檔或音檔資料不符時，請先修復示範庫，不會靜默改播測試音。
+啟動後確認示範備播及裝置鎖定。先聽倒數，再選 3A 備播，試開獎及讀名。改用其他示範選項須開新場次。缺檔或音檔資料不符時請先修復示範庫。
 
 ### 缺少 MP3 時才製作
 
@@ -38,7 +38,7 @@ node --test server/demoBackup.test.js
 python -B -X utf8 e2e/crew.py --dist artifacts/e2e-static --out artifacts/crew-demo-01
 ```
 
-第二行需要兩套示範音庫、前端建置、配對 Studio、測試瀏覽器及本機變聲服務環境。只使用虛擬輸入，逐一驗證兩種人手配置、六種角色模式及三個應急選項。單獨驗證 70 組主版及預設測試音，見下面的雙窗測試。要用同一句話比較角色和表情，可開[離線試音室](voice-preview.md)。
+第二行需要兩套示範音庫、前端建置、配對 Studio 及測試瀏覽器。只使用虛擬輸入，逐一驗證兩種人手配置、五種角色模式及三個應急選項。單獨驗證 70 組主版及預設測試音，見下面的雙窗測試。要用同一句話比較角色和表情，可開[離線試音室](voice-preview.md)。
 
 ## 啟動器接入
 
@@ -63,7 +63,7 @@ fs.writeFileSync(demoMarker, VERSION, {flag:"wx"});
 node server/scripts/demo_speech.cjs names --publicEdge
 ```
 
-**離線製作**需要本機 `artifacts/hk-show-review-01/public-70b/` 的 `metrics.json` 和 `takes/`，以及剛才的 `artifacts/demo-speech-v1/names/`。不需要任何演出核音頁、私人名單、正式快取或讀名。若缺少公開對白，參閱[完整公開對白的製作步驟](voice-production.md#在本機製作新一批)，把公開輸出位置設為上述 `public-70b`。製作程式直接呼叫 `python`，請確認指向已備妥 `pilot_mix.py` 依賴的 Python 3.12。下例假設本機依賴放在 `artifacts/voice-tools`。
+**離線製作**需要本機 `artifacts/hk-show-review-01/public-70b/` 的 `metrics.json` 和 `takes/`，以及剛才的 `artifacts/demo-speech-v1/names/`。不需要任何演出核音頁、私人名單、正式快取或讀名。若缺少公開對白，參閱[完整公開對白的製作步驟](voice-production.md#在本機製作新一批)，把公開輸出位置設為上述 `public-70b`。製作程式直接呼叫 `python`，請確認指向已備妥 `offline_audio_utils.py` 依賴的 Python 3.12。下例假設本機依賴放在 `artifacts/voice-tools`。
 
 ```powershell
 $env:PYTHONPATH = (Resolve-Path -LiteralPath "artifacts/voice-tools").Path
@@ -90,7 +90,7 @@ npm --prefix product run build -- --output-path "$PWD/artifacts/e2e-static"
 python -B -X utf8 e2e/rehearsal.py --suite demo --dist artifacts/e2e-static --out artifacts/demo-check-01
 ```
 
-預設在主庫的上一層尋找 `langcore-live2d-studio`，可加 `--studio` 指定本機路徑。測試起動 Studio 和隔離場次，只允許本機瀏覽器請求，不會啟動即時變聲或取用實體收音、相機。測試完結後，臨時場次會清除。
+預設在主庫的上一層尋找 `langcore-live2d-studio`，可加 `--studio` 指定本機路徑。測試起動 Studio 和隔離場次，只允許本機瀏覽器請求，不會取用實體相機。測試完結後，臨時場次會清除。
 
 1. 先從隔離快取核對全部 70 組、1,580 個位置及 802 份 WAV 的摘要與時間，並檢查控台顯示「隔離綵排」、「男女聲 70 組試聽」、「備援為測試音」及裝置鎖定提示。
 2. 在控台依次選女聲鬼馬興奮、男聲大方感動，各播一段相同倒數，再用男聲讀出 B1 的一個虛構名字。逐段比對投影實際收到的音檔、瀏覽器聲音分析器、角色起動、姓名高亮，以及播畢確認。這三段合計約 12 秒，另需服務起動、檔案核對及截圖時間。

@@ -10,10 +10,10 @@ Keep the show operable offline and isolate rehearsals from event data.
   with GSAP 3.15 and PostCSS.
 - `server/server.js` uses CommonJS and Express 4. CSV inputs live in `server/data/*.csv`.
   Keep the atomic snapshot, backup and audit CSV together in `server/cache/`.
-- For Python 3.12 voice inference, keep separate CPU and GPU ONNX environments under
-  `artifacts/mc-onnx/`. Use the corresponding `server/scripts/requirements-voice*.txt`.
-  Set `HF_HUB_OFFLINE=1` offline. Blackwell (`sm_120`) needs a separate PyTorch 2.7+
-  environment with CUDA 12.8. Never copy the laptop's CUDA 12.4 venv.
+- Use Python 3.12 for offline production with `server/scripts/offline_audio_utils.py`.
+  Follow `server/scripts/requirements-offline-tts-gpu.txt` for Blackwell. The Xiaomi bridge is camera-only.
+- Keep the eight modes in order. `Shift+1` Face (`face`), `Shift+2` Upper (`upper`), `Shift+3` Full (`full`), `Shift+4` Manual (`manual`), `Shift+5` Auto (`auto`), `Shift+6` 3A Edge (`audio`), `Shift+7` 3B Video (`video`), `Shift+8` 3C Human (`human`).
+  Use `playbackRevision` as `expectedPlaybackRevision` for guarded commands.
 
 ## Stage and draw rules
 
@@ -34,7 +34,7 @@ Keep the show operable offline and isolate rehearsals from event data.
 ## Optional services and failover
 
 - **ADR-0003** keeps Stage, Lottery, Awards and Video Deck usable without Studio,
-  live VC, camera or internet TTS. Preserve local multilingual audio playback.
+  camera or internet TTS. Preserve local multilingual audio playback.
 - Keep AGPL source in `../langcore-live2d-studio` (Vite, React, TypeScript, WebGL2).
   Never copy it here. Use only local HTTP at `http://127.0.0.1:5173/api/agent/*`
   and iframe `postMessage` at `/?mode=pet&character=onigiri_mc&stage=1`.
@@ -65,7 +65,7 @@ Run individual commands from the repository root. Choose one launch mode after p
 .\start-show.ps1 -Offline -CheckOnly
 .\start-show.ps1 -Offline -Inference auto
 .\start-show.ps1 -Offline -Inference cpu
-.\start-show.ps1 -Rehearsal -NoStudio -NoVoice
+.\start-show.ps1 -Rehearsal -NoStudio
 ```
 
 For event backups, substitute a fresh name and the recorded SHA-256 hash.

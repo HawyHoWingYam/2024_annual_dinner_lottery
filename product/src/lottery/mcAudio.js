@@ -1,4 +1,3 @@
-import { openConvertedInput } from "./voiceInput";
 const { decodedMotion } = require("./cueBeats.cjs");
 
 const SFX_DUCK_GAIN = 10 ** (-8 / 20); // -8 dB ducking during MC speech
@@ -45,7 +44,7 @@ function createAudioContext() {
 }
 
 // Separated 3-branch Web Audio graph:
-//   (a) speechSource / live -> limiter -> speechGain -> speechAnalyser (mouth RMS ONLY) -> emergencyOutputGain
+//   (a) speechSource -> limiter -> speechGain -> speechAnalyser (mouth RMS ONLY) -> emergencyOutputGain
 //   (b) sfxSource -> sfxGain (independent volume/mute, -8 dB speech ducking) -> emergencyOutputGain
 //   (c) emergencyOutputGain -> outputMonitor -> ctx.destination
 // SFX NEVER feeds speechAnalyser, and panicCut() unconditionally silences all branches.
@@ -60,8 +59,6 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
   let pendingRoute;
   let current = null;
   let generation = 0;
-  let workletLoaded = null;
-  let testedRoute = "";
   let panicked = false;
   let sfxMuted = false;
   let sfxVolume = 0.75;
@@ -69,19 +66,14 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
   const activeSfx = new Set();
   const pendingSfx = new Set();
   const sfxCache = new Map();
-  const routeId = voiceId => {
-    const { port, input, output, voiceTrim, aecNs } = selected();
-    return JSON.stringify([voiceId, port, input, output, voiceTrim?.[voiceId] ?? 0, aecNs !== false]);
-  };
   let raf = 0;
   let timer = 0;
   const outputActive = () => audioUnlocked() && !isClosedContext(ctx) && ctx.state === "running";
   const isCurrent = item => current === item && item.gen === generation && isOutput();
   const speechAudible = () => Boolean(current && !current.cue.silent);
   const samples = new Float32Array(512);
-  const S = { audioReady: false, silent: true, engine: "" };
+  const S = { audioReady: false, silent: true };
   const update = info => {
-    if (info.liveReady === false && !info.profileRevision) S.profileRevision = "";
     Object.assign(S, info);
     status(S);
   };
@@ -163,19 +155,8 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     scheduleGain(sfxGain?.gain, targetSfxLevel(), { immediate, rampSec: 0.03 });
   }
 
-  function invalidateCheck(voiceId, { trimOnly = false } = {}) {
-    if (voiceId && testedRoute === routeId(voiceId)) return;
-    if (current?.checking && current.route !== routeId(voiceId)) cut();
-    testedRoute = "";
-    // A trim edit requires a new sound check, but still belongs to the verified model.
-    if (S.liveReady || (S.profileRevision && S.profileVoiceId !== voiceId)) {
-      update({ liveReady: false, profileRevision: trimOnly && S.profileVoiceId === voiceId ? S.profileRevision : "",
-        glitches: undefined, vcMs: undefined, vcPeakMs: undefined });
-    }
-  }
-
-  function cutSpeech(keepLive = false) {
-    if (keepLive && current?.live) return;
+  // Replacing a speech cue leaves active SFX playing.
+  function cut() {
     // Close the speech branch synchronously before cancelling requests, animation or status.
     scheduleGain(speechGain?.gain, 0);
     const previous = current;
@@ -185,19 +166,12 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     clearTimeout(timer);
     previous?.abort.abort();
     if (previous) {
-      try { previous.release?.(); } catch {}
-      try { previous.liveNode?.disconnect?.(); } catch {}
       releaseSource(previous.source);
-      previous.source = previous.liveNode = previous.release = null;
+      previous.source = null;
     }
     if (previous && !previous.done) frame(previous.cue, "interrupted", 0, 0, 0);
     if (previous) update({ silent: true });
     if (!panicked) applySfxGain();
-  }
-
-  // Routine speech replacement / completion. Never kills active SFX stingers.
-  function cut(keepLive = false) {
-    cutSpeech(keepLive);
   }
 
   function stopSfx() {
@@ -213,12 +187,12 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
   }
 
   // Unconditional emergency mute: synchronously zeroes emergencyOutputGain, sfxGain,
-  // and speechGain, stops active SFX & live mic, cancels automation/decodes/callbacks.
+  // and speechGain, stops active SFX, cancels automation/decodes/callbacks.
   function panicCut() {
     panicked = true;
     enforcePanicSilence();
     stopSfx();
-    cutSpeech(false);
+    cut();
     if (!S.silent) update({ silent: true });
   }
 
@@ -231,12 +205,12 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     ctx.onstatechange = null;
     stopSfx();
     if (current && !current.cue.silent) fail(current, new Error("音效裝置已關閉，請在主投影重新啟用音訊"));
-    if (current) cutSpeech();
+    if (current) cut();
     for (const node of [speechGain?.input, speechGain, speechAnalyser, sfxGain, emergencyOutputGain, outputMonitor]) {
       try { node?.disconnect(); } catch {}
     }
     sfxCache.clear();
-    workletLoaded = pendingRoute = null;
+    pendingRoute = null;
     sink = "";
     ctx = speechGain = speechAnalyser = sfxGain = emergencyOutputGain = outputMonitor = null;
   }
@@ -245,8 +219,8 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     if (!isCurrent(item)) return;
     const detail = formatAudioError(error, "請先喺主投影按一下啟用音訊");
     cut();
-    update({ warning: detail, ...(item.live ? { liveReady: false } : {}) });
-    void Promise.resolve(report(item.cue, item.live ? "live-error" : "failed", { detail })).catch(() => {});
+    update({ warning: detail });
+    void Promise.resolve(report(item.cue, "failed", { detail })).catch(() => {});
   }
 
   function unlock() {
@@ -370,10 +344,10 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     raf = requestAnimationFrame(() => tick(item));
   }
 
-  function begin(cue, live = false) {
+  function begin(cue) {
     if (!isClosedContext(ctx) || cue.silent) clearPanic();
     cut();
-    const item = { gen: generation, abort: new AbortController(), cue, live, done: false };
+    const item = { gen: generation, abort: new AbortController(), cue, done: false };
     current = item;
     return item;
   }
@@ -391,7 +365,10 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
           return true;
         };
         const url = new URL(cue.audioUrl, location.href);
-        if (url.origin !== location.origin || !url.pathname.startsWith("/api/avatar/audio/")) throw new Error("音檔來源無效");
+        if (url.origin !== location.origin ||
+            !(url.pathname.startsWith("/api/avatar/audio/") || url.pathname.startsWith("/api/recorded-clips/files/"))) {
+          throw new Error("音檔來源無效");
+        }
         const response = await fetch(url, { signal: item.abort.signal, cache: "no-store" });
         if (!response.ok) throw new Error("讀取語音失敗，請核對音庫");
         if (!canDecode()) return;
@@ -547,83 +524,14 @@ export function createMcAudio({ report, frame, status, selected, isOutput, audio
     return { sfxMuted, sfxVolume };
   }
 
-  async function live(cue, checkOnly = false) {
-    if (checkOnly && current) return;
-    const item = begin({ ...cue, live: true }, true);
-    item.checking = checkOnly;
-    item.route = routeId(cue.voiceId);
-    update({ profileRevision: "", glitches: 0, vcMs: undefined, vcPeakMs: undefined, maxGapMs: 0, queueDrops: 0, reserveMs: undefined });
-    try {
-      await route();
-      if (!isCurrent(item)) return;
-      const targetCtx = ctx;
-      const requireActive = () => {
-        if (ctx !== targetCtx || !outputActive()) throw new Error("音效裝置未就緒，請在主投影重新啟用");
-      };
-      requireActive();
-      if (!workletLoaded) {
-        workletLoaded = ctx.audioWorklet.addModule("/mc-voice-worklet.js")
-          .catch(error => { if (ctx === targetCtx) workletLoaded = null; throw error; });
-      }
-      await workletLoaded;
-      if (!isCurrent(item)) return;
-      requireActive();
-      const liveInput = await openConvertedInput({
-        ctx, cue, ...selected(), checkOnly, signal: item.abort.signal,
-        engine: selected().engine || cue?.engine || S.engine,
-        onError: err => fail(item, err), onMetrics: telemetry => {
-          if (isCurrent(item)) update(telemetry);
-        }
-      });
-      if (!isCurrent(item)) return liveInput.close();
-      item.release = liveInput.close;
-      requireActive();
-      const profile = { engine: liveInput.engine, profileRevision: liveInput.profileRevision || "", profileVoiceId: cue.voiceId };
-      if (checkOnly) {
-        cut();
-        testedRoute = item.route;
-        update({ liveReady: true, warning: "", ...profile });
-        return;
-      }
-      item.durationMs = 0;
-      liveInput.converted.connect(speechGain.input);
-      item.liveNode = liveInput.converted;
-      const primed = await liveInput.primed;
-      if (!isCurrent(item)) return;
-      if (!primed) throw new Error("未能啟動即時變聲輸入，請核對咪高峰及變聲服務");
-      requireActive();
-      prepareSpeechStart(item);
-      speechGain.gain.value = 1;
-      applySfxGain();
-      testedRoute = item.route;
-      update({ silent: false, liveReady: true, warning: "", ...profile });
-      frame(item.cue, "started", 0, 0, 0);
-      tick(item);
-      if (!await report(cue, "live-started") && isCurrent(item)) {
-        fail(item, new Error("主控未確認接手，已切斷變聲，請重新接手"));
-      }
-    } catch (err) {
-      if (checkOnly && isCurrent(item)) {
-        cut();
-        update({ liveReady: false, warning: formatAudioError(err, "變聲自檢失敗") });
-      } else fail(item, err);
-    }
-  }
-
-  function endLive(cue) {
-    if (current && current.cue.cueId !== cue.cueId) return;
-    cut();
-    void report(cue, "live-ended");
-  }
-
   function deviceLost() {
     if (current) fail(current, new Error("指定裝置已離線，請核對後重新選擇"));
-    update({ liveReady: false, warning: "指定裝置已離線" });
+    update({ warning: "指定裝置已離線" });
   }
 
   return {
     unlock, cut, panicCut, clearPanic, play, playSfx, stopSfx, setSfxMuted, setSfxVolume,
-    live, endLive, deviceLost, route, invalidateCheck,
+    deviceLost, route,
     active: () => current,
     sfxState: () => ({ muted: sfxMuted, volume: sfxVolume, activeCount: activeSfx.size, pendingCount: pendingSfx.size }),
     quiet: () =>

@@ -283,7 +283,7 @@ function drawnVowels(cue, marks, levels) {
 }
 
 function decodedMotion(cue, buffer) {
-  if (!cue || cue.nameReading || cue.silent || cue.live || cue.noRig) return;
+  if (!cue || cue.nameReading || cue.silent || cue.noRig) return;
   const known = !!cue.phrase && isCall(cue.phrase) && !cue.card;
   const scene = known ? cue.phrase : cue.card;
   if (!(known || Object.hasOwn(PRESETS, scene)) || motionFor(scene) !== cue.motionPreset) return;

@@ -1,6 +1,6 @@
 # Isolated lottery rehearsal only. The compiled UI, data and results are mounts.
 FROM node:22-bookworm-slim
-ENV NODE_ENV=production NO_OPEN=1 HOST=0.0.0.0 PORT=18888 MC_NO_STUDIO=1 MC_NO_VOICE=1
+ENV NODE_ENV=production NO_OPEN=1 HOST=0.0.0.0 PORT=18888 MC_NO_STUDIO=1
 WORKDIR /app/server
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund && rm -rf /root/.npm

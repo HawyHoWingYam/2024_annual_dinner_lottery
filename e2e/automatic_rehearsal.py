@@ -207,7 +207,7 @@ def confirm(show, responses, rows):
     actor = show.rig().evaluate("wholeActor")
     assert not actor["overlap"] and len(actor["cues"]) == 7
     events = show.get_log()
-    assert not any(e.get("type")=="live-start" or e.get("event") in ("failed","muted","live-error")
+    assert not any(e.get("event") in ("failed","muted")
                    for e in events)
     plays = [e for e in events if e.get("type") == "play"]
     assert len(plays) == 7
@@ -289,12 +289,12 @@ def main():
     for first, second in (VOICES, VOICES[::-1]):
         options=SimpleNamespace(out=out/first, dist=args.dist.resolve(strict=True), suite="automatic",
                                 studio=ROOT.parent/"langcore-live2d-studio", gpu="default", normal=True,
-                                mic_wav=None, inference="cpu")
+                                inference="cpu")
         with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
             show = Show(options,temp)
             ok = False
             try:
-                show.launch(pw,with_rig=True,voice=False)
+                show.launch(pw,with_rig=True)
                 run(show, first, second, args.film)
                 ok = True
             finally:

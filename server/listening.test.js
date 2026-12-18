@@ -9,7 +9,7 @@ const score=require("./scripts/listeningScores.cjs");
 const page=require("./scripts/listeningPage.cjs");
 
 // In-memory fixtures only. No production panel file or listener data is opened.
-function fixture(whole=false) {
+function fixture() {
   let n=0;
   function clip() {
     const data=Buffer.from("TEST ONLY "+(++n));
@@ -21,7 +21,7 @@ function fixture(whole=false) {
       pairs.push({voice,cue,kind,clips:[clip(),clip()]});
     }
   }
-  const {panel,seat}=createPanel(pairs,true,whole);
+  const {panel,seat}=createPanel(pairs,true);
   const votes=panel.seats.map((ticket,i)=>({
     format:"onigiri-listening-1",testOnly:true,panel:panel.id,seat:ticket,session:String(i+1).padStart(32,"0"),
     attested:true,answers:panel.pairs.map((p,j)=>{
@@ -43,37 +43,24 @@ function fixture(whole=false) {
   return {panel,seat,votes,trial};
 }
 
-test("whole-line build has a dedicated new folder and source without invoking Python",()=>{
-  const base=path.resolve(__dirname,"../artifacts");
-  const whole=path.join(base,"listening-whole"), legacy=path.join(base,"listening-panel");
-  assert.deepEqual(buildPlan(true),{out:whole,script:"e2e/listening_whole.py"});
-  assert.deepEqual(buildPlan(false),{out:legacy,script:"e2e/listening_audio.py"});
-  const second=path.join(whole,"round-02");
-  assert.equal(buildPlan(true,second).out,second);
-  assert.throws(()=>buildPlan(true,legacy));
-  assert.throws(()=>buildPlan(false,second));
-  assert.throws(()=>buildPlan(true,path.join(second,"extra")));
+test("offline build accepts only the panel directory or one round beneath it",()=>{
+  const base=path.resolve(__dirname,"../artifacts/listening-panel");
+  const round=path.join(base,"round-02");
+  assert.deepEqual(buildPlan(),{out:base,script:"e2e/listening_audio.py"});
+  assert.deepEqual(buildPlan(round),{out:round,script:"e2e/listening_audio.py"});
+  assert.throws(()=>buildPlan(path.dirname(base)));
+  assert.throws(()=>buildPlan(path.join(round,"extra")));
 });
 
-test("whole-line seats are blind, use joint preference and mood, and reject legacy ballots",()=>{
-  const {panel,seat,votes,trial}=fixture(true);
-  assert.equal(panel.source,"whole-handoff-02");
+test("blind seats expose only their clips and reject ballots from other rounds",()=>{
+  const {panel,seat,votes}=fixture();
   for (let i=0;i<5;i++) {
     const listener=seat(i);
     assert.equal(Object.keys(listener.media).length,24);
     assert.equal(listener.pairs.length,12);
-    assert.doesNotMatch(page(listener),/whole-handoff|VoxCPM|LLVC|voice-pilot|female_lively|male_host|"target"/);
+    assert.doesNotMatch(page(listener),/voice-pilot|female_lively|male_host|"target"/);
   }
-  const result=score(panel,votes);
-  assert(result.testOnly && result.complete && result.allMet);
-  assert.equal(result.delivery.length,6);
-  assert.equal(result.character.length,6);
-  assert.equal(result.realMicrophoneTested,false);
-  trial(0).mood="unsure";
-  assert.equal(score(panel,votes).delivery[0].trial.joint,3);
-  assert.equal(score(panel,votes).allMet,false);
   const previous=fixture();
-  assert.equal(previous.panel.source,undefined);
   assert.equal(score(panel,previous.votes).accepted,0);
   assert.equal(score(previous.panel,votes).accepted,0);
 });

@@ -9,15 +9,14 @@ def trace(delay=32):
     audio = dict(levels=[], markers=[], baseLatencyMs=10, outputLatencyMs=42)
     rig = dict(draws=[], cues=[])
     voices = {}
-    for i in range(40):
+    for i in range(20):
         key = str(i)
-        live = bool(i%2)
         base = 1000*i
-        voices[key] = "male_host" if i < 20 else "female_lively"
-        marks = ["live-started","live-ended"] if live else ["started","ended"]
+        voices[key] = "male_host" if i < 10 else "female_lively"
+        marks = ["started","ended"]
         audio["markers"].extend([dict(id=key,event=marks[0],ms=base),
                                  dict(id=key,event=marks[1],ms=base+800)])
-        cue = dict(id=key, live=live, status="interrupted" if live else "ended",
+        cue = dict(id=key, status="ended",
                    frames=[[base+108,.5],[base+308,0]])
         rig["cues"].append(cue)
         for t in range(0,1000,4):
@@ -35,20 +34,20 @@ class LipSync(unittest.TestCase):
         rows, stats = analyze(audio, rig, voices)
         self.assertEqual(stats["status"], "ok")
         self.assertEqual(stats["name"]["openVsSignalMs"]["p50"], 32)
-        self.assertEqual(stats["live"]["firstFrameVsSignalMs"]["p50"], 8)
+        self.assertEqual(stats["name"]["firstFrameVsSignalMs"]["p50"], 8)
         self.assertEqual(rows[0]["openVsFrameMs"], 24)
-        self.assertEqual(stats["live"]["pulses"], 40)
-        self.assertEqual(stats["live"]["noClose"], 0)
+        self.assertEqual(stats["name"]["pulses"], 40)
+        self.assertEqual(stats["name"]["noClose"], 0)
         self.assertEqual(stats["quiet"]["openDraws"], 0)
 
     def test_excess_lag_is_reported(self):
         _, stats = analyze(*trace(112))
         self.assertEqual(stats["status"], "review")
-        self.assertIn("live first opening p95 above 80 ms",stats["review"])
+        self.assertIn("name first opening p95 above 80 ms",stats["review"])
         self.assertEqual(stats["name"]["openVsSignalMs"]["absP95"], 112)
 
     def test_no_signal_is_missing_not_perfect_sync(self):
-        cue = dict(id="1",live=True,frames=[[1,0]])
+        cue = dict(id="1",frames=[[1,0]])
         record = measure(cue, "male_host", 0, 100, [[1,0]], [[1,0,0]])
         self.assertNotIn("openVsSignalMs",record)
         self.assertEqual(timing([None]),{"n":0})
@@ -61,7 +60,7 @@ class LipSync(unittest.TestCase):
         self.assertEqual(silent["openDraws"], 1)
 
     def test_merged_pulses_do_not_count_as_two_openings(self):
-        cue = dict(id="1",live=True,frames=[[1,.4]])
+        cue = dict(id="1",frames=[[1,.4]])
         levels = [[0,0],[8,.4],[60,0],[90,.3],[100,.1],[130,0]]
         draws = [[0,0,0],[16,.5,1],[96,.3,1],[144,0,0]]
         result = measure(cue,"female_lively",0,140,levels,draws)

@@ -12,10 +12,10 @@ from pathlib import Path
 import re
 
 if __package__:
-    from . import opening_readings as readings, whole_handoff
+    from . import opening_readings as readings, offline_audio_utils
 else:
     import opening_readings as readings
-    import whole_handoff
+    import offline_audio_utils
 
 compare, challenge = readings.compare, readings.challenge
 require, sha = compare.require, compare.sha
@@ -160,7 +160,7 @@ def encode_take(y, target, media):
     info = compare.measure(data, target)
     wav = np.frombuffer(challenge.decode(data, "wav", 24000), dtype="<i2")/32768
     pause = find_pause(wav)
-    f0, onset = whole_handoff.pitch_and_onset(mix.resample_poly(wav, 2, 3))
+    f0, onset = offline_audio_utils.pitch_and_onset(mix.resample_poly(wav, 2, 3))
     info.update(breathMs=pause[1] if pause else None, answerMs=pause[2] if pause else None,
                 onsetMs=onset, pitch=f0)
     media[info["sha256"]] = base64.b64encode(data).decode("ascii")
@@ -176,7 +176,7 @@ def settings(raw):
 def data_for(folder, seeds, roles):
     for variable in compare.THREADS:
         os.environ[variable] = "1"
-    whole_handoff.audio_tools()
+    offline_audio_utils.audio_tools()
     mix = compare.mix
     require(mix.SR == 24000 and len(roles) > 0 and len(roles) == len(set(roles)), "配搭或取樣率有誤")
     bank = challenge.bank(challenge.SPEECH)

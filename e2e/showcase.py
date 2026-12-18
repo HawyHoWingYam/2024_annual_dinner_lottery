@@ -361,12 +361,12 @@ def main():
         output.mkdir(exist_ok=False)
         options=SimpleNamespace(suite="showcase-extra" if args.extra else "demo",
             studio=ROOT.parent/"langcore-live2d-studio",out=output,
-            dist=args.dist.resolve(),normal=True,gpu="default",mic_wav=None,inference="cpu")
+            dist=args.dist.resolve(),normal=True,gpu="default",inference="cpu")
         with tempfile.TemporaryDirectory(prefix="mc-e2e-") as temp, sync_playwright() as pw:
             show = Show(options, temp)
             done = False
             try:
-                show.launch(pw,with_rig=True,voice=False)
+                show.launch(pw,with_rig=True)
                 capture(show,output)
                 done=True
             finally:

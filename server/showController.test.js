@@ -391,12 +391,12 @@ test("linked playback failures are atomic and forward both revision conflicts", 
   const state = createDefaultShowState();
   const play = (input, videoFile, options = {}) => presentAwardWithLinkedVideo(input,
     [{ ...SAMPLE_SECTIONS[0], videoFile }], SAMPLE_PLAYLIST,
-    { sectionId: "AWD-01", playLinkedVideo: true, ...options }, { liveRevision: 7 });
+    { sectionId: "AWD-01", playLinkedVideo: true, ...options }, { playbackRevision: 7 });
   for (const [input, file, options] of [
     [applyAvatarControl(state, { action: "panic-hide" }).showState, "readout.mp4"],
     [state, undefined], [state, "  "], [state, "missing.mp4"],
     [state, "readout.mp4", { expectedVideoCommandSeq: 1 }],
-    [state, "readout.mp4", { expectedLiveRevision: 6 }]
+    [state, "readout.mp4", { expectedPlaybackRevision: 6 }]
   ]) {
     const before = structuredClone(input);
     const result = play(input, file, options);
@@ -404,7 +404,7 @@ test("linked playback failures are atomic and forward both revision conflicts", 
     assert.deepEqual(input, before);
     if (options) assert.deepEqual([result.conflict, result.status, result.code], [true, 409, "STALE_VIDEO_COMMAND"]);
   }
-  assert.equal(play(state, "readout.mp4", { expectedLiveRevision: 7, expectedVideoCommandSeq: 0 }).ok, true);
+  assert.equal(play(state, "readout.mp4", { expectedPlaybackRevision: 7, expectedVideoCommandSeq: 0 }).ok, true);
 });
 
 test("volume, seek and telemetry avoid implicit numeric coercion", () => {
@@ -443,4 +443,46 @@ test("playlist removal resets playback telemetry and avatar indices respect the 
     const result = applyAvatarControl(state, { action: "set-award-highlight", index });
     assert.equal(result.showState.avatar.activeAwardHighlightIndex, [0, 2].includes(index) ? index : -1);
   }
+});
+
+test("facial channels inherit independently, reject atomically and never reset arms or props implicitly", () => {
+  const { VALID_AVATAR_EXPRESSIONS, VALID_EYE_CHANNELS, VALID_MOUTH_CHANNELS, buildStageAvatarView } = require("./showController");
+  assert.ok(VALID_AVATAR_EXPRESSIONS.has("sleepy"));
+  let state = createDefaultShowState();
+  const edit = fields => {
+    const result = applyAvatarControl(state, { action: "set-expression", ...fields });
+    assert.equal(result.ok, true);
+    state = result.showState;
+    return buildStageAvatarView(state);
+  };
+  const props = ["arm_R_wave", "prop_party_shades"];
+  edit({ props, expression: "sleepy" });
+  for (const key of ["leftEye", "rightEye", "mouth"]) {
+    for (const value of key === "mouth" ? VALID_MOUTH_CHANNELS : VALID_EYE_CHANNELS) {
+      assert.equal(edit({ [key]: value })[key], value);
+      assert.equal(state.avatar.expression, "sleepy");
+      assert.deepEqual(state.avatar.props, props);
+    }
+    for (const reset of [null, "clear", "", "inherit"]) {
+      edit({ [key]: "normal" });
+      assert.equal(edit({ [key]: reset })[key], null);
+    }
+    for (const invalid of [undefined, {}, 0, [], "NORMAL", key === "mouth" ? "closed" : "open"]) {
+      const before = structuredClone(state);
+      assert.equal(applyAvatarControl(state, { action: "set-expression", expression: "cry", props: [],
+        leftEye: "heart", [key]: invalid }).ok, false);
+      assert.deepEqual(state, before);
+    }
+  }
+  const mix = { leftEye: "closed", rightEye: "money", mouth: "yawn" };
+  edit(mix);
+  assert.equal(edit({ expression: "happy", leftEye: "normal" }).rightEye, "money");
+  const panic = applyAvatarControl(state, { action: "panic-hide" }).showState.avatar;
+  const preset = edit({ expression: "wink" });
+  for (const key of Object.keys(mix)) {
+    assert.equal(panic[key], null);
+    assert.equal(preset[key], null);
+  }
+  assert.deepEqual(preset.props, props);
+  assert.deepEqual(edit({ props: [] }).props, []);
 });

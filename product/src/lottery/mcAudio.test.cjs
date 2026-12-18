@@ -6,9 +6,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked, initialState = "running", setSinkId = async () => {} } = {}) {
+function loadMcAudio({ fail48k = false, audioUnlocked, initialState = "running", setSinkId = async () => {} } = {}) {
   const src = fs.readFileSync(path.join(__dirname, "mcAudio.js"), "utf8")
-    .replace(/^import \{ openConvertedInput \} from "\.\/voiceInput";\r?\n/, "")
     .replace("export function createMcAudio", "function createMcAudio");
 
   const contexts = [];
@@ -18,7 +17,7 @@ function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked, initialState = 
   const fetches = [];
   const decodeQueue = [];
   let primary = true;
-  let sel = { port: 19982, input: "mic-1", output: "", voiceTrim: {}, aecNs: true };
+  let sel = { output: "" };
 
   class FakeGainParam {
     constructor(v = 1) { this.value = v; this.cancelled = 0; this.targets = []; }
@@ -63,7 +62,6 @@ function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked, initialState = 
       this.analysers = [];
       this.sources = [];
       this.suspended = false;
-      this.audioWorklet = { async addModule() {} };
       contexts.push(this);
     }
     createGain() { const n = new FakeGainNode(); this.gains.push(n); return n; }
@@ -93,12 +91,6 @@ function loadMcAudio({ fail48k = false, liveOpen, audioUnlocked, initialState = 
       if (id === "./cueBeats.cjs") return { decodedMotion: () => undefined };
       return require(id);
     },
-    openConvertedInput: liveOpen || (async opts => ({
-      engine: "LLVC · CPU",
-      converted: new FakeNode("worklet"),
-      primed: Promise.resolve(true),
-      close() {}
-    })),
     fetch: async (url, opts = {}) => {
       fetches.push({ url: String(url), signal: opts.signal });
       return { ok: true, async arrayBuffer() { return new ArrayBuffer(16); } };
@@ -171,15 +163,15 @@ test("H8 3-branch audio graph isolates SFX from speechAnalyser, ducks -8 dB duri
   assert.equal(h.mc.quiet(), true);
 });
 
-test("H8 panicCut() unconditionally silences speech, live mic, active SFX, and pending SFX decodes, verified by quiet()", async () => {
+test("H8 panicCut() unconditionally silences speech, active SFX, and pending SFX decodes, verified by quiet()", async () => {
   const h = loadMcAudio();
   h.mc.unlock();
   const ctx = h.contexts[0];
   const [speechGain, sfxGain, emergencyOutputGain] = ctx.gains;
 
-  // Start active SFX + live mic + a pending slow-decoding SFX
+  // Start active SFX + speech + a pending slow-decoding SFX
   await h.mc.playSfx("roof_open");
-  await h.mc.live({ cueId: "live-1", voiceId: "female_lively" });
+  await h.mc.play({ cueId: "line", audioUrl: "/api/avatar/audio/a.wav" });
   let resolveDecode;
   h.decodeQueue.push(() => new Promise(r => { resolveDecode = r; }));
   const pendingPromise = h.mc.playSfx("rain_swoosh");
@@ -191,11 +183,7 @@ test("H8 panicCut() unconditionally silences speech, live mic, active SFX, and p
   assert.equal(h.mc.sfxState().activeCount, 1);
   assert.equal(h.mc.sfxState().pendingCount, 2);
 
-  // Routine cut(true) (keepLive) keeps BOTH live mic and SFX running!
-  h.mc.cut(true);
-  assert.ok(h.mc.active()?.live);
-  assert.equal(h.mc.sfxState().activeCount, 1);
-
+  assert.equal(h.mc.active().cue.cueId, "line");
   // Unconditional panicCut() kills EVERYTHING synchronously!
   h.mc.panicCut();
   assert.equal(emergencyOutputGain.gain.value, 0);
@@ -204,7 +192,8 @@ test("H8 panicCut() unconditionally silences speech, live mic, active SFX, and p
   assert.equal(h.mc.active(), null);
   assert.equal(h.mc.sfxState().activeCount, 0);
   assert.equal(h.mc.sfxState().pendingCount, 0);
-  assert.equal(ctx.sources[0].stopped, true);
+  assert.equal(ctx.sources.length, 2);
+  assert.ok(ctx.sources.every(source => source.stopped));
   assert.equal(h.mc.quiet(), true);
 
   // Late decode completion or delayed timer after panicCut() NEVER starts audio!
@@ -229,41 +218,13 @@ test("H8 panicCut() unconditionally silences speech, live mic, active SFX, and p
   assert.equal(h.mc.quiet(), true);
 });
 
-test("mcAudio falls back to 44.1 kHz when 48 kHz AudioContext fails and invalidates liveReady on AEC/NS toggle", async () => {
-  const seenOpts = [];
-  const h = loadMcAudio({
-    fail48k: true,
-    liveOpen: async opts => {
-      seenOpts.push(opts);
-      return { engine: "LLVC · CPU", profileRevision: "a".repeat(64), close() {} };
-    }
-  });
+test("mcAudio falls back to 44.1 kHz when 48 kHz AudioContext fails", async () => {
+  const h = loadMcAudio({ fail48k: true });
   h.mc.unlock();
   assert.equal(h.contexts[0].sampleRate, 44100);
-
-  await h.mc.live({ cueId: "chk-1", voiceId: "female_lively" }, true);
-  assert.equal(seenOpts[0].aecNs, true);
-  assert.equal(h.statuses.at(-1).profileRevision, "a".repeat(64));
-  assert.equal(h.statuses.at(-1).liveReady, true);
-
-  // Toggling aecNs changes routeId and invalidates liveReady!
-  h.setSelected({ aecNs: false });
-  h.mc.invalidateCheck("female_lively");
-  assert.equal(h.statuses.at(-1).liveReady, false);
-  assert.equal(h.statuses.at(-1).profileRevision, "");
-
-  await h.mc.live({ cueId: "chk-2", voiceId: "female_lively" }, true);
-  assert.equal(seenOpts[1].aecNs, false);
-  assert.equal(h.statuses.at(-1).liveReady, true);
-  h.setSelected({ voiceTrim: { female_lively: 3 } });
-  h.mc.invalidateCheck("female_lively", { trimOnly: true });
-  assert.equal(h.statuses.at(-1).liveReady, false);
-  assert.equal(h.statuses.at(-1).profileRevision, "a".repeat(64));
-  h.mc.invalidateCheck("male_host");
-  assert.equal(h.statuses.at(-1).profileRevision, "");
 });
 
-test("a running context cannot play after takeover until this owner unlocks", async () => {
+test("a running context cannot play after a projector lease change until this owner unlocks", async () => {
   let unlocked = true;
   const h = loadMcAudio({ audioUnlocked: () => unlocked });
   h.mc.unlock();
@@ -281,6 +242,66 @@ test("a running context cannot play after takeover until this owner unlocks", as
 });
 
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+
+test("same-origin recordings use speech RMS and -8 dB ducking until pause", async () => {
+  const h = loadMcAudio();
+  h.mc.unlock();
+  const ctx = h.contexts[0];
+  await h.mc.playSfx("winner_reveal");
+  ctx.analysers[0].fillValue = 0.125;
+  ctx.analysers[1].fillValue = 0.95;
+  for (const ext of ["wav", "mp3", "ogg"]) {
+    const audioUrl = "/api/recorded-clips/files/sample-1234567890ab." + ext + "?v=abc";
+    await h.mc.play({ cueId: ext, audioUrl, segments: [], text: "" });
+    assert.equal(h.fetches.at(-1).url, "http://127.0.0.1:8090" + audioUrl);
+    assert.equal(h.reports.at(-1).event, "started");
+    assert.equal(h.frames.at(-1).level, 0.65);
+    assert.ok(Math.abs(ctx.gains[1].gain.value - 0.75 * 10 ** (-8 / 20)) < 1e-6);
+    h.mc.cut();
+    assert.equal(ctx.sources.at(-1).stopped, true);
+    assert.equal(ctx.gains[0].gain.value, 0);
+    assert.equal(ctx.gains[1].gain.value, 0.75);
+    assert.equal(h.mc.active(), null);
+  }
+  await h.mc.play({ cueId: "live", audioUrl: "/api/recorded-clips/files/clip_0123456789abcdef?v=abc" });
+  assert.equal(h.mc.active().cue.cueId, "live");
+  h.mc.panicCut();
+  assert.equal(ctx.gains[2].gain.value, 0);
+  assert.ok(ctx.sources.every(source => source.stopped));
+  assert.equal(h.mc.active(), null);
+});
+
+test("recordings reject non-file paths and foreign origins before fetch", async () => {
+  const h = loadMcAudio();
+  h.mc.unlock();
+  for (const audioUrl of ["/api/recorded-clips/other.wav", "/api/recorded-clips/files/../other.wav",
+    "https://example.org/api/recorded-clips/files/other.wav", "/api/sfx/other.wav"]) {
+    await h.mc.play({ cueId: "invalid", audioUrl });
+    assert.equal(h.reports.at(-1).event, "failed");
+    assert.equal(h.mc.active(), null);
+  }
+  assert.equal(h.fetches.length, 0);
+});
+
+test("panic aborts a recording during decode and ignores late completion", async () => {
+  const h = loadMcAudio();
+  h.mc.unlock();
+  let finish;
+  h.decodeQueue.push(() => new Promise(resolve => { finish = resolve; }));
+  const pending = h.mc.play({ cueId: "slow", audioUrl: "/api/recorded-clips/files/clip_0123456789abcdef" });
+  await nextTurn();
+  assert.equal(typeof finish, "function");
+  h.mc.panicCut();
+  assert.equal(h.fetches[0].signal.aborted, true);
+  assert.equal(h.mc.active(), null);
+  assert.equal(h.contexts[0].gains[2].gain.value, 0);
+  finish({ length: 12000, duration: 0.25 });
+  await pending;
+  await nextTurn();
+  assert.equal(h.contexts[0].sources.length, 0);
+  assert.deepEqual(h.reports, []);
+  assert.equal(h.mc.quiet(), true);
+});
 
 for (const initialState of ["running", "suspended"]) {
   test("unlock routes preselected PA once before early SFX from " + initialState, async () => {
@@ -387,121 +408,4 @@ test("panicCut cancels SFX during a late sink change", async () => {
   assert.equal(result.skipped, true);
   assert.equal(h.contexts[0].sources.length, 0);
   assert.equal(h.mc.quiet(), true);
-});
-
-test("live forwards selected, cue or last confirmed engine without assuming LLVC", async () => {
-  const engines = [];
-  const h = loadMcAudio({ liveOpen: async opts => {
-    engines.push(opts.engine);
-    return { engine: "MeanVC2 · CUDA", close() {} };
-  } });
-  h.mc.unlock();
-  const cue = { voiceId: "female_lively" };
-  await h.mc.live(cue, true);
-  await h.mc.live(cue, true);
-  await h.mc.live({ ...cue, engine: "RVC" }, true);
-  h.setSelected({ engine: "llvc" });
-  await h.mc.live({ ...cue, engine: "RVC" }, true);
-  assert.deepEqual(engines, ["", "MeanVC2 · CUDA", "RVC", "llvc"]);
-});
-
-const engineCases = [
-  [" meanvc2 ", "MeanVC2"], [" RVC · CUDA ", "RVC"],
-  ["MeanVC2 · CUDA · 限後台無返聽 (~230 ms)", "MeanVC2"], ["meanvc2-cuda", "MeanVC2"],
-  ["RVC · CUDA", "RVC"], ["rvc-cuda", "RVC"], ["LLVC · CPU", "LLVC"], ["llvc", "LLVC"],
-  ["MeanVC20", ""], ["", ""]
-];
-
-function openWorker(engine) {
-  let socket, timeout;
-  const messages = [];
-  const context = {
-    WebSocket: class {
-      constructor(url, protocol) { this.protocol = protocol; socket = this; }
-      close() {}
-    },
-    setTimeout(fn) { timeout = fn; }, clearTimeout() {}, clearInterval() {},
-    postMessage(m) { messages.push(m); }, self: { close() {} }
-  };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "voiceWorker.js"), "utf8"), context);
-  context.onmessage({ data: { type: "open", port: 19982, voiceId: "v", sessionId: 1, engine } });
-  return { socket, timeout, messages };
-}
-
-test("worker names the requested engine on disconnect and timeout, then trusts the handshake", () => {
-  for (const [raw, name] of engineCases) {
-    for (const event of ["timeout", "disconnect"]) {
-      const { socket, timeout, messages } = openWorker(raw);
-      if (event === "timeout") timeout();
-      else socket.onclose();
-      assert.equal(messages[0].detail, name
-        ? "變聲器未連接，請啟動本機 " + name + " 並測試咪高峰"
-        : "變聲器未連接，請啟動本機變聲服務（MeanVC2/RVC/LLVC）並測試咪高峰");
-    }
-  }
-  const { socket, messages } = openWorker("LLVC");
-  socket.onmessage({ data: JSON.stringify({
-    ready: true, voiceId: "v", engine: "MeanVC2", sampleRate: 16000, blockSize: 416
-  }) });
-  assert.equal(messages[0].type, "ready");
-  socket.onclose();
-  assert.match(messages[1].detail, /本機 MeanVC2 /);
-});
-
-function loadVoiceInput() {
-  let worker, timeout;
-  const context = {
-    DOMException,
-    navigator: { mediaDevices: { getUserMedia() { throw new Error("unexpected mic access"); } } },
-    Worker: class {
-      constructor() { worker = this; }
-      postMessage(m) { if (m.type === "open") this.request = m; }
-    },
-    setTimeout(fn) { timeout = fn; }, clearTimeout() {}
-  };
-  const src = fs.readFileSync(path.join(__dirname, "voiceInput.js"), "utf8").replace("export async", "async");
-  vm.runInNewContext(src, context);
-  return {
-    open: opts => context.openConvertedInput({
-      ctx: { sampleRate: 48000 }, input: "default", cue: { voiceId: "v" },
-      signal: new AbortController().signal, ...opts
-    }),
-    worker: () => worker, timeout: () => timeout()
-  };
-}
-
-test("voice input normalizes engine hints for invalid ports, disconnects, timeouts and aborts", async () => {
-  for (const [engine, name] of engineCases) {
-    const h = loadVoiceInput();
-    const message = name
-      ? "變聲器未連接，請先啟動本機 " + name + " 同測試咪高峰"
-      : "變聲器未連接，請先啟動本機變聲服務（MeanVC2/RVC/LLVC）同測試咪高峰";
-    await assert.rejects(h.open({ port: 42, engine }), { message });
-    const pending = h.open({ cue: { voiceId: "v", engine } });
-    assert.equal(h.worker().request.engine, name || undefined);
-    h.worker().onerror();
-    await assert.rejects(pending, { message });
-    const timed = h.open({ engine });
-    h.timeout();
-    await assert.rejects(timed, { message });
-    const preAborted = new AbortController();
-    preAborted.abort();
-    await assert.rejects(h.open({ engine, signal: preAborted.signal }), { message });
-    const controller = new AbortController();
-    const aborted = h.open({ engine, signal: controller.signal });
-    controller.abort();
-    await assert.rejects(aborted, { name: "AbortError", message: "取消接手" });
-  }
-});
-
-test("unsupported mic rates identify the Windows and VB-Audio format fix", async () => {
-  const h = loadVoiceInput();
-  for (const sampleRate of [32000, 16000, 96000]) {
-    await assert.rejects(h.open({ ctx: { sampleRate } }), error => {
-      assert.match(error.message, /48 kHz 或 44\.1 kHz/);
-      assert.ok(error.message.includes("目前 " + sampleRate + " Hz"));
-      assert.match(error.message, /Windows 聲音設定.*VB-Audio Virtual Cable.*48000 Hz/);
-      return true;
-    });
-  }
 });

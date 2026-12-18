@@ -73,7 +73,7 @@ def build():
         if vc["inputSha256"] != row["trial"]["sha256"]:
             raise ValueError("Conversion source mismatch")
         _, wet = source(VOICE / (voice + "-" + cue + ".wav"), vc["outputSha256"], 16000)
-        # Match the exact interpolation used by test_live_voice.read_mono.
+        # Match the sample rate of the archived comparison recording.
         dry = np.interp(np.arange(0, dry.size, 1.5), np.arange(dry.size), dry)
         pairs.append(dict(voice=voice, cue=cue, kind="character", clips=[matched(dry), matched(wet)]))
     return pairs

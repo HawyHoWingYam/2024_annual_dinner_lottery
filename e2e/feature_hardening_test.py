@@ -1,4 +1,4 @@
-"""Exercise camera preview, live voice guidance and draw locking on a synthetic show."""
+"""Exercise camera preview, device errors and draw locking on a synthetic show."""
 
 import argparse
 from contextlib import ExitStack
@@ -148,42 +148,11 @@ def exercise_camera_preview(show):
         show.control("set-mode", mode="auto")
 
 
-def exercise_live_voice_guide(show):
-    show.note("Live voice guide and failed device apply")
+def exercise_device_error(show):
     admin = show.admin
-    step = admin.locator("#mc-live-guide-step")
-    button = admin.locator("#mc-live-guide-btn")
-    active = admin.locator("#mc-guide-voice-active")
-    pending = admin.locator("#mc-guide-voice-next")
-    toasts = admin.locator("#toast-stack")
-
-    def step_one():
-        expect(admin.locator("#mc-live-guide")).to_have_attribute("data-tone", "setup")
-        expect(step).to_have_text("步驟 1 / 3")
-        expect(button).to_have_attribute("data-guide-action", "refresh-devices")
-        expect(button).to_be_enabled()
-
-    step_one()
-    expect(active).to_contain_text("女聲 · 曉佳")
-    expect(pending).to_be_hidden()
-    show.present("A1", displayOnly=True)
-    show.wait_mc(lambda d: d["progress"] and d["progress"]["displayOnly"])
-    post_control(admin, lambda: admin.select_option("#aimc-voice-select", "male_host"))
-    expect(pending).to_be_visible()
-    expect(pending).to_contain_text("男聲 · 雲龍")
-    expect(active).to_contain_text("女聲 · 曉佳")
-    post_control(admin, lambda: admin.click("#mc-cancel-role"))
-    expect(pending).to_be_hidden()
-    show.clean_exit()
-    step_one()
-
-    admin.locator("#mc-setup").evaluate("el => el.open = true")
-    admin.select_option("#mc-input", "default")
-    expect(step).to_have_text("步驟 2 / 3")
-    expect(button).to_have_attribute("data-guide-action", "apply-and-check")
-    expect(button).to_have_text("套用並自檢")
-    expect(button).to_be_enabled()
-    toasts.evaluate("el => el.replaceChildren()")
+    setup = admin.locator("#mc-setup")
+    setup.evaluate("el => el.open = true")
+    button = admin.locator('[data-direct="set-devices"]')
 
     def fail_apply(route):
         route.fulfill(status=500, json={"ok": False, "error": "Synthetic device apply error"})
@@ -191,17 +160,13 @@ def exercise_live_voice_guide(show):
     admin.route("**/api/admin/avatar/control", fail_apply, times=1)
     started = time.monotonic()
     cmd, _ = post_control(admin, button.click, status=500)
-    assert cmd["action"] == "set-devices", cmd
-    expect(toasts).to_contain_text("未能套用裝置，請核對後再試")
+    assert cmd["action"] == "set-devices" and "camera" in cmd and "output" in cmd
+    expect(admin.locator("#toast-stack")).to_contain_text("Synthetic device apply error")
     expect(button).to_be_enabled()
-    expect(button).to_have_text("套用並自檢")
     elapsed_ms = (time.monotonic() - started) * 1000
     show.note("Device apply failure", elapsed_ms=round(elapsed_ms))
     assert elapsed_ms < 2000, elapsed_ms
-    assert "主投影未確認裝置" not in toasts.text_content()
-    admin.select_option("#mc-input", "")
-    admin.locator("#mc-setup").evaluate("el => el.open = false")
-    step_one()
+    setup.evaluate("el => el.open = false")
 
 
 def exercise_draw_key_lock(show):
@@ -304,8 +269,8 @@ def exercise_draw_key_lock(show):
 def main():
     args = parse_args()
     if (not __debug__ or args.dist.drive.startswith("\\\\") or args.dist.resolve() != args.dist.absolute()
-            or not (args.dist / "mc-voice-worklet.js").is_file()):
-        raise SystemExit("Run with assertions enabled and a local built --dist containing mc-voice-worklet.js")
+            or not all((args.dist / name).is_file() for name in ("index.html", "lottery.js", "admin.js"))):
+        raise SystemExit("Run with assertions enabled and a local built --dist containing index.html, lottery.js and admin.js")
     if args.out and (args.out.drive.startswith("\\\\") or args.out.resolve() != args.out.absolute()
                      or ROOT / "artifacts" not in args.out.resolve().parents or args.out.exists()):
         raise SystemExit("--out must be a new directory under artifacts")
@@ -322,7 +287,7 @@ def main():
     def post_control(page, perform, status=200):
         return posted(page, CONTROL, perform, status)
 
-    args.suite, args.normal, args.gpu, args.inference, args.mic_wav = "stage", True, "default", "cpu", None
+    args.suite, args.normal, args.gpu, args.inference = "stage", True, "default", "cpu"
     with ExitStack() as stack:
         if args.out is None:
             args.out = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mc-e2e-feature-out-")))
@@ -334,13 +299,13 @@ def main():
         stack.callback(show.close)
         ok = False
         try:
-            show.launch(pw, with_rig=False, voice=False)
+            show.launch(pw, with_rig=False)
             assert show.temp.resolve(strict=True) == Path(temp).resolve()
             assert (show.temp / "synthetic.only").read_text() == "isolated"
             assert urlsplit(show.url).hostname == "127.0.0.1"
             assert show.api()["records"] == []
             exercise_camera_preview(show)
-            exercise_live_voice_guide(show)
+            exercise_device_error(show)
             exercise_draw_key_lock(show)
             ok = True
         finally:

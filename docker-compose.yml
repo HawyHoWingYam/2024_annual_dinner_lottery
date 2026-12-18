@@ -15,10 +15,9 @@ services:
       start_period: 10s
     security_opt:
       - no-new-privileges:true
-    # The rehearsal starts without the separate Studio and live voice services.
+    # The rehearsal starts without the separate Studio service.
     environment:
       MC_NO_STUDIO: "1"
-      MC_NO_VOICE: "1"
     ports:
       - "127.0.0.1:${LOTTERY_REHEARSAL_PORT:-18888}:18888"
     volumes:

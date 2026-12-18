@@ -1,4 +1,4 @@
-# A08 diagnostic probes only. No mirroring, recording or routing changes.
+# A08 camera diagnostics only. No mirroring or recording.
 [CmdletBinding()]
 param(
     [string]$Serial = '',
@@ -8,7 +8,6 @@ param(
     [ValidateRange(0,100)][int]$MinBatteryPct = 20,
     [ValidateRange(0,7200)][int]$SoakSeconds = 0,
     [ValidateRange(1,300)][int]$SampleIntervalSeconds = 15,
-    [ValidateNotNullOrEmpty()][string]$AudioDevice = 'CABLE Input (VB-Audio Virtual Cable)',
     [ValidateSet('json','markdown','both')][string]$OutputFormat = 'json',
     [string]$JsonOut = '',
     [string]$MarkdownOut = '',
@@ -20,7 +19,6 @@ if ($CheckOnly -and ($JsonOut -or $MarkdownOut -or $SoakSeconds -gt 0)) {
     throw '-CheckOnly forbids file outputs and soak sampling.'
 }
 if ($Serial -and $Serial -notmatch '^[A-Za-z0-9._:-]+\z') { throw 'Invalid serial.' }
-if ([string]::IsNullOrWhiteSpace($AudioDevice)) { throw 'Blank audio device.' }
 foreach ($key in 'JsonOut','MarkdownOut') {
     if ($PSBoundParameters.ContainsKey($key) -and [string]::IsNullOrWhiteSpace($PSBoundParameters[$key])) {
         throw "Blank path for $key."
@@ -88,7 +86,6 @@ function Start-ProbeProcess($File, [string[]]$Tokens, $Environment) {
         $info.EnvironmentVariables['BRIDGE_BATCH'] = $File
         $info.Arguments = '/d /v:off /s /c ""%BRIDGE_BATCH%" ' + $info.Arguments + '"'
     }
-    $info.EnvironmentVariables.Remove('SDL_AUDIODEVICE')
     foreach ($key in $Environment.Keys) { $info.EnvironmentVariables[$key] = $Environment[$key] }
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
@@ -134,66 +131,6 @@ function Read-Devices($OutputText) {
             transportId = $fields.transport_id
         }
     }
-}
-
-function ConvertTo-AudioDevice($Name, $Status, $Kind) {
-    if (![string]::IsNullOrWhiteSpace($Name)) {
-        [ordered]@{ name = [string]$Name; status = [string]$Status; kind = [string]$Kind }
-    }
-}
-
-function Get-AudioDevices {
-    if ($env:XIAOMI_BRIDGE_AUDIO_JSON) {
-        foreach ($item in (ConvertFrom-Json -InputObject $env:XIAOMI_BRIDGE_AUDIO_JSON)) {
-            $kind = $item.kind
-            if (!$kind) { $kind = 'endpoint' }
-            ConvertTo-AudioDevice $item.name $item.status $kind
-        }
-        return
-    }
-    try {
-        Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue -WarningAction SilentlyContinue |
-            ForEach-Object { ConvertTo-AudioDevice $_.FriendlyName $_.Status 'endpoint' }
-    } catch {}
-    try {
-        Get-CimInstance -ClassName Win32_SoundDevice -ErrorAction SilentlyContinue |
-            ForEach-Object { ConvertTo-AudioDevice $_.Name $_.Status 'driver' }
-    } catch {}
-}
-
-function Get-VbCableFormats {
-    if ($env:XIAOMI_BRIDGE_AUDIO_FORMATS_JSON) {
-        return ConvertFrom-Json -InputObject $env:XIAOMI_BRIDGE_AUDIO_FORMATS_JSON
-    }
-    if ($env:XIAOMI_BRIDGE_AUDIO_JSON) { return $null }
-
-    $root = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio'
-    $formats = @{}
-    foreach ($flow in 'Render', 'Capture') {
-        $key = 'cableInput'
-        $expected = 'CABLE Input'
-        if ($flow -eq 'Capture') { $key = 'cableOutput'; $expected = 'CABLE Output' }
-        foreach ($endpoint in (Get-ChildItem -LiteralPath "$root\$flow" -ErrorAction SilentlyContinue)) {
-            try {
-                $props = Get-ItemProperty -LiteralPath ($endpoint.PSPath + '\Properties')
-                $name = $props.'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
-                $adapter = $props.'{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
-                if ($name -ne $expected -or $adapter -ne 'VB-Audio Virtual Cable') { continue }
-                $fmt = $props.'{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0'
-                if ($fmt -isnot [byte[]] -or $fmt.Length -lt 24) { continue }
-                $active = $endpoint.GetValue('DeviceState') -eq 1
-                # The binary property has an 8-byte header before WAVEFORMATEX.
-                $formats[$key] = [ordered]@{
-                    name = $name; active = $active
-                    channels = [BitConverter]::ToUInt16($fmt, 10)
-                    sampleRateHz = [BitConverter]::ToUInt32($fmt, 12)
-                    bitsPerSample = [BitConverter]::ToUInt16($fmt, 22)
-                }
-                if ($active) { break }
-            } catch { continue }
-        }
-    }
-    return $formats
 }
 
 $winget = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'
@@ -246,18 +183,14 @@ if ($adb) {
 
 $version = $null
 $sdlVersion = $null
-$scrcpyMajor = 0
-$sdlMajor = 0
 if ($scrcpy) {
     $probe = Invoke-Probe $scrcpy @('--version') $childEnv
     if ($probe.ok) {
         if ($probe.text -match 'scrcpy\s+(\d+)(?:\.\d+)*') {
             $version = $Matches[0]
-            $scrcpyMajor = [int]$Matches[1]
         }
         if ($probe.text -match 'SDL:\s*([0-9.]+)') {
             $sdlVersion = $Matches[1]
-            $sdlMajor = [int]($sdlVersion.Split('.')[0])
         }
     }
 }
@@ -405,34 +338,6 @@ $detail = "$target front and back"
 if ($missing.Count) { $status = 'FAIL'; $detail = "$target unavailable for $($missing -join ', ')" }
 Add-Check camera_720p30_front_back 'Standard camera modes' $status $detail 'Check scrcpy installation, authorization and standard sizes and frame rates for both lenses.'
 
-
-$endpoints = @(Get-AudioDevices)
-$formats = Get-VbCableFormats
-$ok = @($endpoints | Where-Object { $_.status -eq 'OK' })
-$cable = @($ok | Where-Object { $_.name -like '*VB-Audio Virtual Cable*' }).Count -gt 0
-$found = @($ok | Where-Object { $_.name -eq $AudioDevice -and $_.kind -ne 'driver' }).Count -gt 0
-$legacy = $sdlMajor -eq 2 -and $scrcpyMajor -lt 3
-$route = 'windows-volume-mixer'
-if ($legacy) { $route = 'sdl-audiodevice' }
-$mixer = "Windows Settings -> System -> Sound -> Volume mixer -> Apps -> scrcpy.exe -> $AudioDevice"
-$render = $formats.cableInput.sampleRateHz
-$capture = $formats.cableOutput.sampleRateHz
-$mismatch = ($null -ne $render -and $render -ne 48000) -or ($null -ne $capture -and $capture -ne 48000)
-$audio = [ordered]@{
-    devices=$endpoints; vbCableInstalled=$cable; targetDeviceFound=$found
-    routingMethod=$route; sdlAudioDeviceSupported=$legacy; volumeMixerInstruction=$mixer
-    cableInputFormat=$formats.cableInput; cableOutputFormat=$formats.cableOutput; sampleRateMismatch=$mismatch
-}
-$status = 'PASS'
-$detail = "CABLE Input=$render Hz, CABLE Output=$capture Hz"
-if (!$cable -or !$found) {
-    $status = 'FAIL'
-    $detail = "Cannot confirm $AudioDevice is OK. $detail"
-}
-elseif ($mismatch) { $status = 'FAIL' }
-elseif (!$render -or !$capture) { $status = 'WARN'; $detail = 'Unreadable format(s), verify manually' }
-Add-Check vb_cable_48khz 'VB-Cable alignment' $status $detail "Enable VB-Cable and set BOTH CABLE Input and CABLE Output to 48000 Hz, 24-bit. Route via $mixer."
-
 $status = 'FAIL'
 if ($obs -and $dll -and $registered) { $status = 'PASS' }
 Add-Check obs_virtualcam 'OBS Virtual Camera' $status "OBS=$([bool]$obs), DLL=$([bool]$dll), registered=$registered" 'Repair OBS installation and run virtualcam-install.bat if unregistered.'
@@ -533,11 +438,6 @@ $lines = @(
         "- Disconnects: $disconnects, USB drops: $drops, missing battery readings: $unreadable"
         ''
     }
-    '### Operator guardrails'
-    '- scrcpy 5.0.1 (SDL3.dll) treats SDL_AUDIODEVICE as a no-op. Use Windows Volume Mixer.'
-    "- $mixer"
-    '- Align both VB-Cable endpoints to 48000 Hz, 24-bit.'
-    '- **Desk rehearsal only**. Formal show day requires a close-talking wired headset mic.'
     if ($issues.Count -or $warnings.Count) {
         ''
         '### Action items'
@@ -549,8 +449,8 @@ $report = [ordered]@{
     event='a08-qualification'; qualified=$qualified; verdict=$verdict; readOnly=[bool]$CheckOnly
     timestampUtc=$timestamp; platform='win32'; powershellVersion=$PSVersionTable.PSVersion.ToString()
     config=@{ serial=$Serial; resolution=$Resolution; fps=$Fps; maxTempC=$MaxTempC; warnTempC=$warnTempC
-        minBatteryPct=$MinBatteryPct; soakSeconds=$SoakSeconds; sampleIntervalSeconds=$SampleIntervalSeconds; audioDevice=$AudioDevice }
-    device=$device; usb=$usb; battery=$battery; tools=$tools; cameras=$cameras; audio=$audio; soak=$soak
+        minBatteryPct=$MinBatteryPct; soakSeconds=$SoakSeconds; sampleIntervalSeconds=$SampleIntervalSeconds }
+    device=$device; usb=$usb; battery=$battery; tools=$tools; cameras=$cameras; soak=$soak
     checks=$checks.ToArray(); warnings=$warnings; issues=$issues; markdownReport=$markdown
 }
 $json = ConvertTo-Json -InputObject $report -Depth 10

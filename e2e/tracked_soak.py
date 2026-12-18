@@ -1,4 +1,4 @@
-"""A09 stress with an actual detected pose and synthesised, locally converted audio."""
+"""A09 stress with an actual detected pose and synthetic clip playback."""
 import argparse
 from contextlib import contextmanager
 import json
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 from landmarks import CASES, probe, verify_asset
 from landmarks import CHANNELS, STANDING_HASH, STANDING_TARGETS, prepare_camera, standing_picture
-from programme import backend_gpu_issues, detector_history, inspect_backend, mic_sample
+from programme import backend_gpu_issues, detector_history, inspect_backend
 from soak import Load, run_mode, run_soak
 
 
@@ -112,7 +112,7 @@ def soak_tracking(path):
 
 
 @contextmanager
-def reporting_show(args, voice):
+def reporting_show(args):
     from playwright.sync_api import sync_playwright
     from rehearsal import Show
 
@@ -120,7 +120,7 @@ def reporting_show(args, voice):
         show = Show(args, temp)
         ok = False
         try:
-            show.launch(pw, with_rig=True, voice=voice)
+            show.launch(pw, with_rig=True)
             yield show
             assert not show.errors, show.errors[:4]
             ok = True
@@ -155,7 +155,7 @@ def run_with_telemetry(args):
                 prepare_camera(video, verify_asset(label), mode)
                 options = SimpleNamespace(**{**vars(args), "out": args.out / mode, "normal": True},
                                           camera_fixture=video, standing=False)
-                with reporting_show(options, voice=False) as show:
+                with reporting_show(options) as show:
                     try:
                         probe(show, mode)
                     finally:
@@ -168,14 +168,10 @@ def run_with_telemetry(args):
                         write_json_atomic(show.out / "channels.json", rows, exclusive=False, indent=None)
         return
     args.default_camera = False
-    with reporting_show(args, voice=True) as show:
+    with reporting_show(args) as show:
         try:
             show.extra_pages()
-            if args.suite == "latency":
-                from vc_latency import run_latency
-                run_latency(show)
-            else:
-                run_soak(show)
+            run_soak(show)
         finally:
             backend = capture_backend(show, args.suite)
             if args.suite == "soak":
@@ -194,7 +190,6 @@ def run_with_telemetry(args):
 def measure(show, mode):
     assert not show.api()["records"]
     show.extra_pages()
-    show.fake_mic()
     show.control("set-role",voiceId=show.args.role,personality="lively")
     assert show.api()["avatar"]["voiceId"] == show.args.role
     load = Load(show)
@@ -205,7 +200,6 @@ def measure(show, mode):
     show.measurements["tracked"] = result
     rows = []
     history = []
-    live_ticks = 0
     with (show.out / result["raw"]).open(encoding="utf-8") as raw:
         # The first read clears mode-switch samples before timed capture.
         for line in raw:
@@ -214,11 +208,6 @@ def measure(show, mode):
                 history.extend(row.get(key, {}).get("tracking", []))
             if row.get("t",0) > 0 and "stage" in row:
                 rows.extend(row["stage"]["tracking"])
-                if row.get("live") == "on":
-                    live_ticks += len(row["stage"]["tracking"])
-    # Preserve the measured tracking window even when audio failed first.
-    # Never treat valid tracking after an audio cutoff as a successful run.
-    result["concurrent"] = {"liveTicks": live_ticks, "totalTicks": len(rows)}
     backend = inspect_backend(show, "tracked_soak", history)
     result["backend"] = backend
     show.measurements["backend"] = backend
@@ -247,7 +236,6 @@ def measure(show, mode):
     assert not show.errors, show.errors[:4]
     assert not show.api()["records"]
     show.note("tracked",mode=mode,stage=result["stage"]["fps"],rig=result["rig"]["fps"],
-              glitches=result["glitches"],queueDrops=result["queueDrops"],
               review=result["review"],**stats)
     return result
 
@@ -258,17 +246,14 @@ def main():
     parser.add_argument("--out",type=Path,required=True)
     parser.add_argument("--dist",type=Path,default=ROOT/"artifacts/e2e-static")
     parser.add_argument("--studio",type=Path,default=ROOT.parent/"langcore-live2d-studio")
-    parser.add_argument("--voice-python",type=Path,default=ROOT/"artifacts/mc-onnx/Scripts/python.exe")
     parser.add_argument("--role",choices=["male_host","female_lively"],default="female_lively")
     parser.add_argument("--mode",choices=tuple(STANDING_TARGETS))
     parser.add_argument("--seconds",type=int,default=300)
-    parser.add_argument("--trace-converter", action="store_true", help="Trace neural conversion durations, no samples")
     parser.add_argument("--standing-sha",default=STANDING_HASH)
     parser.add_argument("--gpu", choices=("default", "software", "d3d11"), default="default")
     parser.add_argument("--inference", choices=("cpu", "auto"), default="cpu")
-    parser.add_argument("--suite", choices=("landmarks", "soak", "latency"))
+    parser.add_argument("--suite", choices=("landmarks", "soak"))
     parser.add_argument("--normal", action="store_true")
-    parser.add_argument("--mic-wav", type=Path)
     args=parser.parse_args()
     if args.suite:
         if (not __debug__ or (ROOT/"artifacts").resolve() not in args.out.resolve().parents
@@ -276,10 +261,9 @@ def main():
             parser.error("Requires normal Python checks and a local artifacts folder")
         run_with_telemetry(args)
         return 0
-    mic=mic_sample(ROOT,None)
-    if not __debug__ or not mic or args.seconds < 10 or (
+    if not __debug__ or args.seconds < 10 or (
             (ROOT/"artifacts").resolve() not in args.out.resolve().parents or args.out.absolute()!=args.out.resolve()):
-        parser.error("Requires the public pilot sample, normal Python checks, at least 10 seconds and a new artifacts folder")
+        parser.error("Requires normal Python checks, at least 10 seconds and a new artifacts folder")
     picture=standing_picture(args.standing_sha)
     args.out.mkdir(exist_ok=False)
     results={}
@@ -294,15 +278,14 @@ def main():
                 prepare_camera(video,picture,mode,blackout=False)
                 options = SimpleNamespace(**vars(args))
                 options.out, options.suite, options.camera_fixture = args.out / mode, "landmarks", video
-                options.normal, options.standing, options.mic_wav = True, True, mic
+                options.normal, options.standing = True, True
                 show,ok=Show(options,temp),False
                 try:
-                    show.launch(pw,with_rig=True,voice=True)
+                    show.launch(pw,with_rig=True)
                     results[mode]=measure(show,mode)
                     ok=True
                 except Exception as failure:
-                    # Each mode has its own disposable browser, server, voice
-                    # stream and camera. Record the failure before continuing.
+                    # Each mode has its own disposable browser, server and camera.
                     failures[mode] = type(failure).__name__
                     if "tracked" in show.measurements:
                         results[mode] = show.measurements["tracked"]

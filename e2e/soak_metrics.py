@@ -50,7 +50,7 @@ class Load:
         self.error = None
         self.previous = {}
         self.gpu = Gpu()
-        self.services = {getattr(show, name).pid: name for name in ("vc", "show", "studio")}
+        self.services = {getattr(show, name).pid: name for name in ("show", "studio")}
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "artifacts/e2e-deps"))
         try:
             import psutil
@@ -115,25 +115,24 @@ class Load:
 
 def playback(log, routes, mode, errors):
     """Match starts, ends, post-gain level and actual limiter inputs by stream."""
-    live = mode in ("face", "upper", "full", "live")
     starts, ends, levels, drift = [], [], [], []
     commands = {}
     opened = None
     for event in log["events"]:
         cue = event.get("cueId")
-        if event.get("sse") and event.get("type") in ("play", "live-start"):
-            if (event["type"] == "live-start") != live or cue in commands:
+        if event.get("sse") and event.get("type") == "play":
+            if cue in commands:
                 errors.add("unexpected or duplicate audio command")
             commands[cue] = event["ms"]
         kind = event.get("event")
-        if kind in ("failed", "live-error"):
+        if kind == "failed":
             errors.add("audio failure")
-        if kind in ("started", "live-started"):
+        if kind == "started":
             if opened or cue not in commands:
                 errors.add("overlapping or unknown audio start")
             opened = event
             starts.append(event["ms"]-commands.get(cue, event["ms"]))
-        if kind in ("ended", "live-ended"):
+        if kind == "ended":
             if not opened or opened["cueId"] != cue:
                 errors.add("unmatched audio end")
                 continue
@@ -150,13 +149,11 @@ def playback(log, routes, mode, errors):
     count = sum(r["action"] == "connect" for r in routes)
     if not commands or len(commands) != len(starts) or count != len(ends) or count != len(starts) or opened:
         errors.add("audio command, route and acknowledgement counts differ")
-    if live and count != 1:
-        errors.add("converted input restarted or missing")
     if any(r["count"] != int(r["action"] == "connect") or
-           (r["kind"] == "live") != live for r in routes) or (routes and routes[-1]["count"]):
+           r["kind"] != "clip" for r in routes) or (routes and routes[-1]["count"]):
         errors.add("overlapping, wrong or unreleased audio route")
-    if "DRY BYPASS" in log["media"]:
-        errors.add("raw microphone bypass")
+    if log["media"]:
+        errors.add("unexpected projection capture")
     return {"cues":len(commands), "started":len(starts), "ended":len(ends), "connections":count,
             "maxInputs":max((r["count"] for r in routes), default=0),
             "commandToStartMs":dist(starts), "commandToSignalMs":dist(levels),
@@ -165,11 +162,9 @@ def playback(log, routes, mode, errors):
 
 def window(rows):
     stage = [r["stage"] for r in rows]
-    workers = [s for m in stage for s in m["worker"]]
     samples = [s for m in stage for s in m["tracking"]]
     return {"stage":frames(stage), "rig":frames([r["rig"] for r in rows]),
-            "load":measures([r["load"] for r in rows], ["rssMiB","cpuPercent","vcCpu","gpuPeakEnginePercent"]),
-            "worker":measures(workers, ["vcMs","glitches"]),
+            "load":measures([r["load"] for r in rows], ["rssMiB","cpuPercent","gpuPeakEnginePercent"]),
             "camera":measures(samples, ["fps","faceFps","poseFps","handFps","frameAgeMs"])}
 
 
@@ -186,8 +181,8 @@ def summarize(rows, mode, errors, review):
     result["delta"] = {}
     for group, key, field in [("stage","fps",None), ("rig","fps",None),
                               ("load","cpuPercent","p50"), ("load","rssMiB","p50"),
-                              ("load","gpuPeakEnginePercent","p50"), ("load","vcCpu","p50"),
-                              ("worker","vcMs","p95"), ("camera","fps","p50")]:
+                              ("load","gpuPeakEnginePercent","p50"),
+                              ("camera","fps","p50")]:
         a, b = start[group][key], end[group][key]
         if field:
             a, b = a.get(field), b.get(field)
@@ -238,16 +233,6 @@ def summarize(rows, mode, errors, review):
     result["warnings"] = sorted(set(s["warning"] for s in stats if s.get("warning")))
     if result["warnings"]:
         review.add("stage warning")
-    workers = [w for r in rows for w in r["stage"]["worker"]]
-    result["vcMs"] = dist(s["vcMs"] for s in workers)
-    result["vcPeaksMs"] = dist(s.get("peakMs") for s in workers)
-    result["glitches"] = max((s["glitches"] for s in workers), default=None)
-    for key in ("maxGapMs", "reserveMs", "queueDrops"):
-        result[key] = max((s[key] for s in workers if s.get(key) is not None), default=None)
-    if result["glitches"]:
-        review.add("converted audio buffer interruption")
-    if mode not in ("manual", "auto") and not workers:
-        review.add("no conversion metrics")
     playout = [r["stage"]["output"]["playout"] for r in rows if r["stage"]["output"].get("playout")]
     result["playoutDelta"] = {k: round(playout[-1][k]-playout[0][k], 3)
         for k in ("fallbackMs", "fallbackEvents", "totalMs")

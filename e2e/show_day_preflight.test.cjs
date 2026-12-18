@@ -84,10 +84,9 @@ function fixture(t, count = 13) {
     SHOW_PREFLIGHT_REPO_ROOT: root, SHOW_PREFLIGHT_NODE: process.execPath,
     SHOW_PREFLIGHT_FREE_GB: "20", SHOW_PREFLIGHT_NVIDIA_SMI: gpu,
     INTERACTION_DATA_DIR: data, EXPECT_DIST: path.join(root, "product/dist"),
-    EXPECT_MIC: "",
+    EXPECT_SERIAL: "",
     LAUNCH: '{"event":"check"}', LAUNCH_CODE: "0", EXPECT_INFERENCE: "auto",
-    BRIDGE: JSON.stringify({ event: "check", ready: true, warnings: [], issues: [],
-      audio: { sampleRateMismatch: false } }, null, 2),
+    BRIDGE: JSON.stringify({ event: "check", ready: true, warnings: [], issues: [] }, null, 2),
     BRIDGE_CODE: "0",
     BACKUP: JSON.stringify({ initial: false, awardsPresent: true, awardsCount: 4,
       audit: "matched", mirror: "matched", recoveryReady: true }, null, 2),
@@ -96,16 +95,16 @@ function fixture(t, count = 13) {
   };
   write("start-show.ps1", [
     "param([switch]$Offline,[switch]$CheckOnly,$Inference,$DistDir,$DataDir,$CacheDir,",
-    "[switch]$NoStudio,[switch]$NoVoice,$VoiceEngine,$VoicePython,$Profiles,$StudioDir,$MirrorDir)",
+    "[switch]$NoStudio,$StudioDir,$MirrorDir)",
     "if (!$Offline -or !$CheckOnly -or $Inference -ne $env:EXPECT_INFERENCE -or $DistDir -ne $env:EXPECT_DIST) {exit 9}",
     "if ($DataDir -ne (Join-Path $PSScriptRoot 'server\\data') -or $CacheDir -ne (Join-Path $PSScriptRoot 'server\\cache')) {exit 8}",
-    "if ($Inference -eq 'cpu' -and (!$NoStudio -or !$NoVoice -or $Profiles -ne 'a & b' -or $VoiceEngine -ne 'test' -or $VoicePython -ne 'python' -or $StudioDir -ne 'studio' -or $MirrorDir -ne 'mirror')) {exit 7}",
+    "if ($Inference -eq 'cpu' -and (!$NoStudio -or $StudioDir -ne 'studio' -or $MirrorDir -ne 'mirror')) {exit 7}",
     "'{\"event\":\"starting\"}'",
     "$env:LAUNCH", "exit ([int]$env:LAUNCH_CODE)",
   ].join("\n"));
   write("scripts/start-xiaomi-bridge.ps1", [
-    "param([switch]$CheckOnly,[switch]$WithMic,$Serial)",
-    "if (!$CheckOnly -or ($env:EXPECT_MIC -and (!$WithMic -or $Serial -ne 'device & 1'))) {exit 9}",
+    "param([switch]$CheckOnly,$Serial)",
+    "if (!$CheckOnly -or [string]$Serial -ne [string]$env:EXPECT_SERIAL) {exit 9}",
     "$env:BRIDGE", "exit ([int]$env:BRIDGE_CODE)",
   ].join("\n"));
   for (const [file, flag, key] of [["eventBackup.cjs", "status", "BACKUP"], ["recover-lottery.js", "--status", "RECOVERY"]]) {
@@ -218,7 +217,7 @@ test("deep voice pack verification checks both channels without mutations", wind
   assert.equal(c.details.edge.verify.channel, "edge");
 });
 
-test("missing packs directory warns about Shift+7 without creating it", windows, t => {
+test("missing packs directory warns about Shift+6 without creating it", windows, t => {
   const f = fixture(t);
   fs.rmdirSync(path.join(f.audioCache, "packs"));
   f.env.PACK_STATUS = JSON.stringify({ activeVersion: null, edgeVersion: null,
@@ -230,7 +229,7 @@ test("missing packs directory warns about Shift+7 without creating it", windows,
   assert.equal(c.status, "WARN");
   assert.equal(c.details.packsDirExists, false);
   assert.equal(c.warnings.length, 2);
-  assert.match(c.warnings[0], /packs directory.*Plan 3A.*Shift\+7/);
+  assert.match(c.warnings[0], /packs directory.*Plan 3A.*Shift\+6/);
   assert.match(c.warnings[1], /No active primary roles/);
 });
 
@@ -243,7 +242,7 @@ for (const deep of [false, true]) {
     const c = r.checks.voicePacks;
     assert.equal(r.verdict, "GO-WITH-WARNINGS");
     assert.equal(c.status, "WARN");
-    assert.match(c.warnings[0], /Plan 3A --edge.*Shift\+7/);
+    assert.match(c.warnings[0], /Plan 3A --edge.*Shift\+6/);
     assert.equal(c.details.primary.verified, deep ? true : null);
     assert.equal(c.details.edge.verified, null);
   });
@@ -304,19 +303,18 @@ test("warnings accumulate and skipped Xiaomi never runs", windows, t => {
   assert.match(r.markdown, /## Warnings/);
 });
 
-test("Xiaomi mic warning and launcher options survive Win32 quoting", windows, t => {
+test("Xiaomi camera serial and launcher options survive Win32 quoting", windows, t => {
   const f = fixture(t);
-  f.env.EXPECT_MIC = "1";
+  f.env.EXPECT_SERIAL = "device & 1";
   f.env.EXPECT_INFERENCE = "cpu";
   f.env.EXPECT_DIST += "\\";
-  f.env.BRIDGE = '{"ready":true,"audio":{"sampleRateMismatch":true},"warnings":["VB-Cable sample rate mismatch"]}';
-  const r = f.json(["-IncludeXiaomi", "-XiaomiWithMic", "-XiaomiSerial", "device & 1",
-    "-Inference", "cpu", "-DistDir", f.env.EXPECT_DIST, "-NoVoice", "-NoStudio",
-    "-VoiceEngine", "test", "-VoicePython", "python", "-Profiles", "a & b",
+  f.env.BRIDGE = '{"ready":true,"warnings":["Check camera framing"]}';
+  const r = f.json(["-IncludeXiaomi", "-XiaomiSerial", "device & 1",
+    "-Inference", "cpu", "-DistDir", f.env.EXPECT_DIST, "-NoStudio",
     "-StudioDir", "studio", "-MirrorDir", "mirror"]);
   assert.equal(r.verdict, "GO-WITH-WARNINGS");
   assert.equal(r.checks.xiaomi.status, "WARN");
-  assert.match(r.warnings.join("\n"), /VB-Cable/);
+  assert.match(r.warnings.join("\n"), /camera framing/);
 });
 
 for (const [name, check, setup] of [
@@ -379,7 +377,7 @@ test("independent failures survive invalid JSON, unexpected event and junction",
 test("missing external data, launcher coverage and recovery warnings remain nonfatal", windows, t => {
   const f = fixture(t);
   f.env.LAUNCH = JSON.stringify({
-    event: "check", voice: { cudaProbeOk: false }, disk: { lowSpace: true },
+    event: "check", disk: { lowSpace: true },
     eventData: { auditPending: true, backupMatches: false,
       packs: { rolesCoverage: { allReady: false }, edgeCoverage: { allReady: false } } },
   });
@@ -387,7 +385,7 @@ test("missing external data, launcher coverage and recovery warnings remain nonf
   f.env.SHOW_PREFLIGHT_NVIDIA_SMI = path.join(f.data, "absent.exe");
   const r = f.json(["-InteractionDataDir", path.join(f.data, "../absent")]);
   assert.equal(r.verdict, "GO-WITH-WARNINGS");
-  assert.equal(r.checks.launcher.warnings.length, 6);
+  assert.equal(r.checks.launcher.warnings.length, 5);
   assert.equal(r.checks.recovery.warnings.length, 3);
   assert.equal(r.checks.system.status, "WARN");
   assert.equal(r.checks.interaction.status, "WARN");

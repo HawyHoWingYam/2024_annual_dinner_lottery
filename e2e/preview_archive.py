@@ -41,8 +41,8 @@ def extract(source, dest, showcase, opening):
     links = room.LocalLinks()
     links.feed(menu)
     links.close()
-    assert count == 27 + bool(extra)
-    assert {preview.SPEECH, preview.WHOLE, room.REPORT, room.MATCH, room.DELIVERY, *room.FILMS} <= links.files
+    assert count == 23 + bool(extra)
+    assert {preview.SPEECH, preview.WHOLE, room.REPORT, room.DELIVERY, *room.FILMS} <= links.files
     if extra:
         assert extra in links.files
     audio = set()
@@ -120,7 +120,7 @@ def playback(page, dest, entries, paths, opening):
 
     page.goto(menu)
     video = page.locator("video")
-    for i in range(4):
+    for i in range(1 + len(room.FILMS)):
         if i:
             page.locator(".films a").nth(i).click()
             assert video.evaluate("v=>v.paused")

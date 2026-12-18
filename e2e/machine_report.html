@@ -87,25 +87,25 @@ footer{padding-block:20px 40px;border-top:1px solid var(--edge);margin-top:28px}
   <div id="notice" role="status"></div>
   <div class="hero">
     <div><span class="kicker">年度聚餐　／　離線驗收</span><h1>演出電腦綵排報告</h1>
-      <p>先睇長測有冇停格或斷聲，再比較面捕、上半身同全身嘅偵測。所有量測都用模擬輸入，唔會開咪、開鏡頭或改動演出模式。</p></div>
+      <p>先睇長測有冇停格或斷聲，再比較面捕、上半身同全身嘅偵測。所有量測都用模擬輸入，唔會開鏡頭或改動演出模式。</p></div>
     <div id="legend"></div>
   </div>
   <div class="summary" id="cards"></div>
   <section>
-    <div class="line"><h2><span class="n">01</span>六種主持模式</h2><span class="keys">同時開兩個控制台、獨立投影及靜音預覽</span></div>
-    <div id="soak" class="wide" role="region" aria-label="六種主持模式量測" tabindex="0"></div>
-    <p class="hint">每種模式最少 300 秒。目標 60 fps，平均低於 59.5 fps 需覆核。幀時間取投影及飯糰兩邊較慢嘅數值，P95 目標 20 毫秒內，最長不超過 100 毫秒。「缺聲」只計變聲緩衝缺少樣本嘅次數。「丟音」只計佇列已滿而丟棄嘅段數。兩者都唔代表現場聽眾實際聽到幾次中斷。CPU 同記憶體只統計綵排程序，GPU 取每次取樣最忙引擎嘅 P95。「—」代表未量度或不適用。</p>
+    <div class="line"><h2><span class="n">01</span>五種主持模式</h2><span class="keys">同時開兩個控制台、獨立投影及靜音預覽</span></div>
+    <div id="soak" class="wide" role="region" aria-label="五種主持模式量測" tabindex="0"></div>
+    <p class="hint">每種模式最少 300 秒。目標 60 fps，平均低於 59.5 fps 需覆核。幀時間取投影及飯糰兩邊較慢嘅數值，P95 目標 20 毫秒內，最長不超過 100 毫秒。CPU 同記憶體只統計綵排程序，GPU 取每次取樣最忙引擎嘅 P95。「—」代表未量度或不適用。</p>
   </section>
   <section>
-    <div class="line"><h2><span class="n">02</span>固定人像追蹤</h2><span class="keys">每種取景同時跑變聲及十人頒獎</span></div>
+    <div class="line"><h2><span class="n">02</span>固定人像追蹤</h2><span class="keys">每種取景同時播聲卡及十人頒獎</span></div>
     <div id="tracked" class="wide" role="region" aria-label="固定人像追蹤測量" tabindex="0"></div>
     <p class="hint">面捕檢查面部，上半身加軀幹及雙手，全身再加雙腳。每約 250 毫秒檢查一次，所有需要嘅部位同時有效比例目標至少 95%，相隔不超過 1,000 毫秒。呢個比例唔代表真人做動作嘅準確度。</p>
-    <div class="note"><b>揀演出電腦</b><span>兩部機用相同版本、素材、螢幕設定同負載重跑。固定人像只用作初篩。即使全部軟件測試通過，仍要用實體投影、咪及音響綵排。追蹤欠穩時，由操作員自行揀語音接手、手動聲卡或自動主持。</span></div>
+    <div class="note"><b>揀演出電腦</b><span>兩部機用相同版本、素材、螢幕設定同負載重跑。固定人像只用作初篩。即使全部軟件測試通過，仍要用實體投影、及音響綵排。追蹤欠穩時，由操作員自行揀手動聲卡或自動主持。</span></div>
   </section>
   <section>
-    <div class="line"><h2><span class="n">03</span>聲畫同步及接咪</h2><span class="keys">單位為毫秒，除另有註明</span></div>
-    <div id="sound" class="wide" role="region" aria-label="聲畫同步及接咪量測" tabindex="0"></div>
-    <p class="hint">變聲時間量到瀏覽器內部輸出。裝置輸出估值獨立列出，未包括真正由咪到會場喇叭嘅延遲。動作時間由合成關節訊號起計至網格開始移動。P95 表示 95% 樣本不超過該數值。</p>
+    <div class="line"><h2><span class="n">03</span>聲畫同步</h2><span class="keys">單位為毫秒，除另有註明</span></div>
+    <div id="sound" class="wide" role="region" aria-label="聲畫同步量測" tabindex="0"></div>
+    <p class="hint">動作時間由合成關節訊號起計至網格開始移動。P95 表示 95% 樣本不超過該數值。</p>
   </section>
   <section>
     <div class="line"><h2><span class="n">04</span>逐項結果</h2>
@@ -127,19 +127,19 @@ const $=id=>document.getElementById(id);
 const [current,initial]=JSON.parse($("data").textContent);
 let reference=initial, filter="all";
 const statuses={passed:"通過",review:"覆核",failed:"失敗",blocked:"未能執行",missing:"未測"};
-const modes={face:"面捕",upper:"上半身",full:"全身",live:"語音接手",manual:"手動聲卡",auto:"自動主持"};
+const modes={face:"面捕",upper:"上半身",full:"全身",manual:"手動聲卡",auto:"自動主持"};
 const labels={
   stage:"投影與頒獎", video:"影片與座次", recovery:"抽獎保存與復原", concurrency:"雙台同時操作",
   listening_test:"五席盲聽流程", review_browser:"逐句核音流程", continuity:"讀名位置", resync:"投影重連",
   races:"過期指令", introduce:"引導名單方向", shortcuts:"快捷鍵", rig:"角色失效與復原",
-  show:"整合演出",demo:"粵語試演",modes:"六種模式互換",consistency:"保存及作廢",
-  outage:"設備中斷", latency:"變聲延遲",safety:"急停與互斥",handoffs:"逐位讀名交接",
-  lipsync:"嘴形同步",voice:"即時變聲",smoke:"角色啟動",draw:"抽獎流程",awards:"頒獎流程",
+  show:"整合演出",demo:"粵語試演",modes:"五種模式互換",consistency:"保存及作廢",
+  outage:"設備中斷",safety:"急停與互斥",
+  lipsync:"嘴形同步",smoke:"角色啟動",draw:"抽獎流程",awards:"頒獎流程",
   landmarks:"固定相片偵測",crew:"一人及雙人操作",offline_preview:"離線粵語試聽",pose_browser:"姿勢盲測",
   demo_listening_browser:"長句與混語核音",console_load:"雙台與視窗負載",standing:"全身人像重連",
   motion_path:"模擬動作映射",whole:"全句重音動作",whole_preview:"新舊聲畫比較",
-  whole_handoff_browser:"預製與接咪對照",room_browser:"綵排室",voice_trim:"即時音量校準",
-  tracked_soak:"固定人像長測",soak:"六模式負載",dress:"連續半小時綵排"
+  room_browser:"綵排室",
+  tracked_soak:"固定人像長測",soak:"五模式負載",dress:"連續半小時綵排"
 };
 const keys=Object.keys(current.cases);
 const num=(x,d=1)=>Number.isFinite(x) ? x.toLocaleString("zh-HK",{maximumFractionDigits:d}) : "—";
@@ -178,9 +178,6 @@ const columns=[
   ["p95","P95","ms",v=>v>20],
   ["p99","P99","ms"],
   ["max","最長","ms",v=>v>100],
-  ["gaps","缺聲","次",v=>v>0],
-  ["drops","丟音","段",v=>v>0],
-  ["gapMs","最長缺聲","ms",v=>v>0],
   ["cpu95","CPU","P95 %"],
   ["gpu95","GPU","P95 %"],
   ["rss95","記憶體","P95 MiB",null,0],
@@ -191,12 +188,6 @@ function value(x,bad,precision=1) {
   const formatted=num(x,precision);
   return x!==null && bad?.(x)?`<strong class="alert">${formatted}</strong>`:formatted;
 }
-// The worklet increments glitches on both underflow and a discarded chunk.
-function sample(row,key) {
-  if(key!=="gaps")return row[key];
-  const {glitches,drops}=row;
-  return Number.isInteger(glitches) && Number.isInteger(drops) && glitches>=drops ? glitches-drops : null;
-}
 function drawModes(kind) {
   const fields=kind==="tracked"?columns:columns.slice(0,-2);
   const head=fields.map(([,label,unit])=>`<th scope="col">${label}<br><small>${unit}</small></th>`).join("");
@@ -204,7 +195,7 @@ function drawModes(kind) {
     const row=data=>data[kind][id];
     const time=data=>num(row(data).seconds,0)+(row(data).seconds===null?"":" 秒");
     const state=data=>status(row(data).status);
-    const cells=fields.map(([key,,,bad,digits])=>`<td data-field="${key}">${metric(current,d=>value(sample(row(d),key),bad,digits))}</td>`).join("");
+    const cells=fields.map(([key,,,bad,digits])=>`<td data-field="${key}">${metric(current,d=>value(row(d)[key],bad,digits))}</td>`).join("");
     return `<tr data-mode="${id}"><th scope="row">${modes[id]}<small>${time(current)}</small>${other(time)}</th><td>${metric(current,state)}</td>${cells}</tr>`;
   });
   $(kind).innerHTML=`<table><thead><tr><th scope="col">模式</th><th scope="col">結果</th>${head}</tr></thead><tbody>${body.join("")}</tbody></table>`;
@@ -213,17 +204,11 @@ function drawAudio() {
   const item=(label,read,limit,more,caseId)=>`<tr><th scope="row">${label}</th>
     <td>${metric(current,d=>value(read(d),v=>v>limit,2))}</td><td>${num(limit)}</td>
     <td>${metric(current,more)}</td><td>${metric(current,d=>status(d.cases[caseId]))}</td></tr>`;
-  const take=(id,role)=>item(role+"變聲穩態",d=>d.latency[id].p95,150,d=>{
-    const q=d.latency[id];
-    return `輸出估值 ${num(q.browserOutput)} ms · 緩衝異常 ${num(q.glitches)} · 漏音 ${num(q.missing)}`;
-  },"latency");
   $("sound").innerHTML=`<table><thead><tr><th scope="col">項目</th><th scope="col">實測 P95</th>
     <th scope="col">目標上限</th><th scope="col">量測範圍</th><th scope="col">所屬測試</th></tr></thead><tbody>
-    ${take("female_lively","女聲") + take("male_host","男聲")}
     ${item("讀名開口偏差",d=>d.lipsync.name,80,()=>"首個聲音至飯糰開口","lipsync")}
-    ${item("接咪開口偏差",d=>d.lipsync.live,80,()=>"轉換後聲音至飯糰開口","lipsync")}
     ${item("動作反應",d=>d.motion.p95,200,d=>"模擬動作未命中 "+num(d.motion.missed)+" 次","motion_path")}
-    <tr><th scope="row">連續綵排</th><td>—</td><td>—</td><td>${metric(current,d=>num(d.dress.loops)+" 輪 · 緩衝異常 "+value(d.dress.gaps,x=>x>0)+" 次")}</td>
+    <tr><th scope="row">連續綵排</th><td>—</td><td>—</td><td>${metric(current,d=>num(d.dress.loops)+" 輪")}</td>
     <td>${metric(current,d=>status(d.cases.dress))}</td></tr></tbody></table>`;
 }
 function drawCases() {
