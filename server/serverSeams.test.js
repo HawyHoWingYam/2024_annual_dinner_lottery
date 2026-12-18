@@ -24,6 +24,7 @@ async function fixture(t, options = {}) {
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => {
+    t.mock.reset();
     await app.closeWatcher();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
@@ -160,10 +161,11 @@ test("L04 duplicate close awaits one mirror flush even if watcher close rejects"
   t.mock.method(console, "error", () => {});
   const flush = Promise.withResolvers();
   const closeMirror = t.mock.method(LotteryStore.prototype, "closeMirror", () => flush.promise);
-  const closing = app.closeWatcher();
-  let settled = false;
-  closing.then(() => { settled = true; });
+  let closing;
   try {
+    closing = app.closeWatcher();
+    let settled = false;
+    closing.then(() => { settled = true; });
     assert.equal(app.closeWatcher(), closing);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(watcher.close.mock.callCount(), 1);
@@ -172,6 +174,7 @@ test("L04 duplicate close awaits one mirror flush even if watcher close rejects"
     assert.equal(settled, false);
   } finally {
     flush.resolve();
+    closeMirror.mock.restore();
   }
   await closing;
   assert.equal(app.closeWatcher(), closing);

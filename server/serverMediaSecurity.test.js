@@ -30,6 +30,7 @@ async function fixture(t, options = {}) {
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => {
+    t.mock.reset();
     await app.closeWatcher();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
@@ -621,18 +622,21 @@ test("audio and video fail closed when lstat reports a symbolic link", async t =
   const files = [path.join(root, "link.wav"), path.join(f.videos, "link.mp4")];
   for (const file of files) fs.writeFileSync(file, "private");
   const lstat = fs.lstatSync;
-  t.mock.method(fs, "lstatSync", (file, ...args) => {
+  const lstatMock = t.mock.method(fs, "lstatSync", (file, ...args) => {
     const stat = lstat(file, ...args);
     if (files.includes(file)) stat.isSymbolicLink = () => true;
     return stat;
   });
-  await f.remove("link.mp4", 404);
-  const response = await fetch(f.api + "/avatar/audio/link.wav");
-  assert.equal(response.status, 404);
-  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  try {
+    await f.remove("link.mp4", 404);
+    const response = await fetch(f.api + "/avatar/audio/link.wav");
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  } finally {
+    lstatMock.mock.restore();
+  }
 
   // Also exercise real file links when Windows grants symlink privileges.
-  fs.lstatSync.mock.restore();
   const outside = path.join(f.dataDir, "outside.wav");
   fs.writeFileSync(outside, "private");
   try {
