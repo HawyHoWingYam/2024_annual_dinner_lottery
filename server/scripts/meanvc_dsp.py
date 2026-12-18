@@ -1,5 +1,6 @@
 """Small, single-utterance NumPy transforms for a 16 kHz MeanVC2 stream."""
 from functools import lru_cache
+import math
 
 import numpy as np
 
@@ -12,17 +13,39 @@ _POVEY = np.hanning(_FRAME) ** 0.85
 _LOG_FLOOR = float(np.finfo(np.float32).eps)
 
 
-def _mel_weights():
+def _mel_weights(fft=_FFT, rate=16000, bands=_BANDS, fmin=20.0, fmax=8000.0):
+    if type(fft) is not int or fft < 2 or fft % 2 or type(bands) is not int or not 1 <= bands <= fft // 2:
+        raise ValueError("Expected even FFT size and 1 to fft/2 mel bands")
+    try:
+        valid = all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                    for x in (rate, fmin, fmax))
+    except OverflowError:
+        valid = False
+    if not valid or rate <= 0 or not 0 <= fmin < fmax <= rate / 2:
+        raise ValueError("Expected finite ordered frequencies within Nyquist")
     # Map each positive frequency to its fractional index on the mel grid.
     # The common mel scale factor cancels in the ratio. Skip Nyquist.
-    low, high = np.log1p(np.array([20.0, 8000.0]) / 700)
-    freqs = np.fft.rfftfreq(_FFT, 1 / 16000)[:-1]
-    index = (np.log1p(freqs / 700) - low) * ((_BANDS + 1) / (high - low))
-    offsets = np.arange(1, _BANDS + 1)[:, None] - index
+    low, high = np.log1p(np.array([fmin, fmax], dtype=np.float64) / 700)
+    if high <= low or not math.isfinite(1 / rate):
+        raise ValueError("Mel frequency interval cannot be represented")
+    freqs = np.fft.rfftfreq(fft, 1 / rate)[:-1]
+    index = (np.log1p(freqs / 700) - low) * ((bands + 1) / (high - low))
+    offsets = np.arange(1, bands + 1)[:, None] - index
     return np.maximum(1 - np.abs(offsets), 0)
 
 
 _BANK = _mel_weights()
+
+
+def _finite(array):
+    if array.dtype.kind not in "if" or not np.isfinite(array).all():
+        raise ValueError("Expected finite signed integer or floating-point data")
+    return array
+
+
+def _float32(array):
+    with np.errstate(over="ignore"):
+        return _finite(array.astype(np.float32, copy=False))
 
 
 def fbank(pcm):
@@ -40,11 +63,12 @@ def fbank(pcm):
             raise ValueError("Signed PCM outside the 16-bit range")
         signal = signal.astype(np.float32) / np.float32(32768)
     else:
-        signal = signal.astype(np.float32, copy=False)
+        signal = _float32(_finite(signal))
     if signal.size < _FRAME:
         return np.empty((0, _BANDS), np.float32)
 
-    scaled = signal * np.float32(32768 * (32768 / 32767))
+    with np.errstate(over="ignore"):
+        scaled = _finite(signal * np.float32(32768 * (32768 / 32767)))
     windows = np.lib.stride_tricks.sliding_window_view(scaled, _FRAME)[::_HOP]
     centered = windows - windows.mean(axis=1, dtype=np.float64, keepdims=True)
     # First sample uses its own predecessor and the Povey window starts at 0.
@@ -59,7 +83,7 @@ def fbank(pcm):
     bands = np.einsum("tf,mf->tm", power, _BANK, optimize=False)
     np.maximum(bands, _LOG_FLOOR, out=bands)
     np.log(bands, out=bands)
-    return bands.astype(np.float32)
+    return _float32(bands)
 
 
 @lru_cache(maxsize=8)
@@ -79,15 +103,18 @@ def upsample(bn, *, align_corners=True):
 
     The model uses endpoint alignment. False selects half-pixel centres.
     """
-    features = np.asarray(bn, dtype=np.float32)
-    if features.ndim != 3 or features.shape[0] != 1 or features.shape[2] != 256:
+    if not isinstance(align_corners, bool):
+        raise ValueError("Expected boolean align_corners")
+    raw = np.asarray(bn)
+    if raw.ndim != 3 or raw.shape[0] != 1 or raw.shape[2] != 256:
         raise ValueError("Expected bottleneck shape [1, T, 256]")
+    features = _float32(_finite(raw))
     length = features.shape[1]
     if length < 2:
         return np.repeat(features, 4, axis=1)
     left, a, b = _interpolation(length, align_corners)
     expanded = features[0, left] * a + features[0, left + 1] * b
-    return expanded.astype(np.float32)[None]
+    return _float32(expanded)[None]
 
 
 _VOCODER_FFT = 4 * _HOP
@@ -105,6 +132,8 @@ def istft(real, imag):
     r, i = np.asarray(real), np.asarray(imag)
     if r.shape != i.shape or r.ndim != 3 or r.shape[:2] != (1, _VOCODER_FFT // 2 + 1):
         raise ValueError("Expected matching real and imaginary shapes [1, 321, T]")
+    _finite(r)
+    _finite(i)
     count = r.shape[2]
     if count < 2:
         return np.empty(0, np.float32)
@@ -124,4 +153,4 @@ def istft(real, imag):
     energy[0] -= _PHASE_ENERGY[3]
     energy[-1] -= _PHASE_ENERGY[0]
     mixed /= energy
-    return mixed.ravel().astype(np.float32)
+    return _float32(mixed.ravel())

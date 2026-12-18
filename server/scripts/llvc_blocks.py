@@ -28,13 +28,44 @@ BLOCK_SHA = {
 PCM_PREFIX = bytes.fromhex("5a1a0a0370636d12130a110801120d0a0208010a0208010a0308")
 
 
+DRIVE_REMOTE = 4
+MODEL_LIMIT = 14_000_000
+
+
+def _drive_type(root):
+    if os.name == "nt":
+        import ctypes
+        drive_type = ctypes.WinDLL("kernel32", winmode=0x800).GetDriveTypeW
+        drive_type.argtypes = [ctypes.c_wchar_p]
+        drive_type.restype = ctypes.c_uint
+        return drive_type(root)
+
+
+def _is_link(path):
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def _check_local(path):
+    if (path.drive.startswith("\\\\") or str(path).startswith(("//", "\\\\"))
+            or (path.drive and _drive_type(path.anchor) == DRIVE_REMOTE)
+            or _is_link(path) or _is_link(path.parent)):
+        raise ValueError("Expected a local model path without links")
+
+
+def _validate_samples(samples):
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples not in BLOCK_SHA:
+        raise ValueError("Only 416 or 208 samples are supported")
+
+
 def candidate_path(samples, directory=LAB):
+    _validate_samples(samples)
     return Path(directory) / f"KoeAI-LLVC-{samples}.llvc.onnx"
 
 
 def derive(raw, samples):
-    if samples not in BLOCK_SHA:
-        raise ValueError("Only 416 or 208 samples are supported")
+    _validate_samples(samples)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ValueError("Expected model bytes")
     if hashlib.sha256(raw).hexdigest() != SOURCE_SHA:
         raise ValueError("Expected the original, verified KoeAI-LLVC reference")
     original = PCM_PREFIX + b"\xe0\x06"  # 832 + 32
@@ -50,8 +81,13 @@ def derive(raw, samples):
 
 def write_verified(dest, graph, expected):
     """Publish a complete local file without replacing an existing copy."""
-    if hashlib.sha256(graph).hexdigest() != expected:
+    if (not isinstance(graph, (bytes, bytearray)) or not 0 < len(graph) < MODEL_LIMIT
+            or not isinstance(expected, str) or len(expected) != 64
+            or any(c not in "0123456789abcdef" for c in expected)
+            or hashlib.sha256(graph).hexdigest() != expected):
         raise ValueError("Invalid model data")
+    dest = Path(dest).absolute()
+    _check_local(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not dest.exists() and not dest.is_symlink():
         # Two launches can race. Windows rename and POSIX link both fail
@@ -60,6 +96,8 @@ def write_verified(dest, graph, expected):
         try:
             with tmp:
                 tmp.write(graph)
+                tmp.flush()
+                os.fsync(tmp.fileno())
             try:
                 if os.name == "nt":
                     os.rename(tmp.name, dest)
@@ -69,13 +107,18 @@ def write_verified(dest, graph, expected):
                 pass
         finally:
             Path(tmp.name).unlink(missing_ok=True)
-    if dest.is_symlink() or not dest.is_file() or hashlib.sha256(dest.read_bytes()).hexdigest() != expected:
+    _check_local(dest)
+    if (not dest.is_file() or dest.stat().st_size != len(graph)
+            or hashlib.sha256(dest.read_bytes()).hexdigest() != expected):
         raise FileExistsError(f"Model checksum mismatch. Refusing to overwrite {dest}")
     return dest
 
 
 def build(samples, directory=LAB, *, source=SOURCE):
-    if not source.is_file() or source.is_symlink():
+    _validate_samples(samples)
+    source = Path(source).absolute()
+    _check_local(source)
+    if not source.is_file() or not 0 < source.stat().st_size < MODEL_LIMIT:
         raise ValueError("Missing original LLVC model. Install the verified reference first.")
     graph = derive(source.read_bytes(), samples)
     return write_verified(candidate_path(samples, directory), graph, BLOCK_SHA[samples])
