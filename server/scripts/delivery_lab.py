@@ -13,12 +13,12 @@ import wave
 
 if __package__:
     from . import cosy_pilot as cosy, expressive_challenge as challenge, expressive_compare as compare
-    from . import whole_handoff as base
+    from . import offline_audio_utils as base
 else:
     import cosy_pilot as cosy
     import expressive_challenge as challenge
     import expressive_compare as compare
-    import whole_handoff as base
+    import offline_audio_utils as base
 
 
 FORMAT = "delivery-lab-v1"

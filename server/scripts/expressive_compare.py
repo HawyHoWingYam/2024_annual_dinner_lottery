@@ -144,7 +144,7 @@ def _write_atomic_exclusive(path: Path, data: bytes, exists_msg: str):
 
 
 def audio_tools():
-    # Reuse the pilot mixer, including its BS.1770 meter and oversampled peak.
+    # Load the shared meter and peak estimator while local audio dependencies are on sys.path.
     global mix, np, sf
     tools = pilot.ROOT / "artifacts/voice-tools"
     use_tools = (not _is_remote_path(tools) and not _has_symlink_component(tools)
@@ -153,9 +153,10 @@ def audio_tools():
         sys.path.insert(0, str(tools))
     try:
         if __package__:
-            from . import pilot_mix as mix
+            from . import offline_audio_utils as mix
         else:
-            import pilot_mix as mix
+            import offline_audio_utils as mix
+        mix.load_dsp()
         np, sf = mix.np, mix.sf
     finally:
         if use_tools:

@@ -62,7 +62,7 @@ function matchNames(pairs) {
   const script = [
     "import json,sys",
     "from pathlib import Path",
-    "from pilot_mix import read,normalize,save,CEILING,true_peak",
+    "from offline_audio_utils import read,normalize,save,CEILING,true_peak",
     "for src,dst in json.load(sys.stdin):",
     "    y=normalize(read(Path(src)))",
     "    save(Path(dst),y*10**(min(0,CEILING-true_peak(y))/20))"

@@ -17,9 +17,9 @@ import time
 import wave
 
 if __package__:
-    from . import whole_handoff as h
+    from . import offline_audio_utils as h
 else:
-    import whole_handoff as h
+    import offline_audio_utils as h
 
 MODEL = h.ART / "cosy3-int8"
 REPOSITORY = "moonbox-dev/Fun-CosyVoice3-0.5B-2512-ONNX"

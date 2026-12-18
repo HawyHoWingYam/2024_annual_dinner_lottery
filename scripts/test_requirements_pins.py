@@ -83,8 +83,8 @@ class RequirementsPinsTests(unittest.TestCase):
         for name, version in pins.items():
             self.assertFalse(version.endswith("+cu128"), name)
 
-    def test_voice_blackwell_cu128(self):
-        pins = self.voice_pins("requirements-voice-blackwell-cu128.txt")
+    def test_offline_tts_gpu(self):
+        pins = self.voice_pins("requirements-offline-tts-gpu.txt")
         required = TORCH_PACKAGES | {"transformers", "pycantonese"}
         self.assertFalse(required - pins.keys())
         for name in TORCH_PACKAGES:

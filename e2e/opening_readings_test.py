@@ -428,7 +428,7 @@ class OpeningAudio(unittest.TestCase):
             os.environ[v] = "1"
         sys.path.insert(0, str(ROOT/"server/scripts"))
         cls.addClassCleanup(sys.path.pop, 0)
-        lab.whole_handoff.audio_tools()
+        lab.offline_audio_utils.audio_tools()
 
     def tone(self, ms, hz=175):
         np = base.np

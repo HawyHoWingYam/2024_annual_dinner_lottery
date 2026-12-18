@@ -78,7 +78,7 @@ function hasRigRequirements(baseDir = root) {
 }
 
 const voiceFiles = [
-  "server/scripts/requirements-voice-blackwell-cu128.txt",
+  "server/scripts/requirements-offline-tts-gpu.txt",
   "server/scripts/requirements-voice-gpu.txt",
   "server/scripts/requirements-voice.txt"
 ];
@@ -166,6 +166,6 @@ if (process.env.SKIP_SPARSE_SELF_TEST !== "1") {
     assert.notEqual(missingBlackwell.status, 0);
     assert.match(missingBlackwell.stdout, /fail 1\b/);
     assert.match(missingBlackwell.stdout, /skipped 0\b/);
-    assert.match(missingBlackwell.stdout, /ENOENT.*requirements-voice-blackwell-cu128\.txt/);
+    assert.match(missingBlackwell.stdout, /ENOENT.*requirements-offline-tts-gpu\.txt/);
   });
 }

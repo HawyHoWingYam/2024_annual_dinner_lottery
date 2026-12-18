@@ -44,6 +44,7 @@ jobs:
             /.gitignore
             /scripts/requirements-rig.txt
             /server/scripts/requirements-voice*.txt
+            /server/scripts/requirements-offline-tts-gpu.txt
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
@@ -84,7 +85,7 @@ jobs:
             /server/scripts/startShow.cjs
             /server/scripts/requirements-voice.txt
             /server/scripts/requirements-voice-gpu.txt
-            /server/scripts/requirements-voice-blackwell-cu128.txt
+            /server/scripts/requirements-offline-tts-gpu.txt
             /start-show.ps1
             /start-with-aimc.ps1
             /server/scripts/listening*.cjs
@@ -110,6 +111,8 @@ jobs:
             /server/scripts/host_*.cjs
             /server/scripts/host_*.html
             /e2e/host_*.test.cjs
+            /server/scripts/offline_audio_utils.py
+            /server/scripts/test_offline_audio_utils.py
             /server/scripts/cosy_pilot.py
             /server/scripts/delivery_lab.py
             /server/scripts/delivery_lab.html
@@ -183,6 +186,7 @@ jobs:
           python -B -X utf8 -m unittest server/scripts/test_gpu_live_voice.py server/scripts/test_live_voice_revision.py
           python -B server/scripts/test_timbre_probe.py
           python -B server/scripts/test_llvc_state.py
+          python -B server/scripts/test_offline_audio_utils.py
           python -B server/scripts/test_whole_handoff.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 server/scripts/test_render_voice.py
           ONIGIRI_RENDER_BRIDGE_TEST=1 python -B -X utf8 -m unittest server/scripts/test_render_voice_gpu.py server/scripts/test_align_visemes.py

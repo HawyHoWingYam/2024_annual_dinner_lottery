@@ -148,7 +148,7 @@ class ComparisonTests(unittest.TestCase):
             except ModuleNotFoundError as exc:
                 if (exc.name or "").split(".")[0] not in {"numpy", "pyloudnorm", "scipy", "soundfile"}:
                     raise
-                raise unittest.SkipTest(f"Offline pilot_mix dependencies are absent: {exc}") from exc
+                raise unittest.SkipTest(f"Missing dependency for offline_audio_utils.py: {exc}") from exc
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="comparison-TEST-")
@@ -380,7 +380,7 @@ class ComparisonTests(unittest.TestCase):
         checkout = self.root.parent
         scripts = checkout / "server/scripts"
         scripts.mkdir(parents=True)
-        for name in ("expressive_compare.py", "expressive_pilot.py", "pilot_mix.py", "voice_pack.js"):
+        for name in ("expressive_compare.py", "expressive_pilot.py", "offline_audio_utils.py", "voice_pack.js"):
             shutil.copyfile(SCRIPTS / name, scripts / name)
         for name in ("voiceProduction.js", "voiceCandidate.js", "audioFormat.js", "audioPacks.js", "csvData.js",
                      "localVoiceReview.js", "speechPlan.js", "edgeScripts.js"):
