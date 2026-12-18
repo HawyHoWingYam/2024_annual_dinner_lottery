@@ -292,7 +292,7 @@ def profile_revision(model_sha, ratio, reference_role):
     # load_session verifies the source bytes and the derived reference graph.
     params = ["LLVC", PROTOCOL, RATE, model_sha, float(ratio), reference_role,
               llvc_state.STATE_SHA if reference_role else None]
-    return hashlib.sha256(json.dumps(params, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(params, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def load_profiles(path):
@@ -413,7 +413,7 @@ def meanvc_revision(steps, models_sha, embedding_sha, *, encoder_provider=None):
     params = ["MeanVC2", PROTOCOL, RATE, rvc_engine.CUDA, steps, models_sha, embedding_sha]
     if isinstance(encoder_provider, str):
         params.append(encoder_provider)
-    return hashlib.sha256(json.dumps(params, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(params, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
 def meanvc_specs(models_dir, anchors_dir, profiles_path, steps):
@@ -546,7 +546,7 @@ def health_status(profiles, reference):
         **extra, "id": "onigiri-" + first.engine.lower(), "ready": True, "profiles": list(profiles),
         "engine": first.engine, "provider": first.provider, "sampleRate": RATE, "protocol": PROTOCOL,
         "profileRevisions": revisions,
-        "profileRevision": hashlib.sha256(json.dumps(revisions, sort_keys=True).encode()).hexdigest()
+        "profileRevision": hashlib.sha256(json.dumps(revisions, sort_keys=True, allow_nan=False).encode()).hexdigest()
         if all(revisions.values()) else "",
         "blockSize": common, "blockSizes": lengths, "reference": reference,
         "referenceGraphSha256": llvc_state.STATE_SHA if reference and common == REFERENCE_BLOCK else None,
@@ -610,7 +610,7 @@ async def run_service(profiles, port, stage_port, reference, *, stop_event=None,
                       frame_deadline_ms=None, max_sustained_lag_ms=None, max_consecutive_overruns=6):
     origins = [f"http://{name}:{stage_port}" for name in ("127.0.0.1", "localhost", "[::1]")]
     status = health_status(profiles, reference)
-    ready = json.dumps(status)
+    ready = json.dumps(status, allow_nan=False)
     active = None
 
     def health(socket, request):
@@ -640,7 +640,7 @@ async def run_service(profiles, port, stage_port, reference, *, stop_event=None,
             hello = json.loads(await asyncio.wait_for(socket.recv(), timeout=3))
             voice_id = hello.get("voiceId")
             if voice_id not in profiles or active is not None:
-                await socket.send(json.dumps({"ready": False}))
+                await socket.send(json.dumps({"ready": False}, allow_nan=False))
                 return
             check = hello.get("checkOnly") is True
             profile = _normalize_profile(profiles[voice_id], reference)
@@ -654,7 +654,7 @@ async def run_service(profiles, port, stage_port, reference, *, stop_event=None,
                 "ready": True, "engine": profile.engine, "voiceId": voice_id, "sampleRate": RATE,
                 "profileRevision": revision,
                 "blockSize": size, "profile": profile.profile_label
-            }))
+            }, allow_nan=False))
             # A check may hold the socket while the OS grants access. No mic
             # frame is required, recorded, echoed or written to a log.
             if check:
@@ -706,7 +706,7 @@ async def run_service(profiles, port, stage_port, reference, *, stop_event=None,
         async with serve(connection, "127.0.0.1", port, origins=origins, subprotocols=[PROTOCOL],
                          process_request=health, compression=None, max_size=16384, max_queue=4, close_timeout=1):
             print(json.dumps({"ready": True, "port": port, "engine": status["engine"],
-                              "provider": status["provider"], "voices": list(profiles)}), flush=True)
+                              "provider": status["provider"], "voices": list(profiles)}, allow_nan=False), flush=True)
             await stop.wait()
             if active is not None:
                 with suppress(ConnectionClosed, OSError, TimeoutError):
@@ -882,11 +882,11 @@ def main():
         else:
             profiles = load_profiles(args.profiles)
         if args.benchmark:
-            print(json.dumps({k: benchmark(v) for k, v in profiles.items()}))
+            print(json.dumps({k: benchmark(v) for k, v in profiles.items()}, allow_nan=False))
         elif args.input or args.output:
             if not args.input or not args.output or args.voice not in profiles:
                 parser.error("Specify --input, --output and an available voice.")
-            print(json.dumps(render(profiles[args.voice], args.input, args.output)))
+            print(json.dumps(render(profiles[args.voice], args.input, args.output), allow_nan=False))
         else:
             asyncio.run(run_service(profiles, args.port, args.stage_port,
                                     args.engine == "llvc" and not args.profiles,
