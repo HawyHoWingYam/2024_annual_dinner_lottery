@@ -1,5 +1,6 @@
 """Compare public synthetic Cantonese takes locally. No synthesis, installation or approval."""
 import argparse
+import errno
 import base64
 import hashlib
 import io
@@ -9,7 +10,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import shutil
 import sys
+import tempfile
+import time
 
 if __package__:
     from . import expressive_pilot as pilot
@@ -28,11 +32,124 @@ DEMO_LABELS = {"neutral": "節奏版 · 元氣／自然", "excited": "節奏版 
 THREADS = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+DRIVE_REMOTE = 4
+
+
+def _win_drive_type(root: str):
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _is_remote_path(path: Path) -> bool:
+    raw = str(path)
+    drive = path.drive
+    if raw.startswith("\\\\") or raw.startswith("//") or drive.startswith("\\\\"):
+        return True
+    if not drive:
+        return False
+    root = drive if drive.endswith("\\") else drive + "\\"
+    return _win_drive_type(root) == DRIVE_REMOTE
+
+
+def _has_symlink_component(path: Path) -> bool:
+    for candidate in (path, *path.parents):
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _retry_locked(operation, source, target):
+    for attempt in range(5):
+        try:
+            return operation(source, target)
+        except OSError as exc:
+            transient = (getattr(exc, "winerror", None) in (5, 32)
+                         or exc.errno in (errno.EACCES, errno.EBUSY))
+            if not transient or attempt == 4:
+                raise
+            time.sleep(.05 * (attempt + 1))
+
+
+def _publish_dir_exclusive(staging, out, exists_msg):
+    def rename_new(source, target):
+        require(not target.exists() and not target.is_symlink(), exists_msg)
+        os.rename(source, target)
+
+    try:
+        _retry_locked(rename_new, staging, out)
+    except OSError as exc:
+        if isinstance(exc, (FileExistsError, IsADirectoryError)) or exc.errno == errno.ENOTEMPTY:
+            raise ValueError(exists_msg) from exc
+        raise
+
+
+def _write_synced(path, data):
+    with path.open("xb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _publish_file_exclusive(tmp, path, exists_msg):
+    try:
+        _retry_locked(os.link, tmp, path)
+    except FileExistsError as exc:
+        raise ValueError(exists_msg) from exc
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.EINVAL):
+            raise
+        # Recheck on every attempt when the filesystem lacks hard links.
+        def replace_new(source, target):
+            require(not target.exists() and not target.is_symlink(), exists_msg)
+            os.replace(source, target)
+
+        _retry_locked(replace_new, tmp, path)
+
+
+def _write_atomic_exclusive(path: Path, data: bytes, exists_msg: str):
+    require(not path.exists(), exists_msg)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _publish_file_exclusive(tmp, path, exists_msg)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def audio_tools():
     # Reuse the pilot mixer, including its BS.1770 meter and oversampled peak.
     global mix, np, sf
     tools = pilot.ROOT / "artifacts/voice-tools"
-    if tools.is_dir():
+    use_tools = (not _is_remote_path(tools) and not _has_symlink_component(tools)
+                 and tools.is_dir() and tools.resolve() == tools.absolute())
+    if use_tools:
         sys.path.insert(0, str(tools))
     try:
         if __package__:
@@ -41,7 +158,7 @@ def audio_tools():
             import pilot_mix as mix
         np, sf = mix.np, mix.sf
     finally:
-        if tools.is_dir():
+        if use_tools:
             sys.path.pop(0)
 
 
@@ -60,9 +177,10 @@ def encoded(data):
 
 def local(path):
     path = Path(path)
-    require(not path.drive.startswith("\\\\"), "請使用本機資料夾")
+    require(not _is_remote_path(path), "請使用本機資料夾")
     path = path.absolute()
-    require(ARTIFACTS in path.parents and path.resolve() == path and not path.is_symlink(),
+    require(not _is_remote_path(path) and not _is_remote_path(ARTIFACTS), "請使用本機資料夾")
+    require(ARTIFACTS in path.parents and not _has_symlink_component(path) and path.resolve() == path,
             "路徑須位於 artifacts 內，不可使用連結或跨目錄路徑")
     return path
 
@@ -194,17 +312,22 @@ def decode(clip):
     y = signal.mean(axis=1)
     if rate != mix.SR:
         y = mix.resample_poly(y, mix.SR, rate)
+    require(len(y) > 0 and bool(np.isfinite(y).all()), "試音重取樣後含無效取樣")
     source_lufs = float(mix.METER.integrated_loudness(y))
     require(math.isfinite(source_lufs), "試音無聲或音量低於量度範圍")
     normalized = y * 10 ** ((mix.TARGET - source_lufs) / 20)
+    require(bool(np.isfinite(normalized).all()), "音量配平後含無效取樣")
     return normalized, dict(sourceRate=rate, sourceChannels=channels, sourceLufs=round(source_lufs, 4))
 
 
 def measure(body, target):
     """Check the actual PCM output after rounding, including headroom."""
+    require(isinstance(target, (int, float)) and not isinstance(target, bool) and math.isfinite(target), "目標音量無效")
     y, sr = sf.read(io.BytesIO(body))
+    require(bool(np.isfinite(y).all()), "配平音檔含無效取樣")
     require(sr == mix.SR and y.ndim == 1 and 0.45 <= len(y)/sr <= 20.001, "配平音檔格式不符")
-    lufs, peak = float(mix.METER.integrated_loudness(y)), mix.true_peak(y)
+    lufs, peak = float(mix.METER.integrated_loudness(y)), float(mix.true_peak(y))
+    require(math.isfinite(lufs) and math.isfinite(peak), "配平音量或峰值無效")
     require(abs(lufs-target) <= .1 and peak <= mix.CEILING, "未能在保留峰值餘量下配平這組音量")
     return dict(sha256=sha(body), lufs=round(lufs, 4), estimatedTruePeakDb=round(peak, 4),
                 durationMs=round(1000*len(y)/sr))
@@ -236,14 +359,20 @@ def match_group(key, text, clips, media):
 def match_audio(key, text, clips, media):
     """Apply equal loudness and a shared peak margin to verified recordings of one line."""
     decoded = [decode(c) for c in clips]
-    peak = max(mix.true_peak(y) for y, _ in decoded)
+    peaks = [float(mix.true_peak(y)) for y, _ in decoded]
+    require(bool(peaks) and all(math.isfinite(p) for p in peaks), "試音峰值無法量度")
+    peak = max(peaks)
     # Same attenuation for every take, with a small PCM rounding margin.
     attenuation = min(0.0, mix.CEILING - .02 - peak)
     target = mix.TARGET + attenuation
+    require(math.isfinite(attenuation) and math.isfinite(target), "配平目標音量無效")
     versions = []
     for clip, (y, details) in zip(clips, decoded):
         output = io.BytesIO()
-        sf.write(output, y * 10 ** (attenuation / 20), mix.SR, format="WAV", subtype="PCM_16")
+        scaled = y * 10 ** (attenuation / 20)
+        require(bool(np.isfinite(scaled).all()), "縮放後音檔含無效取樣")
+        require(math.isfinite(details["sourceLufs"]) and math.isfinite(target - details["sourceLufs"]), "試音增益無效")
+        sf.write(output, scaled, mix.SR, format="WAV", subtype="PCM_16")
         body = output.getvalue()
         metrics = measure(body, target)
         digest = metrics["sha256"]
@@ -269,11 +398,18 @@ def build(groups, lines, out):
     data = encoded(dict(report=report, media=media)).replace(b"<", b"\\u003c")
     html = PAGE.encode("utf-8").replace(b"__PAYLOAD__", data)
     record = dict(**report, pageSha256=sha(html))
-    out.mkdir(parents=True, exist_ok=False)
-    with (out / "review.html").open("xb") as file:
-        file.write(html)
-    with (out / "metrics.json").open("x", encoding="utf-8") as file:
-        json.dump(record, file, ensure_ascii=False, indent=2, allow_nan=False)
+    record_bytes = json.dumps(record, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = None
+    try:
+        staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging-", dir=str(out.parent)))
+        _write_synced(staging / "review.html", html)
+        _write_synced(staging / "metrics.json", record_bytes)
+        _publish_dir_exclusive(staging, out, "輸出目錄已存在，請另選新名稱")
+    except BaseException:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     return report
 
 
@@ -333,6 +469,7 @@ def candidate_audio(folder, request):
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--take", action="append", help="Repeat for each 'label=.../raw.wav' from expressive_pilot.py")
@@ -600,7 +737,7 @@ render(selected);
 
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     for key in THREADS:
         os.environ[key] = "1"
-    sys.stdout.reconfigure(encoding="utf-8")
     raise SystemExit(main())

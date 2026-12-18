@@ -1,5 +1,6 @@
 """Offline comparison of CosyVoice 3 INT8 and the six fixed, synthetic Cantonese demo lines."""
 import argparse
+import errno
 from array import array
 import hashlib
 import importlib.util
@@ -9,7 +10,9 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
+import tempfile
 import time
 import wave
 
@@ -55,15 +58,100 @@ READINGS = {
 }
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+DRIVE_REMOTE = 4
+
+
+def _win_drive_type(root: str):
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _is_remote_path(path: Path) -> bool:
+    raw = str(path)
+    drive = path.drive
+    if raw.startswith("\\\\") or raw.startswith("//") or drive.startswith("\\\\"):
+        return True
+    if not drive:
+        return False
+    root = drive if drive.endswith("\\") else drive + "\\"
+    return _win_drive_type(root) == DRIVE_REMOTE
+
+
+def _has_symlink_component(path: Path) -> bool:
+    for candidate in (path, *path.parents):
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _retry_locked(operation, source, target):
+    for attempt in range(5):
+        try:
+            return operation(source, target)
+        except OSError as exc:
+            transient = (getattr(exc, "winerror", None) in (5, 32)
+                         or exc.errno in (errno.EACCES, errno.EBUSY))
+            if not transient or attempt == 4:
+                raise
+            time.sleep(.05 * (attempt + 1))
+
+
+def _publish_dir_exclusive(staging, out, exists_msg):
+    def rename_new(source, target):
+        h.check(not target.exists() and not target.is_symlink(), exists_msg)
+        os.rename(source, target)
+
+    try:
+        _retry_locked(rename_new, staging, out)
+    except OSError as exc:
+        if isinstance(exc, (FileExistsError, IsADirectoryError)) or exc.errno == errno.ENOTEMPTY:
+            raise ValueError(exists_msg) from exc
+        raise
+
+
+def _write_synced(path, data):
+    with path.open("xb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def reference(voice, scene):
     # Keep the same synthetic speaker but never feed the evaluation line back to the model.
     first = "congrats" if voice == h.ROLES[0] else "countdown"
     return first if scene != first else ("countdown" if first == "congrats" else "congrats")
 
 
+def _require_local(path, message="Use a local non-symlink path"):
+    raw = Path(path)
+    h.check(not _is_remote_path(raw), message)
+    path = raw.absolute()
+    h.check(not _is_remote_path(path) and not _has_symlink_component(path), message)
+    return path
+
+
 def check_models():
+    _require_local(MODEL)
     for name, expected in FILES.items():
-        path = MODEL / name
+        path = _require_local(MODEL / name)
         h.check(path.resolve() == path and path.is_file(), f"Missing local CosyVoice file {name}")
         with path.open("rb") as f:
             h.check(hashlib.file_digest(f, "sha256").hexdigest() == expected, f"Changed CosyVoice file {name}")
@@ -91,7 +179,8 @@ def engine(threads):
 
 
 def destination(path):
-    path = h.physical(Path(path).absolute())
+    h.check(not _is_remote_path(h.ART), "Use a local output folder")
+    path = h.physical(_require_local(path))
     h.check(path.parent == h.ART and
             re.fullmatch("cosy3-demo-[a-zA-Z0-9_-]+", path.name), "Use artifacts/cosy3-demo-<run>")
     return path
@@ -127,13 +216,16 @@ def valid_seconds(seconds):
 
 
 def load_verified(folder):
-    folder = destination(folder)
+    return _verify_folder(destination(folder))
+
+
+def _verify_folder(folder: Path):
     doc = json.loads(h.bounded(folder/"manifest.json", 32768))
     h.check(isinstance(doc, dict) and set(doc) == {"format","synthetic","model","revision","source",
             "threads","loadSec","clips","id"} and type(doc["threads"]) is int and doc["threads"] in (2,3,4)
             and valid_seconds(doc["loadSec"]) and isinstance(doc["clips"], list), "Unexpected CosyVoice manifest")
     body = {key:v for key,v in doc.items() if key != "id"}
-    h.check(doc["id"] == h.digest(json.dumps(body, sort_keys=True).encode())
+    h.check(doc["id"] == h.digest(json.dumps(body, sort_keys=True, allow_nan=False).encode())
             and doc["synthetic"] is True and doc["format"] == FORMAT and doc["model"] == REPOSITORY
             and doc["revision"] == REVISION and doc["source"] == h.sources()[2], "Unverified CosyVoice source")
     remaining = set(h.PINS)
@@ -163,7 +255,7 @@ def render(args):
     for k in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[k] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
-    extra = h.ART / "cosy3-deps"
+    extra = _require_local(h.ART / "cosy3-deps")
     if extra.is_dir():
         sys.path.append(str(extra))
     import numpy as np
@@ -172,31 +264,51 @@ def render(args):
     model = engine(args.threads)
     doc = dict(format=FORMAT, synthetic=True, model=REPOSITORY, revision=REVISION, source=manifest,
                threads=args.threads, loadSec=round(time.perf_counter()-start, 3), clips=[])
-    out.mkdir()
-    for item in jobs:
-        voice, prompt = item["voiceId"], item["anchor"]
-        x, rate = sf.read(io.BytesIO(sources[voice, prompt]), dtype="float32")
-        start = time.perf_counter()
-        model.instruction = item["instruction"]
-        print("Rendering", voice, item["scene"], args.style, flush=True)
-        y, sr = model(item.get("reading", item["text"]), x, rate, h.LINES[prompt], seed=args.seed)
-        elapsed = round(time.perf_counter()-start, 3)
-        h.check(np.isfinite(y).all() and y.size > 0 and np.max(np.abs(y)) > .005, "Invalid synthesis")
-        f = io.BytesIO()
-        sf.write(f, y / max(1.0, float(np.max(np.abs(y))) / .97), sr, format="WAV", subtype="PCM_16")
-        audio = f.getvalue()
-        rec = dict(**item, **examine(audio), seconds=elapsed)
-        with (out/item["path"]).open("xb") as wav:
-            wav.write(audio)
-        print(item["path"], rec["durationMs"], "ms in", elapsed, "s", flush=True)
-        doc["clips"].append(rec)
-    doc["id"] = h.digest(json.dumps(doc, sort_keys=True).encode())
-    with (out/"manifest.json").open("x", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2)
+    h.check(valid_seconds(doc["loadSec"]), "Invalid model load timing")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = None
+    published = False
+    try:
+        staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.staging-", dir=str(out.parent)))
+        for item in jobs:
+            voice, prompt = item["voiceId"], item["anchor"]
+            x, rate = sf.read(io.BytesIO(sources[voice, prompt]), dtype="float32")
+            h.check(x.size > 0 and bool(np.isfinite(x).all()) and rate > 0, "Invalid anchor audio")
+            start = time.perf_counter()
+            model.instruction = item["instruction"]
+            print("Rendering", voice, item["scene"], args.style, flush=True)
+            y, sr = model(item.get("reading", item["text"]), x, rate, h.LINES[prompt], seed=args.seed)
+            elapsed = round(time.perf_counter()-start, 3)
+            y = np.asarray(y)
+            h.check(sr == 24000 and y.ndim == 1 and y.size > 0 and bool(np.isfinite(y).all()), "Invalid synthesis")
+            peak = float(np.max(np.abs(y)))
+            h.check(math.isfinite(peak) and peak > .005, "Invalid synthesis")
+            h.check(valid_seconds(elapsed), "Invalid synthesis timing")
+            scale = max(1.0, peak / .97)
+            scaled = y / scale
+            h.check(math.isfinite(scale) and bool(np.isfinite(scaled).all()), "Invalid synthesis")
+            f = io.BytesIO()
+            sf.write(f, scaled, sr, format="WAV", subtype="PCM_16")
+            audio = f.getvalue()
+            rec = dict(**item, **examine(audio), seconds=elapsed)
+            _write_synced(staging / item["path"], audio)
+            print(item["path"], rec["durationMs"], "ms in", elapsed, "s", flush=True)
+            doc["clips"].append(rec)
+        doc["id"] = h.digest(json.dumps(doc, sort_keys=True, allow_nan=False).encode())
+        manifest_bytes = json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        _write_synced(staging / "manifest.json", manifest_bytes)
+        _verify_folder(staging)
+        _publish_dir_exclusive(staging, out, "Choose a new output folder")
+        published = True
+    except BaseException:
+        if staging is not None and not published:
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     print("Verified", len(load_verified(out)["clips"]), "lines")
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", default=h.ART / "cosy3-demo-01", type=Path)
     p.add_argument("--voice", choices=h.ROLES)
@@ -213,4 +325,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     main()

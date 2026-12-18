@@ -1,9 +1,11 @@
 """Loopback-only, separate A07 recording desk. No event state, playback or microphones on startup."""
 import argparse
+from contextlib import suppress
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import os
 import queue
 import subprocess
 import sys
@@ -22,8 +24,68 @@ ASSETS = {
 }
 
 
+def _configure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+DRIVE_REMOTE = 4
+
+
+def _win_drive_type(root: str):
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _is_remote_path(path: Path) -> bool:
+    raw = str(path)
+    drive = path.drive
+    if raw.startswith("\\\\") or raw.startswith("//") or drive.startswith("\\\\"):
+        return True
+    if not drive:
+        return False
+    root = drive if drive.endswith("\\") else drive + "\\"
+    return _win_drive_type(root) == DRIVE_REMOTE
+
+
+def _has_symlink_component(path: Path) -> bool:
+    for candidate in (path, *path.parents):
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _require_local_file(path):
+    raw = Path(path)
+    if not _is_remote_path(raw):
+        path = raw.absolute()
+        if (not _is_remote_path(path) and not _has_symlink_component(path)
+                and path.resolve() == path and path.is_file()):
+            return path
+    raise ValueError("Expected a local recording desk file")
+
+
+def _valid_port(port):
+    return type(port) is int and 1024 <= port <= 65535
+
+
 def content(voice_port, test_only):
-    assets = {url:path.read_bytes() for url,path in ASSETS.items()}
+    if not _valid_port(voice_port):
+        raise ValueError("Invalid voice port")
+    assets = {url: _require_local_file(path).read_bytes() for url, path in ASSETS.items()}
     html = assets["/"].decode("utf-8")
     for key, value in (("{{PORT}}", str(voice_port)), ("{{TEST}}", "true" if test_only else "false"),
                        ("{{LABEL}}", "TEST ONLY · 合成測試" if test_only else "私人試咪 · 只限本機")):
@@ -64,19 +126,22 @@ class Desk(BaseHTTPRequestHandler):
 
 
 def run(port, voice_port, test_only):
+    if not _valid_port(port) or not _valid_port(voice_port) or port == voice_port:
+        raise ValueError("Choose two distinct ports")
+    script = _require_local_file(SCRIPTS / "live_voice.py")
     page = content(voice_port, test_only)
     handler = partial(Desk, assets=page, port=voice_port, test_only=test_only)
     with ThreadingHTTPServer((HOST, port), handler) as server:
         # Start our own LLVC instance only. A rehearsal does not share the
         # converter's single active connection or audio output with a show.
-        cmd = [sys.executable, "-B", "-u", "-X", "utf8", str(SCRIPTS/"live_voice.py"),
+        cmd = [sys.executable, "-B", "-u", "-X", "utf8", str(script),
                "--port",str(voice_port),"--stage-port",str(port)]
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         stop = threading.Event()
         ready = queue.Queue()
 
-        def read():
+        def read_status():
             for line in proc.stdout:
                 if line.startswith("{"):
                     try:
@@ -87,6 +152,10 @@ def run(port, voice_port, test_only):
                             and status.get("engine") == "LLVC"
                             and {"female_lively","male_host"} <= set(status.get("voices",[]))):
                         ready.put(True)
+
+        def read():
+            with suppress(OSError, ValueError):
+                read_status()
             ready.put(False)
             stop.set()
 
@@ -113,17 +182,22 @@ def run(port, voice_port, test_only):
             if proc.poll() is not None:
                 raise RuntimeError("LLVC stopped. The recording desk has closed.")
         finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
                     proc.wait(5)
-                except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
+                with suppress(OSError, subprocess.TimeoutExpired):
                     proc.kill()
+                with suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(4)
-            proc.stdout.close()
+            finally:
+                with suppress(OSError, ValueError):
+                    proc.stdout.close()
 
 
 def main():
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--practice",action="store_true",help="Allow manual, local recording of converted responses")
@@ -142,4 +216,5 @@ def main():
 
 
 if __name__ == "__main__":
+    _configure_utf8_stdio()
     main()
