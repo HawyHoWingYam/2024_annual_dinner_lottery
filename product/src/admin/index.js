@@ -300,9 +300,21 @@ function showToast(message, type = "info", durationMs = 4200) {
 }
 
 async function apiRequest(url, options = {}) {
+  const read = ["GET", "HEAD"].includes((options.method || "GET").toUpperCase());
+  const { timeoutMs = read ? 8000 : 12000, signal, ...rest } = options;
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(signal.reason);
+  if (signal?.aborted) forwardAbort();
+  else signal?.addEventListener("abort", forwardAbort, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   const fetchOptions = {
     cache: "no-store",
-    ...options,
+    ...rest,
+    signal: controller.signal,
     headers: {
       Accept: "application/json",
       ...(options.body ? { "Content-Type": "application/json" } : {}),
@@ -326,12 +338,18 @@ async function apiRequest(url, options = {}) {
     }
     return { httpOk: res.ok, status: res.status, data, networkError: null };
   } catch (err) {
+    if (timedOut) {
+      return { httpOk: false, status: 0, data: null, timedOut: true, networkError: "伺服器回應逾時，請核對狀態後重試" };
+    }
     return {
       httpOk: false,
       status: 0,
       data: null,
       networkError: err?.message || "無法連線至伺服器"
     };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", forwardAbort);
   }
 }
 
@@ -2720,7 +2738,7 @@ function renderAwardsSection() {
     .join("");
 }
 
-function renderVideosSection() {
+function renderVideosSection({ skipTable = false } = {}) {
   const state = ui.state;
   if (!state) return;
 
@@ -2743,6 +2761,7 @@ function renderVideosSection() {
     const cornerSize = active.cornerSize || "md";
     const endBehavior = active.endBehavior || "auto-hide";
 
+    ui.isSeeking = false;
     deck.innerHTML = `
       <div class="video-deck-top">
         <div class="video-now-playing">
@@ -2769,7 +2788,7 @@ function renderVideosSection() {
 
         <div class="video-transport-btns">
           <button type="button" class="btn btn-secondary btn-sm" data-action="video-cmd" data-cmd="prev" ${hasItems ? "" : "disabled"}>⏮ 上一支</button>
-          <button type="button" class="btn btn-primary" data-action="video-cmd" data-cmd="toggle" ${hasItems ? "" : "disabled"}>${isPlaying ? "⏸ 暫停" : "▶ 播放"}</button>
+          <button type="button" class="btn btn-primary" data-action="video-cmd" data-cmd="${isPlaying ? "pause" : "play"}" ${hasItems ? "" : "disabled"}>${isPlaying ? "⏸ 暫停" : "▶ 播放"}</button>
           <button type="button" class="btn btn-danger btn-sm" data-action="video-cmd" data-cmd="stop" ${active.active ? "" : "disabled"}>⏹ 停止</button>
           <button type="button" class="btn btn-secondary btn-sm" data-action="video-cmd" data-cmd="next" ${hasItems ? "" : "disabled"}>⏭ 下一支</button>
           <button
@@ -2863,7 +2882,7 @@ function renderVideosSection() {
     metaEl.textContent = `共 ${items.length} 支影片（修改標題、順序與預設模式會自動儲存）`;
   }
 
-  if (!tbody) return;
+  if (skipTable || !tbody) return;
   if (items.length === 0) {
     tbody.innerHTML = `
       <tr>
@@ -3145,7 +3164,7 @@ function renderLiveDock() {
         <span id="dock-video-time" class="dock-time mono">${video.active ? `${formatMediaTime(tel.currentTime)}/${formatMediaTime(tel.duration)}` : "--:--"}</span>
         <div class="dock-controls">
           <button type="button" class="btn btn-secondary btn-xs" data-action="video-cmd" data-cmd="prev" ${hasVideos ? "" : "disabled"} title="上一支">⏮</button>
-          <button type="button" class="btn btn-primary btn-xs" data-action="video-cmd" data-cmd="toggle" ${hasVideos ? "" : "disabled"} title="播放/暫停">${isPlaying ? "⏸" : "▶"}</button>
+          <button type="button" class="btn btn-primary btn-xs" data-action="video-cmd" data-cmd="${isPlaying ? "pause" : "play"}" ${hasVideos ? "" : "disabled"} title="${isPlaying ? "暫停影片" : "播放影片"}">${isPlaying ? "⏸" : "▶"}</button>
           <button type="button" class="btn btn-danger btn-xs" data-action="video-cmd" data-cmd="stop" ${video.active ? "" : "disabled"} title="停止">⏹</button>
           <button type="button" class="btn btn-secondary btn-xs" data-action="video-cmd" data-cmd="next" ${hasVideos ? "" : "disabled"} title="下一支">⏭</button>
           <button type="button" class="btn btn-xs ${video.loop ? "btn-accent" : "btn-secondary"}" data-action="video-cmd" data-cmd="config" data-loop="${video.loop ? "false" : "true"}" title="循環播放">🔁</button>
@@ -3160,6 +3179,8 @@ function renderLiveDock() {
 function patchVideoTelemetryUi() {
   const tel = ui.state?.videos?.telemetry;
   const active = ui.state?.videos?.active;
+  const rangeEl = document.getElementById("video-seek-range");
+  if (!active?.active || !rangeEl || rangeEl.disabled) ui.isSeeking = false;
   if (!tel) return;
 
   const duration = Number(tel.duration) > 0 ? Number(tel.duration) : 0;
@@ -3167,7 +3188,6 @@ function patchVideoTelemetryUi() {
 
   const curEl = document.getElementById("video-time-current");
   const durEl = document.getElementById("video-time-duration");
-  const rangeEl = document.getElementById("video-seek-range");
   const bannerTimeEl = document.getElementById("banner-video-time");
   const dockTimeEl = document.getElementById("dock-video-time");
 
@@ -3297,6 +3317,7 @@ function renderAll({ force = false } = {}) {
   runSection("records", renderRecordsSection);
   runSection("csvMeta", renderCsvSectionMeta);
   runSection("liveDock", renderLiveDock);
+  patchVideoTelemetryUi();
   director.render();
   if (ui.csvPreview) {
     renderCsvValidationPanel();
@@ -3356,12 +3377,23 @@ function applyAdminState(data, forceRender = false) {
   }
   // Acknowledgements can change the reveal phase without editing a prize or
   // playlist. Do not rebuild controls on routine frame or microphone reports.
-  if (["roundId", "attempt", "status", "revealedAt"].some(k => prev.round?.[k] !== data.round?.[k])) {
+  const prevVid = prev.videos?.active || {};
+  const nextVid = data.videos?.active || {};
+  const videoChanged = ["active", "status", "commandSeq", "muted", "filename", "mode", "corner",
+    "cornerSize", "loop", "endBehavior", "volume"].some(k => prevVid[k] !== nextVid[k]);
+  const roundChanged = ["roundId", "attempt", "status", "revealedAt"].some(k => prev.round?.[k] !== data.round?.[k]);
+  if (videoChanged) {
+    renderVideosSection({ skipTable: editing });
+    delete ui.sectionKeys.videos;
+  }
+  if (roundChanged || videoChanged) {
     renderLiveStageBanner();
     renderLiveDock();
-    renderPrizeSection();
     delete ui.sectionKeys.liveBanner;
     delete ui.sectionKeys.liveDock;
+  }
+  if (roundChanged) {
+    renderPrizeSection();
     delete ui.sectionKeys.prizes;
   }
   patchVideoTelemetryUi();
@@ -3370,7 +3402,7 @@ function applyAdminState(data, forceRender = false) {
     coverage?.totalExpected !== old.cacheCoverage?.totalExpected ||
     coverage?.verified !== old.cacheCoverage?.verified || coverage?.invalidAwards !== old.cacheCoverage?.invalidAwards ||
     a.voiceId !== old.voiceId;
-  if (packChanged || a.awardPresenterMode !== old.awardPresenterMode) {
+  if (Boolean(prevVid.active) !== Boolean(nextVid.active) || packChanged || a.awardPresenterMode !== old.awardPresenterMode) {
     renderAwardsSection();
     delete ui.sectionKeys.awards;
   } else if (a.activeAwardHighlightIndex !== old.activeAwardHighlightIndex) {
@@ -3382,11 +3414,14 @@ function applyAdminState(data, forceRender = false) {
     });
     delete ui.sectionKeys.awards;
   }
-  if (packChanged || a.live2dHealth?.online !== old.live2dHealth?.online ||
-      ["enabled", "slotOverride", "mode", "lotteryVoiceMuted", "suppressedByVideo"].some(k => a[k] !== old[k])) {
+  const avatarChanged = packChanged || a.live2dHealth?.online !== old.live2dHealth?.online ||
+      ["enabled", "slotOverride", "mode", "lotteryVoiceMuted", "suppressedByVideo"].some(k => a[k] !== old[k]);
+  if (videoChanged || avatarChanged) {
     renderNavCounts();
-    renderAimcSection();
     delete ui.sectionKeys.navCounts;
+  }
+  if (avatarChanged) {
+    renderAimcSection();
     delete ui.sectionKeys.aimc;
   } else if (a.speakingText !== old.speakingText) {
     const cue = document.getElementById("aimc-current-cue");
@@ -3457,6 +3492,11 @@ function connectAdminEvents() {
     try {
       const tel = JSON.parse(event.data);
       if (ui.state?.videos) {
+        const active = ui.state.videos.active;
+        if ((Number.isFinite(Number(tel?.commandSeq)) && Number.isFinite(Number(active?.commandSeq)) &&
+             Number(tel.commandSeq) < Number(active.commandSeq)) ||
+            (active?.active && tel?.filename && active.filename && tel.filename !== active.filename) ||
+            (!active?.active && ["playing", "paused", "autoplay-muted", "ended-hold"].includes(tel?.status))) return;
         ui.state.videos.telemetry = tel;
         patchVideoTelemetryUi();
       }
@@ -3503,6 +3543,7 @@ async function handleSelectPrize(prizeId, triggerButton) {
     });
 
     if (networkError || !httpOk || !data?.ok) {
+      if (networkError) void fetchAdminState();
       showToast(data?.error || networkError || "切換下一輪獎項失敗", "error");
       if (status === 409) await fetchAdminState();
       return;
@@ -3613,6 +3654,7 @@ async function handleConfirmVoid() {
     });
 
     if (networkError || !httpOk || !data?.ok) {
+      if (networkError) void fetchAdminState();
       showToast(data?.error || networkError || "作廢操作失敗", "error");
       if (status === 409) {
         ui.voidSubmitting = false;
@@ -3684,6 +3726,7 @@ async function handleResetAll() {
     });
 
     if (networkError || !httpOk || !data?.ok) {
+      if (networkError) void fetchAdminState();
       showToast(data?.error || networkError || "重置所有紀錄失敗", "error");
       if (status === 409) await fetchAdminState();
       return;
@@ -3907,12 +3950,23 @@ async function handleClearPresentedAwards() {
 }
 
 async function handleVideoControl(payload, { silent = false } = {}) {
-  const { httpOk, data, networkError } = await apiRequest("/api/admin/videos/control", {
+  if (["play", "toggle", "load-play", "next", "prev", "seek"].includes(payload.action)) {
+    const seq = ui.state?.videos?.active?.commandSeq;
+    payload = {
+      expectedLiveRevision: ui.state?.director?.liveRevision ?? null,
+      ...(Number.isInteger(seq) ? { expectedVideoCommandSeq: seq } : {}),
+      ...payload
+    };
+  }
+  const { httpOk, status, data, networkError } = await apiRequest("/api/admin/videos/control", {
     method: "POST",
     body: JSON.stringify(payload)
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "影片播控指令失敗", "error");
+    if (!networkError && (status === 409 || status === 400 || data?.code === "STALE_VIDEO_COMMAND")) {
+      void fetchAdminState({ forceRender: true });
+    }
     return;
   }
   if (data.state) {
@@ -3963,6 +4017,7 @@ async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null
 async function handleAvatarPrebake({ allVoices = false } = {}) {
   showToast("正在檢查並補齊本地粵英日語音快取…", "info", 2400);
   const { httpOk, data, networkError } = await apiRequest("/api/admin/avatar/prebake", {
+    timeoutMs: 180000,
     method: "POST",
     body: JSON.stringify({ allVoices })
   });

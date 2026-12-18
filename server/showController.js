@@ -96,11 +96,13 @@ function createDefaultShowState() {
       muted: false,
       volume: 1,
       commandSeq: 0,
+      seekSeq: 0,
       commandType: "none",
       seekTargetSec: null,
       updatedAt: null
     },
     telemetry: {
+      commandSeq: 0,
       filename: null,
       status: "stopped",
       currentTime: 0,
@@ -408,6 +410,7 @@ function buildLoadPlayVideoState(showState, item, overrides = {}) {
     },
     telemetry: {
       ...showState.telemetry,
+      commandSeq: prev.commandSeq + 1,
       filename: item.filename,
       status: "playing",
       currentTime: 0,
@@ -416,7 +419,7 @@ function buildLoadPlayVideoState(showState, item, overrides = {}) {
   };
 }
 
-function applyVideoControl(showState, playlist = [], command = {}) {
+function applyVideoControl(showState, playlist = [], command = {}, context = {}) {
   const items = Array.isArray(playlist) ? playlist : [];
   const action = String(command?.action || "").trim().toLowerCase();
   const prev = showState.video;
@@ -471,6 +474,7 @@ function applyVideoControl(showState, playlist = [], command = {}) {
         },
         telemetry: {
           ...showState.telemetry,
+          commandSeq: prev.commandSeq + 1,
           status: "stopped",
           currentTime: 0,
           autoplayMuted: false
@@ -480,7 +484,7 @@ function applyVideoControl(showState, playlist = [], command = {}) {
   }
 
   if (action === "pause") {
-    if (!prev.active) {
+    if (!prev.active || prev.status === "paused") {
       return { ok: true, showState };
     }
     return {
@@ -497,10 +501,30 @@ function applyVideoControl(showState, playlist = [], command = {}) {
         },
         telemetry: {
           ...showState.telemetry,
+          commandSeq: prev.commandSeq + 1,
           status: "paused"
         }
       }
     };
+  }
+
+  const startsPlayback = ["play", "toggle", "load-play", "next", "prev"].includes(action);
+  if (startsPlayback && !showState.avatar.enabled) {
+    return { ok: false, error: "緊急停止中，請先恢復再播放影片" };
+  }
+  if (startsPlayback || action === "seek") {
+    const stale = error => ({ ok: false, conflict: true, status: 409, code: "STALE_VIDEO_COMMAND", error });
+    const hasValue = (obj, key) => obj != null && Object.hasOwn(obj, key) && obj[key] !== undefined;
+    if (hasValue(command, "expectedVideoCommandSeq") &&
+        (!Number.isInteger(command.expectedVideoCommandSeq) || command.expectedVideoCommandSeq !== prev.commandSeq)) {
+      return stale("影片播放狀態已改變，請核對最新狀態後重試");
+    }
+    if (hasValue(command, "expectedLiveRevision")) {
+      const source = [context, showState, showState.director].find(obj => hasValue(obj, "liveRevision"));
+      if (source && (command.expectedLiveRevision === null || command.expectedLiveRevision !== source.liveRevision)) {
+        return stale("舞台狀態已改變，請核對最新狀態後再播放影片");
+      }
+    }
   }
 
   if (action === "seek") {
@@ -520,27 +544,25 @@ function applyVideoControl(showState, playlist = [], command = {}) {
           ...prev,
           status: prev.status === "ended-hold" ? "paused" : prev.status,
           commandSeq: prev.commandSeq + 1,
+          seekSeq: (prev.seekSeq || 0) + 1,
           commandType: "seek",
           seekTargetSec: Math.round(targetSec * 100) / 100,
           updatedAt: nowIso
         },
         telemetry: {
           ...showState.telemetry,
+          commandSeq: prev.commandSeq + 1,
           currentTime: Math.round(targetSec * 100) / 100
         }
       }
     };
   }
 
-  if (!showState.avatar.enabled) {
-    return { ok: false, error: "緊急停止中，請先恢復再播放影片" };
-  }
-
   if (action === "toggle") {
     if (prev.active && prev.status === "playing") {
-      return applyVideoControl(showState, items, { action: "pause" });
+      return applyVideoControl(showState, items, { ...command, action: "pause" }, context);
     }
-    return applyVideoControl(showState, items, { ...command, action: "play" });
+    return applyVideoControl(showState, items, { ...command, action: "play" }, context);
   }
 
   if (action === "load-play") {
@@ -563,10 +585,10 @@ function applyVideoControl(showState, playlist = [], command = {}) {
   if (action === "play") {
     const requestedName = String(command.filename || "").trim();
     if (requestedName && requestedName !== prev.filename) {
-      return applyVideoControl(showState, items, { ...command, action: "load-play" });
+      return applyVideoControl(showState, items, { ...command, action: "load-play" }, context);
     }
     if (!prev.active || !prev.filename || !findByFilename(prev.filename)) {
-      return applyVideoControl(showState, items, { ...command, action: "load-play" });
+      return applyVideoControl(showState, items, { ...command, action: "load-play" }, context);
     }
     if (prev.status === "ended-hold") {
       const currentItem = findByFilename(prev.filename);
@@ -605,6 +627,7 @@ function applyVideoControl(showState, playlist = [], command = {}) {
         },
         telemetry: {
           ...showState.telemetry,
+          commandSeq: prev.commandSeq + 1,
           status: "playing"
         }
       }
@@ -679,6 +702,7 @@ function reconcileVideoStateWithPlaylist(showState, playlist = []) {
         ...showState,
         video: {
           ...showState.video,
+          seekTargetSec: null,
           filename: null,
           title: "",
           url: ""
@@ -688,6 +712,7 @@ function reconcileVideoStateWithPlaylist(showState, playlist = []) {
     return {
       ...showState,
       showSeq: showState.showSeq + 1,
+      telemetry: { ...showState.telemetry, commandSeq: showState.video.commandSeq + 1, status: "stopped" },
       video: {
         ...showState.video,
         active: false,
@@ -718,6 +743,14 @@ function reconcileVideoStateWithPlaylist(showState, playlist = []) {
 }
 
 function applyVideoTelemetry(showState, payload = {}) {
+  const video = showState.video;
+  const seq = Number(payload.commandSeq);
+  if ((payload.commandSeq != null && (!Number.isFinite(seq) || seq !== video.commandSeq)) ||
+      (video.active && payload.filename && payload.filename !== video.filename) ||
+      (!video.active && (payload.ended === true ||
+        ["playing", "paused", "autoplay-muted", "ended-hold"].includes(payload.status)))) {
+    return { showState, stateChanged: false, ignored: true };
+  }
   const nowIso = new Date().toISOString();
   const prevTel = showState.telemetry;
   const nextCurrentTime = Number.isFinite(Number(payload.currentTime))
@@ -730,6 +763,7 @@ function applyVideoTelemetry(showState, payload = {}) {
   let nextState = {
     ...showState,
     telemetry: {
+      commandSeq: video.commandSeq,
       filename: typeof payload.filename === "string" ? payload.filename : prevTel.filename,
       status: typeof payload.status === "string" ? payload.status : prevTel.status,
       currentTime: Math.round(nextCurrentTime * 100) / 100,
@@ -745,11 +779,7 @@ function applyVideoTelemetry(showState, payload = {}) {
   };
 
   let stateChanged = false;
-  const matchesActiveVideo =
-    showState.video.active &&
-    !showState.video.loop &&
-    (!payload.filename || payload.filename === showState.video.filename) &&
-    (payload.commandSeq === undefined || Number(payload.commandSeq) === showState.video.commandSeq);
+  const matchesActiveVideo = video.active && !video.loop;
 
   if (payload.ended === true && matchesActiveVideo) {
     if (showState.video.endBehavior === "auto-hide") {
@@ -820,6 +850,7 @@ function buildStageVideoView(showState, playlist = []) {
     muted: Boolean(video.muted),
     volume: video.volume,
     commandSeq: video.commandSeq,
+    seekSeq: Number.isInteger(video.seekSeq) ? video.seekSeq : 0,
     commandType: video.commandType,
     seekTargetSec: video.seekTargetSec,
     preloadUrl
@@ -851,6 +882,27 @@ function buildStageAvatarView(
   };
 }
 
+function advanceVideoBoundary(showState, disable, panic = false) {
+  const video = showState.video;
+  const commandSeq = video.commandSeq + 1;
+  const pause = disable && video.active && video.status === "playing";
+  return {
+    video: {
+      ...video,
+      commandSeq,
+      commandType: panic && video.active ? "pause" : "none",
+      status: pause ? "paused" : video.status,
+      seekTargetSec: null,
+      updatedAt: new Date().toISOString()
+    },
+    telemetry: {
+      ...showState.telemetry,
+      commandSeq,
+      status: pause ? "paused" : showState.telemetry.status
+    }
+  };
+}
+
 function applyAvatarControl(showState, command = {}) {
   const action = String(command.action || "").trim().toLowerCase();
   const prev = showState.avatar;
@@ -864,14 +916,12 @@ function applyAvatarControl(showState, command = {}) {
   }
 
   if (action === "panic-hide") {
-    const paused = showState.video.active && showState.video.status === "playing"
-      ? applyVideoControl(showState, [], { action: "pause" }).showState
-      : showState;
     return {
       ok: true,
       interruptRequired: true,
       showState: {
-        ...paused,
+        ...showState,
+        ...advanceVideoBoundary(showState, true, true),
         showSeq: showState.showSeq + 1,
         avatar: {
           ...prev,
@@ -892,6 +942,8 @@ function applyAvatarControl(showState, command = {}) {
       interruptRequired: !nextEnabled,
       showState: {
         ...showState,
+        ...(action === "restore" || nextEnabled !== prev.enabled
+          ? advanceVideoBoundary(showState, !nextEnabled) : {}),
         showSeq: showState.showSeq + 1,
         avatar: {
           ...prev,

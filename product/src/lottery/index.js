@@ -56,6 +56,12 @@ const state = {
   awardVisible: false,
   latestVideoState: null,
   lastVideoCommandSeq: -1,
+  lastVideoSeekSeq: 0,
+  endedVideoCommandSeq: -1,
+  endedVideoFilename: "",
+  lastEndedRetryAt: 0,
+  endedReportInFlight: false,
+  endedRetryTimer: null,
   currentVideoFilename: "",
   videoVisible: false,
   stageAudioUnlocked: false,
@@ -281,6 +287,7 @@ const projection = createProjection({
   },
   onRefresh: pollStageState,
   onPanic() {
+    resetEndedVideo();
     state.panicSeq += 1;
     state.mutationSeq += 1; // Discard any pre-panic video poll still in flight.
     setAutoplayMuted(false);
@@ -410,23 +417,35 @@ function isReducedMotion() {
   return window.matchMedia?.("(prefers-reduced-motion: reduce)").matches || false;
 }
 
-async function getJson(url) {
-  const response = await fetch(url, { headers: { Accept: "application/json" }, cache: "no-store" });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) throw new Error(payload?.error || `Request failed: ${url}`);
-  return payload;
+async function fetchJson(url, options, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    const payload = await response.json().catch(() => null);
+    controller.signal.throwIfAborted();
+    if (!response.ok) throw Object.assign(new Error(payload?.error || `Request failed: ${url}`), { code: payload?.code });
+    return payload;
+  } catch (err) {
+    if (controller.signal.aborted) throw Object.assign(new Error("伺服器回應逾時"), { code: "REQUEST_TIMEOUT" });
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-async function postJson(url, data = {}) {
-  const response = await fetch(url, {
+async function getJson(url, { timeoutMs = 8000 } = {}) {
+  return fetchJson(url, { headers: { Accept: "application/json" }, cache: "no-store" }, timeoutMs);
+}
+
+async function postJson(url, data = {}, { timeoutMs = 10000 } = {}) {
+  return fetchJson(url, {
     method: "POST",
     headers: { "Content-Type": "application/json", Accept: "application/json" },
     body: JSON.stringify(data)
-  });
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) throw Object.assign(new Error(payload?.error || `Request failed: ${url}`), { code: payload?.code });
-  return payload;
+  }, timeoutMs);
 }
+
 
 function showToast(message) {
   dom.toast.textContent = message;
@@ -967,10 +986,10 @@ function buildAwardKey(award) {
 }
 
 function triggerStageSfx(name, { replay = false, panicSeq = state.panicSeq } = {}) {
-  if (replay || panicSeq !== state.panicSeq || !projection.owns()) return;
-  const stageState = state.machine.stageState;
-  if (!stageState || stageState.avatar?.enabled === false) return;
-  if (stageState.video?.active || ["video", "human"].includes(stageState.director?.mode)) return;
+  if (replay || panicSeq !== state.panicSeq || projection.panicked() || !projection.owns()) return;
+  const stageState = getEffectiveAvatarStageState(state.machine);
+  if (!stageState || stageState.avatar?.enabled === false || stageState.avatar?.suppressedByVideo ||
+      stageState.video?.active || state.latestVideoState?.active || ["video", "human"].includes(stageState.director?.mode)) return;
   void projection.playSfx(name, { replay });
 }
 
@@ -1091,8 +1110,8 @@ function syncAwardLayer(stageState) {
   state.awardTimeline = tl;
 }
 
-function sendVideoTelemetry(extra = {}) {
-  if (!projection.owns()) return;
+async function sendVideoTelemetry(extra = {}) {
+  if (!projection.owns()) return false;
   const videoEl = dom.stageVideo;
   const activeVideo = state.latestVideoState;
   const payload = {
@@ -1117,12 +1136,47 @@ function sendVideoTelemetry(extra = {}) {
     payload.status = "autoplay-muted";
     payload.stageAudioUnlocked = false;
   }
-  fetch("/api/stage/video-telemetry", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    keepalive: true
-  }).catch(() => {});
+  try {
+    await fetchJson("/api/stage/video-telemetry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true
+    }, 6000);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function resetEndedVideo() {
+  clearTimeout(state.endedRetryTimer);
+  state.endedRetryTimer = null;
+  state.endedVideoCommandSeq = -1;
+  state.endedVideoFilename = "";
+  state.lastEndedRetryAt = 0;
+  state.endedReportInFlight = false;
+}
+
+async function reportVideoEnded(attempt = 0) {
+  const seq = state.endedVideoCommandSeq;
+  if (seq < 0 || projection.panicked() || state.endedReportInFlight || state.endedRetryTimer != null) return;
+  if (attempt === 0 && Date.now() - state.lastEndedRetryAt < 1200) return;
+  state.endedReportInFlight = true;
+  try {
+    const status = state.latestVideoState?.endBehavior === "auto-hide" ? "stopped" : "ended-hold";
+    const ok = await sendVideoTelemetry({ status, ended: true, commandSeq: seq, filename: state.endedVideoFilename });
+    if (seq !== state.endedVideoCommandSeq || projection.panicked()) return;
+    state.lastEndedRetryAt = Date.now();
+    if (!ok && attempt < 4 && state.latestVideoState?.status === "playing") {
+      state.endedRetryTimer = setTimeout(() => {
+        state.endedRetryTimer = null;
+        void reportVideoEnded(attempt + 1);
+      }, 1200 * (attempt + 1));
+    }
+  } finally {
+    if (seq === state.endedVideoCommandSeq) state.endedReportInFlight = false;
+  }
 }
 
 function applyVideoLayout(videoState, animateMorph) {
@@ -1227,6 +1281,7 @@ async function attemptVideoPlay(videoEl, desiredMuted, desiredVolume) {
 }
 
 function hideVideoOverlay({ clearSource = false } = {}) {
+  if (clearSource) resetEndedVideo();
   const videoEl = dom.stageVideo;
   state.videoGeneration++;
   videoEl.pause();
@@ -1280,9 +1335,30 @@ function syncVideoLayer(videoState) {
   const isNewCommand = videoState.commandSeq !== state.lastVideoCommandSeq;
   state.lastVideoCommandSeq = videoState.commandSeq;
 
+  const hasSeekSeq = Number.isInteger(videoState.seekSeq);
+  const isNewSeek = (hasSeekSeq ? videoState.seekSeq > state.lastVideoSeekSeq
+    : isNewCommand && videoState.commandType === "seek") && Number.isFinite(videoState.seekTargetSec);
+  if (hasSeekSeq && (videoState.seekSeq > state.lastVideoSeekSeq || !videoState.active || !videoState.url)) {
+    state.lastVideoSeekSeq = videoState.seekSeq;
+  }
+
+  if (!videoState.active || !videoState.url || videoState.loop || isNewSeek ||
+      videoState.commandSeq !== state.endedVideoCommandSeq ||
+      (videoState.filename && videoState.filename !== state.endedVideoFilename)) {
+    resetEndedVideo();
+  }
   if (!videoState.active || !videoState.url) {
     hideVideoOverlay({ clearSource: false });
     return;
+  }
+
+  const ended = state.endedVideoCommandSeq !== -1;
+  if (ended) {
+    if (videoState.status === "playing") void reportVideoEnded();
+    if (videoState.endBehavior === "auto-hide") {
+      if (state.videoVisible) hideVideoOverlay();
+      return;
+    }
   }
 
   const wasVisible = state.videoVisible;
@@ -1308,11 +1384,13 @@ function syncVideoLayer(videoState) {
   videoEl.volume = effectiveVolume;
   syncVideoMute(videoState.muted);
 
+  if (ended) return;
   const sourceChanged =
     state.currentVideoFilename !== videoState.filename ||
     !videoEl.getAttribute("src");
 
   if (sourceChanged || (isNewCommand && videoState.commandType === "load-play")) {
+    if (hasSeekSeq) state.lastVideoSeekSeq = videoState.seekSeq;
     state.currentVideoFilename = videoState.filename;
     if (videoEl.getAttribute("src") !== videoState.url) {
       videoEl.src = videoState.url;
@@ -1330,14 +1408,13 @@ function syncVideoLayer(videoState) {
     return;
   }
 
-  if (isNewCommand && videoState.commandType === "seek" && Number.isFinite(videoState.seekTargetSec)) {
+  if (isNewSeek) {
     try {
       videoEl.currentTime = Math.max(0, videoState.seekTargetSec);
     } catch (_) {
       // Ignore seek errors before ready
     }
     sendVideoTelemetry();
-    return;
   }
 
   if (videoState.status === "paused") {
@@ -1525,6 +1602,13 @@ function lockStageAudio() {
 }
 
 function handleAudioUnlockGesture(event) {
+  if (projection.panicked()) return;
+  if (event.type === "keydown") {
+    if (state.requiresFreshUnlock || event.repeat || event.isComposing || event.keyCode === 229) return;
+    if (["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock", "NumLock", "ScrollLock"].includes(event.key) ||
+        /^(?:Shift|Control|Alt|Meta)/.test(event.code)) return;
+    if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || mcShortcut(event)) return;
+  }
   if (!event.isTrusted || event.target?.closest?.("#stageTakeoverBtn")) return;
   if (event.target === dom.stageUnlockBtn && event.type !== "click") return;
   if (!projection.owns()) {
@@ -1537,6 +1621,7 @@ function handleAudioUnlockGesture(event) {
 }
 
 function unlockStageAudio() {
+  if (projection.panicked()) return;
   pendingUnlockUntil = 0;
   const alreadyUnlocked = state.stageAudioUnlocked;
   state.stageAudioUnlocked = true;
@@ -1892,13 +1977,12 @@ function bindEvents() {
   });
   dom.stageVideo.addEventListener("ended", () => {
     const activeVideo = state.latestVideoState;
-    if (!activeVideo || activeVideo.loop) return;
-    if (activeVideo.endBehavior === "auto-hide") {
-      sendVideoTelemetry({ status: "stopped", ended: true });
-      hideVideoOverlay({ clearSource: false });
-    } else {
-      sendVideoTelemetry({ status: "ended-hold", ended: true });
-    }
+    if (!activeVideo?.active || activeVideo.loop || projection.panicked()) return;
+    resetEndedVideo();
+    state.endedVideoCommandSeq = activeVideo.commandSeq;
+    state.endedVideoFilename = state.currentVideoFilename || activeVideo.filename || "";
+    void reportVideoEnded();
+    if (activeVideo.endBehavior === "auto-hide") hideVideoOverlay();
   });
 
   dom.stagePrizeBoard.addEventListener("click", () => {
@@ -1926,7 +2010,7 @@ function bindEvents() {
       }
       if (shortcut.action === "dismiss") return dismissReveal();
       if (shortcut.action === "panic-hide") {
-        void projection.panic(() => postJson("/api/admin/avatar/control", shortcut));
+        void projection.panic(() => postJson("/api/admin/avatar/control", shortcut, { timeoutMs: 6000 }));
         return;
       }
       const view = state.machine.stageState;
