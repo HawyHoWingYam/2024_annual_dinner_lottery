@@ -83,14 +83,16 @@ window.AudioContext = class extends NativeContext {
     invariant(bytes.byteLength === row.byteCount, "unexpected byte count");
     row.decodeCall = now();
     const pending = super.decodeAudioData(bytes);
+    row.decodeDone = pending.then(decoded => {
+      row.decoded = now();
+      invariant(decoded.length === 96000 && decoded.sampleRate === 48000, "invalid decoded length");
+      return decoded;
+    });
     if (row.cancelDecode) {
       row.abort = now();
       player.cut();
     }
-    const decoded = await pending;
-    row.decoded = now();
-    invariant(decoded.length === 96000 && decoded.sampleRate === 48000, "invalid decoded length");
-    return decoded;
+    return await row.decodeDone;
   }
 };
 const originalStart = AudioBufferSourceNode.prototype.start;
@@ -121,6 +123,7 @@ async function measure(index, cached, cancelDecode, n, byteCount) {
   const cue = {cueId: String(n), audioUrl: absolute(0, cached)};
   row.begin = now();
   await player.play(cue);
+  if (cancelDecode && row.decodeDone) await row.decodeDone;
   invariant(row.decoded != null, "WAV did not decode");
   if (cancelDecode) {
     await sleep(18);

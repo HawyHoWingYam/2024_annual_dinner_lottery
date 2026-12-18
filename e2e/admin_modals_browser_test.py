@@ -362,7 +362,7 @@ def run_browser_smoke(args):
             for field in ("ticketNo", "name"):
                 expect(a("#void-modal-summary")).to_contain_text(str(records[0][field]))
             expect(a("#void-select-redraw")).to_be_checked()
-            expect(a("#void-modal-confirm")).to_be_focused()
+            expect(a("#void-modal-cancel")).to_be_focused()
             enabled(a('#void-modal [data-direct="panic-hide"]'))
             check("void")
             if action == "Escape":
@@ -450,7 +450,7 @@ def run_browser_smoke(args):
                 nav("cover").click()
                 award_cover()
             spotlight.locator('[data-action="award-exit"][data-stop-video="false"]').click()
-            expect(spotlight).to_contain_text("STAGE STANDBY · 目前大螢幕位於抽獎舞台")
+            expect(spotlight).to_contain_text("STAGE STANDBY · 目前大屏幕位於抽獎舞台")
             expect(moment).to_have_attribute("aria-hidden", "true")
             expect(moment).not_to_contain_class("is-active")
             expect(cover).to_be_hidden()
