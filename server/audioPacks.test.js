@@ -11,7 +11,7 @@ const {
   sanitizeNonTieredText, computeClipHash, digest, SOUNDBOARD_PRESETS
 } = require("./ttsService");
 const {audioInfo, timedSegments, validateSegments} = require("./audioFormat");
-const {prepareJobs, validateManifest, reviewScopes} = require("./audioPacks");
+const {createPackStore, prepareJobs, validateManifest, reviewScopes, reviewToken} = require("./audioPacks");
 const {loadShow, roleChoices, uniqueTakes, readTake} = require("./voiceProduction");
 const cli = require("./scripts/voice_pack");
 
@@ -51,12 +51,12 @@ const base = {fixture:true};
 const fixture = () => loadShow(base);
 const roles = [{voiceId:"female_lively"}, {voiceId:"female_lively", personality:"warm", emotion:"excited"}];
 
-async function prepared(file, version = "v1", edge = false) {
+async function prepared(file, version = "v1", edge = false, voices = "female_lively") {
   const work = file("work-" + version);
   const pack = file("pack-" + version);
   const receipt = file("receipt-" + version + ".json");
   const cache = file("cache");
-  await cli(["prepare", "--out", work, "--version", version, "--fixture", "--voices", "female_lively",
+  await cli(["prepare", "--out", work, "--version", version, "--fixture", "--voices", voices,
     ...(edge ? ["--edge","--cache",cache] : ["--model","trial-1","--personalities","lively,warm"])]);
   const jobs = load(path.join(work, "jobs.json"));
   const takes = uniqueTakes(jobs.entries);
@@ -200,6 +200,29 @@ test("scope hashes survive reordering, reject changed use receipts and allow dep
   assert.equal(validateManifest(manifest,fixture()).size,job.takes.length);
 });
 
+test("legacy manifests without review scopes still reject shared recordings across voices", async t => {
+  const job = await prepared(temporary(t), "v1", false, "female_lively,male_host");
+  await job.build();
+  const data = fixture();
+  const manifest = load(path.join(job.pack, "manifest.json"));
+  const scopes = manifest.reviewScopes;
+  delete manifest.reviewScopes;
+  assert.equal(validateManifest(manifest, data).size, job.takes.length);
+  const cue = voice => manifest.entries.find(row => row.voiceId === voice &&
+    row.key === "soundboard_countdown" && row.personality === "lively");
+  const source = cue("female_lively"), copy = cue("male_host");
+  for (const field of ["sha256", "ext", "durationMs", "timingSource", "segments"]) {
+    copy[field] = source[field];
+  }
+  copy.approval = reviewToken(copy);
+  assert.throws(() => validateManifest(manifest, data), /跨聲線/);
+  manifest.synthetic = true;
+  const testing = {...data, synthetic:true};
+  assert.equal(validateManifest(manifest, testing).size, job.takes.length);
+  manifest.reviewScopes = scopes;
+  assert.throws(() => validateManifest(manifest, testing), /跨聲線/);
+});
+
 test("expanding 8 to 70 roles preserves the 116 existing use scopes, including shared synthetic names",()=>{
   const data=fixture();
   data.awardsSections[0].winners=Array.from({length:14},(_,i)=>({
@@ -257,6 +280,212 @@ test("validated local import/export, explicit rollback, reordering and changed r
   fs.writeFileSync(name.filePath,wav(1234));
   assert.equal(svc.resolveCachedClip(nameReq),null);
   assert.equal(svc.inspectCacheCoverage(opts).allReady,false);
+});
+
+function lockFile(t, target, code = "EBUSY", failures = Infinity, method = "readFileSync") {
+  const original = fs[method];
+  let attempts = 0;
+  const spy = t.mock.method(fs, method, (file, ...args) => {
+    if (file === target && ++attempts <= failures) throw Object.assign(new Error(code), {code});
+    return original(file, ...args);
+  });
+  return () => {
+    spy.mock.restore();
+    return attempts;
+  };
+}
+
+async function installedRoles(t) {
+  const file = temporary(t);
+  const job = await prepared(file);
+  await job.build();
+  const store = createPackStore(job.cache);
+  const data = fixture();
+  const cue = job.takes.find(row => row.key === "soundboard_countdown" && row.personality === "lively");
+  const req = {clipKey:cue.key, text:cue.text, voiceId:"female_lively"};
+  await store.importPack(job.pack, data);
+  return {file, store, data, req, cache:job.cache, pointer:path.join(store.root, "roles.json")};
+}
+
+test("brief clip locks retry once during playback and inspection", async t => {
+  const {store, req} = await installedRoles(t);
+  const {filePath} = store.lookup(req);
+  const unlockRead = lockFile(t, filePath, "EBUSY", 1);
+  assert.ok(store.lookup(req).verified);
+  assert.equal(unlockRead(), 2);
+  const unlockScan = lockFile(t, filePath, "EBUSY", 1);
+  assert.equal(store.inspectAudio(false).counts.corruptFiles, 0);
+  assert.equal(unlockScan(), 2);
+  assert.equal(store.getPackStatus().error, null);
+});
+
+test("locked clips block legacy playback without quarantine, missing clips stay quarantined", async t => {
+  const {store, cache, req} = await installedRoles(t);
+  const {filePath, buffer} = store.lookup(req);
+  const svc = createTtsService({cacheDir:cache, synthesizeSegment:async()=>mp3()});
+  t.after(() => svc.close());
+  fs.mkdirSync(path.join(cache, req.voiceId), {recursive:true});
+  fs.writeFileSync(path.join(cache, req.voiceId, computeClipHash(req.voiceId, req.text)+".mp3"), mp3());
+  for (const code of ["EBUSY", "EPERM", "EACCES", "EMFILE"]) {
+    const unlock = lockFile(t, filePath, code);
+    assert.equal(store.lookup(req), null);
+    assert.ok(store.handles(req));
+    assert.ok(store.lookup(req, false));
+    assert.equal(store.getPackStatus().error, null);
+    assert.equal(svc.resolveCachedClip(req), null);
+    assert.equal(unlock(), 6);
+    assert.ok(store.lookup(req).verified);
+    assert.ok(svc.resolveCachedClip(req).verified);
+  }
+  fs.unlinkSync(filePath);
+  assert.equal(store.lookup(req), null);
+  fs.writeFileSync(filePath, buffer);
+  assert.equal(store.lookup(req, false), null);
+  assert.ok(store.getPackStatus().error);
+  store.refreshPacks();
+  assert.ok(store.lookup(req).verified);
+});
+
+test("refresh retries metadata locks, retains verified packs and fails closed on cold start", async t => {
+  const {store, cache, req, pointer} = await installedRoles(t);
+  for (const target of [pointer, path.join(store.root, "roles-v1", "manifest.json")]) {
+    const release = lockFile(t, target, "EBUSY", 1);
+    assert.equal(store.refreshPacks().error, null);
+    assert.equal(release(), 2);
+  }
+  const unlock = lockFile(t, pointer, "EBUSY", Infinity, "lstatSync");
+  const cold = createPackStore(cache);
+  assert.ok(cold.handles(req));
+  assert.equal(cold.lookup(req), null);
+  assert.match(cold.getPackStatus().error, /鎖定/);
+  fs.writeFileSync(path.join(store.root, "edge.json"), "{");
+  assert.throws(() => store.refreshPacks(), {code:"EBUSY"});
+  assert.ok(store.getPackStatus().edgeError);
+  assert.equal(store.getPackStatus().rolesError, null);
+  assert.equal(store.lookup(req).version, "v1");
+  assert.equal(unlock(), 6);
+  fs.unlinkSync(path.join(store.root, "edge.json"));
+  assert.equal(cold.refreshPacks().error, null);
+  assert.ok(cold.lookup(req).verified);
+});
+
+test("imports preserve unreadable rollback pointers until explicit recovery", async t => {
+  const {file, store, data, pointer} = await installedRoles(t);
+  const two = await prepared(file, "v2"), three = await prepared(file, "v3");
+  await two.build();
+  await three.build();
+  await store.importPack(two.pack, data);
+  const original = fs.readFileSync(pointer);
+  const refs = load(pointer);
+  assert.equal(refs.active.version, "v2");
+  assert.equal(refs.previous.version, "v1");
+  const target = path.join(store.root, "roles-v3");
+  const recover = {...data, recoverPointer:true};
+  const unlock = lockFile(t, pointer);
+  await assert.rejects(store.importPack(three.pack, recover), {code:"EBUSY"});
+  assert.equal(unlock(), 3);
+  assert.deepEqual(fs.readFileSync(pointer), original);
+  assert.equal(fs.existsSync(target), false);
+
+  refs.active.version = "../invalid";
+  for (const contents of [JSON.stringify(refs), null, "{"]) {
+    if (contents === null) fs.unlinkSync(pointer);
+    else fs.writeFileSync(pointer, contents);
+    await assert.rejects(store.importPack(three.pack, data), /音庫指標無法讀取/);
+    await assert.rejects(store.importPack(three.pack, {...recover, fixture:true}), /獨立排練快取/);
+    if (contents === null) assert.equal(fs.existsSync(pointer), false);
+    else assert.deepEqual(fs.readFileSync(pointer), Buffer.from(contents));
+    assert.equal(fs.existsSync(target), false);
+  }
+  const result = await store.importPack(three.pack, recover);
+  assert.equal(result.activeVersion, "v3");
+  assert.equal(result.error, null);
+});
+
+test("ordinary import keeps the previous reference when only the active manifest is corrupt", async t => {
+  const {file, store, data, pointer} = await installedRoles(t);
+  const two = await prepared(file, "v2"), three = await prepared(file, "v3");
+  await two.build();
+  await three.build();
+  await store.importPack(two.pack, data);
+  fs.writeFileSync(path.join(store.root, "roles-v2", "manifest.json"), "{");
+  const result = await store.importPack(three.pack, data);
+  assert.equal(result.activeVersion, "v3");
+  assert.equal(result.previousVersion, "v1");
+  assert.equal(load(pointer).previous.version, "v1");
+});
+
+test("Windows locks retry both staged directory and pointer renames", async t => {
+  const {file, store, data, pointer} = await installedRoles(t);
+  const job = await prepared(file, "v2");
+  await job.build();
+  const target = path.join(store.root, "roles-v2");
+  const rename = fs.promises.rename;
+  let staged = 0, switched = 0;
+  t.mock.method(fs.promises, "rename", async (src, dest) => {
+    if (dest === target && ++staged === 1) throw Object.assign(new Error(), {code:"EACCES"});
+    if (dest === pointer && ++switched <= 2) {
+      throw Object.assign(new Error(), {code:switched === 1 ? "EBUSY" : "EPERM"});
+    }
+    return rename(src, dest);
+  });
+  assert.equal((await store.importPack(job.pack, data)).activeVersion, "v2");
+  assert.equal(staged, 2);
+  assert.equal(switched, 3);
+  assert.equal(load(pointer).active.version, "v2");
+});
+
+test("failed pointer switches remove only newly staged versions and allow immediate retry", async t => {
+  const file = temporary(t);
+  const store = createPackStore(file("cache"));
+  const data = fixture();
+  const pointer = path.join(store.root, "roles.json");
+  const rename = fs.promises.rename;
+  function blockPointer() {
+    let attempts = 0;
+    const spy = t.mock.method(fs.promises, "rename", async (src, dest) => {
+      if (dest !== pointer) return rename(src, dest);
+      attempts++;
+      throw Object.assign(new Error("locked"), {code:"EPERM"});
+    });
+    return () => {
+      spy.mock.restore();
+      assert.equal(attempts, 4);
+    };
+  }
+  for (const version of ["v1", "v2"]) {
+    const job = await prepared(file, version);
+    await job.build();
+    const cue = job.takes.find(row => row.key === "soundboard_countdown" && row.personality === "lively");
+    const req = {clipKey:cue.key, text:cue.text};
+    const prior = fs.existsSync(pointer) ? fs.readFileSync(pointer) : null;
+    const unblock = blockPointer();
+    await assert.rejects(store.importPack(job.pack, data), {code:"EPERM"});
+    unblock();
+    assert.deepEqual(fs.readdirSync(store.root).sort(), prior ? ["roles-v1", "roles.json"] : []);
+    if (prior) {
+      assert.deepEqual(fs.readFileSync(pointer), prior);
+      assert.equal(store.lookup(req).version, "v1");
+    }
+    assert.equal((await store.importPack(job.pack, data)).activeVersion, version);
+    await assert.rejects(store.importPack(job.pack, data), /已存在/);
+    assert.equal(store.lookup(req).version, version);
+  }
+  const unblock = blockPointer();
+  await assert.rejects(store.rollbackPack(data), {code:"EPERM"});
+  unblock();
+  assert.deepEqual(fs.readdirSync(store.root).sort(), ["roles-v1", "roles-v2", "roles.json"]);
+  assert.equal(load(pointer).active.version, "v2");
+});
+
+test("a refresh error after pointer commit keeps the newly installed directory", async t => {
+  const job = await prepared(temporary(t));
+  await job.build();
+  const store = createPackStore(job.cache);
+  const unlock = lockFile(t, path.join(store.root, "roles-v1", "manifest.json"));
+  await assert.rejects(store.importPack(job.pack, fixture()), {code:"EBUSY"});
+  assert.equal(unlock(), 3);
+  assert.equal(store.refreshPacks().activeVersion, "v1");
 });
 
 test("stale or damaged role pack never falls back to a legacy file", async t => {
