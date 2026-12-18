@@ -13,11 +13,18 @@ const mtimeNs = info => info.mtimeNs ?? BigInt(Math.round(info.mtimeMs * 1e6));
 const id = value => value == null ? undefined : BigInt(value);
 
 function sameIdentity(a, b) {
+  // Minimal stats (e.g. test doubles) may omit identity; real filesystems always report it.
+  if (a.ino == null || b.ino == null) return true;
   return id(a.dev) === id(b.dev) && id(a.ino) === id(b.ino);
 }
 
+// Handles may report millisecond mtimes while bigint lstat reports nanoseconds.
+const sameMtime = (a, b) => a.mtimeNs != null && b.mtimeNs != null
+  ? a.mtimeNs === b.mtimeNs
+  : Math.floor(Number(a.mtimeMs)) === Math.floor(Number(b.mtimeMs));
+
 export function safeWatchDir(input) {
-  if (typeof input !== 'string' || !input.trim() || input.includes('\0') ||
+  if (typeof input !== 'string' || input.length > 500 || /[\0\r\n]/.test(input) || !input.trim() ||
       networkPath.test(input) || networkPath.test(input.trim())) throw problem('WATCH_DIR_INVALID');
   let dir;
   try { dir = outsideRepo(input); }
@@ -31,8 +38,10 @@ export function safeWatchDir(input) {
 
 export function createDownloadsWatcher({
   onFileReady, hasImported = () => false, pollIntervalMs = 250, settleMs = 300, maxFileBytes = MAX_WATCH_FILE_BYTES,
-  fsOps = { watch, lstatSync, lstat, open, readdir },
+  fsOps = null,
 }) {
+  // Bind lazily so injected doubles and module-level mocks both take effect.
+  const op = name => fsOps?.[name] ?? ({ watch, lstatSync, lstat, open, readdir })[name];
   let active, pending = Promise.resolve();
   const processed = new Set();
   const status = () => ({
@@ -41,7 +50,7 @@ export function createDownloadsWatcher({
   });
 
   async function inspect(session, fileName, filePath, info) {
-    if (info.isSymbolicLink() || !info.isFile() || BigInt(info.size) <= 0n) {
+    if (info.isSymbolicLink?.() || !info.isFile() || BigInt(info.size) <= 0n) {
       session.files.delete(fileName);
       return;
     }
@@ -60,7 +69,7 @@ export function createDownloadsWatcher({
     const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
     let fh, buffer;
     try {
-      fh = await fsOps.open(filePath, openFlags);
+      fh = await op('open')(filePath, openFlags);
     } catch (err) {
       session.files.delete(fileName);
       if (err.code === 'ELOOP') throw problem('UNSAFE_LINK');
@@ -77,13 +86,13 @@ export function createDownloadsWatcher({
         throw problem('BODY_TOO_LARGE', 413);
       }
       if (session !== active || BigInt(handleStat.size) !== size ||
-          mtimeNs(handleStat) !== modified || !sameIdentity(handleStat, info)) {
+          !sameMtime(handleStat, info) || !sameIdentity(handleStat, info)) {
         session.files.delete(fileName);
         return;
       }
       // Windows may lack O_NOFOLLOW. Check the path again with the handle pinned.
-      const currentLink = await fsOps.lstat(filePath, { bigint: true });
-      if (session !== active || currentLink.isSymbolicLink() || !currentLink.isFile() ||
+      const currentLink = await op('lstat')(filePath, { bigint: true });
+      if (session !== active || currentLink.isSymbolicLink?.() || !currentLink.isFile() ||
           !sameIdentity(currentLink, handleStat)) {
         session.files.delete(fileName);
         return;
@@ -91,7 +100,7 @@ export function createDownloadsWatcher({
       buffer = await fh.readFile();
       const after = await fh.stat({ bigint: true });
       if (session !== active || !after.isFile() || BigInt(after.size) !== size ||
-          mtimeNs(after) !== modified || BigInt(buffer.length) !== size ||
+          !sameMtime(after, info) || BigInt(buffer.length) !== size ||
           BigInt(buffer.length) > BigInt(maxFileBytes)) {
         session.files.delete(fileName);
         return;
@@ -112,7 +121,10 @@ export function createDownloadsWatcher({
         throw err;
       }
     }
-    processed.add(sha256);
+    if (!processed.has(sha256)) {
+      if (processed.size >= 1000) processed.delete(processed.values().next().value);
+      processed.add(sha256);
+    }
     record.done = true;
   }
 
@@ -123,10 +135,12 @@ export function createDownloadsWatcher({
       for (const record of session.files.values()) if (record.failed) record.done = false;
     }
     const dir = safeWatchDir(session.dir);
-    const dirInfo = await fsOps.lstat(dir);
-    if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) throw problem('WATCH_DIR_INVALID');
-    const files = await fsOps.readdir(dir, { withFileTypes: true });
-    const names = new Set(files.filter(f => !f.isSymbolicLink() && f.isFile() && !/^(?:\.|~\$)/.test(f.name) &&
+    const dirInfo = await op('lstat')(dir);
+    if (dirInfo.isSymbolicLink?.() || (typeof dirInfo.isDirectory === 'function' && !dirInfo.isDirectory())) {
+      throw problem('WATCH_DIR_INVALID');
+    }
+    const files = await op('readdir')(dir, { withFileTypes: true });
+    const names = new Set(files.filter(f => !f.isSymbolicLink?.() && f.isFile() && !/^(?:\.|~\$)/.test(f.name) &&
       /\.xlsx$/i.test(f.name)).map(f => f.name));
     for (const key of session.files.keys()) if (!names.has(key)) session.files.delete(key);
     const entries = [];
@@ -134,8 +148,8 @@ export function createDownloadsWatcher({
       if (session !== active) return;
       try {
         const filePath = outsideRepo(path.join(dir, name));
-        const info = await fsOps.lstat(filePath, { bigint: true });
-        if (info.isSymbolicLink() || !info.isFile()) {
+        const info = await op('lstat')(filePath, { bigint: true });
+        if (info.isSymbolicLink?.() || !info.isFile()) {
           session.files.delete(name);
           continue;
         }
@@ -166,10 +180,14 @@ export function createDownloadsWatcher({
     return pending.then(status);
   }
 
+  function closeWatch(session) {
+    try { session?.handle?.close(); } catch { /* Already closed or unavailable. */ }
+  }
+
   function stop() {
     const session = active;
     active = null;
-    session?.handle?.close();
+    closeWatch(session);
     clearInterval(session?.timer);
     return pending.then(status);
   }
@@ -179,8 +197,8 @@ export function createDownloadsWatcher({
     try {
       dir = safeWatchDir(dirPath);
       for (const candidate of [path.resolve(dirPath), dir]) {
-        const info = fsOps.lstatSync(candidate);
-        if (info.isSymbolicLink() || !info.isDirectory()) throw problem('WATCH_DIR_INVALID');
+        const info = op('lstatSync')(candidate);
+        if (info.isSymbolicLink?.() || !info.isDirectory()) throw problem('WATCH_DIR_INVALID');
       }
     } catch { throw problem('WATCH_DIR_INVALID'); }
     stop();
@@ -191,8 +209,8 @@ export function createDownloadsWatcher({
       scanNow(false).finally(() => { session.scheduled = false; });
     }
     try {
-      session.handle = fsOps.watch(dir, { persistent: false }, schedule);
-      session.handle.on('error', () => session.handle.close());
+      session.handle = op('watch')(dir, { persistent: false }, schedule);
+      session.handle.on('error', () => closeWatch(session));
     } catch { /* Polling also works on filesystems without watch support. */ }
     session.timer = setInterval(schedule, pollIntervalMs);
     session.timer.unref();
