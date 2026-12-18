@@ -51,10 +51,10 @@ const muteStates = { pending: "已發急停，等候確認", confirmed: "投影�
 const voice = { male_host: "男聲 · 雲龍", female_warm: "女聲 · 曉曼", female_lively: "女聲 · 曉佳" };
 const mood = (list, key) => list?.find(m => m.id === key)?.label || "—";
 const modeName = key => MODES.find(([id]) => id === key)?.[1] || "—";
-const modeGroup = (from, title) => `
+const modeGroup = (from, count, title) => `
   <div class="mc-modes">
     <h3>${title}</h3>
-    ${MODES.slice(from, from + 3).map(([id, label, info], idx) => `
+    ${MODES.slice(from, from + count).map(([id, label, info], idx) => `
       <button class="mc-mode" type="button" data-direct="set-mode" data-mode="${id}" aria-pressed="false">
         <kbd>⇧ ${idx + from + 1}</kbd><span>${label}</span><small>${info}</small>
       </button>`).join("")}
@@ -63,8 +63,8 @@ const key = label => `<kbd>⇧ ${label}</kbd>`;
 const action = (id, label, extra = "", variant = "secondary") => `
   <button type="button" class="btn btn-${variant} btn-sm" data-direct="${id}" ${extra}>${label}</button>`;
 const transport = () => `
-  ${action("takeover", "接手 " + key("M"), "", "accent")}
-  ${action("return", "交回 " + key("B"))}
+  ${action("takeover", "接手", "", "accent")}
+  ${action("return", "交回")}
   ${action("panic-hide", "急停 " + key("X"), "", "danger")}`;
 
 function mount(root) {
@@ -102,9 +102,9 @@ function mount(root) {
     <p class="mc-notice" id="mc-notice" role="status" hidden></p>
     <div class="mc-performance">
       <div class="mc-mode-grid">
-        ${modeGroup(0, "鏡頭追蹤")}
-        ${modeGroup(3, "Plan 2　無鏡頭")}
-        ${modeGroup(6, "Plan 3　無角色")}
+        ${modeGroup(0, 3, "鏡頭追蹤")}
+        ${modeGroup(3, 2, "Plan 2　無鏡頭")}
+        ${modeGroup(5, 3, "Plan 3　無角色")}
       </div>
       <div class="mc-roles">
         <label>聲線<select id="aimc-voice-select" class="inline-select"></select></label>
@@ -413,7 +413,8 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     $("mc-live-guide").dataset.tone = guide.tone;
     text("mc-live-guide-step", guide.step);
     text("mc-live-guide-summary", guide.summary);
-    text("mc-live-guide-btn", guideBusy ? "套用並自檢中…" : guide.buttonLabel);
+    // The legacy guide still includes the retired microphone shortcuts.
+    text("mc-live-guide-btn", guideBusy ? "套用並自檢中…" : guide.buttonLabel.replace(/ \(Shift\+[MB]\)$/, ""));
     btn.dataset.guideAction = guide.action || "";
     btn.disabled = guideBusy || guide.disabled;
   }
@@ -449,7 +450,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     });
     text("aimc-adhoc-title", d.offline ? "本機預錄短句插播（離線音庫模式）" : "本機短句插播");
     text("aimc-adhoc-desc", d.offline
-      ? "僅播放已核對之本機音庫稿件（離線不即時合成）；現場即興發言請按「接手 ⇧ M」。"
+      ? "僅播放已核對之本機音庫稿件（離線不即時合成）；現場即興發言請按「接手」。"
       : "輸入已備妥音檔的台詞。未有對應音檔時留在本機，亦可接手即興發言。");
     const unlockNeeded = Boolean(st.connected && !st.audioReady && !noSound);
     const unlockBanner = $("stage-audio-unlock-banner");
@@ -758,7 +759,7 @@ export function setupDirector({ root, state, request, refresh, error, control, s
         const guide = liveVoiceGuide(latest, draft);
         if (blocked() || guide.disabled || guide.action === "return" || d.active ||
             latest.serverEpoch !== s.serverEpoch || d.panicRevision !== s.director.panicRevision ||
-            d.liveRevision !== s.director.liveRevision || latest.avatar.voiceId !== s.avatar.voiceId ||
+            d.playbackRevision !== s.director.playbackRevision || latest.avatar.voiceId !== s.avatar.voiceId ||
             deviceEdit !== edit || current.input !== input || current.output !== output || current.camera !== camera) {
           return error("狀態或裝置已變更，已取消自檢");
         }
@@ -862,13 +863,13 @@ export function setupDirector({ root, state, request, refresh, error, control, s
     if (action === "restore") cmd.panicRevision = s.director.panicRevision;
     if (action === "cancel-role") cmd.expectedRoleId = s.director.pendingRoleId ?? null;
     if (["return", "set-mode", "takeover"].includes(action)) {
-      cmd.expectedLiveRevision = s.director.liveRevision ?? null;
+      cmd.expectedPlaybackRevision = s.director.playbackRevision ?? null;
     }
     if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
       cmd.expectedLive = s.director.live;
     }
     if (["skip", "resume", "retry", "read-from"].includes(action)) {
-      cmd.expectedLiveRevision = s.director.liveRevision ?? null;
+      cmd.expectedPlaybackRevision = s.director.playbackRevision ?? null;
       cmd.expectedFailure = s.director.failed?.id || null;
       cmd.expectedPosition = p?.next ?? null;
       cmd.revision = p?.revision ?? null;

@@ -8,7 +8,7 @@ const {
   effectiveRole, guideActionGuard, formatPackInfo,
   liveVoiceGuide, voiceLatencyNotice, cameraNotice, roleNotice, roundNotice, showContext, editingField, roleChoices
 } = require("../admin/directorStatus.cjs");
-const {mcShortcut} = require("./mcKeys.cjs");
+const {mcShortcut, MODES} = require("./mcKeys.cjs");
 
 test("Studio camera and stage codes give neutral operational notices", () => {
   const forbidden = /tier|pool|FT|PT|Guest|ticket|small|medium|large|grand|頭獎|特等獎|[一二三]等獎|大獎|小獎|獎池|票|嘉賓/i;
@@ -157,12 +157,27 @@ test("applyAndCheck cancels polling and handles late rejections on every exit", 
   assert.deepEqual(unhandled, []);
 });
 
+test("Admin groups the eight mode buttons by plan with matching keyboard labels", () => {
+  const source = fs.readFileSync(require.resolve("../admin/director.js"), "utf8");
+  const render = source.slice(source.indexOf("const modeGroup ="), source.indexOf("const key ="));
+  const grid = source.match(/<div class="mc-mode-grid">([\s\S]*?)<\/div>/)[1];
+  const html = vm.runInNewContext(render + "\n`" + grid + "`", { MODES });
+  const groups = [...html.matchAll(/<h3>(.*?)<\/h3>([\s\S]*?)<\/div>/g)].map(([, title, buttons]) =>
+    [title, ...Array.from(buttons.matchAll(/data-mode="(\w+)"[^>]*>\s*<kbd>⇧ (\d+)<\/kbd>/g),
+      ([, mode, digit]) => mode + digit)]);
+  assert.deepEqual(groups, [
+    ["鏡頭追蹤", "face1", "upper2", "full3"],
+    ["Plan 2　無鏡頭", "manual4", "auto5"],
+    ["Plan 3　無角色", "audio6", "video7", "human8"]
+  ]);
+});
+
 test("the dock warns on exactly the targets where transport keys are ignored", () => {
   for (const target of [null, {tagName:"INPUT"}, {tagName:"INPUT",type:"text"}, {tagName:"INPUT",type:"search"},
     {tagName:"INPUT",type:"number"}, {tagName:"INPUT",type:"range"}, {tagName:"INPUT",type:"checkbox"},
     {tagName:"TEXTAREA"}, {tagName:"SELECT"}, {tagName:"BUTTON"}, {tagName:"A"},
     {tagName:"DIV",isContentEditable:true}]) {
-    for (const code of ["KeyX", "KeyM", "KeyB"]) {
+    for (const code of ["KeyX", "KeyP", "KeyR"]) {
       assert.equal(editingField(target), !mcShortcut({shiftKey:true, code, target}));
     }
   }

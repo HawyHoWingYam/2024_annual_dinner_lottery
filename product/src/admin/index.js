@@ -3960,13 +3960,27 @@ function awardExpectation() {
   return current ? { expectedAwardRevision: current } : { expectedShowSeq: ui.state?.showSeq };
 }
 
+function videoExpectation() {
+  const seq = ui.state?.videos?.active?.commandSeq;
+  return {
+    expectedPlaybackRevision: ui.state?.director?.playbackRevision ?? null,
+    ...(Number.isInteger(seq) ? { expectedVideoCommandSeq: seq } : {})
+  };
+}
+
 async function handlePresentAward({ sectionId, skipCover = false, playLinkedVideo, displayOnly = false, videoMode = "corner" }) {
-  const { httpOk, data, networkError } = await apiRequest("/api/admin/awards/present", {
+  const { httpOk, status, data, networkError } = await apiRequest("/api/admin/awards/present", {
     method: "POST",
-    body: JSON.stringify({ sectionId, skipCover, displayOnly, playLinkedVideo: displayOnly ? false : playLinkedVideo, videoMode, ...awardExpectation() })
+    body: JSON.stringify({
+      sectionId, skipCover, displayOnly, playLinkedVideo: displayOnly ? false : playLinkedVideo,
+      videoMode, ...awardExpectation(), ...videoExpectation()
+    })
   });
   if (networkError || !httpOk || !data?.ok) {
     showToast(data?.error || networkError || "切換頒獎畫面失敗", "error");
+    if (!networkError && (status === 409 || data?.code === "STALE_VIDEO_COMMAND")) {
+      void fetchAdminState({ forceRender: true });
+    }
     return;
   }
   if (data.state) {
@@ -4054,12 +4068,7 @@ async function handleClearPresentedAwards() {
 
 async function handleVideoControl(payload, { silent = false } = {}) {
   if (["play", "toggle", "load-play", "next", "prev", "seek"].includes(payload.action)) {
-    const seq = ui.state?.videos?.active?.commandSeq;
-    payload = {
-      expectedLiveRevision: ui.state?.director?.liveRevision ?? null,
-      ...(Number.isInteger(seq) ? { expectedVideoCommandSeq: seq } : {}),
-      ...payload
-    };
+    payload = { ...videoExpectation(), ...payload };
   }
   const { httpOk, status, data, networkError } = await apiRequest("/api/admin/videos/control", {
     method: "POST",
@@ -4103,7 +4112,7 @@ async function handleAvatarSpeak({ presetId = "", text = "", clearInputEl = null
     method: "POST",
     body: JSON.stringify({
       ...(presetId ? { presetId } : { text }),
-      expectedLiveRevision: ui.state?.director?.liveRevision ?? null
+      expectedPlaybackRevision: ui.state?.director?.playbackRevision ?? null
     })
   });
   if (networkError || !httpOk || !data?.ok) {

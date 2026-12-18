@@ -530,9 +530,9 @@ function applyVideoControl(showState, playlist = [], command = {}, context = {})
         (!Number.isInteger(command.expectedVideoCommandSeq) || command.expectedVideoCommandSeq !== prev.commandSeq)) {
       return stale("影片播放狀態已改變，請核對最新狀態後重試");
     }
-    if (hasValue(command, "expectedLiveRevision")) {
-      const source = [context, showState, showState.director].find(obj => hasValue(obj, "liveRevision"));
-      if (source && (command.expectedLiveRevision === null || command.expectedLiveRevision !== source.liveRevision)) {
+    if (hasValue(command, "expectedPlaybackRevision")) {
+      const source = [context, showState, showState.director].find(obj => hasValue(obj, "playbackRevision"));
+      if (source && (command.expectedPlaybackRevision === null || command.expectedPlaybackRevision !== source.playbackRevision)) {
         return stale("舞台狀態已改變，請核對最新狀態後再播放影片");
       }
     }
@@ -675,7 +675,7 @@ function presentAwardWithLinkedVideo(
   context = {}
 ) {
   const { sectionId, skipCover = true, playLinkedVideo = false, videoMode = "corner",
-    expectedVideoCommandSeq, expectedLiveRevision } = options;
+    expectedVideoCommandSeq, expectedPlaybackRevision } = options;
   const awardResult = presentAwardSection(showState, sections, { sectionId, skipCover });
   if (!awardResult.ok) {
     return awardResult;
@@ -692,7 +692,7 @@ function presentAwardWithLinkedVideo(
       filename: linkedFilename,
       mode: normalizeVideoMode(videoMode, "corner"),
       expectedVideoCommandSeq,
-      expectedLiveRevision
+      expectedPlaybackRevision
     }, context);
     if (!videoResult.ok) {
       return {

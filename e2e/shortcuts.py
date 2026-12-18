@@ -252,7 +252,7 @@ def run_shortcuts(show):
         intact()
 
     def send(page, key, *, trigger=None, queued=False):
-        revision = show.api()["director"]["liveRevision"]
+        revision = show.api()["director"]["playbackRevision"]
         assert isinstance(revision, str) and revision
         with page.expect_response(lambda r: urlsplit(r.url).path == SPEAK and r.request.method == "POST" and
                                   r.request.post_data_json.get("presetId") == SPEECH[key] and r.ok) as reply:
@@ -262,7 +262,7 @@ def run_shortcuts(show):
                 show.spin("Shift+" + key, page)
         data = reply.value.json()
         assert data["ok"] and bool(data.get("waiting")) == queued
-        assert reply.value.request.post_data_json == {"presetId": SPEECH[key], "expectedLiveRevision": revision}
+        assert reply.value.request.post_data_json == {"presetId": SPEECH[key], "expectedPlaybackRevision": revision}
         return data.get("cueId")
 
     def playing(kind, text, *, position=None, expect=None):

@@ -5,7 +5,8 @@ const { MODES, isEditableTarget, mcShortcut, cueAllowed } = require("./mcKeys.cj
 const admin = require("../admin/directorStatus.cjs");
 
 const phases = ["standby", "drawing", "animating", "lockout", "holding", "fading"];
-const modes = ["face", "upper", "full", "live", "manual", "auto", "audio", "video", "human"];
+const modes = ["face", "upper", "full", "manual", "auto", "audio", "video", "human"];
+const directorModes = [...modes, "live"];
 const liveStates = ["off", "starting", "on", "stopping", "returning"];
 const targets = [
   ...["", "text", "search", "email", "password", "url", "tel", "number", "date"]
@@ -21,7 +22,8 @@ const targets = [
 const panic = { action: "panic-hide" };
 const shortcuts = [
   ["KeyX", "X", panic],
-  ...modes.map((mode, i) => ["Digit" + (i + 1), "!@#$%^&*("[i], { action: "set-mode", mode }]),
+  ...modes.map((mode, i) => ["Digit" + (i + 1), "!@#$%^&*"[i], { action: "set-mode", mode }]),
+  ["Digit9", "(", null], ["Numpad9", "9", null], ["KeyM", "M", null], ["KeyB", "B", null],
   ["KeyV", "V", { action: "speak-preset", presetId: "void_redraw" }]
 ];
 const controls = ["Space", "Enter", "Escape", "ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"];
@@ -181,9 +183,6 @@ function checkUI(machine, subStage, focus, disconnected, draft, pick, hit) {
   assert.doesNotMatch(JSON.stringify(outputs), forbidden);
 
   assert.equal(cueAllowed(full, panic), true);
-  if (["audio", "video", "human"].includes(d.mode)) {
-    assert.equal(cueAllowed(full, { action: "takeover" }), false);
-  }
   if (!avatar.enabled) {
     if (avatar.mode === "manual") hit("manual panic");
     assert.equal(view.shouldMountIframe, false);
@@ -279,7 +278,7 @@ test("1,000 seeded show steps preserve stage, MC and director invariants", () =>
           speakingText: "Hello", activeAwardHighlightIndex: 0
         };
         const director = {
-          revision: s.director.revision + 1, mode: pick(modes), live: pick(["off", "off", ...liveStates]),
+          revision: s.director.revision + 1, mode: pick(directorModes), live: pick(["off", "off", ...liveStates]),
           offline: random() < 0.5, noRig: random() < 0.12, pendingLive: random() < 0.2,
           readingName: random() < 0.3, active: pick([null, { kind: "name" }, { kind: "preset" }]),
           studioDisabled: random() < 0.2, voiceDisabled: random() < 0.12,
@@ -343,7 +342,7 @@ test("1,000 seeded show steps preserve stage, MC and director invariants", () =>
     }
   }
 
-  for (const key of [...phases, ...modes, ...liveStates.map(v => "live " + v),
+  for (const key of [...phases, ...directorModes, ...liveStates.map(v => "live " + v),
     ...Object.keys(regressions).map(v => "stale " + v), ...phases.slice(1).map(v => "cancel " + v),
     "roof", "rain", "cards", "idle panic", "idle restore", "busy panic", "busy restore",
     "manual panic", "locked", "busy lock only", "busy mixed lock", "fullscreen", "corner",

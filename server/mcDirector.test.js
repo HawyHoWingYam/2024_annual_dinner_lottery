@@ -314,18 +314,18 @@ scenario("A03 an old event sequence cannot authorize a live start, or release th
 });
 
 function micSnapshot(h) {
-  const { live, liveRevision } = h.view();
-  return { expectedLive: live, expectedLiveRevision: liveRevision };
+  const { live, playbackRevision } = h.view();
+  return { expectedLive: live, expectedPlaybackRevision: playbackRevision };
 }
 
-scenario("A17 an idle move into any fallback fences an older Shift+4 without blocking a new one", t => {
+scenario("A17 an idle move into any fallback fences an older live request without blocking a new one", t => {
   for (const mode of ["audio", "video", "human"]) {
     const h = setup(t);
     const old = micSnapshot(h);
-    h.control("set-mode", { mode, expectedLiveRevision: old.expectedLiveRevision });
+    h.control("set-mode", { mode, expectedPlaybackRevision: old.expectedPlaybackRevision });
     const current = micSnapshot(h);
     assert.equal(current.expectedLive, "off");
-    assert.notEqual(current.expectedLiveRevision, old.expectedLiveRevision);
+    assert.notEqual(current.expectedPlaybackRevision, old.expectedPlaybackRevision);
     const before = h.view();
     const stale = h.cmd("set-mode", { mode: "live", ...old });
     assert.equal(stale.ok, false);
@@ -342,7 +342,7 @@ scenario("A17 an idle move into any fallback fences an older Shift+4 without blo
   }
 });
 
-scenario("A17 a delayed Shift+4 cannot queue behind a newly started backup name", t => {
+scenario("A17 a delayed live request cannot queue behind a newly started backup name", t => {
   const h = setup(t);
   h.mode("human");
   const old = micSnapshot(h);
@@ -368,7 +368,7 @@ scenario("A03 A15 old name controls cannot cross a full mic session at the same 
     const before = h.view();
     const command = {
       revision: before.progress.revision, expectedPosition: before.progress.next,
-      expectedFailure: before.failed?.id ?? null, expectedLiveRevision: before.liveRevision,
+      expectedFailure: before.failed?.id ?? null, expectedPlaybackRevision: before.playbackRevision,
       ...(action === "read-from" && { index: 2 })
     };
     h.control("takeover", micSnapshot(h));
@@ -378,18 +378,18 @@ scenario("A03 A15 old name controls cannot cross a full mic session at the same 
     const held = h.view();
     assert.equal(held.live, "off");
     assert.equal(held.paused, true);
-    assert.notEqual(held.liveRevision, before.liveRevision);
+    assert.notEqual(held.playbackRevision, before.playbackRevision);
     assert.deepEqual(held.progress, before.progress);
     assert.deepEqual(held.failed, before.failed);
     const sent = h.sent.length;
-    for (const bad of [before.liveRevision, null]) {
-      const rejected = h.cmd(action, { ...command, expectedLiveRevision: bad });
+    for (const bad of [before.playbackRevision, null]) {
+      const rejected = h.cmd(action, { ...command, expectedPlaybackRevision: bad });
       assert.equal(rejected.ok, false);
       assert.match(rejected.error, /接手狀態已改變/);
       assert.deepEqual(h.view(), held);
       assert.equal(h.sent.length, sent);
     }
-    h.control(action, { ...command, expectedLiveRevision: held.liveRevision });
+    h.control(action, { ...command, expectedPlaybackRevision: held.playbackRevision });
     const expected = action === "read-from" ? 2 : action === "skip" ? 1 : 0;
     assert.equal(h.view().progress.next, expected);
     assert.equal(h.view().active.kind, "name");
@@ -404,17 +404,17 @@ scenario("A03 A13 a delayed mode key cannot hand back another operator's mic", t
   h.control("takeover", old);
   h.ack("live-started", h.last("live-start"));
   const current = h.view();
-  assert.notEqual(current.liveRevision, old.expectedLiveRevision);
+  assert.notEqual(current.playbackRevision, old.expectedPlaybackRevision);
   const sent = h.sent.length;
   for (const mode of ["manual", "auto", "face", "upper", "full", "human", "audio", "video"]) {
-    const stale = h.cmd("set-mode", { mode, expectedLiveRevision: old.expectedLiveRevision });
+    const stale = h.cmd("set-mode", { mode, expectedPlaybackRevision: old.expectedPlaybackRevision });
     assert.equal(stale.ok, false);
     assert.match(stale.error, /接手狀態已改變/);
     assert.equal(h.sent.length, sent);
     assert.equal(h.view().live, "on");
     assert.equal(h.view().pendingMode, null);
   }
-  h.control("set-mode", { mode: "manual", expectedLiveRevision: current.liveRevision });
+  h.control("set-mode", { mode: "manual", expectedPlaybackRevision: current.playbackRevision });
   assert.equal(h.view().live, "returning");
   assert.equal(h.director.handoffPending(), true);
   h.ack("live-ended", h.last("live-end"));
@@ -530,8 +530,8 @@ scenario("A03 a return follows the same mic from queue to open, never a later op
       h.ack("started");
       const idle = micSnapshot(h);
       h.control(action, { ...idle, mode: "live" });
-      const queued = { expectedLiveRevision: h.view().liveRevision };
-      assert.notEqual(queued.expectedLiveRevision, idle.expectedLiveRevision);
+      const queued = { expectedPlaybackRevision: h.view().playbackRevision };
+      assert.notEqual(queued.expectedPlaybackRevision, idle.expectedPlaybackRevision);
       const stale = previous || idle;
       assert.equal(h.cmd("return", stale).ok, false);
       assert.ok(h.view().pendingLive || h.view().pendingMode === "live");
@@ -540,7 +540,7 @@ scenario("A03 a return follows the same mic from queue to open, never a later op
       assert.equal(h.cmd("return", stale).ok, false);
       h.ack("live-started", h.last("live-start"));
       assert.equal(h.cmd("return", stale).ok, false);
-      assert.equal(h.cmd("return", { expectedLiveRevision: null }).ok, false);
+      assert.equal(h.cmd("return", { expectedPlaybackRevision: null }).ok, false);
       assert.equal(h.view().live, "on");
       assert.equal(h.events("live-end").length, i);
       assert.equal(h.events("play").length, i + 1);
@@ -563,7 +563,7 @@ scenario("A03 an off-phase key from a pending request cannot reopen the mic afte
     h.ack("ended");
     h.ack("live-started", h.last("live-start"));
     if (reason === "return") {
-      h.control("return", { expectedLiveRevision: old.expectedLiveRevision });
+      h.control("return", { expectedPlaybackRevision: old.expectedPlaybackRevision });
       h.ack("live-ended", h.last("live-end"));
     } else if (reason === "live-error") h.ack("live-error", h.last("live-start"));
     else h.control("pause");
@@ -749,7 +749,7 @@ scenario("A02 dismiss during delayed congratulations respects the current handof
     h.control("set-role", {voiceId:"male_host", personality:"calm"});
     if (request === "takeover") h.control("takeover");
     else h.mode(request);
-    const revision = h.view().liveRevision;
+    const revision = h.view().playbackRevision;
     h.director.round("completed", draw);
     assert.equal(h.view().active.id, line.cueId);
     assert.equal(h.director.handoffPending(), true);
@@ -767,7 +767,7 @@ scenario("A02 dismiss during delayed congratulations respects the current handof
       assert.equal(mic.voiceId, "female_lively");
       assert.equal(h.events("live-start").length, 1);
       h.ack("live-started", mic);
-      h.control("return", {expectedLiveRevision:revision});
+      h.control("return", {expectedPlaybackRevision:revision});
       h.ack("live-ended", h.last("live-end"));
     }
     assert.equal(h.director.handoffPending(), false);
@@ -1390,7 +1390,7 @@ scenario("A17 keeping 3A while returning to the rig cancels just that request", 
     h.mode("audio");
     assert.deepEqual(h.view().active, cue);
     assert.equal(h.view().pendingMode, null);
-    if (mode === "live") assert.notEqual(h.view().liveRevision, queued.liveRevision);
+    if (mode === "live") assert.notEqual(h.view().playbackRevision, queued.playbackRevision);
     h.ack("ended");
     h.tick(150);
     assert.equal(h.last().noRig, true);

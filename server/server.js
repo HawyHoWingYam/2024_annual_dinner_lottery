@@ -835,11 +835,11 @@ function createApp({
         ? showController.buildAwardStageView(awardsDataset.sections, showState.award)
         : null;
     const effectiveStageMode = activeAward ? "award" : "lottery";
-    const { mode, noRig, personality, emotion, revision, progress, active, failed, live, liveRevision, sfxMuted, sfxVolume } = director.view();
+    const { mode, noRig, personality, emotion, revision, progress, active, failed, live, playbackRevision, sfxMuted, sfxVolume } = director.view();
 
     return {
       director: { mode, panicked: !showState.avatar.enabled, noRig: studioDisabled || noRig, personality, emotion, revision, readingName: active?.kind === "name",
-        live, liveRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
+        live, playbackRevision, position: progress?.next ?? null, failureId: failed?.id ?? null,
         sfxMuted, sfxVolume,
         vcPort: voiceDisabled ? null : Number(process.env.MC_VOICE_PORT) || 19982 },
       version: state.version,
@@ -1574,6 +1574,17 @@ function createApp({
     return false;
   }
 
+  function sendVideoError(res, result) {
+    const stale = typeof result.code === "string" && /^STALE_/i.test(result.code);
+    const status = Number.isInteger(result.status) ? result.status : stale ? 409 : 400;
+    return res.status(status).json({
+      ok: false,
+      ...(result.code ? { code: result.code } : {}),
+      error: result.error,
+      ...(status === 409 ? { state: buildAdminState() } : {})
+    });
+  }
+
   // 12. Award Presentation Endpoints
   apiRouter.post("/admin/awards/present", (req, res) => {
     if (!currentAwardRequest(req, res)) return;
@@ -1592,12 +1603,13 @@ function createApp({
         sectionId: body.sectionId,
         skipCover: Boolean(body.skipCover),
         playLinkedVideo: shouldPlayLinkedVideo,
-        videoMode: body.videoMode || "corner"
-      }
+        videoMode: body.videoMode || "corner",
+        expectedVideoCommandSeq: body.expectedVideoCommandSeq,
+        expectedPlaybackRevision: body.expectedPlaybackRevision
+      },
+      { playbackRevision: director.view().playbackRevision }
     );
-    if (!result.ok) {
-      return res.status(400).json({ ok: false, error: result.error });
-    }
+    if (!result.ok) return sendVideoError(res, result);
     showState = result.showState;
     director.page({ displayOnly: Boolean(body.displayOnly || body.playLinkedVideo === false || shouldPlayLinkedVideo) });
     broadcastStateChange("award-present");
@@ -1676,18 +1688,9 @@ function createApp({
       showState,
       playlist,
       req.body || {},
-      { liveRevision: director.view().liveRevision }
+      { playbackRevision: director.view().playbackRevision }
     );
-    if (!result.ok) {
-      const stale = typeof result.code === "string" && /^STALE_/i.test(result.code);
-      const status = Number.isInteger(result.status) ? result.status : stale ? 409 : 400;
-      return res.status(status).json({
-        ok: false,
-        ...(result.code ? { code: result.code } : {}),
-        error: result.error,
-        ...(status === 409 ? { state: buildAdminState() } : {})
-      });
-    }
+    if (!result.ok) return sendVideoError(res, result);
     // Check the resolved mode, including playlist defaults and next/prev.
     if (lotteryStore.active() && result.showState.video.active && result.showState.video.mode === "fullscreen") {
       return res.status(409).json({
@@ -2007,10 +2010,10 @@ function createApp({
       return res.status(409).json({ ok: false, error: "緊急停止中，請先按獨立恢復鍵" });
     }
 
-    // New consoles send the live session seen at key-down. Panic and
+    // New consoles send the playback revision seen at key-down. Panic and
     // restore each change it, even when the mic remained closed.
-    if (Object.hasOwn(body, "expectedLiveRevision") &&
-        body.expectedLiveRevision !== director.view().liveRevision) {
+    if (Object.hasOwn(body, "expectedPlaybackRevision") &&
+        body.expectedPlaybackRevision !== director.view().playbackRevision) {
       return res.status(409).json({ ok: false, code: "STALE_SPEECH", error: "播音狀態已改變，請核對後再播" });
     }
     const presetId = typeof body.presetId === "string" ? body.presetId.trim() : "";

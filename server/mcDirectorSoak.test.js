@@ -180,12 +180,12 @@ test("200 award, mic, panic and restore cycles across 201 exclusive leases", asy
     const play = message("play");
     assert.equal(play.stageId, owner);
     assert.ok(report("started", play));
-    const stale = director.view().liveRevision;
-    assert.ok(control("takeover", { expectedLiveRevision: stale }).waiting);
+    const stale = director.view().playbackRevision;
+    assert.ok(control("takeover", { expectedPlaybackRevision: stale }).waiting);
     assert.ok(report("ended", play));
     assert.ok(report("live-started", message("live-start")));
-    assert.equal(control("return", { expectedLiveRevision: stale }).ok, false);
-    assert.ok(control("return", { expectedLiveRevision: director.view().liveRevision }).ok);
+    assert.equal(control("return", { expectedPlaybackRevision: stale }).ok, false);
+    assert.ok(control("return", { expectedPlaybackRevision: director.view().playbackRevision }).ok);
     assert.equal(director.view().live, "returning");
     assert.ok(control("panic-hide").ok);
     const stop = message("stop");
@@ -194,7 +194,7 @@ test("200 award, mic, panic and restore cycles across 201 exclusive leases", asy
     assert.equal(control("restore", { panicRevision: previousPanic }).ok, false);
     previousPanic = director.view().panicRevision;
     assert.ok(control("restore", { panicRevision: previousPanic }).ok);
-    assert.equal(control("takeover", { expectedLiveRevision: stale }).ok, false);
+    assert.equal(control("takeover", { expectedPlaybackRevision: stale }).ok, false);
     assert.equal(report("muted", stop), false);
     assert.equal(report("ended", play), false);
     assert.equal(director.view().mute, "idle");

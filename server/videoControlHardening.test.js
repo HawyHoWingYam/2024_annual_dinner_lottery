@@ -36,16 +36,16 @@ for (const before of [playing, control(playing, "pause").showState, control(play
     }
     assert.equal(panic.video.commandType, before.video.active ? "pause" : "none");
     assert.equal(restored.video.commandType, "none");
-    const context = { liveRevision: "after" };
-    const fresh = { expectedVideoCommandSeq: restored.video.commandSeq, expectedLiveRevision: "after" };
+    const context = { playbackRevision: "after" };
+    const fresh = { expectedVideoCommandSeq: restored.video.commandSeq, expectedPlaybackRevision: "after" };
     for (const action of guarded) {
       if (action !== "seek") assert.match(control(panic, action).error, /緊急停止/);
       for (const expectedVideoCommandSeq of [before.video.commandSeq, panic.video.commandSeq, null, String(fresh.expectedVideoCommandSeq)]) {
         assertStale(control(restored, action, { expectedVideoCommandSeq }));
       }
-      for (const expectedLiveRevision of ["before", "panic", null]) {
-        assertStale(control(restored, action, { ...fresh, expectedLiveRevision }, context));
-        assertStale(control({ ...restored, ...context }, action, { expectedLiveRevision }));
+      for (const expectedPlaybackRevision of ["before", "panic", null]) {
+        assertStale(control(restored, action, { ...fresh, expectedPlaybackRevision }, context));
+        assertStale(control({ ...restored, ...context }, action, { expectedPlaybackRevision }));
       }
       const allowed = action !== "seek" || restored.video.active;
       assert.equal(control(restored, action, fresh, context).ok, allowed);
@@ -54,7 +54,7 @@ for (const before of [playing, control(playing, "pause").showState, control(play
     }
     for (const action of ["pause", "stop", "config"]) {
       for (const state of [panic, restored]) {
-        const result = control(state, action, { expectedVideoCommandSeq: null, expectedLiveRevision: null }, context);
+        const result = control(state, action, { expectedVideoCommandSeq: null, expectedPlaybackRevision: null }, context);
         assert.equal(result.ok, true);
         assert.notEqual(result.showState.video.status, "playing");
       }
@@ -63,10 +63,10 @@ for (const before of [playing, control(playing, "pause").showState, control(play
 }
 
 test("revision precedence and enabled transitions", () => {
-  const state = { ...playing, director: { liveRevision: "old" } };
-  const fields = { expectedLiveRevision: "now" };
+  const state = { ...playing, director: { playbackRevision: "old" } };
+  const fields = { expectedPlaybackRevision: "now" };
   assertStale(control(state, "toggle", fields));
-  assert.equal(control(state, "toggle", fields, { liveRevision: "now" }).ok, true);
+  assert.equal(control(state, "toggle", fields, { playbackRevision: "now" }).ok, true);
   const off = avatar(state, "set-enabled", false);
   assert.equal(off.video.status, "paused");
   assert.equal(off.video.commandSeq, state.video.commandSeq + 1);
@@ -255,8 +255,8 @@ test("Admin refreshes explicit transport buttons and releases replaced seek cont
 
 test("Admin sends guards only for transport and reconciles rejected commands", async () => {
   let body, refreshes = 0;
-  const send = vm.runInNewContext("(" + fn(admin, "handleVideoControl") + ")", {
-    ui: { state: { director: { liveRevision: "r" }, videos: { active: { commandSeq: 3 } } } },
+  const send = vm.runInNewContext(fn(admin, "videoExpectation") + "\n(" + fn(admin, "handleVideoControl") + ")", {
+    ui: { state: { director: { playbackRevision: "r" }, videos: { active: { commandSeq: 3 } } } },
     apiRequest: (_, options) => {
       body = JSON.parse(options.body);
       return { httpOk: false, status: 409 };
@@ -265,13 +265,41 @@ test("Admin sends guards only for transport and reconciles rejected commands", a
   });
   for (const action of guarded) {
     await send({ action });
-    assert.deepEqual(body, { action, expectedLiveRevision: "r", expectedVideoCommandSeq: 3 });
+    assert.deepEqual(body, { action, expectedPlaybackRevision: "r", expectedVideoCommandSeq: 3 });
   }
   assert.equal(refreshes, guarded.length);
   for (const action of ["pause", "stop", "config"]) {
     await send({ action });
     assert.deepEqual(body, { action });
   }
+});
+
+test("Admin fences linked award playback and refreshes on either conflict signal", async () => {
+  const state = { showSeq: 12, director: { playbackRevision: "r" }, videos: { active: { commandSeq: 0 } } };
+  let body, response, refreshes = 0;
+  const present = vm.runInNewContext(["awardExpectation", "videoExpectation", "handlePresentAward"]
+    .map(name => fn(admin, name)).join("\n") + "\nhandlePresentAward", {
+    ui: { state },
+    apiRequest(url, options) {
+      assert.equal(url, "/api/admin/awards/present");
+      body = JSON.parse(options.body);
+      return response;
+    },
+    showToast() {}, fetchAdminState({ forceRender }) { if (forceRender) refreshes++; }
+  });
+  response = { status: 409 };
+  await present({ sectionId: "A1", playLinkedVideo: true });
+  assert.equal(body.expectedShowSeq, 12);
+  assert.equal(body.expectedPlaybackRevision, "r");
+  assert.equal(body.expectedVideoCommandSeq, 0);
+  assert.equal(refreshes, 1);
+  response = { status: 400, data: { code: "STALE_VIDEO_COMMAND" } };
+  state.videos.active = null;
+  state.director = null;
+  await present({ sectionId: "A1" });
+  assert.equal(body.expectedPlaybackRevision, null);
+  assert.ok(!Object.hasOwn(body, "expectedVideoCommandSeq"));
+  assert.equal(refreshes, 2);
 });
 
 test("deadlines stay active while a response body stalls", async () => {

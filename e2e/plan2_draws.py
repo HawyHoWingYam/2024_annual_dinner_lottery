@@ -238,7 +238,7 @@ def exercise(show, dual, source_hash):
         if mode == "live":
             stage.wait_for_function("plan2Levels.length >= 5 && testTracks.filter(t=>t.readyState==='live').length===1")
             live = show.wait_mc(lambda d: d["live"] == "on" and "LLVC" in d["stage"].get("engine", ""))
-            live_id = live["liveRevision"]
+            live_id = live["playbackRevision"]
         elif mode == "manual":
             card("C", "countdown")
         before = show.api()
@@ -283,7 +283,7 @@ def exercise(show, dual, source_hash):
         verify_idle(show, end)
         assert end["director"]["mode"] == mode and not end["director"]["active"]
         if mode == "live":
-            assert end["director"]["live"] == "on" and end["director"]["liveRevision"] == live_id
+            assert end["director"]["live"] == "on" and end["director"]["playbackRevision"] == live_id
             assert_role(end, actor, other)
         else:
             assert_role(end, other)

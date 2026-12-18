@@ -47,7 +47,7 @@ function createDirector({
   let message = "";
   let lastEnded = "";
   let live = "off";
-  let liveRevision = randomUUID();
+  let playbackRevision = randomUUID();
   let retryAfterReturn = false;
   let liveToken = "";
   let liveSeq = 0;
@@ -66,7 +66,7 @@ function createDirector({
   const failureAtPosition = () => Boolean(lastFailed && sequence?.items[sequence.next] === lastFailed.item);
   const view = () => ({
     mode, noRig: NO_RIG.has(mode), personality, emotion, pendingRole, pendingRoleId,
-    live, liveRevision, pendingLive, pendingMode, paused, revision, message,
+    live, playbackRevision, pendingLive, pendingMode, paused, revision, message,
     segment: segment?.kind || null, mute: mute.status, panicRevision, lastEnded,
     sfxMuted, sfxVolume,
     active: active ? { id: active.id, kind: active.item.kind, status: active.status, text: active.item.text } : null,
@@ -258,7 +258,7 @@ function createDirector({
     else if (!remember) lastFailed = null;
     active = null;
     pendingInsert = null;
-    if (panic || awaitingMic() || (!keepLive && live !== "off")) liveRevision = randomUUID();
+    if (panic || awaitingMic() || (!keepLive && live !== "off")) playbackRevision = randomUUID();
     pendingLive = false;
     pendingMode = null;
     if (!keepLive) {
@@ -597,7 +597,7 @@ function createDirector({
     if (live !== "off") return ok();
     // One handback key covers this request from queueing through mic open.
     // A return sent as the last syllable ends must still close that same mic.
-    if (!continuingRequest) liveRevision = randomUUID();
+    if (!continuingRequest) playbackRevision = randomUUID();
     pendingInsert = null;
     pendingMode = null;
     if (active) {
@@ -636,7 +636,7 @@ function createDirector({
     if (awaitingMic() && live === "off") {
       // Cancelling before the current line ends leaves the live phase "off".
       // Invalidate delayed duplicates even though the phase did not change.
-      liveRevision = randomUUID();
+      playbackRevision = randomUUID();
       pendingLive = false;
       if (pendingMode === "live") pendingMode = null;
       notify();
@@ -663,7 +663,7 @@ function createDirector({
     // queued card or reset the cursor. Only cancel a pending return to the rig.
     if (next === mode && NO_RIG.has(next)) {
       if (pendingMode) {
-        if (pendingMode === "live") liveRevision = randomUUID();
+        if (pendingMode === "live") playbackRevision = randomUUID();
         pendingMode = null;
         notify("mc-mode");
       }
@@ -675,9 +675,9 @@ function createDirector({
       return returnLive();
     }
     if ((pendingMode === "live" && next !== "live") ||
-        (pendingLive && (next === "auto" || next === "manual"))) liveRevision = randomUUID();
+        (pendingLive && (next === "auto" || next === "manual"))) playbackRevision = randomUUID();
     if (active && !NO_RIG.has(next) && (next === "live" || next === "manual" || NO_RIG.has(mode))) {
-      if (next === "live" && !awaitingMic()) liveRevision = randomUUID();
+      if (next === "live" && !awaitingMic()) playbackRevision = randomUUID();
       pendingInsert = null;
       pendingMode = next;
       pendingLive = false;
@@ -686,9 +686,9 @@ function createDirector({
     }
     const previous = mode;
     if (NO_RIG.has(next)) {
-      // A real move to a fallback also invalidates Shift+4 requests that
+      // A real move to a fallback also invalidates playback requests that
       // were sent while idle. stop() already fences a queued or open mic.
-      if (!awaitingMic() && live === "off") liveRevision = randomUUID();
+      if (!awaitingMic() && live === "off") playbackRevision = randomUUID();
       stop("請核對進度後手動繼續");
     }
     if (next === "auto") pendingLive = false;
@@ -745,7 +745,7 @@ function createDirector({
         clearTimeout(stopLease);
         stopLease = null;
         live = "off";
-        liveRevision = randomUUID();
+        playbackRevision = randomUUID();
         liveToken = "";
         liveSeq = 0;
         paused = Boolean(retryAfterReturn || lastFailed || returnHold || sequence?.hold || sequence?.needsReview);
@@ -845,7 +845,7 @@ function createDirector({
       clearTimeout(muteDeadline);
       muteDeadline = null;
       panicRevision = null;
-      liveRevision = randomUUID();
+      playbackRevision = randomUUID();
       if (sequence) sequence.revision = randomUUID();
       updateAvatar({ action });
       paused = true;
@@ -860,8 +860,8 @@ function createDirector({
     // All mode changes can affect the active mic. Refuse a delayed request
     // that could open a mic or hand back a newer session. Legacy commands
     // can omit the checks. Panic and restore are handled independently above.
-    const staleMic = Object.hasOwn(cmd, "expectedLiveRevision") && cmd.expectedLiveRevision !== liveRevision;
-    if ((action === "set-mode" || action === "takeover" || action === "return") && staleMic) {
+    const stalePlayback = Object.hasOwn(cmd, "expectedPlaybackRevision") && cmd.expectedPlaybackRevision !== playbackRevision;
+    if ((action === "set-mode" || action === "takeover" || action === "return") && stalePlayback) {
       return fail("接手狀態已改變，請核對後重試");
     }
     if (action === "takeover" || (action === "set-mode" && cmd.mode === "live")) {
@@ -921,7 +921,7 @@ function createDirector({
         }
         // A complete takeover and handback can leave the same page,
         // cursor and failure untouched. Never release its hold with an old key.
-        if (staleMic) return fail("接手狀態已改變，請核對播報進度再試");
+        if (stalePlayback) return fail("接手狀態已改變，請核對播報進度再試");
         if (sequence?.needsReview && action !== "read-from") return fail("名單已改變，請指定繼續位置");
         const retryItem = lastFailed?.item;
         if (action === "retry" && !retryItem) return fail("目前沒有待重試的播報");

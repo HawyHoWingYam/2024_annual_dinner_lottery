@@ -443,7 +443,7 @@ test("draw and redisplay preserve a queued handoff without blocking retries or a
   assert.equal((await f.stage()).drawBlocked, false);
   const resumed = await f.request("/draw", second);
   assert.equal(resumed.replayed, false);
-  assert.equal((await f.admin()).director.liveRevision, live.liveRevision);
+  assert.equal((await f.admin()).director.playbackRevision, live.playbackRevision);
 });
 
 test("a void follows the actual next prize, protects both selectors and never duplicates a prompt", async t => {
@@ -530,6 +530,42 @@ test("a queued manual redraw stays singular, protects its audio but leaves prize
   assert.deepEqual(stopped.records, updated.records);
 });
 
+test("linked award playback rejects stale playback and video commands without presenting the award", async t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.dataDir, "awards.csv"),
+    "section_id,section_title,name,video_file\nA1,Thanks,Sam,test.mp4\n");
+  await f.start();
+  const first = await f.stage();
+  const control = (action, props) => f.request("/admin/avatar/control", { action, ...props });
+  const { state: panic } = await control("panic-hide");
+  const { state: restored } = await control("restore", { panicRevision: panic.director.panicRevision });
+  assert.notEqual(first.director.playbackRevision, panic.director.playbackRevision);
+  assert.notEqual(panic.director.playbackRevision, restored.director.playbackRevision);
+  assert.equal((await f.stage()).director.playbackRevision, restored.director.playbackRevision);
+  const endpoint = "/admin/awards/present";
+  const fresh = {
+    sectionId: "A1", playLinkedVideo: true, expectedShowSeq: restored.showSeq,
+    expectedPlaybackRevision: restored.director.playbackRevision,
+    expectedVideoCommandSeq: restored.videos.active.commandSeq
+  };
+  for (const stale of [
+    { expectedPlaybackRevision: first.director.playbackRevision },
+    { expectedVideoCommandSeq: panic.videos.active.commandSeq }
+  ]) {
+    const result = await f.request(endpoint, { ...fresh, ...stale }, 409);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "STALE_VIDEO_COMMAND");
+    assert.equal(result.state.director.playbackRevision, fresh.expectedPlaybackRevision);
+    assert.equal(result.state.videos.active.commandSeq, fresh.expectedVideoCommandSeq);
+    assert.equal(result.state.showSeq, fresh.expectedShowSeq);
+    assert.equal(result.state.awards.active, null);
+  }
+  const { state } = await f.request(endpoint, fresh);
+  assert.equal(state.awards.active.sectionId, "A1");
+  assert.equal(state.videos.active.filename, "test.mp4");
+  assert.equal(state.videos.active.status, "playing");
+});
+
 test("speech requests before a panic or during the stop cannot play after restore", async t => {
   const f = fixture(t);
   await f.start({ ttsService: {
@@ -537,14 +573,14 @@ test("speech requests before a panic or during the stop cannot play after restor
     resolveCachedClip: () => ({ filePath: path.join(f.cacheDir, "synthetic.wav"), durationMs: 6000 })
   } });
   await f.primary();
-  const first = (await f.stage()).director.liveRevision;
+  const first = (await f.stage()).director.playbackRevision;
   const control = (action, props) => f.request("/admin/avatar/control", { action, ...props });
   const panic = (await control("panic-hide")).state.director;
   const restored = (await control("restore", { panicRevision: panic.panicRevision })).state.director;
   const endpoint = "/admin/avatar/speak";
-  for (const expectedLiveRevision of [first, panic.liveRevision, null]) {
+  for (const expectedPlaybackRevision of [first, panic.playbackRevision, null]) {
     for (const card of [{ presetId: "countdown" }, { text: "測試復原" }]) {
-      const old = await f.request(endpoint, { ...card, expectedLiveRevision }, 409);
+      const old = await f.request(endpoint, { ...card, expectedPlaybackRevision }, 409);
       assert.equal(old.code, "STALE_SPEECH");
     }
   }
@@ -552,7 +588,7 @@ test("speech requests before a panic or during the stop cannot play after restor
   assert.equal(idle.active, null);
   assert.equal(idle.queued, "");
   assert.equal(idle.paused, true);
-  const fresh = await f.request(endpoint, { presetId: "countdown", expectedLiveRevision: restored.liveRevision });
+  const fresh = await f.request(endpoint, { presetId: "countdown", expectedPlaybackRevision: restored.playbackRevision });
   assert.ok(fresh.cueId);
   assert.equal(fresh.state.director.active.id, fresh.cueId);
 });
@@ -602,7 +638,7 @@ test("award changes on either console cannot drop a pending microphone or manual
   assert.equal(award.active.kind, "cover");
   const view = await f.stage();
   assert.equal(view.director.position, 0);
-  assert.equal(view.director.liveRevision, award.liveRevision);
+  assert.equal(view.director.playbackRevision, award.playbackRevision);
   assert.equal(view.director.live, "off");
   assert.equal(view.director.failureId, null);
   const page = { expectedAwardRevision: view.awardRevision };
@@ -610,7 +646,7 @@ test("award changes on either console cannot drop a pending microphone or manual
     { action: "set-mode", mode: "manual" }]) {
     const manual = cmd.mode === "manual";
     const current = (await f.stage()).director;
-    const guard = { expectedLive: current.live, expectedLiveRevision: current.liveRevision };
+    const guard = { expectedLive: current.live, expectedPlaybackRevision: current.playbackRevision };
     await f.request("/admin/avatar/control", manual ? cmd : { ...cmd, ...guard });
     for (const [endpoint, props] of [
       ["/admin/awards/navigate", { action: "next" }],
@@ -629,7 +665,7 @@ test("award changes on either console cannot drop a pending microphone or manual
     if (manual) await control("set-mode", { mode: "auto" });
     else {
       await f.request("/admin/avatar/control", { action: "return", ...guard }, 400);
-      await control("return", { expectedLiveRevision: waiting.liveRevision });
+      await control("return", { expectedPlaybackRevision: waiting.playbackRevision });
       await f.request("/admin/avatar/control", { ...cmd, ...guard }, 400);
     }
   }
@@ -645,7 +681,7 @@ test("award changes on either console cannot drop a pending microphone or manual
   const name = await control("resume", { revision: fresh.awardRevision,
     expectedPosition: fresh.director.position, expectedFailure: fresh.director.failureId });
   assert.equal(name.state.director.active.kind, "name");
-  await control("takeover", { expectedLive: fresh.director.live, expectedLiveRevision: fresh.director.liveRevision });
+  await control("takeover", { expectedLive: fresh.director.live, expectedPlaybackRevision: fresh.director.playbackRevision });
   await control("panic-hide");
   const stopped = (await f.admin()).director;
   assert.equal(stopped.pendingLive, false);

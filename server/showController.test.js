@@ -391,12 +391,12 @@ test("linked playback failures are atomic and forward both revision conflicts", 
   const state = createDefaultShowState();
   const play = (input, videoFile, options = {}) => presentAwardWithLinkedVideo(input,
     [{ ...SAMPLE_SECTIONS[0], videoFile }], SAMPLE_PLAYLIST,
-    { sectionId: "AWD-01", playLinkedVideo: true, ...options }, { liveRevision: 7 });
+    { sectionId: "AWD-01", playLinkedVideo: true, ...options }, { playbackRevision: 7 });
   for (const [input, file, options] of [
     [applyAvatarControl(state, { action: "panic-hide" }).showState, "readout.mp4"],
     [state, undefined], [state, "  "], [state, "missing.mp4"],
     [state, "readout.mp4", { expectedVideoCommandSeq: 1 }],
-    [state, "readout.mp4", { expectedLiveRevision: 6 }]
+    [state, "readout.mp4", { expectedPlaybackRevision: 6 }]
   ]) {
     const before = structuredClone(input);
     const result = play(input, file, options);
@@ -404,7 +404,7 @@ test("linked playback failures are atomic and forward both revision conflicts", 
     assert.deepEqual(input, before);
     if (options) assert.deepEqual([result.conflict, result.status, result.code], [true, 409, "STALE_VIDEO_COMMAND"]);
   }
-  assert.equal(play(state, "readout.mp4", { expectedLiveRevision: 7, expectedVideoCommandSeq: 0 }).ok, true);
+  assert.equal(play(state, "readout.mp4", { expectedPlaybackRevision: 7, expectedVideoCommandSeq: 0 }).ok, true);
 });
 
 test("volume, seek and telemetry avoid implicit numeric coercion", () => {

@@ -46,7 +46,7 @@ test("cue guards reject malformed commands and prevent fallback gestures without
   for (const code of ["KeyW", "KeyO"]) assert.equal(cueAllowed(suppressed, press(code)), false);
 });
 
-test("editable inputs suppress shortcuts while non-text controls retain panic and takeover", () => {
+test("editable inputs suppress shortcuts while non-text controls retain panic and pause", () => {
   for (const type of ["", " TEXT ", "search", "EMAIL", "password", "url", "tel", "number",
     "date", "time", "datetime-local", "month", "week"]) {
     const target = { tagName: "input", type };
@@ -57,7 +57,7 @@ test("editable inputs suppress shortcuts while non-text controls retain panic an
     const target = { tagName: "INPUT", type };
     assert.equal(isEditableTarget(target), false, type);
     assert.equal(press("KeyX", target).action, "panic-hide");
-    assert.equal(press("KeyM", target).action, "takeover");
+    assert.equal(press("KeyP", target).action, "pause");
   }
 });
 

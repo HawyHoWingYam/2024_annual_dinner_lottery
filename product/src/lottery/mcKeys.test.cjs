@@ -10,7 +10,9 @@ test("each mode, reaction and card gets one non-overlapping shortcut", () => {
   const keys = [...Object.keys(ACTIONS), ...Object.values(SPEECH_KEYS).map(k=>"Key"+k),
     ...Object.values(REACTIONS).map(r=>"Key"+r.key)];
   assert.equal(new Set(keys).size, keys.length);
-  assert.equal(keys.length, 17);
+  assert.equal(keys.length, 15);
+  assert.deepEqual(MODES.map(([mode]) => mode), ["face", "upper", "full", "manual", "auto", "audio", "video", "human"]);
+  for (const code of ["Digit9", "Numpad9", "KeyM", "KeyB"]) assert.equal(press(code), null);
   for (const [i,[mode]] of MODES.entries()) {
     for (const prefix of ["Digit","Numpad"]) assert.deepEqual(press(prefix+(i+1)),{action:"set-mode",mode});
   }
@@ -25,7 +27,7 @@ test("each mode, reaction and card gets one non-overlapping shortcut", () => {
 });
 
 test("composition, typing, other modifiers and key repeats cannot send an MC command", () => {
-  for (const code of ["KeyM","Digit1","KeyV","KeyC","KeyX","KeyN","KeyD"]) {
+  for (const code of ["KeyP","Digit1","KeyV","KeyC","KeyX","KeyN","KeyD"]) {
     for (const override of [{shiftKey:false},{ctrlKey:true},{altKey:true},{metaKey:true},{repeat:true},
       {isComposing:true},{keyCode:229},{defaultPrevented:true},{target:{isContentEditable:true}},
       ...["TEXTAREA","INPUT","SELECT"].map(tagName=>({target:{tagName}})),
@@ -35,7 +37,7 @@ test("composition, typing, other modifiers and key repeats cannot send an MC com
   }
   for (const type of ["range","checkbox","radio","button","submit","reset","file","color"]) {
     assert.deepEqual(press("KeyX",{target:{tagName:"INPUT",type}}),{action:"panic-hide"});
-    assert.deepEqual(press("KeyM",{target:{tagName:"INPUT",type}}),{action:"takeover"});
+    assert.deepEqual(press("KeyP",{target:{tagName:"INPUT",type}}),{action:"pause"});
   }
   for (const code of ["Space","ArrowRight","ArrowLeft","Escape","Enter","Digit0"]) assert.equal(press(code),null);
 });
@@ -62,10 +64,8 @@ test("silent modes, panic, film and live conversion keep shortcuts within the cu
   }
   for (const mode of ["audio", "video", "human"]) {
     const s = {...stage,director:{mode,noRig:true}};
-    assert.equal(cueAllowed(s,press("KeyM")),false);
     assert.ok(cueAllowed(s,press("Digit4")) && cueAllowed(s,press("KeyX")));
   }
-  assert.ok(cueAllowed(stage,press("KeyM")));
   const fallback = {...stage,director:{mode:"audio",noRig:true}};
   assert.ok(cueAllowed(fallback,card) && !cueAllowed(fallback,pose));
 });

@@ -433,7 +433,7 @@ test("3B installs only in the selected rehearsal, waits for manual playback and 
         assert.equal(response.status, 206);
         assert.match(response.headers.get("content-type"), /^video\/webm/);
         assert.deepEqual(Buffer.from(await response.arrayBuffer()), original.subarray(0, 32));
-        await api("admin/avatar/control", { action:"set-mode", mode:"video", expectedLiveRevision: admin.director.liveRevision });
+        await api("admin/avatar/control", { action:"set-mode", mode:"video", expectedPlaybackRevision: admin.director.playbackRevision });
         const waiting = await api("state");
         assert.equal(waiting.director.mode, "video");
         assert.equal(waiting.director.rehearsal, undefined);
