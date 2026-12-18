@@ -8,11 +8,13 @@ from functools import partial
 import gc
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
 import stat
 import struct
+import tempfile
 import threading
 import sys
 import time
@@ -38,6 +40,7 @@ REFERENCE_MODEL = llvc_blocks.candidate_path(REFERENCE_BLOCK, MODEL.parent)
 REFERENCE_SHA = llvc_blocks.BLOCK_SHA[REFERENCE_BLOCK]
 PROTOCOL = "onigiri.llvc.1"
 RATE = 16000
+RVC_SOLA_LOOKAHEAD = 1280  # 80 ms at 16 kHz
 # These are audition profiles over one neural reference timbre. A separate
 # licensed model can be assigned to each voice without changing the UI.
 PITCH = {"female_lively": 0.93, "female_warm": 0.89, "male_host": 0.61}
@@ -710,28 +713,111 @@ async def run_service(profiles, port, stage_port, reference, *, stop_event=None,
                     await asyncio.wait_for(active.close(1001, "Server shutting down"), timeout=1)
 
 
+def resample_audio(samples, src_rate, dst_rate=RATE):
+    """Resample mono audio, including on installations without SciPy."""
+    for rate in (src_rate, dst_rate):
+        if (not isinstance(rate, (int, float, np.integer, np.floating))
+                or isinstance(rate, bool) or not math.isfinite(rate) or rate <= 0):
+            raise ValueError("Sample rates must be positive and finite.")
+    x = np.asarray(samples)
+    if x.ndim != 1 or x.dtype.kind not in "iuf" or not np.isfinite(x).all():
+        raise ValueError("Expected finite mono audio.")
+    if not x.size:
+        return np.empty(0, dtype=np.float32)
+    if src_rate == dst_rate:
+        return np.asarray(x, dtype=np.float32)
+
+    up = down = None
+    if int(src_rate) == src_rate and int(dst_rate) == dst_rate:
+        g = math.gcd(int(src_rate), int(dst_rate))
+        up, down = int(dst_rate) // g, int(src_rate) // g
+        if max(up, down) <= 1000:
+            try:
+                from scipy.signal import resample_poly
+            except ImportError:
+                pass
+            else:
+                return resample_poly(x.astype(np.float64), up, down).astype(np.float32)
+
+    step = float(src_rate) / float(dst_rate)
+    cutoff = 0.90 * min(1.0, 1.0 / step)
+    radius = max(32, min(256, math.ceil(16 * max(1.0, step))))
+    offsets = np.arange(-radius, radius + 1)
+    beta = 7.5
+    scale = np.i0(beta)
+
+    def kernels(phases):
+        distance = offsets - phases[:, None]
+        window = np.i0(beta * np.sqrt(np.maximum(0, 1 - (distance / radius)**2))) / scale
+        window[np.abs(distance) > radius] = 0
+        weights = cutoff * np.sinc(cutoff * distance) * window
+        return weights / weights.sum(axis=1, keepdims=True)
+
+    # Integer phase indices avoid drift and reuse the FIR across chunks.
+    bank = kernels(np.arange(up) / up) if up is not None and up <= 256 else None
+    padded = np.pad(x.astype(np.float64, copy=False), radius, mode="edge")
+    out = np.empty(max(1, round(x.size * float(dst_rate) / float(src_rate))), dtype=np.float32)
+    for start in range(0, out.size, 2048):
+        indices = np.arange(start, min(start + 2048, out.size), dtype=np.int64)
+        if bank is not None:
+            centers, phases = np.divmod(indices * down, up)
+            weights = bank[phases]
+        else:
+            positions = indices * step
+            centers = positions.astype(np.int64)
+            weights = kernels(positions - centers)
+        frames = padded[centers[:, None] + radius + offsets]
+        out[start:start + 2048] = np.einsum("ij,ij->i", frames, weights)
+    return out
+
+
+def _render_tail_pad(profile_obj, stream, input_len):
+    n = stream.n
+    if getattr(stream, "timbre", None) is not None and n == REFERENCE_BLOCK:
+        # Keep reference auditions comparable sample for sample.
+        return (-input_len) % 832 + 832
+    fade = getattr(stream, "fade", 0)
+    if profile_obj.engine == "RVC" or (isinstance(fade, int) and fade > 0):
+        lookahead = max(RVC_SOLA_LOOKAHEAD, int(fade or 0))
+        total = ((input_len + max(n, lookahead) + n - 1) // n) * n
+        return total - input_len
+    return (-input_len) % n + n
+
+
 def render(profile, src, dst):
     if dst.exists():
         raise FileExistsError("Choose a new output file.")
     x, rate = sf.read(src, dtype="float32", always_2d=True)
-    x = x.mean(axis=1)
-    if rate != RATE:
-        x = np.interp(np.arange(0, x.size, rate / RATE), np.arange(x.size), x).astype(np.float32)
-    stream = _normalize_profile(profile).open_stream()
-    n = stream.n
-    # Preserve the existing reference audition's WAV length and flush tail
-    # so old and new clips can still be compared sample for sample.
-    alignment = 832 if getattr(stream, "timbre", None) is not None and n == REFERENCE_BLOCK else n
-    padded = np.pad(x, (0, (-len(x)) % alignment + alignment))
-    blocks, costs = [], []
-    for i in range(0, len(padded), n):
-        start = time.perf_counter()
-        processed = stream.convert(padded[i:i + n])
-        blocks.append(meanvc_engine.clamp_finite_frame(processed, stream.n, limit=0.97))
-        costs.append((time.perf_counter() - start) * 1000)
+    if not x.size or not np.isfinite(x).all():
+        raise ValueError("Input audio must be non-empty and finite.")
+    x = resample_audio(x.mean(axis=1), rate, RATE)
+    profile_obj = _normalize_profile(profile)
+    stream = profile_obj.open_stream()
+    try:
+        n = stream.n
+        padded = np.pad(x, (0, _render_tail_pad(profile_obj, stream, len(x))))
+        blocks, costs = [], []
+        for i in range(0, len(padded), n):
+            start = time.perf_counter()
+            processed = stream.convert(padded[i:i + n])
+            blocks.append(meanvc_engine.clamp_finite_frame(processed, n, limit=0.97))
+            costs.append((time.perf_counter() - start) * 1000)
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
+    result = timings(costs, n)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(dst, np.concatenate(blocks), RATE, subtype="PCM_16")
-    return timings(costs, n)
+    with tempfile.NamedTemporaryFile(dir=dst.parent, suffix=".wav", delete=False) as temp:
+        tmp = Path(temp.name)
+    try:
+        sf.write(tmp, np.concatenate(blocks), RATE, subtype="PCM_16")
+        if dst.exists():
+            raise FileExistsError("Choose a new output file.")
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return result
 
 
 def timings(costs, n):

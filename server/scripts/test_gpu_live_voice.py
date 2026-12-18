@@ -80,6 +80,118 @@ class GPUVoiceTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.root / "voices.json"
 
+    def test_resample_audio_antialiasing_without_scipy(self):
+        def rms(x):
+            return np.sqrt(np.mean(x**2))
+
+        with patch.dict(sys.modules, {"scipy": None, "scipy.signal": None}):
+            for rate, hz in [(48000, 1000), (48000, 4000), (48000, 12000),
+                             (48000, 18000), (44100, 4000), (24000, 1000)]:
+                with self.subTest(rate=rate, hz=hz):
+                    x = np.sin(2 * np.pi * hz * np.arange(rate) / rate)
+                    y = live.resample_audio(x, rate)
+                    self.assertEqual(y.shape, (16000,))
+                    self.assertEqual(y.dtype, np.float32)
+                    # Measure steady-state gain over whole cycles outside FIR transients.
+                    gain = rms(y[160:-160]) / rms(x)
+                    if hz > 8000:
+                        self.assertLess(gain, 1e-3)
+                    else:
+                        self.assertLessEqual(abs(20 * np.log10(gain)), .5)
+            x = np.linspace(-1, 1, 123, dtype=np.float32)
+            np.testing.assert_array_equal(live.resample_audio(x, 16000), x)
+            self.assertEqual(live.resample_audio([], 48000).size, 0)
+            for rate in (44101, 24000.5):
+                dc = live.resample_audio(np.ones(4000), rate)
+                self.assertEqual(len(dc), round(4000 * 16000 / rate))
+                np.testing.assert_allclose(dc, 1)
+            for bad in (0, -1, np.inf, np.nan, "16000"):
+                with self.assertRaises(ValueError):
+                    live.resample_audio(x, bad)
+                with self.assertRaises(ValueError):
+                    live.resample_audio(x, 16000, bad)
+            for bad in ([np.nan], [np.inf], [[0]], ["a"], 1):
+                with self.assertRaises(ValueError):
+                    live.resample_audio(bad, 16000)
+
+    def test_render_pads_rvc_sola_lookahead_and_preserves_tail(self):
+        src, dst = self.root / "in.wav", self.root / "out.wav"
+        samples = np.zeros(1600, dtype=np.float32)
+        samples[1440:] = np.linspace(-.5, .5, 160)
+        live.sf.write(src, samples, 16000, subtype="FLOAT")
+        delay = np.zeros(1280, dtype=np.float32)
+
+        def convert(frame):
+            out = delay[:160].copy()
+            delay[:-160] = delay[160:]
+            delay[-160:] = frame
+            return out
+
+        stream = SimpleNamespace(n=160, fade=1280, convert=convert, close=Mock())
+        profile = live.VoiceProfile("RVC", rvc.CUDA, 160, ROLE, "rev", lambda: stream)
+        live.render(profile, src, dst)
+        stream.close.assert_called_once_with()
+        audio, rate = live.sf.read(dst)
+        self.assertEqual(rate, 16000)
+        self.assertEqual(len(audio), 2880)
+        np.testing.assert_allclose(audio[1280:], samples, atol=1 / 32768)
+
+        for n in (160, 640, 1600):
+            pad = live._render_tail_pad(profile, SimpleNamespace(n=n), 1600)
+            self.assertGreaterEqual(pad, 1280)
+            self.assertEqual((1600 + pad) % n, 0)
+            if n == 1600:
+                self.assertEqual(pad, 1600)
+        llvc = SimpleNamespace(engine="LLVC")
+        reference = SimpleNamespace(n=416, timbre=.93)
+        self.assertEqual(864 + live._render_tail_pad(llvc, reference, 864), 832 * 3)
+        self.assertEqual(live._render_tail_pad(llvc, SimpleNamespace(n=160), 161), 319)
+        self.assertEqual(live._render_tail_pad(llvc, SimpleNamespace(n=160, fade=1920), 160), 1920)
+
+    def test_render_48k_downsampling_and_atomic_write(self):
+        src, dst = self.root / "in.wav", self.root / "out.wav"
+        t = np.arange(48000) / 48000
+        samples = .4 * (np.sin(2 * np.pi * 1000 * t) + np.sin(2 * np.pi * 18000 * t))
+        live.sf.write(src, samples, 48000, subtype="FLOAT")
+        frames = []
+
+        def convert(frame):
+            frames.append(frame.copy())
+            return frame
+
+        stream = SimpleNamespace(n=160, convert=convert, close=Mock())
+        profile = live.VoiceProfile("RVC", rvc.CUDA, 160, ROLE, "rev", lambda: stream)
+        with patch.dict(sys.modules, {"scipy": None, "scipy.signal": None}):
+            live.render(profile, src, dst)
+        audio = np.concatenate(frames)[:16000]
+        spectrum = 2 * np.abs(np.fft.rfft(audio)) / len(audio)
+        self.assertAlmostEqual(spectrum[1000], .4, delta=.005)
+        self.assertLess(spectrum[2000], .4e-3)  # 18 kHz folds to 2 kHz
+        original = dst.read_bytes()
+        with self.assertRaises(FileExistsError):
+            live.render(profile, src, dst)
+        self.assertEqual(dst.read_bytes(), original)
+
+        retry = self.root / "retry.wav"
+        before = set(self.root.iterdir())
+        live.sf.write(src, audio, 16000)
+        stream.close.reset_mock()
+        stream.convert = Mock(side_effect=[audio[:160], RuntimeError("conversion failed")])
+        with self.assertRaisesRegex(RuntimeError, "conversion failed"):
+            live.render(profile, src, retry)
+        stream.close.assert_called_once_with()
+        self.assertEqual(set(self.root.iterdir()), before)
+        stream.convert = convert
+        with patch.object(live.sf, "write", side_effect=OSError("write failed")):
+            with self.assertRaisesRegex(OSError, "write failed"):
+                live.render(profile, src, retry)
+        self.assertEqual(set(self.root.iterdir()), before)
+        for invalid in (np.empty(0), np.array([np.nan])):
+            live.sf.write(src, invalid, 16000, subtype="FLOAT")
+            with self.assertRaises(ValueError):
+                live.render(profile, src, retry)
+        self.assertEqual(set(self.root.iterdir()), before)
+
     def artifact(self, name, data=b"fixture"):
         (self.root / name).write_bytes(data)
         return dict(file=name, sha256=hashlib.sha256(data).hexdigest())
