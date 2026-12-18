@@ -3,6 +3,9 @@
 import argparse
 import errno
 import hashlib
+import io
+import secrets
+import wave
 import tempfile
 import time
 from contextlib import redirect_stderr, redirect_stdout, suppress
@@ -37,8 +40,24 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def verify_wav_bytes(data: bytes):
+    try:
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            channels, width, rate, count, compression, _ = wav.getparams()
+            checked(compression == "NONE" and channels == 1 and width == 2
+                    and 8000 <= rate <= 96000 and count > 0, "Invalid WAV format")
+            frames = wav.readframes(count)
+            checked(len(frames) == count * channels * width and wav.readframes(1) == b"",
+                    "Invalid WAV payload length")
+            checked(any(frames), "Silent WAV")
+    except (wave.Error, EOFError, RuntimeError) as exc:
+        raise ValueError("Malformed WAV") from exc
+
+
 def audio_sha(path):
-    return sha(read(path, 16 * 1024**2))
+    data = read(path, 16 * 1024**2)
+    verify_wav_bytes(data)
+    return sha(data)
 
 
 def _replace_with_retry(src: Path, dst: Path, retries: int = 8, delay: float = 0.02):
@@ -61,6 +80,12 @@ def _require_absent(dst):
         raise FileExistsError(dst)
 
 
+def _staged_path(parent, stem):
+    path = parent / f"{stem}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    _require_absent(path)
+    return path
+
+
 def _publish_exclusive(tmp: Path, dst: Path):
     try:
         _require_absent(dst)
@@ -76,17 +101,18 @@ def _publish_exclusive(tmp: Path, dst: Path):
 
 
 def _write_json(path, record, publish):
-    out = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
-                                      dir=path.parent, suffix=".tmp", delete=False)
-    tmp = Path(out.name)
+    tmp = None
     try:
-        with out:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=path.parent, suffix=".tmp", delete=False) as out:
+            tmp = Path(out.name)
             json.dump(record, out, ensure_ascii=False, allow_nan=False)
             out.flush()
             os.fsync(out.fileno())
         publish(tmp, path)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def write_json(path, record):
@@ -142,7 +168,10 @@ def receipt(batch_sha, row, anchor_sha, wav_sha):
 def pending_rows(work, rows, batch):
     """Never treat an interrupted write or an unrelated recording as a completed take."""
     receipts = work/"render-receipts"
-    checked(receipts.is_dir() if batch else not receipts.exists(), "Incomplete rendering batch")
+    if batch is None:
+        checked(not receipts.exists() and not receipts.is_symlink(), "Incomplete rendering batch")
+    elif receipts.exists() or receipts.is_symlink():
+        checked(receipts.is_dir() and not receipts.is_symlink(), "Incomplete rendering batch")
     batch_sha = sha(read(work/"render-origin.json", 32768))
     pending = []
     for row in rows:
@@ -219,14 +248,16 @@ def load_engine(args):
 
     def write_wav(file, signal):
         _require_absent(file)
-        with tempfile.NamedTemporaryFile(dir=file.parent, suffix=".tmp", delete=False) as out:
-            tmp = Path(out.name)
+        tmp = None
         try:
+            with tempfile.NamedTemporaryFile(dir=file.parent, suffix=".tmp", delete=False) as out:
+                tmp = Path(out.name)
             with sf.SoundFile(tmp, mode="w", samplerate=rate, channels=1, subtype="PCM_16", format="WAV") as target:
                 target.write(signal)
             _publish_exclusive(tmp, file)
         finally:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     return SimpleNamespace(rate=rate, synthesize=synthesize, write_wav=write_wav, concatenate=np.concatenate)
 
@@ -261,6 +292,8 @@ def run(args):
                     configSha256=sha(read(config, 4*1024**2)))
     if batch is not None:
         checked(all(batch.get(k) == v for k,v in settings.items()), "Model configuration, seed or language mode changed")
+        if not args.dry_run:
+            receipts.mkdir(exist_ok=True)
         if args.anchors_only or not pending:
             return
     if args.dry_run:
@@ -270,23 +303,24 @@ def run(args):
     anchors.mkdir(exist_ok=True)
     for voice in voices:
         ref = anchors / (voice + ".wav")
+        checked(not ref.is_symlink(), "Invalid reference audio")
         if ref.exists():
-            if not ref.is_file() or ref.is_symlink():
-                raise ValueError("Invalid reference audio")
+            checked(ref.is_file(), "Invalid reference audio")
+            audio_sha(ref)
         else:
-            write_wav(ref, synthesize(ANCHOR_LINE, ANCHORS[voice], f"{voice}:{args.seed}"))
+            staged_ref = _staged_path(anchors, voice)
+            try:
+                write_wav(staged_ref, synthesize(ANCHOR_LINE, ANCHORS[voice], f"{voice}:{args.seed}"))
+                audio_sha(staged_ref)
+                _publish_exclusive(staged_ref, ref)
+            finally:
+                staged_ref.unlink(missing_ok=True)
     if batch is None:
-        # Claim this new batch once, before creating any take. A competing
-        # renderer cannot replace an existing active ledger or individual files.
+        # A committed batch with no takes can safely recreate its receipt directory.
         batch_data = dict(**settings, anchors=anchors_for(work, voices))
-        receipts.mkdir()
         batch = doc["batch"] = batch_data
-        try:
-            write_json_atomic(work/"render-origin.json", doc)
-        except BaseException:
-            with suppress(OSError):
-                receipts.rmdir()
-            raise
+        write_json_atomic(work/"render-origin.json", doc)
+        receipts.mkdir(exist_ok=True)
     if args.anchors_only:
         return
 
@@ -302,6 +336,12 @@ def run(args):
         measured = args.split_languages and len(chunks) > 1 and all(
             any(c.isalnum() for c in block["text"]) for block in chunks
         )
+        proof = receipts / (row["takeId"] + ".json")
+        sidecar = file.with_suffix(".segments.json")
+        _require_absent(file)
+        _require_absent(proof)
+        if measured:
+            _require_absent(sidecar)
         if measured:
             signals, segments, samples = [], [], 0
             for index, chunk in enumerate(chunks):
@@ -312,15 +352,39 @@ def run(args):
                 samples += len(signal)
                 segments.append({**chunk, "startMs": start, "endMs": max(start + 1, round(1000 * samples / rate))})
                 signals.append(signal)
-            write_wav(file, engine.concatenate(signals))
+            signal = engine.concatenate(signals)
         else:
-            write_wav(file, synthesize(row["text"], row["instruction"], f"{row['takeId']}:{args.seed}", ref))
-        wav_sha = audio_sha(file)
-        if measured:
-            metadata = {"sha256": wav_sha, "timingSource": "measured", "segments": segments}
-            write_json(file.with_suffix(".segments.json"), metadata)
-        checked(audio_sha(ref) == anchor_sha, "Voice reference changed during rendering")
-        write_json(receipts/(row["takeId"]+".json"), receipt(batch_sha,row,anchor_sha,wav_sha))
+            signal = synthesize(row["text"], row["instruction"], f"{row['takeId']}:{args.seed}", ref)
+
+        staged, published = [], []
+
+        def stage(target):
+            tmp = _staged_path(target.parent, row["takeId"][:12])
+            staged.append((tmp, target))
+            return tmp
+
+        try:
+            staged_wav = stage(file)
+            write_wav(staged_wav, signal)
+            wav_sha = audio_sha(staged_wav)
+            checked(audio_sha(ref) == anchor_sha, "Voice reference changed during rendering")
+            if measured:
+                write_json(stage(sidecar), dict(sha256=wav_sha, timingSource="measured", segments=segments))
+            write_json(stage(proof), receipt(batch_sha, row, anchor_sha, wav_sha))
+            for tmp, target in staged:
+                # A signal can arrive after link/rename but before the call returns.
+                # Record identity first so rollback never removes a competing file.
+                published.append((target, tmp.stat()))
+                _publish_exclusive(tmp, target)
+        except BaseException:
+            for target, source in reversed(published):
+                with suppress(OSError):
+                    if os.path.samestat(source, target.lstat()):
+                        target.unlink(missing_ok=True)
+            raise
+        finally:
+            for tmp, _ in staged:
+                tmp.unlink(missing_ok=True)
         print("Completed", row["takeId"][:12])
 
 

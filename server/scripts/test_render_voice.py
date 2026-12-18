@@ -225,6 +225,180 @@ class RenderVoiceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unverified"):
                 self.invoke(split_languages=True)
 
+    def test_resume_interrupted_receipt_directory_creation(self):
+        receipts = self.work/"render-receipts"
+        mkdir = Path.mkdir
+
+        def interrupt(path, *args, **kwargs):
+            if path == receipts:
+                raise KeyboardInterrupt
+            mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.invoke()
+        self.assertTrue(render.origin(self.work)["batch"])
+        self.assertFalse(receipts.exists())
+        self.invoke()
+        for index in range(len(self.rows)):
+            for path in self.files(index):
+                self.assertTrue(path.is_file())
+
+    def test_missing_receipts_with_existing_output(self):
+        self.invoke(anchors_only=True)
+        wav, proof = self.files(0)
+        proof.parent.rmdir()
+        for path in (wav, wav.with_suffix(".segments.json")):
+            FakeEngine.write_wav(path, b"ab")
+            with self.assertRaisesRegex(ValueError, "Unverified"):
+                self.invoke()
+            self.assertFalse(proof.parent.exists())
+            path.unlink()
+
+    def test_receipts_without_batch(self):
+        receipts = self.work/"render-receipts"
+        receipts.mkdir()
+        with self.assertRaisesRegex(ValueError, "Incomplete rendering batch"):
+            self.invoke()
+        receipts.rmdir()
+        receipts.touch()
+        with self.assertRaisesRegex(ValueError, "Incomplete rendering batch"):
+            self.invoke()
+        self.engine.assert_not_called()
+
+    def assert_no_take_outputs(self):
+        for directory in ("takes", "render-receipts"):
+            self.assertEqual(list((self.work/directory).iterdir()), [])
+        self.assertEqual(list(self.work.rglob("*.tmp")), [])
+
+    def test_receipt_failure_rolls_back_measured_take(self):
+        self.invoke(anchors_only=True, split_languages=True)
+        wav, proof = self.files(0)
+        sidecar = wav.with_suffix(".segments.json")
+        publish = render._publish_exclusive
+
+        def fail_receipt(tmp, target):
+            if target == proof:
+                self.assertTrue(wav.is_file() and sidecar.is_file())
+                if isinstance(error, KeyboardInterrupt):
+                    publish(tmp, target)
+                raise error
+            publish(tmp, target)
+
+        for error in (KeyboardInterrupt(), OSError("disk full")):
+            with patch.object(render, "_publish_exclusive", fail_receipt), self.assertRaises(type(error)):
+                self.invoke(split_languages=True)
+            self.assert_no_take_outputs()
+        self.invoke(split_languages=True)
+        self.assertTrue(all(path.is_file() for path in (wav, sidecar, proof)))
+
+    def test_rollback_preserves_competing_receipt(self):
+        self.invoke(anchors_only=True)
+        wav, proof = self.files(0)
+        publish = render._publish_exclusive
+
+        def compete(tmp, target):
+            if target == proof:
+                target.write_bytes(b"other")
+            publish(tmp, target)
+
+        with patch.object(render, "_publish_exclusive", compete), self.assertRaises(FileExistsError):
+            self.invoke()
+        self.assertFalse(wav.exists())
+        self.assertEqual(proof.read_bytes(), b"other")
+        self.assertFalse(list(self.work.rglob("*.tmp")))
+
+    def test_changed_anchor_before_publication(self):
+        self.invoke(anchors_only=True, split_languages=True)
+        ref = self.work/"anchors/female_lively.wav"
+        original = ref.read_bytes()
+        write = FakeEngine.write_wav
+
+        def tamper(path, signal):
+            write(path, signal)
+            ref.write_bytes((self.work/"anchors/male_host.wav").read_bytes())
+
+        with patch.object(FakeEngine, "write_wav", side_effect=tamper), \
+                patch.object(render, "_publish_exclusive") as publish:
+            with self.assertRaisesRegex(ValueError, "reference changed"):
+                self.invoke(split_languages=True)
+            publish.assert_not_called()
+        self.assert_no_take_outputs()
+        ref.write_bytes(original)
+        self.invoke(split_languages=True)
+
+    def test_interrupt_low_level_writers(self):
+        _, sf = self.fake_modules()
+        engine = load_real_engine(self.args)
+        with patch.object(json, "dump", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            render.write_json(self.root/"new.json", {})
+        sf.SoundFile.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            engine.write_wav(self.root/"new.wav", b"audio")
+        self.assertFalse(list(self.root.glob("*.tmp")))
+        self.assertFalse((self.root/"new.json").exists())
+        self.assertFalse((self.root/"new.wav").exists())
+
+    def test_invalid_wav_payloads(self):
+        def recording(channels=1, width=2, rate=16000, samples=b"abcd"):
+            stream = io.BytesIO()
+            with wave.open(stream, "wb") as wav:
+                wav.setparams((channels, width, rate, 0, "NONE", ""))
+                wav.writeframes(samples)
+            return stream.getvalue()
+
+        path = self.root/"test.wav"
+        floats = recording(width=4, samples=b"\x00\x00\xc0\x7f")
+        for name, data in {
+            "garbage": b"not audio", "header": recording()[:18],
+            "truncated": recording()[:-2], "partial sample": recording(samples=b"abc"),
+            "empty": recording(samples=b""), "silent": recording(samples=bytes(8)),
+            "stereo": recording(channels=2), "8-bit": recording(width=1),
+            "24-bit": recording(width=3, samples=b"abc"),
+            "float": floats[:20] + b"\x03\x00" + floats[22:],
+            "low rate": recording(rate=7999), "high rate": recording(rate=96001),
+        }.items():
+            path.write_bytes(data)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                render.audio_sha(path)
+        for rate in (8000, 16000, 44100, 96000):
+            path.write_bytes(recording(rate=rate))
+            self.assertEqual(render.audio_sha(path), render.sha(path.read_bytes()))
+
+    def test_invalid_existing_anchor_before_claim(self):
+        ref = self.work/"anchors/female_lively.wav"
+        ref.parent.mkdir()
+        FakeEngine.write_wav(ref, b"abcd")
+        ref.write_bytes(ref.read_bytes()[:-2])
+        with patch.object(FakeEngine, "synthesize") as synth, self.assertRaises(ValueError):
+            self.invoke()
+        synth.assert_not_called()
+        self.assertIsNone(render.origin(self.work)["batch"])
+        self.assertFalse((self.work/"render-receipts").exists())
+
+    def test_failed_anchor_write_and_retry(self):
+        def partial(path, signal):
+            path.write_bytes(b"partial")
+            if error:
+                raise error
+
+        for error in (KeyboardInterrupt(), OSError("disk full"), None):
+            with patch.object(FakeEngine, "write_wav", side_effect=partial), \
+                    self.assertRaises(type(error) if error else ValueError):
+                self.invoke()
+            self.assertEqual(list((self.work/"anchors").iterdir()), [])
+            self.assertIsNone(render.origin(self.work)["batch"])
+        self.invoke()
+        self.assertTrue(self.files(1)[1].is_file())
+
+    def test_corrupt_staged_take(self):
+        self.invoke(anchors_only=True)
+        with patch.object(FakeEngine, "write_wav", side_effect=lambda path, signal: path.write_bytes(b"bad")), \
+                self.assertRaises(ValueError):
+            self.invoke()
+        self.assert_no_take_outputs()
+        self.invoke()
+        self.assertTrue(self.files(1)[1].is_file())
+
     def test_retry_failed_origin_claim(self):
         with patch.object(render, "write_json_atomic", side_effect=PermissionError()):
             with self.assertRaises(PermissionError):
