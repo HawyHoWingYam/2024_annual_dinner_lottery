@@ -1,6 +1,22 @@
 import { createMcAudio } from "./mcAudio";
 const { presentationKeyframes } = require("./introduce.cjs");
 
+const PA_ROUTE_ERRORS = Object.freeze({
+  NotAllowedError: "未授權切換播音輸出裝置，請在主投影核對瀏覽器權限",
+  NotFoundError: "找不到所選播音輸出裝置，請重新掃描裝置",
+  NotReadableError: "無法啟用所選播音輸出裝置，請檢查是否被其他程式佔用",
+  AbortError: "切換播音輸出裝置已中斷，請再試一次",
+  InvalidStateError: "播音輸出裝置狀態未就緒，請先在主投影啟用音訊再重試"
+});
+
+function formatPaRouteError(err) {
+  if (err && typeof err.name === "string" && Object.hasOwn(PA_ROUTE_ERRORS, err.name)) {
+    return PA_ROUTE_ERRORS[err.name];
+  }
+  if (typeof err?.message === "string" && /\p{Script=Han}/u.test(err.message)) return err.message.trim();
+  return "切換播音輸出裝置失敗，請核對裝置及權限";
+}
+
 const CAMERA_MODES = new Set(["face", "upper", "full"]);
 const PREVIEW_CHANNEL = "onigiri.admin.camera-preview.v1";
 const hidden = new Set(["audio", "video", "human"]);
@@ -794,7 +810,7 @@ export function createProjection({ iframe, onOwner, onRig, onRefresh, onDismiss,
         stats.output = stats.devices?.find(d => d.id === cue.output)?.label || "";
         audio.invalidateCheck();
         deviceWarning = "";
-        try { await audio.route(); } catch (err) { deviceWarning = err.message; }
+        try { await audio.route(); } catch (err) { deviceWarning = formatPaRouteError(err); }
         announce();
         break;
       }

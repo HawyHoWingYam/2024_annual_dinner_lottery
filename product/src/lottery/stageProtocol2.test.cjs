@@ -74,7 +74,7 @@ function eventTarget() {
   };
 }
 
-async function mountedProjection({ realMeter = false, ready = true } = {}) {
+async function mountedProjection({ realMeter = false, ready = true, route = noop } = {}) {
   const events = [];
   const window = eventTarget();
   const document = eventTarget();
@@ -123,6 +123,7 @@ async function mountedProjection({ realMeter = false, ready = true } = {}) {
     require: id => id === "./frameMeter.cjs" && !realMeter
       ? { frameMeter: () => () => cleanup.push("meter") } : require(id),
     createMcAudio: () => ({
+      route,
       active: () => null, quiet: () => true, hide: noop, cut: noop, invalidateCheck: noop,
       panicCut: () => events.push("panicCut")
     }),
@@ -171,6 +172,44 @@ async function mountedProjection({ realMeter = false, ready = true } = {}) {
   }
   return { projection, events, send, iframe, window, document, mediaDevices, stream, timers, cleanup, channel, studioMessage, drainPresence };
 }
+
+async function setDevicesWarning(stage) {
+  stage.send({ type: "operator", action: "set-devices", output: "pa" });
+  await new Promise(resolve => setImmediate(resolve));
+  return (await stage.drainPresence()).warning;
+}
+
+test("set-devices translates browser routing errors by name", async () => {
+  for (const [name, message, expected] of [
+    ["NotAllowedError", "Permission denied", "未授權切換播音輸出裝置，請在主投影核對瀏覽器權限"],
+    ["NotFoundError", "Requested device not found", "找不到所選播音輸出裝置，請重新掃描裝置"],
+    ["NotReadableError", "Device busy", "無法啟用所選播音輸出裝置，請檢查是否被其他程式佔用"],
+    ["AbortError", "Operation aborted", "切換播音輸出裝置已中斷，請再試一次"],
+    ["InvalidStateError", "Invalid state", "播音輸出裝置狀態未就緒，請先在主投影啟用音訊再重試"]
+  ]) {
+    const stage = await mountedProjection({ async route() { throw new DOMException(message, name); } });
+    const warning = await setDevicesWarning(stage);
+    assert.equal(warning, expected, name);
+    assert.doesNotMatch(warning, /[a-z]/i);
+  }
+});
+
+test("set-devices preserves local audio guidance", async () => {
+  for (const message of ["請先喺主投影按一下啟用音訊", "此瀏覽器只支援系統預設輸出"]) {
+    const stage = await mountedProjection({ async route() { throw new Error(message); } });
+    assert.equal(await setDevicesWarning(stage), message);
+  }
+});
+
+test("set-devices uses safe fallback for unknown errors and clears it on success", async () => {
+  for (const err of [new Error("Unknown Chromium sink failure"), new DOMException("Oops", "UnknownError"), null, undefined, {}]) {
+    let fail = true;
+    const stage = await mountedProjection({ async route() { if (fail) throw err; } });
+    assert.equal(await setDevicesWarning(stage), "切換播音輸出裝置失敗，請核對裝置及權限");
+    fail = false;
+    assert.equal(await setDevicesWarning(stage), "");
+  }
+});
 
 async function checkNotReady(status, detail, warning) {
   const stage = await mountedProjection();
