@@ -10,6 +10,7 @@
 
 ## 演出操作員（Show Operator）
 
+- [show-day-checklist.md](show-day-checklist.md) — 年會演出日主控 Go / No-Go 總核對清單（T−24h／T−2h／T−30m、急停階梯、PDPO 三處清理）
 - [operator-card.md](operator-card.md) — 飯糰主持現場操作卡（急停、鍵盤鎖、三步變聲、鏡頭監察、音效）
 - [start-show.md](start-show.md) — Windows 本機演出啟動（完整參數、Blackwell 雙環境、90 秒 PTX 預熱）
 - [event-backup.md](event-backup.md) — 場次備份、隔離還原、即時 USB 鏡像與備用碟熱插拔
@@ -54,6 +55,7 @@
 ## 獨立互動與雲端競賽（Interaction / Cloud）
 
 - [interaction/README.md](../interaction/README.md) — 獨立互動服務（`127.0.0.1:18890`）與 Cloudflare Free 競賽架構、快速啟動、安全防護及 PDPO 清理指南
+- [interaction/cloud/README.md](../interaction/cloud/README.md) — Cloudflare Workers Free 單一 SQLite DO 部署、密鑰與 `REQUIRE_WS_ORIGIN="1"` 當值手冊
 - [operator-interaction-runbook.md](../interaction/docs/operator-interaction-runbook.md) — 年會互動控台（`:18890`）、B3 PA 試聲、單機三道閘與 PDPO 三處清理
 - [p0a-test-checklist.md](../interaction/docs/p0a-test-checklist.md) — P0A 硬閘口：Mentimeter Basic 真機試玩與 Score500 核對表
 - [p0b-runbook.md](../interaction/docs/p0b-runbook.md) — P0B 驗收：Cloudflare Free 單一 SQLite RaceRoom DO 700 人壓測手冊
@@ -61,7 +63,7 @@
 
 ## 開發者、效能基準與 CI（Developer / CI）
 
-- [ci.md](ci.md) — GitHub Actions 三組自動檢查與本地乾淨副本重現
+- [ci.md](ci.md) — GitHub Actions 四項自動檢查（Node 22/24、Chromium 舞台與控制台、Interaction Node 24、Windows 2025 PS 5.1）與本地乾淨副本重現
 - [e2e-matrix.md](e2e-matrix.md) — 本機離線綵排測試清單（6／27／33／41 項矩陣與獨立套件）
 - [soak-test.md](soak-test.md) — 六種飯糰主持模式長時間負荷綵排與單機遮擋測試
 - [console-load.md](console-load.md) — A09 單、雙控制台投影幀率與焦點負荷對照
