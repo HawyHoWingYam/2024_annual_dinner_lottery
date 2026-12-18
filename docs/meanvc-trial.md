@@ -1,6 +1,6 @@
 # 角色音色轉換的本機試驗
 
-這條路徑只用作離線對照。`start-show.ps1` 不會載入 MeanVC2。即時主持繼續用[本機 LLVC](live-voice-blocks.md)。這個試驗的目的是找出同一個全 AI 角色的預製音色，能否用於連續變聲，而不用事先錄製真人樣本。
+即時主持預設用[本機 LLVC](live-voice-blocks.md)，亦可用 `.\start-show.ps1 -VoiceEngine meanvc2-cuda -Inference auto` 選用 MeanVC2。這個試驗的目的是找出同一個全 AI 角色的預製音色，能否用於連續變聲，而不用事先錄製真人樣本。
 
 ## 試聽內容
 
@@ -13,7 +13,7 @@
 
 參閱 [ASLP-lab 的模型介紹](https://huggingface.co/ASLP-lab/MeanVC2)、[原作者實作](https://github.com/ASLP-lab/MeanVC2)及 [ONNX 移植的指定版本](https://huggingface.co/moonbox-dev/MeanVC2-ONNX/tree/efb0d9bcca3c96511e7a120d2f0f10d73d479610)。本機工具不會下載或重新發佈模型。試用前逐項核對來源條款、署名及衍生使用要求，包括獨立的說話人編碼器。保留原授權及說明檔。
 
-在 `artifacts/meanvc2-pilot/` 準備 `content_80ms.onnx`、`speaker.onnx`、`dit_40ms.onnx`、`vocoder.onnx`。檔案大小及 SHA-256 以 [meanvc_engine.py 的 PINS](../server/scripts/meanvc_engine.py) 為準。使用已安裝 NumPy、SoundFile 及 ONNX Runtime CPU 的 Python 3.11 環境。開始前先關閉本機演出及其他高負載程式。
+在 `artifacts/meanvc2-pilot/` 準備 `content_80ms.onnx`、`speaker.onnx`、`dit_40ms.onnx`、`vocoder.onnx`。檔案大小及 SHA-256 以 [meanvc_engine.py 的 PINS](../server/scripts/meanvc_engine.py) 為準。使用下列 Python 3.12 環境，備妥 NumPy、SoundFile 及 ONNX Runtime。開始前先關閉本機演出及其他高負載程式。
 
 ~~~powershell
 $python = "artifacts/mc-onnx/Scripts/python.exe"
@@ -24,6 +24,35 @@ $tool = "server/scripts/meanvc_trial.py"
 ~~~
 
 用實際試音資料夾名稱替換 `FEMALE_TAKE`、`MALE_TAKE`。每次輸出目錄要換新名稱。省略 `--scene` 會跑完整三種場景。原始聲音、音色向量及報告均留在本機。`--prepared` 會核對兩個向量及設定檔，毋須再跑說話人編碼器。只可使用自己由前一步產生的資料。
+
+## 2026-12-18 更新（19d4f76）
+
+即時變聲用 64 位元 Python 3.12（`artifacts\mc-onnx`）。CPU 用 `server/scripts/requirements-voice.txt`（`onnxruntime==1.23.2`），CUDA 用 `server/scripts/requirements-voice-gpu.txt`（`onnxruntime-gpu==1.23.2`），同一環境只選一份。RTX 5060 Ti（Blackwell `sm_120`）的 GPU 合成和 CTC 對齊另用 `artifacts\voice-gpu-py312` 的 PyTorch 2.7+ `cu128`，詳見[聲音製作](voice-production.md)。啟動器的 CUDA 推理探測預留 90 秒，供首次 PTX JIT 編譯。
+
+### 即時變聲和離線試驗
+
+- [meanvc_engine.py](../server/scripts/meanvc_engine.py) 在 `provider == "cuda"` 時預設混合運算。CPU 用 `min(4, max(1, os.cpu_count() or 4))` 條執行緒跑 `artifacts/meanvc2-pilot/content_80ms.onnx`，CUDA 跑流模型 `dit_40ms.onnx` 和聲碼器 `vocoder.onnx`。只有引擎量度指令可用 `--encoder-provider` 和 `--encoder-threads`，`live_voice.py` 及 `meanvc_trial.py` 均不接受。
+- `live_voice.py` 的 `--meanvc-steps` 可選 1 或 2，預設 2。`/health` 會提示咪到 PA 的估計延遲約 230 ms，限後台無返聽使用。獨立試驗 `meanvc_trial.py` 和引擎量度 `meanvc_engine.py` 的 `--steps` 可選 1、2 或 3，均預設 2。下文同稿比較另用 `meanvc_compare.py` 的預設值。
+- 靜音閘按 RMS 分開開關門檻，開啟為 0.004，關閉為 0.002，保持 320 ms，起音 10 ms，釋放 80 ms。ONNX Runtime 直接載入已核對 SHA-256 的同一批位元組，避免核對後重新讀檔時被替換。`timbre()` 用 `float64` 計算音色向量範數，只接受 `[1e-6, 1e4]`。
+
+先用上文已準備的兩把聲試倒數。第二行試驗完成後，最後一行可獨立量度引擎。
+
+~~~powershell
+$python = "artifacts/mc-onnx/Scripts/python.exe"
+& $python -B -X utf8 server/scripts/meanvc_trial.py --provider cuda --prepared artifacts/mc-two-01 --scene countdown --out artifacts/mc-two-cuda-01
+& $python -B -X utf8 server/scripts/meanvc_engine.py --provider cuda --steps 2 --blocks 80
+~~~
+
+### RTX 5060 Ti 16GB 混合運算
+
+下表沿用稽核時提供的工作站數據，原始報告尚未隨庫保存。以 220 Hz 合成訊號、每段 40 ms、雙路內容歷史（`dual=True`）暖機 6 段後量度 80 段。只計引擎處理時間，實際咪到 PA 延遲須另行量度。「—」表示未提供。
+
+| 主機負載 | 步數 | 平均 | P95 | 超出 40 ms | 顯示記憶體增量 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 閒置 | 2 | 14.03 ms | 14.83 ms | 0/80 | +190 MiB |
+| 閒置 | 1 | 8.94 ms | 9.39 ms | 0/80 | +190 MiB |
+| 同時有其他工作 | 2 | 19.60 ms | 29.58 ms | — | — |
+| 同時有其他工作 | 1 | 10.84 ms | 13.26 ms | — | — |
 
 ## Intel 綵排機結果
 

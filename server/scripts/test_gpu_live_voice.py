@@ -1,4 +1,5 @@
 """Loopback only. CUDA tests use local MeanVC2 and tiny generated ONNX fixtures."""
+import ast
 import asyncio
 from contextlib import asynccontextmanager, chdir, nullcontext, suppress
 import errno
@@ -74,6 +75,8 @@ def onnx_fixture(inputs, output, shape, op, reshape=None):
 
 
 class GPUVoiceTests(unittest.TestCase):
+    NONFINITE = (float("nan"), float("inf"), float("-inf"))
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -487,6 +490,82 @@ class GPUVoiceTests(unittest.TestCase):
         self.assertEqual(feeds["pitch"].dtype, np.int64)
         np.testing.assert_allclose(feeds["pitchf"], 220 * 2**(7/12), rtol=1e-6)
         np.testing.assert_allclose(feeds["formant_shift"], [.4])
+
+    def test_strict_json_dumps(self):
+        tree = ast.parse(Path(live.__file__).read_text(encoding="utf-8"))
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == "dumps"
+                 and isinstance(node.func.value, ast.Name) and node.func.value.id == "json"]
+        self.assertGreaterEqual(len(calls), 5)
+        for call in calls:
+            with self.subTest(line=call.lineno):
+                self.assertTrue(any(kw.arg == "allow_nan" and isinstance(kw.value, ast.Constant)
+                                    and kw.value.value is False for kw in call.keywords))
+
+    def test_profile_revision_rejects_nonfinite_ratio(self):
+        for bad in self.NONFINITE:
+            with self.subTest(ratio=bad), self.assertRaises(ValueError):
+                live.profile_revision("a" * 64, bad, None)
+
+    def test_health_rejects_nonfinite_tuning(self):
+        for bad in self.NONFINITE:
+            with self.subTest(pitch=bad), patch.object(live, "serve") as serve:
+                profile = live.VoiceProfile("RVC", rvc.CUDA, 640, ROLE, "rev", Mock(),
+                                            tuning={"pitchShift": bad})
+                with self.assertRaises(ValueError):
+                    asyncio.run(live.run_service({ROLE: profile}, 0, 18888, False))
+                serve.assert_not_called()
+
+    def test_handshake_rejects_nonfinite_block_size(self):
+        async def check(bad):
+            stream = SimpleNamespace(n=bad, close=Mock())
+            factory = Mock(side_effect=[stream, SimpleNamespace(n=640, close=Mock())])
+            profile = live.VoiceProfile("RVC", rvc.CUDA, 640, ROLE, "rev", factory)
+            async with self.service({ROLE: profile}) as port:
+                url = f"ws://127.0.0.1:{port}/convert"
+                options = dict(proxy=None, origin="http://127.0.0.1:18888", subprotocols=[live.PROTOCOL])
+                hello = json.dumps({"voiceId": ROLE})
+                async with connect(url, **options) as ws:
+                    await ws.send(hello)
+                    with self.assertRaises(live.ConnectionClosed):
+                        await ws.recv()
+                    self.assertEqual(ws.close_code, 1008)
+                async with connect(url, **options) as ws:
+                    await ws.send(hello)
+                    self.assertIs(json.loads(await ws.recv())["ready"], True)
+            stream.close.assert_called_once_with()
+
+        for bad in self.NONFINITE:
+            with self.subTest(size=bad):
+                asyncio.run(check(bad))
+
+    def test_startup_rejects_nonfinite_port(self):
+        profile = live.VoiceProfile("RVC", rvc.CUDA, 640, ROLE, "rev", Mock())
+        for bad in self.NONFINITE:
+            with self.subTest(port=bad), patch.object(live, "serve", return_value=nullcontext()), \
+                    patch("builtins.print") as output:
+                stop = asyncio.Event()
+                stop.set()
+                with self.assertRaises(ValueError):
+                    asyncio.run(live.run_service({ROLE: profile}, bad, 18888, False, stop_event=stop))
+                output.assert_not_called()
+
+    def test_cli_rejects_nonfinite_metrics(self):
+        src, dst = self.root / "in.wav", self.root / "out.wav"
+        for action, metric, args in (
+            ("benchmark", "p50_ms", ["--benchmark"]),
+            ("render", "p95_ms", ["--input", str(src), "--output", str(dst), "--voice", ROLE]),
+        ):
+            for bad in self.NONFINITE:
+                with self.subTest(action=action, value=bad):
+                    profile = live.VoiceProfile("RVC", rvc.CUDA, 640, ROLE, "rev", Mock(), cleanup=Mock())
+                    with patch.object(sys, "argv", ["live_voice.py", *args]), \
+                            patch.object(live, "load_profiles", return_value={ROLE: profile}), \
+                            patch.object(live, action, return_value={metric: bad}), \
+                            patch("builtins.print") as output, self.assertRaises(ValueError):
+                        live.main()
+                    output.assert_not_called()
+                    profile.cleanup.assert_called_once_with()
 
     @asynccontextmanager
     async def service(self, profiles, **options):

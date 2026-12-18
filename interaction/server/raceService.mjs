@@ -6,10 +6,13 @@ import { problem } from './store.mjs';
 const active = state => ['LOBBY', 'COUNTDOWN', 'RUNNING', 'SETTLING'].includes(state);
 const unfinished = state => active(state) || state === 'SEALED';
 const terminal = state => ['PUBLISHED', 'ABORTED'].includes(state);
+const abortReasons = new Set(['RECOVERY_SCORE_SWING_UNSAFE']);
+const readAbortReason = (state, value) => state === 'ABORTED' && abortReasons.has(value) ? value : null;
 const modes = ['race', 'charge', 'coop'];
 const fallbacks = ['none', 'menti-100-points', 'offline-easter-egg'];
 const defaults = new RaceCore();
 const count = (v, fallback = 0) => Number.isSafeInteger(v) && v >= 0 ? v : fallback;
+const positive = v => Number.isSafeInteger(v) && v > 0;
 const validRound = id => typeof id === 'string' && /^[\w.:-]{1,96}$/.test(id) &&
   !/seatNonce|participantId|name|secret|token|ticket_?no|(?:FFT|SPT|GST)-/i.test(id);
 
@@ -50,6 +53,12 @@ function sanitize(raw, config = {}) {
   const startAt = count(raw.startAt, null);
   const endAt = count(raw.endAt, null);
   const sealAt = count(raw.sealAt, null);
+  const durationMs = endAt === null ? count(config.durationMs, defaults.durationMs) : endAt - startAt;
+  const fallbackBatchIntervalMs = Math.max(1, Math.floor(durationMs / defaults.batchCount));
+  const rawBatchIntervalMs = count(raw.batchIntervalMs, 0);
+  const configBatchIntervalMs = count(config.batchIntervalMs, 0);
+  const batchIntervalMs = rawBatchIntervalMs >= 1 ? rawBatchIntervalMs :
+    configBatchIntervalMs >= 1 ? configBatchIntervalMs : fallbackBatchIntervalMs;
   const teams = TEAM_IDS.map(teamId => {
     const t = raw.teams[teamId];
     if (!isRecord(t)) throw problem('INVALID_SNAPSHOT', 502);
@@ -74,8 +83,9 @@ function sanitize(raw, config = {}) {
       teams: Object.fromEntries(teams.map(({ teamId, ...values }) => [teamId, values])) };
   }
   return { roundId, state, mode, startAt, endAt, sealAt, serverNow: count(raw.serverNow),
+    abortReason: readAbortReason(state, raw.abortReason),
     countdownMs: startAt === null ? count(config.countdownMs, defaults.countdownMs) : startAt - count(raw.countdownStartAt),
-    durationMs: endAt === null ? count(config.durationMs, defaults.durationMs) : endAt - startAt,
+    durationMs, batchIntervalMs,
     graceMs: sealAt === null ? count(config.graceMs, defaults.graceMs) : sealAt - endAt,
     chargeTarget: count(raw.chargeTarget, defaults.chargeTarget), teams, ...stats, sealedResult };
 }
@@ -83,14 +93,16 @@ function sanitize(raw, config = {}) {
 function summary(view) {
   const { roundId, mode, state, serverNow, sourceMode, coopTotal, coopUnlocked, sealedResult } = view;
   return { roundId, mode, state, sourceMode, at: serverNow, coopTotal, coopUnlocked: state === 'PUBLISHED' && coopUnlocked,
+    abortReason: readAbortReason(state, view.abortReason),
     winners: sealedResult?.ranking.filter(r => r.rank === 1).map(r => r.teamId) ?? [] };
 }
 
 function readHistory(records) {
-  return records.map(({ roundId, mode, state, sourceMode, at, coopTotal, coopUnlocked, winners }) => {
+  return records.map(({ roundId, mode, state, sourceMode, at, coopTotal, coopUnlocked, winners, abortReason }) => {
     if (!validRound(roundId) || !modes.includes(mode) || !terminal(state) ||
         !['local-sim', 'cloud'].includes(sourceMode)) throw problem('INVALID_RACE_HISTORY', 500);
     return { roundId, mode, state, sourceMode, at: count(at), coopTotal: count(coopTotal),
+      abortReason: readAbortReason(state, abortReason),
       coopUnlocked: coopUnlocked === true, winners: winners.filter(id => TEAM_IDS.includes(id)) };
   });
 }
@@ -127,9 +139,12 @@ function simulateRoundTraffic(core, now, autoTap) {
   }
 }
 
-export function createRaceService({ store, onProjection = () => {}, now = Date.now, fetchImpl = fetch, cloudTimeoutMs = 4000 }) {
+export function createRaceService({ store, onProjection = () => {}, now = Date.now, monotonicNow, fetchImpl = fetch, cloudTimeoutMs = 4000 }) {
+  const readMonotonic = typeof monotonicNow === 'function' ? monotonicNow :
+    (now === Date.now ? () => performance.now() : now);
   let data, credentials, config = {}, core = new RaceCore(), autoTap = true;
   let view, telemetry, timer, immediate, bgAbort, closed = false;
+  let abortReason = null;
   let lastLeader, lastChange, sprint, seq = now() * 1000;
   const stop = new AbortController();
   const operations = new Map();
@@ -140,9 +155,9 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   const configured = () => Boolean(credentials.url && credentials.bearer);
   const getPublicRaceView = () => structuredClone(view);
   function getAdminState() {
-    return structuredClone({ ...view, telemetry, history: data.history, hasCloudConfig: configured(),
+    return structuredClone({ ...view, abortReason, telemetry, history: data.history, hasCloudConfig: configured(),
       cloudBaseUrl: credentials.url, allowEmptyTeams: config.allowEmptyTeams === true,
-      minTeamDenom: count(config.minTeamDenom, 1),
+      minTeamDenom: positive(config.minTeamDenom) ? config.minTeamDenom : defaults.minTeamDenom,
       pendingCloudAbortUrl: data.pendingCloudAbortUrl ?? null,
       pendingCloudRoundId: data.pendingCloudRound?.roundId ?? null,
       pendingCloudRoundUrl: data.pendingCloudRound?.cloudBaseUrl ?? null,
@@ -190,7 +205,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     return reply;
   }
 
-  function detect(previous, next) {
+  function detect(previous, next, { attach = false, alreadyPublished = false } = {}) {
     const cues = [];
     const { state, serverNow: at } = next;
     const emit = (id, teamId) => cues.push({ seq: ++seq, id, ...(teamId && { teamId }), at });
@@ -203,12 +218,17 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
         sprint = false;
         emit('start');
       }
+      const monoNow = readMonotonic();
       const first = leader(next);
-      if (first && lastLeader && first !== lastLeader && at - lastChange >= 4000) {
+      if (!first) {
+        lastLeader = null;
+      } else if (!lastLeader) {
+        lastLeader = first;
+      } else if (first !== lastLeader && monoNow - lastChange >= 4000) {
         emit('leader_change', first);
-        lastChange = at;
+        lastChange = monoNow;
+        lastLeader = first;
       }
-      if (first) lastLeader = first;
       if (!sprint && next.endAt - at <= 5000) {
         emit('final_sprint');
         sprint = true;
@@ -216,9 +236,14 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     }
     if (entered && state === 'SETTLING') emit('settling');
     if (entered && state === 'PUBLISHED') {
-      const [winner] = summary(next).winners;
-      if (winner) emit('winner', winner);
-      if (next.coopUnlocked) emit('coop_unlock');
+      const livePublish = !attach && previous?.sourceMode === next.sourceMode &&
+        previous?.roundId === next.roundId && unfinished(previous.state) && !alreadyPublished;
+      if (livePublish) {
+        const winners = summary(next).winners;
+        if (winners.length === 1) cues.push({ seq: ++seq, id: 'winner', teamId: winners[0], winners, at });
+        else if (winners.length > 1) cues.push({ seq: ++seq, id: 'winner', winners, at });
+        if (next.coopUnlocked) emit('coop_unlock');
+      }
     }
     return cues;
   }
@@ -231,6 +256,16 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     timer = current;
     timer.unref();
   }
+  function scheduleImmediateRefresh() {
+    clearTimeout(immediate);
+    immediate = null;
+    if (closed) return;
+    const current = setTimeout(() => {
+      if (immediate === current) immediate = null;
+      backgroundRefresh();
+    }, 0);
+    immediate = current;
+  }
   function backgroundRefresh() {
     if (bgAbort || closed) return;
     const controller = bgAbort = new AbortController();
@@ -240,42 +275,59 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   function cancel() {
     bgAbort?.abort();
     clearTimeout(immediate);
+    immediate = null;
     clearInterval(timer);
     timer = null;
   }
 
-  async function accept(raw, actor, { persist = true, silent = false, clearFallback = false,
+  async function accept(raw, actor, { persist = true, silent = false, attach = false, clearFallback = false,
     nextData = clearFallback ? { ...data, fallbackMode: 'none' } : data,
     nextConfig = config, nextCore = core, nextTap = autoTap } = {}) {
     if (closed) return;
     const previous = view;
-    const roundConfig = raw?.roundId === nextConfig.roundId ? nextConfig : {};
-    const snapshot = sanitize(raw, roundConfig);
-    const changed = previous?.roundId !== snapshot.roundId || previous?.state !== snapshot.state;
+    const baseConfig = raw?.roundId === nextConfig.roundId ? nextConfig : {};
+    const snapshot = sanitize(raw, baseConfig);
+    const roundConfig = {
+      ...baseConfig,
+      roundId: snapshot.roundId,
+      allowEmptyTeams: typeof raw.allowEmptyTeams === 'boolean'
+        ? raw.allowEmptyTeams : baseConfig.allowEmptyTeams === true,
+      minTeamDenom: positive(raw.minTeamDenom)
+        ? raw.minTeamDenom : positive(baseConfig.minTeamDenom) ? baseConfig.minTeamDenom : defaults.minTeamDenom,
+    };
+    const { abortReason: nextAbortReason, ...publicSnapshot } = snapshot;
+    const changed = previous?.roundId !== snapshot.roundId || previous?.state !== snapshot.state ||
+      abortReason !== nextAbortReason;
+    const prevAllowEmpty = config.allowEmptyTeams === true;
+    const prevMinDenom = positive(config.minTeamDenom) ? config.minTeamDenom : defaults.minTeamDenom;
+    const configChanged = prevAllowEmpty !== roundConfig.allowEmptyTeams || prevMinDenom !== roundConfig.minTeamDenom;
     const matchedPendingCreate = nextData.sourceMode === 'cloud' &&
       Boolean(nextData.pendingCloudRound && snapshot.roundId === nextData.pendingCloudRound.roundId);
     const fallbackMode = matchedPendingCreate ? 'none' : nextData.fallbackMode;
-    const next = { sourceMode: nextData.sourceMode, fallbackMode, connected: true, ...snapshot,
+    const next = { sourceMode: nextData.sourceMode, fallbackMode, connected: true, ...publicSnapshot,
       lastCue: previous?.roundId === snapshot.roundId && unfinished(snapshot.state) ? previous.lastCue : null };
-    const record = terminal(next.state) && !data.history.some(h =>
-      h.sourceMode === next.sourceMode && h.roundId === next.roundId && h.state === next.state) ? summary(next) : null;
     await store.withLock(async () => {
+      const recorded = terminal(next.state) && data.history.some(h =>
+        h.sourceMode === next.sourceMode && h.roundId === next.roundId && h.state === next.state);
+      const alreadyPublished = next.state === 'PUBLISHED' && recorded;
+      const record = terminal(next.state) && !recorded ? summary({ ...next, abortReason: nextAbortReason }) : null;
       const switching = nextData.sourceMode !== data.sourceMode;
-      if (persist || changed || nextData.pendingCloudRound || nextData !== data || next.fallbackMode !== data.fallbackMode) {
+      if (persist || changed || configChanged || nextData.pendingCloudRound || nextData !== data || next.fallbackMode !== data.fallbackMode) {
         // Persist only a whitelist, with team keys in the engine's format.
         const lastSnapshot = { ...snapshot, countdownStartAt: count(raw.countdownStartAt, null),
           teams: Object.fromEntries(snapshot.teams.map(t => [t.teamId, t])),
-          allowEmptyTeams: roundConfig.allowEmptyTeams === true, minTeamDenom: count(roundConfig.minTeamDenom, 1) };
+          allowEmptyTeams: roundConfig.allowEmptyTeams === true, minTeamDenom: roundConfig.minTeamDenom };
         const saved = { ...nextData, fallbackMode, lastSnapshot, history: record ? [...data.history, record] : data.history };
         if (next.sourceMode === 'cloud') delete saved.pendingCloudRound;
         await store.write('race', saved);
         data = saved;
+        abortReason = nextAbortReason;
       }
       if (switching) cancel();
       core = nextCore;
       autoTap = nextTap;
       config = roundConfig;
-      const cues = silent ? [] : detect(previous, next);
+      const cues = silent ? [] : detect(previous, next, { attach, alreadyPublished });
       telemetry = Object.fromEntries(Object.keys(defaults.telemetry).map(k => [k, count(raw.telemetry?.[k])]));
       view = next;
       if (record) await store.audit('RACE_' + next.state, actor, record);
@@ -346,7 +398,12 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
   }
 
   function copyCore() {
-    return Object.assign(new RaceCore(), structuredClone(core));
+    const next = RaceCore.fromCheckpointJson(core.toCheckpointJson());
+    for (const [nonce, seat] of core.seats) {
+      const cloned = next.seats.get(nonce);
+      if (cloned && seat.jitter !== undefined) cloned.jitter = seat.jitter;
+    }
+    return next;
   }
 
   async function refresh(actor, persist = false, options = {}) {
@@ -394,13 +451,15 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     const saved = data.lastSnapshot;
     config = saved ?? {};
     const raw = saved ?? core.getAdminSnapshot(now());
+    const { abortReason: nextAbortReason, ...publicSnapshot } = sanitize(raw, config);
+    abortReason = nextAbortReason;
     view = { sourceMode: data.sourceMode, fallbackMode: data.fallbackMode, connected: data.sourceMode === 'local-sim',
-      ...sanitize(raw, config), lastCue: null };
+      ...publicSnapshot, lastCue: null };
     telemetry = { ...defaults.telemetry };
     if (data.sourceMode === 'cloud') {
       schedule(Boolean(data.pendingCloudAbortRoundId || pending));
       bgAbort = new AbortController();
-      await refresh(undefined, false, { signal: bgAbort.signal }).catch(() => {});
+      await refresh(undefined, false, { signal: bgAbort.signal, attach: true }).catch(() => {});
       bgAbort = null;
     } else if (saved && unfinished(saved.state)) {
       // An interrupted rehearsal has no surviving seat engine. Never invent a result.
@@ -462,7 +521,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       });
     });
     if (data.sourceMode === 'cloud') {
-      if (configured()) await refresh(body.actor, true);
+      if (configured()) await refresh(body.actor, true, { attach: true });
       else await disconnected(false);
     }
     return getAdminState();
@@ -500,7 +559,7 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     const abandonedRoundId = nextData.pendingCloudAbortRoundId;
     const nextCore = new RaceCore();
     const raw = sourceMode === 'cloud' ? await cloud('snapshot') : nextCore.getAdminSnapshot(now());
-    await accept(raw, actor, { nextData, nextCore, nextConfig: {} });
+    await accept(raw, actor, { nextData, nextCore, nextConfig: {}, attach: true });
     await store.audit('RACE_SOURCE', actor, { sourceMode, ...(forced && { forced: true, abandonedRoundId }) });
     return getAdminState();
   }
@@ -584,8 +643,15 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     return { ...getAdminState(), opId };
   }
 
-  async function fallback(mode, actor, abortActive) {
+  async function fallback(mode, actor, abortActive, { expectedRoundId, expectedPendingRoundId }) {
     if (!fallbacks.includes(mode)) throw problem('INVALID_FALLBACK');
+    for (const id of [expectedRoundId, expectedPendingRoundId]) {
+      if (id !== undefined && id !== null && !validRound(id)) throw problem('INVALID_ROUND');
+    }
+    if ((expectedRoundId !== undefined && expectedRoundId !== (view.roundId ?? null)) ||
+        (expectedPendingRoundId !== undefined && expectedPendingRoundId !== (data.pendingCloudRound?.roundId ?? null))) {
+      throw problem('ROUND_MISMATCH', 409);
+    }
     const needsAbort = mode !== 'none' && (unfinished(view.state) || Boolean(data.pendingCloudRound));
     if (needsAbort && abortActive !== true) throw problem('ROUND_ACTIVE', 409);
     if (needsAbort && data.sourceMode === 'local-sim') await command('abort', { actor });
@@ -603,10 +669,9 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
       });
       await onProjection(getPublicRaceView());
     });
-    if (pending) {
+    if (pending && !closed) {
       schedule(true);
-      clearTimeout(immediate);
-      immediate = setTimeout(backgroundRefresh, 0).unref();
+      scheduleImmediateRefresh();
     }
     return getAdminState();
   }
@@ -626,13 +691,23 @@ export function createRaceService({ store, onProjection = () => {}, now = Date.n
     publish: (body = {}) => operate(() => command('publish', body)),
     abort: (body = {}) => operate(() => command('abort', body)),
     reset: (body = {}) => operate(() => command('reset', body)),
-    setFallbackMode: (mode, actor, abortActive = false) => operate(() => fallback(mode, actor, abortActive)),
+    setFallbackMode(mode, actor, abortActive = false, options = {}) {
+      if (mode && typeof mode === 'object') {
+        options = mode;
+        ({ fallbackMode: mode, actor, abortActive } = options);
+      } else if (abortActive && typeof abortActive === 'object') {
+        options = abortActive;
+        abortActive = options.abortActive;
+      }
+      const { expectedRoundId, expectedPendingRoundId } = options;
+      return operate(() => fallback(mode, actor, abortActive, { expectedRoundId, expectedPendingRoundId }));
+    },
     refresh: () => operate(refresh),
     close() {
       closed = true;
       cancel();
       stop.abort();
-      return tail;
+      return tail.finally(() => cancel());
     },
   };
 }

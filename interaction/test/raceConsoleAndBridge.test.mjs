@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -49,7 +50,7 @@ function checkPublic(view) {
   assert.deepEqual(Object.keys(view).sort(), [
     'sourceMode', 'fallbackMode', 'connected', 'roundId', 'mode', 'state', 'countdownMs', 'durationMs',
     'graceMs', 'startAt', 'endAt', 'sealAt', 'serverNow', 'teams', 'coopTotal', 'coopTarget',
-    'coopUnlocked', 'chargeTarget', 'sealedResult', 'lastCue',
+    'coopUnlocked', 'chargeTarget', 'sealedResult', 'lastCue', 'batchIntervalMs',
   ].sort());
   assert.deepEqual(view.teams.map(t => t.teamId), TEAM_IDS);
   if (view.state !== 'PUBLISHED') assert.equal(view.sealedResult, null);
@@ -142,9 +143,9 @@ test('guarded fallback abort, no simulated taps when disabled, restart, backup v
   assert.deepEqual(await readdir(store.dir), ['purge-receipt.json']);
 });
 
-async function http(t, quizOptions) {
+async function http(t, quizOptions, appOptions) {
   const f = await fixture(t);
-  const app = createInteractionApp({ store: f.store, raceOptions: f.options, quizOptions });
+  const app = createInteractionApp({ ...appOptions, store: f.store, raceOptions: f.options, quizOptions });
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   f.services.push({ async close() {
@@ -163,17 +164,168 @@ async function http(t, quizOptions) {
     assert.equal(response.status, status, JSON.stringify(json));
     return json;
   }
-  return { ...f, url, base, app, request };
+  return { ...f, url, base, app, server, request };
 }
 
-async function quizWorkbook() {
+async function sseFixture(t, maxSseBufferedBytes) {
+  const { app, server, base } = await http(t, undefined, { maxSseClients: 2, maxSseBufferedBytes });
+  const responses = [];
+  server.prependListener('request', (req, res) => {
+    if (req.url.endsWith('/events')) responses.push(res);
+  });
+  const open = () => fetch(base + 'events', { signal: AbortSignal.timeout(5000) });
+  async function connect() {
+    const response = await open();
+    assert.equal(response.status, 200);
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    assert.match((await reader.read()).value, /event: projection/);
+    return { reader, res: responses.at(-1) };
+  }
+  return { app, open, connect };
+}
+
+async function withQueuedEvents({ app, store, server, base }, whileQueued) {
+  await Promise.all([app.locals.raceService.ready, app.locals.audioService.ready]);
+  const { withLock } = store;
+  const queued = Promise.withResolvers();
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+  let response, registration;
+  await withLock(async () => {
+    // Observe the actual enqueue, before the registration callback can run.
+    store.withLock = fn => {
+      store.withLock = withLock;
+      registration = withLock(fn);
+      queued.resolve();
+      return registration;
+    };
+    try {
+      let res;
+      server.prependOnceListener('request', (req, response) => { res = response; });
+      response = fetch(base + 'events', { signal });
+      await Promise.race([
+        queued.promise,
+        response.then(() => assert.fail('events responded before the lock was released')),
+      ]);
+      await whileQueued(controller, res);
+    } finally {
+      store.withLock = withLock;
+    }
+  });
+  await registration;
+  return response;
+}
+
+test('SSE skips projection when a queued client disconnects before the store unlocks', async t => {
+  const fixture = await http(t);
+  const projection = t.mock.method(fixture.app.locals.quizService, 'getPublicProjectionState');
+  await assert.rejects(withQueuedEvents(fixture, async (controller, res) => {
+    const closed = once(res, 'close', { signal: AbortSignal.timeout(5000) });
+    controller.abort();
+    await closed;
+  }), { name: 'AbortError' });
+  assert.equal(projection.mock.callCount(), 0);
+});
+
+test('SSE ends a queued request without a projection when shutdown starts under the lock', async t => {
+  const fixture = await http(t);
+  const { app, server } = fixture;
+  let closing;
+  const response = await withQueuedEvents(fixture, () => {
+    closing = app.locals.close();
+  });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), '');
+  await closing;
+  const closed = once(server, 'close', { signal: AbortSignal.timeout(5000) });
+  server.close();
+  await closed;
+});
+
+test('SSE rejects excess clients with a retry delay and releases the slot on disconnect', async t => {
+  const { open, connect } = await sseFixture(t);
+  const first = await connect();
+  await connect();
+  const rejected = await open();
+  assert.equal(rejected.status, 503);
+  assert.equal(rejected.headers.get('retry-after'), '5');
+  assert.deepEqual(await rejected.json(), { ok: false, error: 'TOO_MANY_CLIENTS', code: 'TOO_MANY_CLIENTS' });
+  const closed = once(first.res, 'close', { signal: AbortSignal.timeout(5000) });
+  await first.reader.cancel();
+  await closed;
+  await connect();
+});
+
+test('SSE keeps drained clients and evicts stalled or over-budget clients', async t => {
+  const { app, connect } = await sseFixture(t, 512);
+  // Keep the quiz events small enough to exercise the 512-byte budget.
+  app.locals.raceService.getPublicRaceView = () => ({});
+  app.locals.audioService.getPublicAudioView = () => ({});
+  const healthy = await connect();
+  const stalled = await connect();
+  const broadcast = view => app.locals.quizService.setStageView(view, 'staff');
+  const write = healthy.res.write;
+  healthy.res.write = function (message) {
+    this.write = write;
+    write.call(this, message);
+    return false;
+  };
+  let attempts = 0;
+  stalled.res.write = () => { attempts++; return false; };
+  await broadcast('leaderboard');
+  assert.equal(stalled.res.destroyed, false);
+  assert.equal(attempts, 1);
+  healthy.res.emit('drain');
+  assert.match((await healthy.reader.read()).value, /"stageView":"leaderboard"/);
+  await broadcast('standby');
+  assert.equal(stalled.res.destroyed, true);
+  assert.equal(attempts, 1);
+  assert.match((await healthy.reader.read()).value, /"stageView":"standby"/);
+
+  const replacement = await connect();
+  Object.defineProperty(replacement.res, 'writableLength', { value: 513 });
+  await broadcast('leaderboard');
+  assert.equal(replacement.res.destroyed, true);
+  assert.match((await healthy.reader.read()).value, /"stageView":"leaderboard"/);
+
+  const overflow = await connect();
+  overflow.res.write = () => {
+    Object.defineProperty(overflow.res, 'writableLength', { value: 513 });
+    return false;
+  };
+  await broadcast('standby');
+  assert.equal(overflow.res.destroyed, true);
+  assert.match((await healthy.reader.read()).value, /"stageView":"standby"/);
+});
+
+test('card reissue rejects pending and unacknowledged cards before reading config or secrets', async t => {
+  const { app, store, request } = await http(t);
+  await Promise.all([app.locals.raceService.ready, app.locals.audioService.ready]);
+  const gameCode = '10000' + computeDammDigit('10000');
+  const { read } = store;
+  const reads = [];
+  store.read = key => {
+    if (key === 'secrets' || key === 'config') reads.push(key);
+    return read(key);
+  };
+  for (const [fields, code] of [
+    [{ pendingReissue: { opId: 'op-1', targetVer: 2 } }, 'PENDING_CLOUD_REVOKE'],
+    [{}, 'REISSUE_NOT_ACKED'],
+  ]) {
+    await store.write('roster', { participants: [{ gameCode, ...fields }] });
+    assert.deepEqual(await request('cards/reissue/' + gameCode, undefined, 409), { ok: false, error: code, code });
+    assert.deepEqual(reads, []);
+  }
+});
+
+async function quizWorkbook(score = 4000) {
   const participants = ['10000', '10001'].map(prefix => ({
     gameCode: prefix + computeDammDigit(prefix), isGuest: false, eligible: true,
   }));
   const book = new ExcelJS.Workbook();
   const sheet = book.addWorksheet('Scores');
   sheet.addRow(['Voter ID', 'Nickname', 'Score', 'Correct answers']);
-  participants.forEach((p, i) => sheet.addRow(['v' + i, p.gameCode, 4000 - i, 5]));
+  participants.forEach((p, i) => sheet.addRow(['v' + i, p.gameCode, score - i, 5]));
   return { participants, buffer: await book.xlsx.writeBuffer() };
 }
 
@@ -345,8 +497,199 @@ test('a delayed cold read during a quiz write cannot replace the committed proje
   };
   await quiz.setStageView('race', 'staff');
   gate.resolve();
-  assert.equal((await pending).stageView, 'standby');
+  assert.equal((await pending).stageView, 'race');
   assert.equal((await quiz.getPublicProjectionState()).stageView, 'race');
+});
+
+test('invalidating a delayed cold projection retries against disk', async t => {
+  const { app, store } = await http(t);
+  const quiz = app.locals.quizService;
+  const { read } = store;
+  const previous = await read('quiz');
+  const started = Promise.withResolvers(), gate = Promise.withResolvers();
+  store.read = name => {
+    if (name !== 'quiz') return read(name);
+    store.read = read;
+    started.resolve();
+    return gate.promise;
+  };
+  quiz.invalidateProjectionCache();
+  const pending = quiz.getPublicProjectionState();
+  await started.promise;
+  await store.write('quiz', { ...previous, stageView: 'race' });
+  quiz.invalidateProjectionCache();
+  gate.resolve(previous);
+  assert.equal((await pending).stageView, 'race');
+  assert.equal(quiz.getCachedProjectionState().stageView, 'race');
+});
+
+test('a slower import cannot overwrite a newer workbook after parsing', async t => {
+  const slow = await quizWorkbook(), fast = await quizWorkbook(3500);
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const { app, store } = await http(t, {
+    async extractQuizRowsImpl(bytes, config) {
+      if (bytes === slow.buffer) {
+        started.resolve();
+        await resume.promise;
+      }
+      return extractQuizRows(bytes, config);
+    },
+  });
+  await store.write('roster', { locked: true, participants: fast.participants });
+  const quiz = app.locals.quizService;
+  const pending = quiz.importXlsx({ buffer: slow.buffer });
+  await started.promise;
+  await quiz.importXlsx({ buffer: fast.buffer });
+  const committed = await store.read('quiz');
+  assert.equal(committed.ranked.length, 2);
+  assert.equal(committed.importSeq, 1);
+  resume.resolve();
+  await assert.rejects(pending, { code: 'QUIZ_IMPORT_CHANGED', status: 409 });
+  assert.deepEqual(await store.read('quiz'), committed);
+});
+
+test('failed quiz write removes the new unreferenced workbook', async t => {
+  const { app, store } = await http(t);
+  const { participants, buffer } = await quizWorkbook();
+  await store.write('roster', { locked: true, participants });
+  const { write } = store;
+  const imports = join(store.dir, 'imports');
+  store.write = async (key, state) => {
+    if (key !== 'quiz') return write(key, state);
+    assert.deepEqual(await readdir(imports), [state.lastImport.savedFile]);
+    throw Error('quiz write failed');
+  };
+  await assert.rejects(app.locals.quizService.importXlsx({ buffer }), /quiz write failed/);
+  assert.deepEqual(await readdir(imports), []);
+});
+
+test('quiz import exposes only safe parser codes', async t => {
+  const { request } = await http(t, {
+    async extractQuizRowsImpl(bytes) {
+      throw Object.assign(Error('secret path'), { code: bytes.toString() });
+    },
+  });
+  const upload = code => request('quiz/import', { base64: Buffer.from(code).toString('base64') }, 422);
+  const invalid = { ok: false, error: 'QUIZ_XLSX_INVALID', code: 'QUIZ_XLSX_INVALID' };
+  assert.deepEqual(await upload('XLSX_UNSAFE_ARCHIVE'), { ...invalid, reason: 'XLSX_UNSAFE_ARCHIVE' });
+  assert.deepEqual(await upload('secret path'), invalid);
+});
+
+test('audio clip route uses readClipRange for GET, HEAD, 206, 416 and 404, falling back when absent', async t => {
+  const { app, base, root, request } = await http(t);
+  const audio = app.locals.audioService;
+  const url = base + 'audio/clip/start';
+  const bytes = Buffer.from([0, 255, 128, 1, 2, 3, 4, 5, 6, 7]);
+  const contentType = 'audio/wav';
+  const calls = [];
+  audio.resolveClip = () => assert.fail('unexpected file fallback');
+  audio.readClipRange = async (cueId, range) => {
+    calls.push([cueId, range]);
+    if (cueId !== 'start') return null;
+    if (range === 'bytes=99-100') return { status: 416, contentRange: 'bytes */10' };
+    if (range === 'bytes=0-3') {
+      return { status: 206, contentType, contentRange: 'bytes 0-3/10', length: 4, bytes: bytes.subarray(0, 4) };
+    }
+    return { status: 200, contentType, length: bytes.length, bytes };
+  };
+
+  for (const method of ['GET', 'HEAD']) {
+    const response = await fetch(url, { method });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('accept-ranges'), 'bytes');
+    assert.equal(response.headers.get('content-type'), contentType);
+    assert.equal(response.headers.get('content-length'), '10');
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    if (method === 'HEAD') assert.equal(await response.text(), '');
+    else assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+  }
+
+  const partial = await fetch(url, { headers: { Range: 'bytes=0-3' } });
+  assert.equal(partial.status, 206);
+  assert.equal(partial.headers.get('accept-ranges'), 'bytes');
+  assert.equal(partial.headers.get('content-range'), 'bytes 0-3/10');
+  assert.equal(partial.headers.get('content-length'), '4');
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()), bytes.subarray(0, 4));
+
+  const invalid = await fetch(url, { headers: { Range: 'bytes=99-100' } });
+  assert.equal(invalid.status, 416);
+  assert.equal(invalid.headers.get('content-range'), 'bytes */10');
+  assert.deepEqual(await invalid.json(), {
+    ok: false, error: 'RANGE_NOT_SATISFIABLE', code: 'RANGE_NOT_SATISFIABLE',
+  });
+  assert.equal((await request('audio/clip/countdown', undefined, 404)).code, 'CLIP_NOT_RECORDED');
+  assert.equal((await request('audio/clip/unknown', undefined, 404)).code, 'CLIP_NOT_FOUND');
+  assert.deepEqual(calls, [
+    ['start', undefined], ['start', undefined], ['start', 'bytes=0-3'], ['start', 'bytes=99-100'],
+    ['countdown', undefined], ['unknown', undefined],
+  ]);
+
+  delete audio.readClipRange;
+  const filePath = join(root, 'start.wav');
+  await writeFile(filePath, bytes);
+  audio.resolveClip = cueId => cueId === 'start' ? { filePath, contentType } : null;
+  const fallback = await fetch(url);
+  assert.equal(fallback.status, 200);
+  assert.deepEqual(Buffer.from(await fallback.arrayBuffer()), bytes);
+});
+
+test('quiz ranking lock forwards optional expectedPoolRevision on both aliases and preserves legacy 2-arg calls', async t => {
+  const { app, request } = await http(t);
+  const calls = [];
+  app.locals.quizService.lockRanking = async (...args) => {
+    calls.push(args);
+    return { ok: true };
+  };
+  for (const route of ['quiz/ranking/lock', 'quiz/lock-ranking']) {
+    await request(route, { expectedSha256: 'sha1', expectedPoolRevision: 'pool1' });
+    await request(route, { expectedSha256: 'sha1', expectedPoolRevision: null });
+    await request(route, { expectedSha256: 'sha1' });
+    assert.deepEqual(calls.splice(0), [
+      ['staff-only', 'sha1', 'pool1'], ['staff-only', 'sha1', null], ['staff-only', 'sha1'],
+    ]);
+  }
+});
+
+test('fallback forwards explicit round expectations and preserves legacy calls', async t => {
+  const { app, request } = await http(t);
+  const calls = [];
+  app.locals.raceService.setFallbackMode = async (...args) => {
+    calls.push(args);
+    return { ok: true };
+  };
+  const body = { fallbackMode: 'menti-100-points', abortActive: true };
+  for (const options of [{ expectedRoundId: null, expectedPendingRoundId: 'r-pending' },
+    { expectedRoundId: 'r-live' }, { expectedPendingRoundId: null }, {}]) {
+    await request('race/fallback', { ...body, ...options });
+    const expected = [body.fallbackMode, 'staff-only', true];
+    if (Object.keys(options).length) expected.push(options);
+    assert.deepEqual(calls.shift(), expected);
+  }
+});
+
+test('favicon returns no content and local CSP allows inline styles only for printable cards', async t => {
+  const { url } = await http(t);
+  for (const [method, path, status] of [
+    ['GET', '/favicon.ico', 204],
+    ['HEAD', '/favicon.ico', 204],
+    ['GET', '/', 200],
+    ['GET', '/projection.html', 200],
+    ['GET', '/api/interaction/cards/spares?count=1', 200],
+  ]) {
+    const response = await fetch(url + path, { method });
+    const label = method + ' ' + path;
+    assert.equal(response.status, status, label);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff', label);
+    assert.equal(response.headers.get('cache-control'), 'no-store', label);
+    const directives = response.headers.get('content-security-policy').split(';').map(s => s.trim());
+    assert.ok(directives.includes("form-action 'self'"), label);
+    assert.ok(directives.includes("object-src 'none'"), label);
+    assert.deepEqual(directives.filter(s => s.includes("'unsafe-inline'")),
+      path.startsWith('/api/interaction/cards/') ? ["style-src 'self' 'unsafe-inline'"] : [], label);
+    const body = await response.text();
+    if (status === 204) assert.equal(body, '', label);
+  }
 });
 
 test('HTTP controls validate options and credentials, GSAP serves locally, projection and SSE share a safe view', async t => {
@@ -512,8 +855,20 @@ test('malformed cloud snapshots fail with INVALID_SNAPSHOT 502 and preserve the 
 test('untrusted snapshot fields stay private and confirmed leader changes throttle at four seconds', async t => {
   const { service, tick, options } = await fixture(t);
   const core = new RaceCore();
-  core.createRound({ roundId: 'round-1', allowEmptyTeams: true });
-  core.startCountdown(options.now());
+  core.createRound({ roundId: 'round-1', allowEmptyTeams: true, batchIntervalMs: 1000 });
+  // Totals live in private exact fields, so feed real batches through locked seats.
+  const seats = { red: ['seat-red-0001', 'seat-red-0002'], blue: ['seat-blue-0001'], green: ['seat-green-0001'] };
+  for (const [teamId, nonces] of Object.entries(seats)) {
+    for (const nonce of nonces) assert.equal(core.claimSeat(nonce, teamId, 1, options.now()).ok, true);
+  }
+  assert.equal(core.startCountdown(options.now() - 1000).ok, true);
+  const used = new Set();
+  const tap = (teamId, delta) => {
+    const seatNonce = seats[teamId].find(nonce => !used.has(nonce));
+    used.add(seatNonce);
+    const result = core.submitBatch({ seatNonce, connEpoch: 1, roundId: 'round-1', seq: 1, delta }, options.now());
+    assert.equal(result.ok, true, result.code);
+  };
   const changes = [];
   const race = await service({
     onProjection(view) {
@@ -532,9 +887,9 @@ test('untrusted snapshot fields stay private and confirmed leader changes thrott
   });
   await race.updateCloudConfig({ cloudBaseUrl: 'https://worker.test', adminBearerSecret: 'private-value' });
   await race.setSourceMode('cloud');
-  for (const [ms, id, taps] of [[5000, 'red', 10], [10, 'blue', 20], [10, 'red', 30], [4000, 'green', 40]]) {
+  for (const [ms, id, delta] of [[5000, 'red', 10], [10, 'blue', 20], [10, 'red', 20], [4000, 'green', 40]]) {
     tick(ms);
-    core.teamTotal[id] = taps;
+    tap(id, delta);
     await race.refresh();
   }
   assert.deepEqual([...new Map(changes.map(cue => [cue.seq, cue.teamId])).values()], ['blue', 'green']);
@@ -546,11 +901,14 @@ test('untrusted snapshot fields stay private and confirmed leader changes thrott
   assert.equal(race.getPublicRaceView().sealedResult.ranking[0].teamId, 'green');
 });
 
-test('A3 disables countdown for empty teams and only permits publication after sealing', async t => {
-  const { service, tick } = await fixture(t);
-  const race = await service();
+async function consoleFixture(sourceUrl = new URL('../web/console.js', import.meta.url)) {
   const elements = new Map();
+  const sseListeners = {};
   const make = () => ({
+    attributes: new Map(), classList: { toggle() {} },
+    setAttribute(key, value) { this.attributes.set(key, value); },
+    getAttribute(key) { return this.attributes.get(key); },
+    add(node) { this.children.push(node); },
     children: [], dataset: {}, style: { setProperty() {} },
     append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children = nodes; },
@@ -561,12 +919,430 @@ test('A3 disables countdown for empty teams and only permits publication after s
   }
   get('quizRules').elements = { rankMode: {} };
   get('roundForm').elements = { namedItem: get, allowEmptyTeams: {} };
+  const fallback = make();
+  fallback.dataset.fallback = 'menti-100-points';
   const context = {
-    document: { getElementById: get, createElement: make, querySelectorAll: () => [] },
-    EventSource: class { addEventListener() {} }, setInterval() {},
+    document: { getElementById: get, createElement: make,
+      querySelectorAll: selector => selector === '[data-fallback]' ? [fallback] : [] },
+    EventSource: class { addEventListener(name, listener) { sseListeners[name] = listener; } },
+    Option: class {}, setInterval() {},
     fetch: () => new Promise(() => {}),
   };
-  runInNewContext(await readFile(new URL('../web/console.js', import.meta.url), 'utf8'), context);
+  runInNewContext(await readFile(sourceUrl, 'utf8'), context);
+  return { context, get, fallback, sseListeners };
+}
+
+test('A3 locks the reviewed import and optional pool revision before confirmation', async () => {
+  for (const poolRevision of ['pool-rev-1', undefined]) {
+    const { context, get } = await consoleFixture();
+    context.initial = { lastImport: { sha256: 'first' }, poolRevision };
+    runInNewContext('quizState = initial', context);
+    context.confirm = () => {
+      runInNewContext("quizState = { lastImport: { sha256: 'second' }, poolRevision: 'next' }", context);
+      return true;
+    };
+    context.refreshQuiz = async () => {};
+    let request;
+    context.fetch = async (url, options) => {
+      request = [url, options.method, JSON.parse(options.body)];
+      return Response.json({});
+    };
+    await get('lockRanking').onclick();
+    const expected = { actor: 'A3', expectedSha256: 'first' };
+    if (poolRevision !== undefined) expected.expectedPoolRevision = poolRevision;
+    assert.deepEqual(request, ['/api/interaction/quiz/ranking/lock', 'POST', expected]);
+  }
+});
+
+test('A3 protects a projection mute against delayed settings and stale projections', async () => {
+  const { context, get, sseListeners } = await consoleFixture();
+  get('quiz').hidden = true;
+  const project = audio => sseListeners.projection({ data: JSON.stringify({ audio }) });
+  const check = enabled => {
+    assert.equal(get('audioToggle').textContent, enabled ? '語音 On' : '語音 Off');
+    assert.equal(get('audioToggle').getAttribute('aria-pressed'), String(enabled));
+  };
+  const initial = { clips: [], volume: 1, sinkId: '', enabled: true, stopSeq: 2, audioRevision: 3 };
+  context.displayAudio(initial);
+  const pending = Promise.withResolvers();
+  context.fetch = () => pending.promise;
+  const settings = context.audioAction('settings', { enabled: true });
+  await project({ enabled: false, stopSeq: 3, audioRevision: 5 });
+  check(false);
+  pending.resolve(Response.json({ ...initial, audioRevision: 4 }));
+  await settings;
+  check(false);
+  for (const [audioRevision, stopSeq] of [[4, 2], [4, 3], [5, 3], [6, 2], [undefined, 3]]) {
+    await project({ enabled: true, audioRevision, stopSeq });
+    check(false);
+  }
+  await project({ enabled: true, audioRevision: 6, stopSeq: 3 });
+  check(true);
+  await project({ enabled: false, stopSeq: 4 });
+  check(false);
+  context.fetch = async () => Response.json({ ...initial, audioRevision: 0, stopSeq: 3 });
+  await context.refreshAudio();
+  check(true);
+  await project({ enabled: false, audioRevision: 1, stopSeq: 3 });
+  check(false);
+  get('quiz').hidden = false;
+  let refreshes = 0;
+  context.refreshQuiz = async () => { refreshes++; };
+  for (const data of ['{', '{}']) await sseListeners.projection({ data });
+  assert.equal(refreshes, 2);
+});
+
+test('A3 explains automatic aborts once and hides unknown reason codes', async () => {
+  const { context, get } = await consoleFixture();
+  let guard = '', writes = 0;
+  Object.defineProperty(get('guard'), 'textContent', {
+    get() { return guard; }, set(value) { guard = value; writes++; },
+  });
+  const recovery = 'RECOVERY_SCORE_SWING_UNSAFE';
+  function render(state, abortReason) {
+    const row = { state, abortReason, mode: 'race', coopTotal: 0, winners: [], at: 0 };
+    context.displayRace({ ...row, teams: [], coopTarget: 1, history: [row],
+      telemetry: { connectedSockets: 0, wsMessagesIn: 0, sqliteWrites: 0, clampedBatches: 0, conflictBatches: 0 } });
+    return [get('raceState').textContent, guard, get('raceHistory').children[0].textContent];
+  }
+  render('ABORTED', recovery);
+  for (const reason of [recovery, 'UNKNOWN_REASON', 'toString']) {
+    const explanation = reason === recovery ? '雲端重啟期間資料未完整同步，為確保公平已自動中止' : '系統安全保護已自動中止';
+    for (const value of render('ABORTED', reason)) {
+      assert.ok(value.includes(explanation));
+      assert.doesNotMatch(value, /RECOVERY_SCORE_SWING_UNSAFE|UNKNOWN_REASON|toString|function/);
+    }
+    if (reason === recovery) assert.equal(writes, 1);
+  }
+  for (const state of ['ABORTED', 'IDLE', 'LOBBY', 'PUBLISHED']) {
+    for (const value of render(state, state === 'ABORTED' ? null : recovery)) {
+      assert.doesNotMatch(value, /（|自動中止|RECOVERY_SCORE_SWING_UNSAFE/);
+    }
+    assert.equal(guard, '');
+  }
+});
+
+test('A3 translates API and watcher codes without exposing unknown or inherited keys', async () => {
+  const { context, get } = await consoleFixture();
+  const codes = [
+    'INVALID_CREDENTIAL', 'INVALID_WALKIN', 'WALKIN_ID_CONFLICT', 'INVALID_ROUND',
+    'INVALID_SNAPSHOT', 'QUIZ_IMPORT_REQUIRED', 'QUIZ_RANKING_NOT_LOCKED', 'QUIZ_DRAW_COUNT_INVALID',
+    'REISSUE_NOT_ACKED', 'OP_ID_CONFLICT', 'PARTICIPANT_NOT_FOUND', 'AMBIGUOUS_PARTICIPANT',
+    'INVALID_CODE', 'WINNER_NOT_FOUND', 'PATH_INSIDE_REPO', 'UNSAFE_LINK',
+    'NO_CARDS', 'UNKNOWN_CUE', 'WATCH_READ_FAILED', 'WATCH_SCAN_FAILED',
+    'WATCH_NOT_RUNNING', 'EACCES', 'EPERM', 'EBUSY',
+    'INTERNAL_ERROR', 'INVALID_REQUEST', 'JSON_REQUIRED', 'LOCAL_ONLY',
+    'CLIP_NOT_RECORDED', 'CLIP_NOT_FOUND', 'TOO_MANY_CLIENTS', 'CLOUD_REVOKE_FAILED',
+    'MISSING_IDENTIFIER', 'INVALID_OP', 'CODE_CAPACITY', 'INVALID_TEAM',
+    'INVALID_COUNT', 'INVALID_PAGE_SIZE', 'INVALID_SOURCE_MODE', 'INVALID_FALLBACK',
+    'RACE_CLOSED', 'QUIZ_POOL_CHANGED', 'REISSUE_CONFIG_CHANGED',
+  ];
+  const rejected = '伺服器拒絕此操作，請核對狀態後重試。';
+  for (const code of codes) {
+    context.showWatcher({ running: true, lastError: code });
+    const message = get('watchError').textContent;
+    assert.match(message, /\p{Script=Han}/u, code);
+    assert.doesNotMatch(message, /[A-Z]/, code);
+    assert.notEqual(message, '監看下載資料夾時發生異常，請確認資料夾狀態。', code);
+    for (const body of [{ reason: code, error: 'INVALID_REQUEST' }, { reason: 'toString', error: code }]) {
+      const status = ['QUIZ_POOL_CHANGED', 'REISSUE_CONFIG_CHANGED'].includes(code) ? 409 : 400;
+      context.fetch = async () => Response.json(body, { status });
+      await assert.rejects(context.api('/test'), { message });
+    }
+  }
+  for (const code of ['UNKNOWN_ERROR', 'toString', 'constructor', 'Failed to fetch', '']) {
+    context.fetch = async () => Response.json({ error: code }, { status: 400 });
+    await assert.rejects(context.api('/test'), { message: rejected });
+    context.showWatcher({ running: true, lastError: code });
+    assert.equal(get('watchError').textContent, code ? '監看下載資料夾時發生異常，請確認資料夾狀態。' : '');
+  }
+});
+
+test('A3 renders localised quarantine reasons and import warnings', async () => {
+  const { context, get } = await consoleFixture();
+  const reasons = [
+    ['EMPTY', '代號留空'], ['NON_DIGITS', '包含非數字字元'], ['BAD_LENGTH', '非六位數代號'],
+    ['LEADING_ZERO', '首位為 0'], ['BAD_CHECK_DIGIT', '校驗碼錯誤'], ['DUPLICATE_CODE', '重複提交代號'],
+    ['UNPAIRED_CODE', '代號不在名單內'], ['GUEST_EXCLUDED', '嘉賓不設領獎'],
+    ['INELIGIBLE_EXCLUDED', '非抽獎資格人員'], ['BELOW_MIN_CORRECT', '答對題數未達下限'],
+    ['OUT_OF_RANGE_SCORE', '分數超出有效範圍'], ['UNKNOWN_REASON', '格式或資格未符'],
+    ['toString', '格式或資格未符'], [undefined, '格式或資格未符'],
+  ];
+  context.previewRules = () => {};
+  context.api = async () => ({
+    settings: {}, winners: [], ranked: [], qualifiedTopN: [], watcherStatus: {},
+    quarantined: reasons.map(([reason]) => ({ reason })),
+    lastImport: { fileName: 'quiz.xlsx', importedAt: 0, parseMs: 1, sha256: 'abc',
+      warnings: ['numericLeadingZeroRisk: short numeric nickname', 'INVALID_CODE', '請核對', 'UNKNOWN_WARNING'] },
+  });
+  await context.refreshQuiz();
+  assert.deepEqual(get('exceptions').children.map(row => row.children[1].children[0]), reasons.map(r => r[1]));
+  assert.equal(get('receipt').textContent.split('\n').at(-1),
+    '部分數字暱稱少於六位，可能因缺少前導零而無法配對、代號無效，請重新核對。、請核對、匯入過程出現提示，請核對成績紀錄');
+});
+
+test('A3 hides browser diagnostics in API errors, notices and alerts', async () => {
+  const { context, get } = await consoleFixture();
+  context.document.querySelector = () => null;
+  get('notice').scrollIntoView = () => {};
+  for (const [status, message] of [
+    [0, '無法連線至本機工作站，請確認服務是否運作中。'],
+    [502, '本機工作站暫時無回應，請稍候重試。'],
+    [200, '工作站回傳資料格式異常，請重新整理後再試。'],
+  ]) {
+    context.fetch = async () => {
+      if (!status) throw new TypeError('Failed to fetch');
+      return new Response('<html>', { status });
+    };
+    const request = () => context.api('/test');
+    await assert.rejects(request(), err =>
+      err.message === message && err.cause?.name === (status ? 'SyntaxError' : 'TypeError'));
+    await context.action(request)();
+    assert.equal(get('notice').textContent, message);
+  }
+  const rules = get('quizRules');
+  rules.elements.namedItem = get;
+  context.previewRules = () => {};
+  context.api = async () => ({
+    settings: { mapping: {}, answerKey: [] }, watcherStatus: {}, winners: [], ranked: [], qualifiedTopN: [], quarantined: [],
+  });
+  for (const [key, label] of [['mapping', '欄位對照'], ['answerKey', '答案']]) {
+    await context.refreshQuiz();
+    Object.assign(get(key), { type: 'textarea', value: '{bad' });
+    await rules.onsubmit({ preventDefault() {} });
+    assert.equal(get('notice').textContent, label + ' JSON 格式有誤，請檢查括號及引號。');
+  }
+  const fail = context.action(() => { throw new DOMException('Unexpected token'); });
+  await fail();
+  assert.equal(get('notice').textContent, '系統發生未預期錯誤，請稍候重試。');
+  context.document.querySelector = () => ({});
+  const alerts = [];
+  context.window = { alert: message => alerts.push(message) };
+  await fail();
+  assert.deepEqual(alerts, ['系統發生未預期錯誤，請稍候重試。']);
+});
+
+async function renderTimestamps(sourceUrl, iso) {
+  const { context, get } = await consoleFixture(sourceUrl);
+  context.refresh = context.previewRules = context.showWatcher = () => {};
+  context.api = async () => ({ participants: [{ gameCode: '123456', checkedInAt: iso }] });
+  await context.search();
+  context.api = async () => ({
+    settings: {}, winners: [], ranked: [], quarantined: [], qualifiedTopN: [],
+    lastImport: { fileName: 'quiz.xlsx', importedAt: iso, parseMs: 1, sha256: 'abc', warnings: [] },
+  });
+  await context.refreshQuiz();
+  context.displayRace({
+    state: 'IDLE', teams: [], coopTotal: 0, coopTarget: 1,
+    telemetry: { connectedSockets: 0, wsMessagesIn: 0, sqliteWrites: 0, clampedBatches: 0, conflictBatches: 0 },
+    history: [{ at: Date.parse(iso), mode: 'race', state: 'PUBLISHED', coopTotal: 0, winners: [] }],
+  });
+  return {
+    badge: get('results').children[1].children[1].textContent,
+    receipt: get('receipt').textContent,
+    history: get('raceHistory').children[0].textContent,
+  };
+}
+
+test('operator timestamps stay in Hong Kong time across host time zones and midnight', () => {
+  const iso = '2026-12-18T18:00:00.000Z';
+  const hkt = { timeZone: 'Asia/Hong_Kong' };
+  const time = new Date(iso).toLocaleTimeString('zh-HK', hkt);
+  const dateTime = new Date(iso).toLocaleString('zh-HK', hkt);
+  const url = new URL('../web/console.js', import.meta.url);
+  const probe = `
+    import { readFile } from 'node:fs/promises';
+    import { runInNewContext } from 'node:vm';
+    ${consoleFixture}
+    ${renderTimestamps}
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const rendered = await renderTimestamps(new URL(process.argv[1]), process.argv[2]);
+    console.log(JSON.stringify({ zone, rendered }));
+  `;
+  let baseline;
+  for (const TZ of ['UTC', 'America/New_York', 'Asia/Hong_Kong']) {
+    const { zone, rendered } = JSON.parse(execFileSync(process.execPath,
+      ['--input-type=module', '-e', probe, url.href, iso], { encoding: 'utf8', env: { ...process.env, TZ } }));
+    assert.equal(zone, TZ);
+    baseline ??= rendered;
+    assert.deepEqual(rendered, baseline);
+    assert.equal(rendered.badge, '已報到 ' + time);
+    assert.equal(rendered.receipt.split('\n')[0], 'quiz.xlsx · ' + dateTime);
+    assert.equal(rendered.history.split(' · ')[0], time);
+  }
+});
+
+test('A3 serializes slow race polls and discards a response superseded by a mutation', async t => {
+  const { service } = await fixture(t);
+  const state = (await service()).getAdminState();
+  const { context, get } = await consoleFixture();
+  const polls = [];
+  const response = data => ({ ok: true, json: async () => data });
+  context.fetch = url => {
+    if (url.endsWith('/race/fallback')) return response({ ...state, coopTotal: 42 });
+    assert.match(url, /\/race\/state$/);
+    const poll = Promise.withResolvers();
+    polls.push(poll);
+    return poll.promise;
+  };
+  const first = context.refreshRace();
+  await context.refreshRace();
+  assert.equal(polls.length, 1);
+  polls[0].resolve(response({ ...state, coopTotal: 17 }));
+  await first;
+  assert.match(get('raceTotal').textContent, /17 \//);
+
+  const second = context.refreshRace();
+  assert.equal(polls.length, 2);
+  await context.raceAction('fallback');
+  polls[1].resolve(response(state));
+  await second;
+  assert.match(get('raceTotal').textContent, /42 \//);
+
+  const failed = context.refreshRace();
+  polls[2].reject(new Error('offline'));
+  await assert.rejects(failed, /無法連線至本機工作站/);
+  const retry = context.refreshRace();
+  polls[3].resolve(response(state));
+  await retry;
+  assert.equal(polls.length, 4);
+});
+
+test('A3 blocks implicit Enter and asks before creating a cloud round', async t => {
+  const { service } = await fixture(t);
+  const state = { ...(await service()).getAdminState(), sourceMode: 'cloud', connected: true };
+  const { context, get } = await consoleFixture();
+  const form = get('roundForm');
+  let prevented = 0;
+  const enter = target => form.onkeydown({ key: 'Enter', target, preventDefault() { prevented++; } });
+  enter(get('chargeTarget'));
+  assert.equal(prevented, 1);
+  enter(get('createRound'));
+  assert.equal(prevented, 1);
+
+  context.displayRace(state);
+  context.FormData = class extends Map {
+    constructor() {
+      super([['mode', 'race'], ['minTeamDenom', '4'], ['chargeTarget', '10'], ['coopTarget', '20']]);
+    }
+  };
+  context.crypto = { randomUUID: () => 'round-op' };
+  const prompts = [], calls = [];
+  context.confirm = message => prompts.push(message) === 2;
+  context.fetch = async (url, options) => {
+    calls.push([url, options.method]);
+    return { ok: true, json: async () => state };
+  };
+  await form.onsubmit();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /雲端正式模式/);
+  assert.equal(calls.length, 0);
+  await form.onsubmit();
+  assert.equal(prompts.length, 2);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][0], /\/race\/round$/);
+  assert.equal(calls[0][1], 'POST');
+});
+
+test('A3 race and watcher polls write live text only when it changes', async t => {
+  const { service } = await fixture(t);
+  const race = await service();
+  await race.createRound();
+  const state = race.getAdminState();
+  const { context, get } = await consoleFixture();
+  const writes = { raceConnection: 0, guard: 0, watchError: 0 };
+  for (const id of Object.keys(writes)) {
+    let text = '';
+    Object.defineProperty(get(id), 'textContent', {
+      get() { return text; },
+      set(value) { text = value; writes[id]++; },
+    });
+  }
+  for (let i = 0; i < 2; i++) {
+    context.displayRace(state);
+    context.showWatcher({ running: true, lastError: 'offline' });
+  }
+  assert.deepEqual(writes, { raceConnection: 1, guard: 1, watchError: 1 });
+  context.displayRace({ ...state, sourceMode: 'cloud', allowEmptyTeams: !state.allowEmptyTeams });
+  context.showWatcher({ running: true, lastError: '' });
+  assert.deepEqual(writes, { raceConnection: 2, guard: 2, watchError: 2 });
+});
+
+test('A3 restores saved settings and clears walk-in details on dialog close', async () => {
+  const { context, get } = await consoleFixture();
+  const title = { name: 'eventTitle' };
+  get('config').querySelectorAll = () => [title];
+  context.showConfig({ eventTitle: 'Saved', portalBaseUrl: '', picsContact: '', picsAddress: '', purgeDate: '' });
+  title.value = 'Draft';
+  get('configDialog').onclose();
+  assert.equal(title.value, 'Saved');
+  title.value = 'Draft';
+  get('configDialog').showModal = () => assert.equal(title.value, 'Saved');
+  get('settings').onclick();
+  let resets = 0;
+  get('walk').reset = () => resets++;
+  get('walkDialog').onclose();
+  assert.equal(resets, 1);
+});
+
+test('A3 labels dialogs, exposes initial tab state and identifies the round submit button', async () => {
+  const html = await readFile(new URL('../web/index.html', import.meta.url), 'utf8');
+  for (const [id, title] of Object.entries({
+    cloudDialog: 'cloudTitle', configDialog: 'configTitle', walkDialog: 'walkTitle', replacement: 'replaceTitle',
+  })) {
+    const dialog = html.match(new RegExp('<dialog id="' + id + '".*?</dialog>', 's'))?.[0] ?? '';
+    assert.match(dialog, new RegExp('^<dialog [^>]*aria-labelledby="' + title + '"'));
+    assert.ok(dialog.includes('<h3 id="' + title + '">'));
+  }
+  for (const tab of ['studio', 'desk', 'quiz', 'race']) {
+    assert.ok(html.includes('data-tab="' + tab + '" aria-pressed="' + (tab === 'studio') + '"'));
+  }
+  const form = html.match(/<form id="roundForm".*?<\/form>/s)?.[0] ?? '';
+  assert.match(form, /<button id="createRound" type="submit">建立回合<\/button>/);
+});
+
+test('A3 confirms pending cloud creation and binds fallback to the displayed round', async t => {
+  const { service } = await fixture(t);
+  const state = { ...(await service()).getAdminState(), sourceMode: 'cloud', connected: false,
+    state: 'IDLE', roundId: null, pendingCloudRoundId: 'r-pending' };
+  const { context, get, fallback } = await consoleFixture();
+  const prompts = [], calls = [];
+  let accept = false;
+  context.confirm = message => { prompts.push(message); return accept; };
+  context.fetch = async (url, options) => {
+    calls.push([url.split('/').pop(), JSON.parse(options.body)]);
+    return { ok: true, json: async () => state };
+  };
+  context.displayRace(state);
+  assert.match(get('raceConnection').textContent, /待確認建房/);
+  const source = get('sourceMode');
+  source.value = 'local-sim';
+  await source.onchange();
+  assert.equal(source.value, 'cloud');
+  await fallback.onclick();
+  assert.equal(calls.length, 0);
+  accept = true;
+  source.value = 'local-sim';
+  await source.onchange();
+  assert.deepEqual(calls.shift(), ['source-mode', { sourceMode: 'local-sim', force: true, actor: 'A3' }]);
+  await fallback.onclick();
+  const common = { fallbackMode: fallback.dataset.fallback, expectedRoundId: null, actor: 'A3' };
+  assert.deepEqual(calls.shift(), ['fallback', { ...common, abortActive: true, expectedPendingRoundId: 'r-pending' }]);
+  state.pendingCloudRoundId = null;
+  context.displayRace(state);
+  await fallback.onclick();
+  assert.deepEqual(calls.shift(), ['fallback', { ...common, abortActive: false, expectedPendingRoundId: null }]);
+  assert.equal(prompts.length, 4);
+  for (const message of prompts) assert.match(message, /建房.*待中止.*不可發布/);
+  context.fetch = async () => ({ ok: false, json: async () =>
+    ({ error: 'QUIZ_XLSX_INVALID', reason: 'XLSX_UNSAFE_ARCHIVE' }) });
+  await assert.rejects(context.api('/quiz/import', {}), /壓縮結構/);
+});
+
+test('A3 disables countdown for empty teams and only permits publication after sealing', async t => {
+  const { service, tick } = await fixture(t);
+  const race = await service();
+  const { context, get } = await consoleFixture();
   const display = () => context.displayRace(race.getAdminState());
   await race.createRound();
   display();

@@ -16,8 +16,8 @@
   <span id="cloud">連線設定檢查中</span><button id="settings" class="light">活動設定</button>
 </div></header>
 <nav><div class="wrap row" id="tabs">
-  <button data-tab="studio" aria-pressed="true">名單與製卡</button><button data-tab="desk">報到與補發</button>
-  <button data-tab="quiz">Quiz 成績與抽籤</button><button data-tab="race">飯糰大暴走</button>
+  <button data-tab="studio" aria-pressed="true">名單與製卡</button><button data-tab="desk" aria-pressed="false">報到與補發</button>
+  <button data-tab="quiz" aria-pressed="false">Quiz 成績與抽籤</button><button data-tab="race" aria-pressed="false">飯糰大暴走</button>
 </div></nav>
 <main class="wrap">
   <div class="row spread"><h2 id="title">名單與製卡</h2><label class="inline">經辦人 <input id="actor" placeholder="A3" maxlength="60"></label></div>
@@ -174,7 +174,7 @@
           <label>全場合作目標<input name="coopTarget" type="number" min="1" required value="100000"></label>
           <label>每隊最低分母<input name="minTeamDenom" type="number" min="1" required value="1"></label>
           <label class="inline"><input name="allowEmptyTeams" type="checkbox">允許零人隊</label>
-          <button>建立回合</button>
+          <button id="createRound" type="submit">建立回合</button>
         </fieldset>
       </form>
       <div class="row spread divider"><h3 id="raceState">正在讀取回合</h3><strong id="raceTotal"></strong></div>
@@ -202,16 +202,16 @@
     </div>
   </section>
 </main>
-<dialog id="cloudDialog"><form id="cloudForm" autocomplete="off">
-  <div class="row spread"><h3>雲端設定</h3><button type="button" class="light close">關閉</button></div>
+<dialog id="cloudDialog" aria-labelledby="cloudTitle"><form id="cloudForm" autocomplete="off">
+  <div class="row spread"><h3 id="cloudTitle">雲端設定</h3><button type="button" class="light close">關閉</button></div>
   <label>Worker 網址<input name="cloudBaseUrl" type="url" required placeholder="https://example.workers.dev"></label>
   <label>管理密鑰<input name="adminBearerSecret" type="password" autocomplete="new-password"></label>
   <label>玩家 HMAC 密鑰<input name="playerHmacSecret" type="password" autocomplete="new-password"></label>
   <p>密鑰留空會保留原值。更換玩家密鑰會影響已印製的遊戲卡。</p>
   <button>儲存雲端設定</button>
 </form></dialog>
-<dialog id="configDialog"><form id="config">
-  <div class="row spread"><h3>活動設定</h3><button type="button" class="light close">關閉</button></div>
+<dialog id="configDialog" aria-labelledby="configTitle"><form id="config">
+  <div class="row spread"><h3 id="configTitle">活動設定</h3><button type="button" class="light close">關閉</button></div>
   <label>活動名稱<input name="eventTitle" required></label>
   <label>個人入口網址<input name="portalBaseUrl" type="url" required></label>
   <label>Menti 參加網址<input name="mentiJoinUrl" type="url" required></label>
@@ -221,14 +221,14 @@
   <label>清理日期<input name="purgeDate" required></label>
   <button>儲存設定</button>
 </form></dialog>
-<dialog id="walkDialog"><form id="walk">
-  <div class="row spread"><h3>臨時登記</h3><button type="button" class="light close">關閉</button></div>
+<dialog id="walkDialog" aria-labelledby="walkTitle"><form id="walk">
+  <div class="row spread"><h3 id="walkTitle">臨時登記</h3><button type="button" class="light close">關閉</button></div>
   <p>只加入互動遊戲名單。請先向參加者展示收集個人資料聲明。</p>
   <label>姓名<input name="name" required></label><label>部門<input name="department"></label>
   <label>枱號<input name="tableNo" required></label><label>隊伍<select name="teamId" required></select></label>
   <button>登記並查閱</button>
 </form></dialog>
-<dialog id="replacement">
+<dialog id="replacement" aria-labelledby="replaceTitle">
   <div class="row spread"><h3 id="replaceTitle">補發遊戲卡</h3><button class="light close">關閉</button></div>
   <div id="response"></div>
 </dialog>

@@ -6,7 +6,7 @@
 
 ## 製作試聽頁
 
-在專案根目錄開啟 PowerShell，沿用本機已有的兩個 Python 3.11 環境。主程式跟[整句試音](expressive-comparison.md)使用 NumPy、SciPy、SoundFile 及 pyloudnorm，會載入已有的 `artifacts/voice-tools/`。它自動啟動 `artifacts/mc-onnx/Scripts/python.exe` 執行本機 ONNX 推理。兩者之間只傳記憶體內的合成訊號及量測資料。運算逐段進行，限制為單執行緒。
+在專案根目錄開啟 PowerShell，使用 64 位 Python 3.12。主程式跟[整句試音](expressive-comparison.md)使用 NumPy、SciPy、SoundFile 及 pyloudnorm，如已備妥便會優先載入 `artifacts/voice-tools/`。它自動啟動 `artifacts/mc-onnx/Scripts/python.exe` 執行本機 ONNX 推理。兩者之間只傳記憶體內的合成訊號及量測資料。運算逐段進行，限制為單執行緒。
 
 ~~~powershell
 python -B -X utf8 server/scripts/whole_handoff.py --out artifacts/whole-handoff-02 --similarity
@@ -16,9 +16,24 @@ python -B -X utf8 server/scripts/whole_handoff.py --out artifacts/whole-handoff-
 
 - `artifacts/demo-whole-v1/`，含完整合成清單及隔離標記。只會打開六個已鎖定 SHA-256 的公開 WAV，男女各自的元氣 × 興奮倒數、祝賀及加碼。它會核對稿件、聲線、用途及實際檔案摘要。其他場次、重新合成或替換過的內容無法當作這批示範。
 - `artifacts/llvc/KoeAI-LLVC-416.llvc.onnx`，使用與[即時變聲](live-voice-blocks.md)相同的已驗證 416 樣本圖。
-- `--similarity` 額外使用已驗證的 `artifacts/meanvc2-pilot/speaker.onnx`。只運行離線編碼器，參見 [MeanVC2 試驗](meanvc-trial.md)。未備妥該模型時，省略此選項即可製作試聽及其他量測。
+- `--similarity` 額外使用已驗證的 `artifacts/meanvc2-pilot/speaker.onnx`。MeanVC2 部分只在 CPU 運行離線說話者編碼器，參見 [MeanVC2 試驗](meanvc-trial.md)。未備妥該模型時，省略此選項即可製作試聽及其他量測。
+
+`--out` 預設為 `artifacts/whole-handoff-02`。每組輸入及目標角色各建一個 `live_voice.Stream`，同一段內每 416 個樣本延續上一次的狀態。`load_session(..., merge_state=True)` 與 `live_voice.py` 未指定自訂聲線檔的 LLVC 參考路徑一致。`metrics.json` 的 `llvc.graphSha256` 和 `llvc.mergedGraphSha256` 分別記錄原圖和合併狀態後的圖。`--similarity` 只加音色比較，十二段變聲仍用 LLVC。
 
 請直接用 Edge 或 Chrome 打開 `artifacts/whole-handoff-02/review.html`。聲音已內嵌，毋須開伺服器。舊版 `01` 沒有角色補償按鈕，可以保留作對照。重跑請將 `02` 改成新編號。即使上次中途停止，已有的資料夾亦不會被覆寫。
+
+## 即場變聲與離線對照
+
+Blackwell（`sm_120`）請按[雙環境指引](voice-production.md#blackwell-雙環境與離線準備)重建 Python 3.12 環境，勿搬用 CUDA 12.4 的舊環境。
+
+- `artifacts\mc-onnx` 二選一安裝 `server/scripts/requirements-voice.txt`（CPU）或 `server/scripts/requirements-voice-gpu.txt`（CUDA 12、cuDNN 9），分別鎖定 `onnxruntime` 或 `onnxruntime-gpu` 1.23.2。LLVC 參考圖用 CPU。即場 MeanVC2 及 ONNX 版 RVC 用 GPU 清單。
+- `artifacts\voice-gpu-py312` 另裝 PyTorch 2.7+（CUDA 12.8，`cu128`），供離線合成、對齊或 PyTorch 版 RVC 使用。即場用 `rvc-pth-v2` 還要裝 GPU 清單及 RVC 執行程式，並用 `-VoicePython` 指定該環境。
+
+啟動器預設 `-VoiceEngine llvc`。`-Inference` 只接受 `auto`（預設）或 `cpu`。選 `meanvc2-cuda` 或 `rvc-cuda` 須用 `auto`，後者須提供 `-Profiles`。MeanVC2 可指定 `-MeanvcModels`、`-MeanvcAnchors` 和 `-MeanvcSteps`（1 或 2，預設 2）。`-MeanvcAnchors` 與 `-Profiles` 互斥。
+
+即場 MeanVC2 預設由 CPU 跑 int8 內容編碼器（1 至 4 條執行緒），CUDA 跑 flow 和聲碼器。模型核對長度和 SHA-256 後，直接用同一份位元組建立推理工作階段。引擎用 float64 核對音色向量範數，保留 float32 原值。離線 `--similarity` 另將向量轉成 float64，正規化後才計餘弦相似度。獨立量度工具 `server/scripts/meanvc_engine.py` 預設 `--provider cpu`，用 `--provider cuda` 才會預設混合推理。`--encoder-provider`（`cpu` 或 `cuda`）及 `--encoder-threads`（1 至 8）只供該工具調整。
+
+靜音閘按每塊 640 個樣本（40 ms）限幅後的輸入，以 float64 計算 RMS。達 0.004 開閘，淡入 10 ms。低於 0.002 持續耗盡 320 ms 保持時間後，下一個低電平區塊開始淡出 80 ms。靜段仍推進模型狀態及檢查原咪直通。`Voice` 的 `gate_open_rms`、`gate_close_rms`、`gate_hold_ms`、`gate_attack_ms` 和 `gate_release_ms` 可調整上述設定，沒有相應的環境變數或命令列開關。
 
 ## 四次短聽
 
@@ -36,7 +51,7 @@ python -B -X utf8 server/scripts/whole_handoff.py --out artifacts/whole-handoff-
 - 「接咪音量調整」預設 0 dB，範圍 −6 至 +6 dB，每格 0.5 dB。收好尾音，按 Shift + B 交回。停聲後再調數值，按「套用接咪音量」，確認兩個後台都見到目前聲線與相同 dB 值。下一次接咪才生效。如果投影仍顯示舊值，請先核對裝置及操作台同步。
 - 只會改變該聲線經變聲後送到舞台壓縮器的訊號。姓名、全句、影片、備援及其他聲線不變。當前角色與下一個待切換角色不同時，校準以實際上場的聲線為準。兩台同時送出不同數值時，投影只接受該次設定版本的第一個有效請求。
 - 上次校準只留在目前主投影。換咪、輸出、預設音訊裝置或重載後要再試。遇上失聯或急停，先核對後台再接手。聲線或增益改動不會自動開咪。
-- 本批 12 段變聲比同稿預製聲細約 3.3 至 6.7 LU。這是選取比較點的依據。跨聲線轉換有時仍保留輸入者的音色，請先配平試聽，再做真人盲測。增益不能解決錯音或音色不一致。
+- 原試聽批次的 12 段變聲比同稿預製聲細約 3.3 至 6.7 LU。這是選取比較點的依據。跨聲線轉換有時仍保留輸入者的音色，請先配平試聽，再做真人盲測。增益不能解決錯音或音色不一致。
 
 用以下指令檢查真實網頁、兩個控制台、變聲服務及虛擬裝置。須有[配對環境](e2e-matrix.md)和已核對的公開試音。輸出目錄須未存在。
 
@@ -54,13 +69,13 @@ python -B -X utf8 e2e/voice_trim.py --dist artifacts/e2e-static --out artifacts/
 | --- | --- |
 | 原音量 | 變聲採用既有 `live_voice.Stream`，每次接手重設狀態，保留音高、等化、內置女聲 +0.9 dB／男聲 +3.3 dB 及原有峰值限制。沒有額外補償或咪原聲混入。 |
 | 角色補償 | `compensation.targetsDb` 列出各角色的固定試聽增益。每段的 `fixedGainDb` 記錄額外增益，預製為 0。`fixedDeltaLu` 和 `fixedPeakDb` 顯示增益後、壓縮前的預期響度差及峰值。舞台壓縮後的實際聽感仍要覆聽。 |
-| 舞台路徑 | 24 kHz 預製檔用多相濾波近似瀏覽器解碼至 48 kHz。模擬咪依 `voiceWorklet.js` 每三個樣本取平均至 16 kHz，變聲後按同樣方式線性插值回 48 kHz。兩路主增益均為 1。可選 Web Audio 壓縮器沿用 `mcAudio.js` 的 −6 dB 門檻、3 dB 轉折、14 比 1、2 ms 起動及 120 ms 釋放。未模擬硬件、消噪、網路排程及緩衝。 |
+| 舞台路徑 | 24 kHz 預製檔用多相濾波近似瀏覽器解碼至 48 kHz。模擬咪沿用 `voiceWorklet.js` 的 48 kHz 路徑，以 72 抽頭窗化 sinc FIR 降至 16 kHz，變聲後用三相 FIR（每相 24 抽頭）升回 48 kHz，截止頻率均為 6.8 kHz。兩路主增益均為 1。可選 Web Audio 壓縮器沿用 `mcAudio.js` 的 −6 dB 門檻、3 dB 轉折、14 比 1、2 ms 起動及 120 ms 釋放。未模擬硬件、消噪、網路排程及緩衝。 |
 | LUFS 及 dBTP | 整段綜合響度、四倍超取樣估算真峰值，均取自舞台壓縮前。接咪落差以目標角色同句預製為零點。絕對值超過 1 LU 會提示覆聽。配平時共用 −23 LUFS 目標，若有任何一段可能超過 −1.5 dBTP，則所有片段一起調低目標。 |
 | 基頻與時序 | 以 10 ms 步距估算有聲段基頻，列出第 10、50、90 百分位及其跨度。起音按連續兩格 5 ms RMS 超過 −42 dBFS 估算，跟各自合成輸入對照。LLVC 處理時間量度每次 416 樣本呼叫的 P50、P95 及最大值，包括末端補零保留尾音。基頻估算可能遇到倍頻誤差，不能直接判定字調、感情或真人延遲。 |
 | 聲線參考 | 同聲線三句各自取 `anchorSha256`，沒有指定參考時取 `sourceSha256`。檢查是否共用同一摘要、參考句是否在這批之中、兩聲線有否重疊。若不一致，頁面會指出。這是來源紀錄檢查，不能證明聽感。 |
 | 音色相似度 | 每段對照兩把預製聲各自其餘兩句的平均餘弦相似度，排除同稿。差值為目標減另一角色，配合預製基準及盲聽解讀。只輸出合成樣本的分數，不保存特徵向量，不設身份或通過門檻。 |
 
-只想檢查程式邏輯，可執行 `python -B -X utf8 server/scripts/test_whole_handoff.py -v`。測試使用虛構清單及數字，毋須音訊依賴或任何模型。
+只想檢查程式邏輯，可執行 `python -B -X utf8 server/scripts/test_whole_handoff.py -v`。測試需要 NumPy，使用虛構清單及數字，毋須模型、瀏覽器或現場裝置。
 
 ## 離線瀏覽器驗證
 

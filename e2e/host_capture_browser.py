@@ -5,14 +5,18 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import socket
+import subprocess
 import sys
 import time
 
-from playwright.sync_api import sync_playwright
+if __package__:
+    from .local_page import wait_local
+else:
+    from local_page import wait_local
 
-from rehearsal import EDGE, ROOT, free_port, start, stop
-from local_page import wait_local
-
+ROOT = Path(__file__).resolve().parents[1]
+EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
 sys.path.insert(0,str(ROOT/"server/scripts"))
 try:
     import host_pairs as jury
@@ -279,24 +283,79 @@ def exercise(ctx, url, out, takes, clips, process):
                 gapFailuresClosed=2, originalPreserved=True, votes=0)
 
 
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def stop(process):
+    # EOF tells host_capture to shut down its own LLVC worker first.
+    try:
+        process.stdin.close()
+    except BrokenPipeError:
+        pass
+    if process.poll() is not None:
+        return
+    try:
+        process.wait(timeout=12)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if sys.platform == "win32":
+        # Terminating the parent alone would orphan the converter on Windows.
+        try:
+            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                           timeout=5, check=False, stdout=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def wait_ready(process, log):
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline and process.poll() is None:
+        if b'"ready": true' in log.read_bytes():
+            return
+        time.sleep(.1)
+    raise RuntimeError(f"Capture service failed to start, see {log}")
+
+
 def main():
+    if not __debug__:
+        raise SystemExit("Run without -O")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run",required=True,help="New TEST run number")
     parser.add_argument("--voice-python",type=Path,default=ART/"mc-onnx/Scripts/python.exe")
     args=parser.parse_args()
-    if not __debug__ or not re.fullmatch("[0-9]{2,4}",args.run):
+    if not re.fullmatch("[0-9]{2,4}",args.run):
         parser.error("Choose a numerical test run")
     out=ART/("host-capture-TEST-"+args.run)
     takes=ART/("host-takes-TEST-"+args.run+".json")
     if out.exists() or takes.exists() or takes.resolve()!=takes or out.resolve()!=out:
         parser.error("Use a new test number")
+    from playwright.sync_api import sync_playwright
+
     port,vc=free_port(),free_port()
     assert port!=vc
     clips=fixtures()
     out.mkdir()
-    service=start([str(args.voice_python),"-B","-u","-X","utf8","server/scripts/host_capture.py",
-                   "--test-only","--port",str(port),"--voice-port",str(vc)],ROOT,out/"desk.log",ready='"ready": true')
+    log = out / "desk.log"
+    command = [str(args.voice_python), "-B", "-u", "-X", "utf8", "server/scripts/host_capture.py",
+               "--test-only", "--port", str(port), "--voice-port", str(vc)]
+    with log.open("xb") as output:
+        service = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=output,
+                                   stderr=subprocess.STDOUT)
     try:
+        wait_ready(service, log)
         with sync_playwright() as api:
             browser=api.chromium.launch(headless=True, executable_path=str(EDGE) if EDGE.exists() else None,
                 args=["--mute-audio","--use-fake-device-for-media-stream","--disable-background-networking",

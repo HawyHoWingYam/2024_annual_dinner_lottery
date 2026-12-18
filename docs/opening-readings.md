@@ -24,6 +24,8 @@
 
 ## 重製合成試音
 
+呢一批固定用 CPU 跑 VoxCPM2，沿用 Python 3.12 和 llama.cpp `b13171`，預設種子 `76`、3 條執行緒，每句上限 160 個 token。要用 Blackwell 工作站另製版本，可參閱[聲音製作](voice-production.md)的 `render_voice_gpu.py` 八個後端和 `align_visemes.py --backend ctc` 嘴形對齊做法。
+
 沿用[同稿比較](delivery-lab.md)的本機工具、指定版本及兩段已驗證的合成聲音。先準備 `demo-speech-v1` 及 v3。無須真人錄音或上網。原始合成、試音和備選目錄均留在 `artifacts/`。同一批可以接續生成，已輸出的比較頁則不會覆寫。
 
 ~~~powershell

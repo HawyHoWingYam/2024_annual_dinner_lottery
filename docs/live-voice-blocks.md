@@ -1,6 +1,16 @@
 # LLVC 參考聲線的分塊與延遲
 
-內置試聲使用 **16 kHz、416 點、每段 26 毫秒**。原本的 832 點版本每段需要收集 52 毫秒資料。縮短分塊可以提早開始處理，代價是每秒執行更多次推理。這個數值只代表分塊長度。從咪高峰到喇叭還有收音、模型處理、變聲緩衝、瀏覽器和音響設備的延遲。
+內置 `llvc` 試聲使用 **16 kHz、416 點、每段 26 毫秒**。原本的 832 點版本每段需要收集 52 毫秒資料。縮短分塊可以提早開始處理，代價是每秒執行更多次推理。這個數值只代表分塊長度。從咪高峰到喇叭還有收音、模型處理、變聲緩衝、瀏覽器和音響設備的延遲。
+
+## 2026-12-18 更新（19d4f76）
+
+啟動後先核對 `/health` 的 `engine` 和 `provider`，再按所選聲線檢查分塊。
+
+- `llvc` 是預設引擎。下文的 416 點、26 毫秒及 CPU 量度適用於內置 LLVC 參考聲線。
+- `meanvc2-cuda` 預設用 CPU 編碼內容，CUDA 跑流模型和聲碼器。步數看 `steps`，量度方法見[角色音色試驗](meanvc-trial.md)。
+- `rvc-cuda` 須用已鎖定的聲線設定檔，採用對稱的 SOLA 初始化。先看 `formantApplied` 是否為 `true`，才確認已套用共振峰處理，詳見[聲音製作](voice-production.md)。
+
+[離線接咪工具](../server/scripts/whole_handoff.py) 與正式 LLVC 同樣用 `merge_state=True`，並記錄 `mergedGraphSha256`。轉換限時 300 秒。輸出先寫入暫存目錄，完成後才以原子操作發佈，發佈失敗時回復原有目錄。
 
 ## 緩衝與實際聽感
 
@@ -27,7 +37,7 @@
 
 這份原圖的輸入卷積每 16 點前進一幀，解碼器每 13 幀處理一組。208、416、832 點分別包含 1、2、4 個完整組別。輸入仍保留左、右各 16 點上下文。四組跨段狀態 `encoder`、`decoder`、`synthesis`、`prenet` 依次傳給下一段，解碼器狀態仍為 `[1,2,13,256]`。
 
-[離線產生工具](../server/scripts/llvc_blocks.py)只接受上表的原檔。它核對唯一的輸入描述，改動 `pcm.shape[2]` 的兩個位元組，再驗證整份輸出的雜湊。416 點副本的輸入長度為 448，208 點實驗副本則為 240。產生工具只需要 Python 標準庫。獨立測試會用 ONNX 1.18 完整檢查模型，再將這個長度改回 864，驗證還原的整份檔案與原檔逐位元組相同。模型運行仍使用 ONNX Runtime 的 CPU 執行器。
+[離線產生工具](../server/scripts/llvc_blocks.py)只接受上表的原檔。它核對唯一的輸入描述，改動 `pcm.shape[2]` 的兩個位元組，再驗證整份輸出的雜湊。416 點副本的輸入長度為 448，208 點實驗副本則為 240。產生工具只需要 Python 標準庫。獨立測試會用 ONNX 1.18 完整檢查模型，再將這個長度改回 864，驗證還原的整份檔案與原檔逐位元組相同。內置 `llvc` 模型運行仍使用 ONNX Runtime 的 CPU 執行器。
 
 ## 本機對照
 
@@ -53,7 +63,7 @@
 
 ## 重現
 
-在專案根目錄使用已有的本機 Python 環境。第一個命令在 `artifacts/llvc-block-lab/` 產生 416 和 208 點測試副本，不會更改服務設定。ONNX 完整檢查是選用測試，只在環境有 `onnx` 或已準備 `artifacts/graph-tools` 時執行。
+在專案根目錄使用本機 Python 3.12 環境（`artifacts\mc-onnx`）。LLVC 對照工具在本機載入 ONNX Runtime。第一個命令在 `artifacts/llvc-block-lab/` 產生 416 和 208 點測試副本，不會更改服務設定。ONNX 完整檢查是選用測試，只在環境有 `onnx` 或已準備 `artifacts/graph-tools` 時執行。
 
 ```powershell
 $py = ".\artifacts\mc-onnx\Scripts\python.exe"
@@ -79,7 +89,7 @@ $out = "artifacts/llvc-block-lab/comparison-" + (Get-Date -Format "yyyyMMdd-HHmm
 | 原版 | 14.49 | 11.07 | 23.23 | 26.60 | 1 / 120 |
 | 狀態合併 | 7.44 | 5.58 | 13.06 | 15.29 | 0 / 120 |
 
-下列指令只用於對照。第一行在 `artifacts/llvc-state-lab/` 產生實驗檔，已有時直接跑第二行。正式主程式不會讀取這個實驗目錄。[離線接咪頁](whole-handoff.md)使用未合併的已核對副本，保留對照的處理數據。接咪時仍須按實際咪及輸出校準音量。
+下列指令只用於對照。第一行在 `artifacts/llvc-state-lab/` 產生實驗檔，已有時直接跑第二行。正式主程式不會讀取這個實驗目錄。[離線接咪頁](whole-handoff.md)與正式 LLVC 使用相同的合併狀態圖，詳見上方更新。接咪時仍須按實際咪及輸出校準音量。
 
 ~~~powershell
 python -B server/scripts/llvc_state.py

@@ -67,6 +67,7 @@ function Start-BridgeProcess($File, [string[]]$Tokens, $Environment, [switch]$Ca
     }
     $info.Arguments = $Tokens -join ' '
     if ($File -match '\.(cmd|bat)$') {
+        if ($File -match '["\r\n]') { throw 'Invalid batch tool path.' }
         $info.FileName = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
         $info.EnvironmentVariables['BRIDGE_BATCH'] = $File
         $info.Arguments = '/d /v:off /s /c ""%BRIDGE_BATCH%" ' + $info.Arguments + '"'

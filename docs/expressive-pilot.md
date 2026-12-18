@@ -4,7 +4,7 @@
 
 ## 先預覽
 
-在專案根目錄用 PowerShell 執行。預覽需要 Python 3.11 或以上及 Node.js 22 或以上，毋須 Python 額外套件、模型或網絡。預覽只列出計劃，指定參考檔時也會核對其來源。
+在專案根目錄用 PowerShell 執行。預覽建議沿用專案的 Python 3.12，另需 Node.js 22 或以上，毋須 Python 額外套件、模型或網絡。預覽只列出計劃，指定參考檔時也會核對其來源。
 
 ```powershell
 python -B server/scripts/expressive_pilot.py --dry-run
@@ -107,7 +107,13 @@ Get-ChildItem -Path 'artifacts/expressive-pilot/*/run.json' | ForEach-Object {
 - `failed`、`timeout`、`interrupted`、未完成的 `running`、缺檔或校驗失敗都會保留原目錄。待上一次程序已停止後重跑，工具會另開新目錄。某條失敗時仍會繼續餘下批次。整批完成回傳 0，執行或校驗失敗回傳 1，參數錯誤回傳 2，手動中止回傳 130。
 - `ok` 只表示程序成功及 WAV 結構可讀。等音量比較、粵語咬字、數拍、說話自然度、角色一致性和完整收尾仍需另行試聽。請保留原檔，在另一目錄製作比較版本。
 
-另一條[指定角色音色的 CPU 轉換試驗](meanvc-trial.md)只接受本工具核實的無參考樣本，未接上即時變聲。在本機最快的試驗組合，每 40 ms 輸入仍需約 60 至 69 ms 處理。
+另一條[指定角色音色的 CPU 轉換試驗](meanvc-trial.md)只接受本工具核實的無參考樣本。2026-12-14 在 Intel i7-1355U、16 GB 綵排機上最快的試驗組合，每 40 ms 輸入仍需約 60 至 69 ms 處理。
+
+## 2026-12-18 更新（19d4f76）
+
+[整句試音工具](../server/scripts/expressive_pilot.py) 組合指令時會先取模型、投影器和參考聲檔的相對路徑。若檔案與工作目錄分屬不同磁碟機，`os.path.relpath()` 拋出 `ValueError` 時便改用解析後的絕對路徑（`b3cdfc5`）。原有的資產及來源核對照常執行。
+
+即時主持已可用 `.\start-show.ps1 -VoiceEngine meanvc2-cuda -Inference auto`。CPU 負責內容編碼，CUDA 跑流模型和聲碼器。RTX 5060 Ti 閒置時，兩步（`steps=2`）的合成訊號引擎處理時間 P95 為 14.83 ms。詳見[角色音色試驗](meanvc-trial.md#rtx-5060-ti-16gb-混合運算)和[聲音製作](voice-production.md)。
 
 ## 隔離測試
 

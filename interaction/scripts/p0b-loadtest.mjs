@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import WebSocket from 'ws';
 import { signSeatToken, TEAM_IDS } from '../cloud/src/hmac.js';
 
-const usage = [
+export const usage = [
   'P0B — single RaceRoom load gate (dedicated Cloudflare Free TEST account only)',
   'node interaction/scripts/p0b-loadtest.mjs [options]',
   '  --url <origin>           http://127.0.0.1:8787 (default) or https://...',
@@ -17,35 +19,146 @@ const usage = [
   '  --hmac-secret <secret>   defaults to PLAYER_HMAC_SECRET',
   '  --zero-team              also attempt a countdown before anyone joins',
   '  --fast                   1.5s countdown / 6s play / 1.5s grace',
+  '  --dry-run                validate without connecting or writing a report',
+  '  --max-p95-ms <ms>        batch ACK p95 limit (default 1000)',
+  '  --max-ack-ms <ms>        batch ACK maximum (default 3000, fast 1500)',
   '  --json                   output JSON only',
   '  --out <file>             also save a JSON report (no credentials)',
   '  --help                   print this message',
 ].join('\n');
 
-function options() {
+function latencyLimits({ fast, maxP95Ms, maxAckMs }) {
+  return { p95LimitMs: maxP95Ms ?? 1000, maxLimitMs: maxAckMs ?? (fast ? 1500 : 3000) };
+}
+
+export function parseCliOptions(argv = process.argv.slice(2), env = process.env) {
+  if (argv.includes('--help')) return { help: true };
   const string = { type: 'string' };
   const flag = { type: 'boolean' };
-  const { values } = parseArgs({ options: {
-    url: string, players: string, rounds: string, mode: string, 'admin-secret': string,
-    'hmac-secret': string, fast: flag, 'zero-team': flag, json: flag, out: string, help: flag,
-  } });
-  if (values.help) return { help: true };
-  const origin = new URL(values.url ?? 'http://127.0.0.1:8787');
-  const local = ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname);
-  assert(origin.protocol === 'https:' || (local && origin.protocol === 'http:'), 'Use HTTPS outside loopback');
-  assert(!origin.username && !origin.password && origin.pathname === '/' && !origin.search && !origin.hash,
-    'Use an origin without path, credentials, query or fragment');
-  const players = Number(values.players ?? 700);
-  const rounds = Number(values.rounds ?? 3);
+  let values;
+  try {
+    ({ values } = parseArgs({ args: argv, options: {
+      url: string, players: string, rounds: string, mode: string, 'admin-secret': string,
+      'hmac-secret': string, fast: flag, 'zero-team': flag, json: flag, out: string, help: flag,
+      'dry-run': flag, 'max-p95-ms': string, 'max-ack-ms': string,
+    } }));
+  } catch (error) {
+    // parseArgs may include untrusted option values in its diagnostic.
+    throw new Error(error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION'
+      ? 'Unknown option. Run with --help for usage.' : 'Invalid arguments. Run with --help for usage.');
+  }
+  const raw = values.url ?? 'http://127.0.0.1:8787';
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('Invalid --url: expected an absolute origin');
+  }
+  const local = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  assert(url.protocol === 'https:' || (local && url.protocol === 'http:'), 'Use HTTPS outside loopback');
+  assert(/^https?:\/\/[^/?#@\\\s]+\/?$/i.test(raw), 'Use an origin without path, credentials, query or fragment');
+  function integer(name, fallback, min = 1) {
+    const value = values[name];
+    if (value === undefined) return fallback;
+    assert(/^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= min,
+      '--' + name + ' must be an integer >= ' + min);
+    return Number(value);
+  }
+  const fast = !!values.fast;
+  const players = integer('players', 700, 6);
+  const rounds = integer('rounds', 3);
+  const defaults = latencyLimits({ fast });
+  const maxP95Ms = integer('max-p95-ms', defaults.p95LimitMs);
+  const maxAckMs = integer('max-ack-ms', defaults.maxLimitMs);
   const mode = values.mode ?? 'race';
-  assert(Number.isSafeInteger(players) && players >= 6, 'At least six players required');
-  assert(Number.isSafeInteger(rounds) && rounds >= 1, 'Invalid round count');
-  assert(['race', 'charge', 'coop'].includes(mode), 'Invalid mode');
-  const admin = values['admin-secret'] ?? process.env.ADMIN_BEARER_SECRET;
-  const hmac = values['hmac-secret'] ?? process.env.PLAYER_HMAC_SECRET;
-  assert(admin && hmac, 'Set ADMIN_BEARER_SECRET and PLAYER_HMAC_SECRET (see --help)');
-  return { origin: origin.origin, players, rounds, mode, admin, hmac, fast: !!values.fast,
-    zeroTeam: values['zero-team'], json: values.json, out: values.out };
+  assert(['race', 'charge', 'coop'].includes(mode), 'Invalid --mode');
+  assert(values.out === undefined || values.out.trim(), '--out requires a path');
+  const admin = values['admin-secret'] ?? env.ADMIN_BEARER_SECRET;
+  const hmac = values['hmac-secret'] ?? env.PLAYER_HMAC_SECRET;
+  assert(admin?.trim(), 'Set ADMIN_BEARER_SECRET or --admin-secret');
+  assert(hmac?.trim(), 'Set PLAYER_HMAC_SECRET or --hmac-secret');
+  return { origin: url.origin, players, rounds, mode, admin, hmac, fast, maxP95Ms, maxAckMs,
+    zeroTeam: !!values['zero-team'], json: !!values.json, out: values.out, dryRun: !!values['dry-run'] };
+}
+
+export function roundSettings(fast) {
+  return fast
+    ? { countdownMs: 1500, durationMs: 6000, batchIntervalMs: 1000, graceMs: 1500 }
+    : { countdownMs: 5000, durationMs: 30000, batchIntervalMs: 5000, graceMs: 3000 };
+}
+
+export function summarizeLatencies(latencies) {
+  const sorted = [...latencies].sort((a, b) => a - b);
+  const sampleCount = sorted.length;
+  const rank = p => sampleCount ? Math.ceil(sorted[Math.ceil(p * sampleCount) - 1]) : null;
+  return { sampleCount, p50Ms: rank(.5), p95Ms: rank(.95), maxMs: rank(1) };
+}
+
+export function evaluateP0BGates({ counts, seconds, latencies, fast = false, maxP95Ms, maxAckMs }) {
+  const dailyLimitEach = 100000;
+  const fivePercentCap = 5000;
+  const rowsWrittenTarget = 1500;
+  const activeDurationGBsDailyLimit = 13000;
+  const duration = seconds * 0.125;
+  const belowCap = n => n >= 0 && n < fivePercentCap;
+  const workerUnderFivePercent = belowCap(counts.workerRequests);
+  const doUnderFivePercent = belowCap(counts.doBillableRequests);
+  const rowsUnderFivePercent = belowCap(counts.rowsWritten);
+  const rowsUnderTarget = counts.rowsWritten >= 0 && counts.rowsWritten < rowsWrittenTarget;
+  const underFivePercent = workerUnderFivePercent && doUnderFivePercent && rowsUnderFivePercent;
+  const underDailyCaps = [counts.workerRequests, counts.doBillableRequests, counts.rowsWritten]
+    .every(n => n >= 0 && n <= dailyLimitEach);
+  const activeDurationUnderDailyCap = duration < activeDurationGBsDailyLimit;
+  const cloudflareFreeQuota = {
+    ...counts, dailyLimitEach, fivePercentCap, rowsWrittenTarget, activeDurationGBsDailyLimit,
+    activeDurationGBsUpperEstimate: Number(duration.toFixed(3)), activeDurationUnderDailyCap,
+    workerUnderFivePercent, doUnderFivePercent, rowsUnderFivePercent, rowsUnderTarget,
+    underFivePercent, underDailyCaps, pass: underFivePercent && underDailyCaps && activeDurationUnderDailyCap,
+  };
+  const stats = summarizeLatencies(latencies);
+  const { p95LimitMs, maxLimitMs } = latencyLimits({ fast, maxP95Ms, maxAckMs });
+  const p95Pass = stats.p95Ms !== null && stats.p95Ms <= p95LimitMs;
+  const maxPass = stats.maxMs !== null && stats.maxMs <= maxLimitMs;
+  const latency = { ...stats, p95LimitMs, maxLimitMs, p95Pass, maxPass,
+    pass: stats.sampleCount > 0 && p95Pass && maxPass };
+  return { cloudflareFreeQuota, latency, overallPass: cloudflareFreeQuota.pass && latency.pass };
+}
+
+function checkPublic(msg, state, result, label) {
+  assert.equal(msg.state, state, label + ' state');
+  assert.equal('telemetry' in msg, false, label + ' leaked telemetry');
+  assert.doesNotMatch(JSON.stringify(msg), /seatNonce|revokedMinVer|connEpoch/, label + ' leaked private fields');
+  assert.deepEqual(msg.sealedResult, result, label + ' sealedResult');
+}
+
+function checkSealed(admin, publicState, payloads, result) {
+  assert.equal(admin.state, 'SEALED');
+  assert.equal(admin.roundId, result.roundId);
+  assert.equal(admin.mode, result.mode);
+  assert.deepEqual(admin.teams, result.teams);
+  assert.deepEqual(admin.sealedResult, result, 'admin SEALED sealedResult');
+  checkPublic(publicState, 'SEALED', null, 'public SEALED');
+  for (const [i, messages] of payloads.entries()) {
+    for (const state of ['COUNTDOWN', 'RUNNING', 'SETTLING', 'SEALED']) {
+      assert(messages.has(state), 'missing ' + state + ' broadcast for player ' + i);
+      checkPublic(messages.get(state), state, null, 'player ' + i + ' ' + state);
+    }
+  }
+}
+
+export function assertPostSealedSnapshots({ adminSealed, publicSealed, publicPublished, adminPublished,
+  playerStatePayloads = [], expectedResult }) {
+  checkSealed(adminSealed, publicSealed, playerStatePayloads, expectedResult);
+  checkPublic(publicPublished, 'PUBLISHED', expectedResult, 'public PUBLISHED');
+  if (adminPublished !== undefined) {
+    assert.equal(adminPublished.state, 'PUBLISHED');
+    assert.deepEqual(adminPublished.sealedResult, expectedResult, 'admin PUBLISHED sealedResult');
+  }
+  for (const [i, messages] of playerStatePayloads.entries()) {
+    if (messages.has('PUBLISHED')) {
+      checkPublic(messages.get('PUBLISHED'), 'PUBLISHED', expectedResult, 'player ' + i + ' PUBLISHED');
+    }
+  }
 }
 
 function timeout(promise, label, ms = 10000) {
@@ -72,7 +185,7 @@ async function makePlayer(index, round, secret) {
 }
 
 // Independent oracle, with no imports from the engine or reliance on its ACKs.
-function expected(players, mode) {
+export function expected(players, mode) {
   const teams = {};
   let coopTotal = 0;
   for (const teamId of TEAM_IDS) {
@@ -103,10 +216,11 @@ function expected(players, mode) {
 }
 
 class PlayerSocket {
-  constructor(run, token, states = new Set()) {
+  constructor(run, token, previous) {
     this.run = run;
     this.ws = run.socket(token);
-    this.states = states;
+    this.states = previous?.states ?? new Set();
+    this.statePayloads = previous?.statePayloads ?? new Map();
     this.closed = new Promise(resolve => this.ws.on('close', (code, reason) => {
       resolve({ code, reason: reason.toString() });
       this.pending?.reject(new Error('Socket closed before reply (' + code + ')'));
@@ -114,8 +228,10 @@ class PlayerSocket {
     this.ws.on('error', err => this.pending?.reject(err));
     this.ws.on('message', data => {
       const msg = JSON.parse(data.toString());
-      if (msg.type === 'state') this.states.add(msg.state);
-      else if (msg.type === 'hello' || msg.type === 'ack') this.pending?.resolve(msg);
+      if (msg.type === 'state') {
+        this.states.add(msg.state);
+        this.statePayloads.set(msg.state, msg);
+      } else if (msg.type === 'hello' || msg.type === 'ack') this.pending?.resolve(msg);
     });
   }
 
@@ -139,7 +255,7 @@ class PlayerSocket {
   }
 }
 
-class LoadRun {
+export class LoadRun {
   constructor(config) {
     this.config = config;
     this.dynamic = 0;
@@ -162,6 +278,14 @@ class LoadRun {
       method: body ? 'POST' : 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(15000),
       body: body ? JSON.stringify(body) : undefined,
     });
+    let data;
+    if (path !== '/') {
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error(path + ' returned non-JSON body (HTTP ' + response.status + ')');
+      }
+    }
     assert.equal(response.status, status, path + ' HTTP ' + response.status + ' (expected ' + status + ')');
     if (path === '/') {
       assert.match(response.headers.get('content-type') ?? '', /text\/html/);
@@ -169,7 +293,7 @@ class LoadRun {
       return;
     }
     assert.match(response.headers.get('cache-control') ?? '', /no-store/);
-    return response.json();
+    return data;
   }
 
   admin(name, fields = {}, status = 200) {
@@ -269,14 +393,14 @@ class LoadRun {
     const outOfOrder = index >= 20 && index < 25;
     for (const seq of batchNumbers) {
       if ((seq === 3 && index < 20) || (seq === 1 && outOfOrder)) continue;
-      const jitter = this.config.fast ? 500 : seq === 6 ? 2000 : 2500;
+      const jitter = this.config.fast ? 500 : seq === 6 ? 1500 : 2500;
       await waitUntil(start + seq * clock.batchIntervalMs + Math.random() * jitter);
       if (this.cancelled) return;
       await accept(seq, seq === 4 && index < 20 ? [{ seq: 3, delta: taps[3] }] : []);
       if (seq === 2 && outOfOrder) await accept(1);
       if (seq === 2 && index < 10) {
         const previous = player.peer;
-        const next = player.peer = new PlayerSocket(this, player.token, previous.states);
+        const next = player.peer = new PlayerSocket(this, player.token, previous);
         const hello = await next.request();
         assert.equal(hello.state, 'RUNNING');
         assert.equal(hello.connEpoch, player.epoch + 1);
@@ -300,9 +424,7 @@ class LoadRun {
   async round(number) {
     const config = this.config;
     const roundId = this.roundId = randomUUID();
-    const settings = config.fast
-      ? { countdownMs: 1500, durationMs: 6000, batchIntervalMs: 1000, graceMs: 1500 }
-      : { countdownMs: 5000, durationMs: 30000, batchIntervalMs: 5000, graceMs: 3000 };
+    const settings = roundSettings(config.fast);
     const players = await Promise.all(Array.from({ length: config.players },
       (_, i) => makePlayer(i, number, config.hmac)));
     const oracle = expected(players, config.mode);
@@ -331,13 +453,9 @@ class LoadRun {
       }));
 
       const snapshot = await this.snapshot();
-      assert.equal(snapshot.state, 'SEALED');
-      assert.equal(snapshot.roundId, roundId);
-      assert.equal(snapshot.mode, config.mode);
-      assert.deepEqual(snapshot.teams, oracle.teams);
-      assert.deepEqual(snapshot.sealedResult, {
+      const expectedResult = {
         roundId, mode: config.mode, sealAt: clock.sealAt, version: roundId + '@' + clock.sealAt, ...oracle,
-      });
+      };
       const stats = snapshot.telemetry;
       assert.equal(stats.connectedSockets, players.length);
       assert.equal(stats.clampedBatches - before.clampedBatches, 5);
@@ -346,20 +464,20 @@ class LoadRun {
       assert.equal(stats.revocationCount - before.revocationCount, 1);
       assert.equal(stats.wsAccepted - before.wsAccepted, players.length + Math.min(players.length, 10) + 1);
       const publicState = await this.http('/api/public/state');
-      assert.equal('telemetry' in publicState, false);
-      assert.doesNotMatch(JSON.stringify(publicState), /seatNonce|revokedMinVer|connEpoch/);
-      assert.equal(publicState.sealedResult, null);
       const deadline = Date.now() + 2000;
       while (players.some(p => !p.peer.states.has('SEALED')) && Date.now() < deadline) await sleep(25);
-      for (const player of players) {
-        for (const phase of ['COUNTDOWN', 'RUNNING', 'SETTLING', 'SEALED']) {
-          assert(player.peer.states.has(phase), 'missing ' + phase + ' broadcast for player ' + player.index);
-        }
-      }
+      const playerStatePayloads = players.map(p => p.peer.statePayloads);
+      checkSealed(snapshot, publicState, playerStatePayloads, expectedResult);
+      assert(players.every(p => !p.peer.states.has('PUBLISHED')), 'Premature PUBLISHED broadcast');
       assert.equal((await this.admin('publish')).state, 'PUBLISHED');
       published = true;
       const publishedPublic = await this.http('/api/public/state');
-      assert.deepEqual(publishedPublic.sealedResult, snapshot.sealedResult);
+      const publishedAdmin = await this.snapshot();
+      const publishDeadline = Date.now() + 1500;
+      while (Date.now() < publishDeadline && players.some(({ peer }) =>
+        !peer.states.has('PUBLISHED') && peer.ws.readyState !== WebSocket.CLOSED)) await sleep(25);
+      assertPostSealedSnapshots({ adminSealed: snapshot, publicSealed: publicState, publicPublished: publishedPublic,
+        adminPublished: publishedAdmin, playerStatePayloads, expectedResult });
       this.results.push({ roundId, players: players.length, exact: true,
         takeovers: Math.min(players.length, 10), piggybacks: Math.min(players.length, 20),
         reordered: Math.min(5, Math.max(0, players.length - 20)), duplicateRetries: 5,
@@ -390,6 +508,8 @@ class LoadRun {
     const frames = delta('wsMessagesIn');
     assert.equal(frames, this.frames, 'inbound WS telemetry');
     const alarmInvocations = delta('alarmInvocations');
+    const alarmSkips = (final.telemetry.alarmSkips ?? 0) - (baseline.telemetry.alarmSkips ?? 0);
+    assert(Number.isSafeInteger(alarmSkips) && alarmSkips >= 0, 'invalid alarmSkips telemetry');
     const sqliteWrites = delta('sqliteWrites');
     const alarmWrites = delta('alarmWrites');
     assert(alarmInvocations >= rounds && alarmWrites >= rounds, 'missing alarm telemetry');
@@ -397,52 +517,66 @@ class LoadRun {
     const seconds = (Date.now() - started) / 1000;
     const counts = {
       workerRequests: this.dynamic,
-      doBillableRequests: this.roomRequests + Math.ceil(frames / 20) + alarmInvocations,
+      doBillableRequests: this.roomRequests + Math.ceil(frames / 20) + alarmInvocations + alarmSkips,
       rowsWritten: sqliteWrites + alarmWrites,
     };
-    const underFivePercent = Object.values(counts).every(n => n >= 0 && n < 5000);
-    const underDailyCaps = Object.values(counts).every(n => n >= 0 && n <= 100000);
-    this.latency.sort((a, b) => a - b);
-    const percentile = p => Math.ceil(this.latency[Math.ceil(p * this.latency.length) - 1]);
+    const { maxP95Ms, maxAckMs } = this.config;
+    const gates = evaluateP0BGates({ counts, seconds, latencies: this.latency, fast, maxP95Ms, maxAckMs });
+    const { dailyLimitEach, underFivePercent, underDailyCaps } = gates.cloudflareFreeQuota;
+    const { p50Ms, p95Ms, maxMs } = gates.latency;
     return {
-      pass: underFivePercent && underDailyCaps, mode, rounds, players, fast, seconds,
-      results: this.results, batchAckMs: { p50: percentile(.5), p95: percentile(.95), max: percentile(1) },
-      telemetry: { wsAccepted: delta('wsAccepted'), wsMessagesIn: frames, alarmInvocations, sqliteWrites, alarmWrites },
-      quotaEstimate: { ...counts, dailyLimitEach: 100000, underFivePercent, underDailyCaps,
+      pass: gates.overallPass, gates, mode, rounds, players, fast, seconds,
+      results: this.results, batchAckMs: { p50: p50Ms, p95: p95Ms, max: maxMs },
+      telemetry: { wsAccepted: delta('wsAccepted'), wsMessagesIn: frames, alarmInvocations, alarmSkips, sqliteWrites, alarmWrites },
+      quotaEstimate: { ...counts, dailyLimitEach, underFivePercent, underDailyCaps,
         activeDurationGBsUpperEstimate: seconds * 0.125, dashboardVerificationRequired: true },
     };
   }
 }
 
 async function main() {
-  const config = options();
+  const config = parseCliOptions();
   if (config.help) return console.log(usage);
+  if (config.dryRun) {
+    const { origin, players, rounds, mode, fast, zeroTeam } = config;
+    const summary = { dryRun: true, pass: true, origin, players, rounds, mode, fast, zeroTeam,
+      out: config.out ?? null, settings: roundSettings(fast), latencyLimits: latencyLimits(config),
+      secretsConfigured: { admin: true, hmac: true } };
+    return console.log(config.json ? JSON.stringify(summary) : 'P0B dry-run PASS: ' + JSON.stringify(summary));
+  }
   const load = new LoadRun(config);
   let report;
   try {
     report = await load.run();
   } catch (err) {
+    const error = err.message.replaceAll(config.admin, '[redacted]').replaceAll(config.hmac, '[redacted]');
     report = { pass: false, mode: config.mode, players: config.players, rounds: config.rounds,
-      fast: config.fast, results: load.results, error: err.message };
+      fast: config.fast, results: load.results, error };
   }
   const output = JSON.stringify(report, null, 2);
   if (config.out) await writeFile(config.out, output + '\n', 'utf8');
   if (config.json) console.log(output);
   else if (report.error) console.error('P0B FAIL:', report.error);
   else {
-    const q = report.quotaEstimate;
+    const { cloudflareFreeQuota: q, latency } = report.gates;
+    console.log('Cloudflare Free quota: %s, SQLite < 1,500 target: %s', q.pass ? 'PASS' : 'FAIL',
+      q.rowsUnderTarget ? 'MET' : 'MISSED');
+    console.log('Latency: %s (p95 <= %d ms, max <= %d ms)', latency.pass ? 'PASS' : 'FAIL',
+      latency.p95LimitMs, latency.maxLimitMs);
     const t = report.telemetry;
     console.log('Batch ACK ms', report.batchAckMs);
-    console.log('Free estimates: Worker %d, DO %d (%d inbound WS / 20, %d alarms), SQLite %d SQL + %d alarm writes',
-      q.workerRequests, q.doBillableRequests, t.wsMessagesIn, t.alarmInvocations, t.sqliteWrites, t.alarmWrites);
+    console.log('Free estimates: Worker %d, DO %d (%d inbound WS / 20, %d alarms + %d skipped), SQLite %d SQL + %d alarm writes',
+      q.workerRequests, q.doBillableRequests, t.wsMessagesIn, t.alarmInvocations, t.alarmSkips, t.sqliteWrites, t.alarmWrites);
     console.log('Below 5%% of 100K each: %s. Within daily caps: %s. Confirm account usage in Cloudflare.',
       q.underFivePercent ? 'PASS' : 'FAIL', q.underDailyCaps ? 'PASS' : 'FAIL');
   }
   if (!report.pass) process.exitCode = 1;
 }
 
-main().catch(error => {
-  if (process.argv.includes('--json')) console.log(JSON.stringify({ pass: false, error: error.message }));
-  else console.error('P0B FAIL:', error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href.toLowerCase() === import.meta.url.toLowerCase()) {
+  main().catch(error => {
+    if (process.argv.includes('--json')) console.log(JSON.stringify({ pass: false, error: error.message }));
+    else console.error('P0B FAIL:', error.message);
+    process.exitCode = 1;
+  });
+}

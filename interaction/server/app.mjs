@@ -18,26 +18,53 @@ try {
 }
 const selectConfig = obj => Object.fromEntries(configFields.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
 
-export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions, quizOptions } = {}) {
+export function createInteractionApp({
+  dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions, quizOptions,
+  maxSseClients = 32, maxSseBufferedBytes = 256 * 1024,
+} = {}) {
   const app = express();
   const api = express.Router();
   const service = createRosterService({ store, cloudAdminClient });
   app.locals.store = store;
   app.locals.rosterService = service;
+  const sseClientLimit = Number.isSafeInteger(maxSseClients) && maxSseClients > 0 ? maxSseClients : 32;
+  const sseBufferLimit = Number.isSafeInteger(maxSseBufferedBytes) && maxSseBufferedBytes > 0 ? maxSseBufferedBytes : 256 * 1024;
   const clients = new Set();
-  function send(client, message) {
-    if (client.writableEnded || client.destroyed || client.closed) {
-      clients.delete(client);
-      return;
+  const backpressured = new WeakSet();
+  const cleanups = new WeakMap();
+  const bufferedBytes = client => Math.max(client.writableLength || 0, client.socket?.writableLength || 0);
+  const isDead = client => Boolean(client.writableEnded || client.destroyed || client.closed);
+  function onDrain() {
+    backpressured.delete(this);
+  }
+  function evict(client, { destroy = true } = {}) {
+    cleanups.get(client)?.();
+    cleanups.delete(client);
+    clients.delete(client);
+    backpressured.delete(client);
+    if (destroy && !client.destroyed) client.destroy();
+  }
+  function pruneDeadClients() {
+    for (const client of [...clients]) {
+      if (isDead(client)) evict(client, { destroy: false });
     }
-    try { client.write(message); }
-    catch {
-      clients.delete(client);
-      client.destroy();
+  }
+  function send(client, message) {
+    if (isDead(client)) return evict(client, { destroy: false });
+    const bytes = Buffer.byteLength(message);
+    if (backpressured.has(client) || bufferedBytes(client) + bytes > sseBufferLimit) return evict(client);
+    try {
+      if (client.write(message) === false) {
+        if (bufferedBytes(client) > sseBufferLimit) return evict(client);
+        backpressured.add(client);
+        client.once('drain', onDrain);
+      }
+    } catch {
+      evict(client);
     }
   }
   function broadcast(message) {
-    for (const client of clients) send(client, message);
+    for (const client of [...clients]) send(client, message);
   }
   const event = snapshot => 'event: projection\ndata: ' + JSON.stringify(snapshot) + '\n\n';
   function snapshotWithLiveState(snapshot, { raceView, audioView } = {}) {
@@ -85,15 +112,19 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   app.locals.quizService = quiz;
   app.locals.downloadsWatcher = watcher;
   let closing;
+  let isClosing = false;
   const heartbeat = setInterval(() => {
     broadcast(': keepalive\n\n');
   }, 15000);
   heartbeat.unref();
   app.locals.close = () => {
+    isClosing = true;
     if (closing) return closing;
     clearInterval(heartbeat);
-    for (const client of clients) client.end();
-    clients.clear();
+    for (const client of [...clients]) {
+      evict(client, { destroy: false });
+      client.end();
+    }
     closing = Promise.all([watcher.stop(), race.close()]);
     return closing;
   };
@@ -113,7 +144,8 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     const printStyles = req.path.startsWith('/api/interaction/cards/') ? "style-src 'self' 'unsafe-inline'; " : '';
     res.set({
       'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'self'; " + printStyles + "frame-ancestors 'none'; base-uri 'none'",
+      'Content-Security-Policy': "default-src 'self'; " + printStyles +
+        "form-action 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
     });
     const host = req.get('host');
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
@@ -121,6 +153,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     await Promise.all([race.ready, audio.ready]);
     next();
   });
+  app.get('/favicon.ico', (req, res) => res.status(204).end());
   app.use('/api/interaction', api);
   api.use('/quiz/import', express.json({ limit: '15mb' }));
   api.use(express.json({ limit: '5mb' }));
@@ -166,6 +199,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.get('/cards/print', async (req, res) => {
     const { team, table, pageSize } = req.query;
     const roster = await store.read('roster');
+    if (roster.locked !== true) throw problem('ROSTER_NOT_LOCKED', 409);
     const participants = roster.participants.filter(p => (!team || p.teamId === team) && (!table || p.tableNo === table));
     participants.sort((a, b) => a.tableNo.localeCompare(b.tableNo, 'en', { numeric: true }));
     res.send(await renderPrintSheetHtml(participants, await store.read('config'),
@@ -173,7 +207,8 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   });
   api.get('/cards/reissue/:gameCode', async (req, res) => {
     const p = findParticipant(await store.read('roster'), req.params);
-    if (!p.lastReissueOpId && !p.walkIn && !p.pendingReissue) throw problem('REISSUE_NOT_ACKED', 409);
+    if (p.pendingReissue) throw problem('PENDING_CLOUD_REVOKE', 409);
+    if (!p.lastReissueOpId && !p.walkIn) throw problem('REISSUE_NOT_ACKED', 409);
     res.send(await renderSingleCardHtml(p, await store.read('config'), (await store.read('secrets')).playerHmacSecret));
   });
 
@@ -188,7 +223,9 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     res.json(await quiz.importXlsx({ buffer: Buffer.from(data, 'base64'), fileName, actor }));
   });
   api.post(['/quiz/ranking/lock', '/quiz/lock-ranking'], async (req, res) => {
-    const result = await quiz.lockRanking(req.body.actor, req.body.expectedSha256);
+    const result = Object.hasOwn(req.body, 'expectedPoolRevision')
+      ? await quiz.lockRanking(req.body.actor, req.body.expectedSha256, req.body.expectedPoolRevision)
+      : await quiz.lockRanking(req.body.actor, req.body.expectedSha256);
     await watcher.stop();
     res.json({ ...result, watcherStatus: watcher.status() });
   });
@@ -199,7 +236,7 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.get('/quiz/watcher/status', (req, res) => res.json(watcher.status()));
   api.post('/quiz/watcher/start', async (req, res) => {
     const state = await store.read('quiz');
-    if (closing || state.rankingLocked) throw problem('QUIZ_RANKING_LOCKED', 409);
+    if (isClosing || closing || state.rankingLocked) throw problem('QUIZ_RANKING_LOCKED', 409);
     res.json(await watcher.start(req.body.dirPath ?? req.body.downloadsDir ?? state.settings.downloadsDir));
   });
   api.post('/quiz/watcher/stop', async (req, res) => res.json(await watcher.stop()));
@@ -212,13 +249,27 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   api.put('/audio/settings', async (req, res) => res.json(await audio.updateSettings(req.body)));
   api.post('/audio/stop', async (req, res) => res.json(await audio.stopAll(req.body.actor, req.body.mute)));
   api.post('/audio/cue', async (req, res) => res.json(await audio.triggerCue(req.body)));
-  api.get('/audio/clip/:cueId', (req, res) => {
-    const clip = audio.resolveClip(req.params.cueId);
+  api.get('/audio/clip/:cueId', async (req, res) => {
+    const canReadRange = typeof audio.readClipRange === 'function';
+    const clip = canReadRange
+      ? await audio.readClipRange(req.params.cueId, req.get('range'))
+      : audio.resolveClip(req.params.cueId);
     if (!clip) {
       const known = audioManifest.some(cue => cue.id === req.params.cueId);
       throw problem(known ? 'CLIP_NOT_RECORDED' : 'CLIP_NOT_FOUND', 404);
     }
-    res.type(clip.contentType).sendFile(clip.filePath, { cacheControl: false });
+    if (!canReadRange) return res.type(clip.contentType).sendFile(clip.filePath, { cacheControl: false });
+    if (clip.status === 416) {
+      const code = clip.code || 'RANGE_NOT_SATISFIABLE';
+      res.set('Content-Range', clip.contentRange);
+      return res.status(416).json({ ok: false, error: code, code });
+    }
+    res.status(clip.status)
+      .set('Accept-Ranges', 'bytes')
+      .set('Content-Type', clip.contentType)
+      .set('Content-Length', String(clip.length));
+    if (clip.contentRange) res.set('Content-Range', clip.contentRange);
+    res.end(req.method === 'HEAD' ? undefined : clip.bytes);
   });
   api.get('/race/state', (req, res) => res.json(race.getAdminState()));
   api.put('/race/cloud-config', async (req, res) => res.json(await race.updateCloudConfig(req.body)));
@@ -236,21 +287,41 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   });
   api.post('/race/fallback', async (req, res) => {
     const { fallbackMode, actor, abortActive } = req.body;
-    const result = await race.setFallbackMode(fallbackMode, actor, abortActive);
+    const options = {};
+    if (Object.hasOwn(req.body, 'expectedRoundId')) options.expectedRoundId = req.body.expectedRoundId;
+    if (Object.hasOwn(req.body, 'expectedPendingRoundId')) options.expectedPendingRoundId = req.body.expectedPendingRoundId;
+    const result = Object.keys(options).length
+      ? await race.setFallbackMode(fallbackMode, actor, abortActive, options)
+      : await race.setFallbackMode(fallbackMode, actor, abortActive);
     if (fallbackMode !== 'none') await quiz.setStageView('race', actor);
     res.json(result);
   });
   api.get('/public/projection', async (req, res) => res.json(await projection()));
   api.get('/events', async (req, res) => {
     // Serialize registration with writes so an older initial snapshot cannot replace a live update.
+    if (isDead(res)) return;
+    if (isClosing) return res.end();
     await store.withLock(async () => {
+      if (isDead(res)) return;
+      if (isClosing) return res.end();
+      pruneDeadClients();
+      if (clients.size >= sseClientLimit) {
+        res.set('Retry-After', '5');
+        return res.status(503).json({ ok: false, error: 'TOO_MANY_CLIENTS', code: 'TOO_MANY_CLIENTS' });
+      }
       const snapshot = await projection();
-      if (res.closed || res.destroyed || res.writableEnded) return;
-      if (closing) return res.end();
+      if (isDead(res)) return;
+      if (isClosing) return res.end();
       res.set({ 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
+      const disconnect = () => evict(res, { destroy: false });
+      res.once('close', disconnect);
+      res.once('error', disconnect);
+      cleanups.set(res, () => {
+        res.off('close', disconnect);
+        res.off('error', disconnect);
+        res.off('drain', onDrain);
+      });
       clients.add(res);
-      res.once('close', () => clients.delete(res));
-      res.once('error', () => clients.delete(res));
       send(res, event(snapshot));
     });
   });
@@ -263,7 +334,9 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
     const status = err.status || 500;
     const error = status === 413 ? 'BODY_TOO_LARGE' : status >= 500 ? 'INTERNAL_ERROR' :
       err.expose || !err.code ? 'INVALID_REQUEST' : err.code;
-    res.status(status).json({ ok: false, error, code: error });
+    const reason = status >= 400 && status < 500 && status !== 413 && !err.expose &&
+      typeof err.reason === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(err.reason) && err.reason;
+    res.status(status).json({ ok: false, error, code: error, ...(reason && { reason }) });
   });
   return app;
 }

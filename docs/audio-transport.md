@@ -4,11 +4,15 @@
 
 ## 現有聲路
 
-[主持控制器](../server/mcDirector.js)發出同源的 `/api/avatar/audio/` 路徑和版本資訊。[舞台播放器](../product/src/lottery/mcAudio.js)把路徑解析為完整 URL，核對來源，使用 `fetch` 的 `no-store` 模式讀取，再用 `decodeAudioData` 解碼。每句播音及已轉換的真人聲共用限幅器、總增益與分析器。急停先把總增益設為零，再取消在途讀取、停止並斷開音源。已提交的解碼工作仍可能稍後才返回，播放器會核對當前播音，過期結果不會起播。
+[主持控制器](../server/mcDirector.js)發出同源的 `/api/avatar/audio/` 路徑和版本資訊。[舞台播放器](../product/src/lottery/mcAudio.js)把路徑解析為完整 URL，核對來源，使用 `fetch` 的 `no-store` 模式讀取，再用 `decodeAudioData` 解碼。預製聲和變聲共用限幅器、語音增益及口型分析器。音效另走獨立增益，不帶動嘴形。兩路匯入緊急總增益，再經混音分析器送往輸出。`cut()` 只處理語音支路。急停用 `panicCut()` 同步清零總增益及兩路增益，取消讀取、停止音效及接咪。已提交的解碼工作仍可能稍後才返回，播放器會核對當前播音，過期結果不會起播。
 
-[投影端](../product/src/lottery/projection.js)向角色傳送音量和時間。正式播放維持同一個播音端。Base64 和強制快取只在本比較工具的測試頁內啟用。沒有改動產品程式。
+[投影端](../product/src/lottery/projection.js)向角色傳送音量和時間。正式播放維持同一個播音端。Base64 和強制快取只在本比較工具的測試頁內啟用。主投影按 `Shift+X` 先在本機急停、隱藏角色和對白，並靜音及暫停獨立的 `<video>`。後台的 `panic-hide` 須經伺服器送達。按[操作卡](operator-card.md)核對靜音回報和現場擴音，明確恢復至待命，核對位置後才手動續播。
+
+即場選用 `-VoiceEngine meanvc2-cuda` 時，預設由 CPU 跑內容編碼器，CUDA 跑 flow 和聲碼器。[靜音閘](whole-handoff.md#即場變聲與離線對照)只控制變聲輸出，靜段仍逐塊推理。下列傳輸數據不包括這條聲路。
 
 ## 實測條件
+
+以下保留當次環境、播放器摘要和讀數，未按現版重測。
 
 - Windows x64，Python 3.11.5、Playwright 1.58.0、無介面 Edge 158.0.4370.61。單一頁面，停用 GPU，瀏覽器全程靜音，禁止相機及咪高峰，沒有 Studio 或變聲模型。伺服器只綁定 `127.0.0.1` 的臨時埠。
 - 同一段 2 秒、440 Hz、48 kHz、16-bit 單聲道測試音。WAV 是 192,044 位元組。把相同內容預先編碼成 Base64 資料 URI 放入 JSON，回應本文為 256,094 位元組，多 33.4%。兩者均預先放在記憶體，不計磁碟、合成及伺服器編碼耗時。
@@ -53,10 +57,12 @@
 
 ## 本機重現
 
-使用已備有 Playwright 和 Edge 或 Chromium 的本機測試環境，在專案根目錄執行以下命令。測試不下載任何依賴，不建立音檔或連接外部服務。結束後關閉測試服務和瀏覽器，向終端輸出 JSON 摘要。
+在 Windows 本機 Edge 以 `--iterations 20` 實測通過的 `e2e/transport_probe.py` 版本已透過 `/cjs-shim.js` 提供 `require("./cueBeats.cjs")` 載入器，並同步核對 `speech` 口型分析器與 `mixed` 混音監測器。該版本的輸出 JSON 另附 `cueBeatsSha256`。
+
+重測時使用已備有 Python 3.12、Playwright 和 Edge 或 Chromium 的本機測試環境，在專案根目錄執行以下命令。測試不下載任何依賴，不建立音檔或連接外部服務。結束後關閉測試服務和瀏覽器，向終端輸出 JSON 摘要。
 
 ```powershell
-python -B e2e/transport_probe.py --iterations 24
+python -B -X utf8 e2e/transport_probe.py --iterations 24
 ```
 
 可設定每組 20 至 100 次。若測試音長度、播放器快取設定、口型分析窗、HTTP 請求數或停止後的輸出不符合預期，工具會回報錯誤。比較不同版本時應保持相同的音檔、瀏覽器、系統負荷和測試次數。

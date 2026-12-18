@@ -15,8 +15,6 @@ import subprocess
 import tempfile
 import wave
 
-from playwright.sync_api import expect, sync_playwright
-
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "server" / "scripts" / "voice_pack.js"
@@ -26,7 +24,7 @@ EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
 def cli(directory, operation, *args):
     assert operation in {"prepare", "review", "coverage"}
     result = subprocess.run(["node", str(CLI), operation, "--data", str(directory), *args],
-                            cwd=directory, check=True, stdout=subprocess.PIPE, timeout=20)
+                            cwd=directory, check=True, stdout=subprocess.PIPE, encoding="utf-8", timeout=20)
     return json.loads(result.stdout)
 
 
@@ -70,6 +68,8 @@ def make_review(root, version, prize):
 
 
 def open_review(page, work):
+    from playwright.sync_api import expect
+
     page.goto((work / "review.html").as_uri())
     expect(page.locator("#version")).to_contain_text(work.parent.name)
     page.set_input_files("#loadFiles", work / "takes")
@@ -89,6 +89,8 @@ def export_progress(page, target):
 
 
 def exercise(page, root, original, revised):
+    from playwright.sync_api import expect
+
     open_review(page, original)
 
     def ui(key):
@@ -212,7 +214,11 @@ def run(browser, root, original, revised):
         ctx.close()
 
 
-if __name__ == "__main__":
+def main():
+    if not __debug__:
+        raise SystemExit("Run without -O")
+    from playwright.sync_api import sync_playwright
+
     with tempfile.TemporaryDirectory(prefix="review-TEST-ONLY-") as tmp:
         root = Path(tmp).resolve()
         first = make_review(root, "TEST-ONLY-v1", "虛構乙獎品")
@@ -226,3 +232,7 @@ if __name__ == "__main__":
                 print("TEST ONLY · A16 playback, filters, review history and changed-use rejection passed")
             finally:
                 browser.close()
+
+
+if __name__ == "__main__":
+    main()

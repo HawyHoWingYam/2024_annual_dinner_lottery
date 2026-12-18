@@ -331,11 +331,11 @@ test('P1-7: gameAudio retries failed setSinkId and re-routes replugged USB PA si
 test('P1-8: cardSafety avoids numeric participantId SVG/HTML false positives and blocks forbidden strings pre-lock', async () => {
   // Numeric IDs (1, 10, 15, 44, 190, 276, 2027) must NOT false-positive on SVG, CSS, PICS numbering or portal URLs.
   const renderedHtml = '<style>.sheet{width:190mm;height:276mm}svg{width:44mm}</style>' +
-    '<article><h2>陳大文</h2><p>Store 10</p><svg viewBox="0 0 37 37"><path d="M1 10 L44 15"/></svg>' +
+    '<article><h2>陳大文</h2><p>Operations</p><svg viewBox="0 0 37 37"><path d="M1 10 L44 15"/></svg>' +
     '<p>1. 用於報到 2027-01-15</p></article>';
   const portalUrl = 'https://example.workers.dev/#t=red.0123456789abcdef.1.AbCdEfGhIjKlMnOp&c=583723';
   for (const id of ['1', '10', '15', '44', '190', '276', '2027']) {
-    const p = { participantId: id, name: '陳大文', department: 'Store ' + id, tableNo: id };
+    const p = { participantId: id, name: '陳大文', department: 'Operations', tableNo: id };
     assert.doesNotThrow(() => assertSafeCardOutput(renderedHtml, p));
     assert.doesNotThrow(() => assertSafeCardOutput(portalUrl, p));
     assert.deepEqual(checkParticipantCardSafety(p), []);

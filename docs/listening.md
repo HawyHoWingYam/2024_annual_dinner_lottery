@@ -56,7 +56,9 @@
 
 ## 製作和重算
 
-以下命令在專案根目錄的 PowerShell 執行。準備 Node.js 22 或以上及 Python 3.11，使用已備有 NumPy、SciPy、SoundFile 和 pyloudnorm 的製作環境。本機如已備有 `artifacts/voice-tools` 會直接使用。每段輸出都會重新量度，要求約 −23 LUFS（容差 0.1 LU）及四倍取樣估算真峰值低於 −1 dB。試聽不含演出名單或私人錄音。每組命令首次建立只跑第一行，另開輪次才用第二行。現有輪次不會被覆寫。
+比較後要換入選定錄音，見[獨立待核版本](voice-candidate.md)。按[GPU 離線批量製作](voice-production.md#gpu-離線批量製作)製作的聲庫（包括 CC0 香港粵語 `hk-qwen3-tts`）請用 `voice_pack.js review` 逐段核音，另安排真人盲聽。盲聽票不會自動核准聲庫。
+
+以下命令在專案根目錄的 PowerShell 執行。準備 Node.js 22+ 和 Python 3.12，按[Blackwell 雙環境與離線準備](voice-production.md#blackwell-雙環境與離線準備)把製作環境 `artifacts\voice-gpu-py312` 與即場變聲的 `artifacts\mc-onnx` 分開。請用已備有 NumPy、SciPy、SoundFile 和 pyloudnorm 的製作環境。本機如已備有 `artifacts/voice-tools` 會直接使用。每段輸出都會重新量度，要求約 −23 LUFS（容差 0.1 LU）及四倍取樣估算真峰值低於 −1 dB。試聽不含演出名單或私人錄音。每組命令首次建立只跑第一行，另開輪次才用第二行。現有輪次不會被覆寫。
 
 ### 整句版
 
@@ -100,7 +102,7 @@ node server/scripts/listening.cjs report --panel $panel --out "$panel/results-01
 ```powershell
 node --test --test-concurrency=1 server/listening.test.js
 python -B -X utf8 e2e/listening_whole_test.py
-python -B e2e/listening_test.py
+python -B -X utf8 e2e/listening_test.py
 ```
 
 第一行以記憶體內的測試資料檢查計分、分批及拒絕條件，毋須 Python。第二行只用 Python 標準庫及虛構資料，檢查整句來源、題目及聲線配對。第三行需要現有 Playwright 環境，以靜音瀏覽器測試播放、匯出及五席匯入。所有自動測試票都有 `testOnly: true` 標記，瀏覽器測試只在臨時目錄建立合成音、測試頁和測試紀錄，結束後清除。正式頁面拒絕所有測試票。

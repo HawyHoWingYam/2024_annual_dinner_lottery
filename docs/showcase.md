@@ -27,7 +27,7 @@ python -B -X utf8 e2e/showcase.py --extra --dist artifacts/e2e-static --out arti
 
 ## 換角和即時變聲短片
 
-兩套腳本都用臨時場次、虛構名單和受控合成聲。請先完成上文的十句版及[自動主持二十句版](automatic-host.md)。試咪影片需要本機 LLVC 環境。「合成試咪」是指把另一把合成聲送入實際串流變聲器，沒有擷取真人、麥克風、鏡頭、桌面或系統聲音。
+兩套腳本都用臨時場次、虛構名單和受控合成聲。請先完成上文的十句版及[自動主持二十句版](automatic-host.md)。試咪影片的本機 LLVC 用 Python 3.12（`artifacts\mc-onnx`）。如另有已準備好的環境，可在 `e2e/handoff_video.py` 加 `--voice-python` 指定該環境的 `python.exe`。「合成試咪」是指把另一把合成聲送入實際串流變聲器，沒有擷取真人、麥克風、鏡頭、桌面或系統聲音。
 
 ~~~powershell
 python -B -X utf8 -u e2e/handoff_video.py --dist artifacts/e2e-static --out artifacts/handoff-run-01
@@ -36,7 +36,7 @@ python -B -X utf8 scripts/rehearsal_films.py --handoff handoff-run-01 --automati
 ~~~
 
 - 第一段先播女聲倒數。中途要求接咪，等整句播完後，合成男聲的祝賀經女聲設定即時變聲。交還後由女聲邀請合照。再播男聲加碼，以合成女聲倒數測男聲變聲，交還後由男聲祝賀。程式會檢查主輸出、兩次單一變聲音路、四段預製音訊及裝置模擬記錄。
-- 另外兩段分別用男女聲開場。十人結果退場才交給另一個角色，然後補抽、宣佈頒獎及讀名。每次重拍用新目錄，最後一行只填通過的一組資料夾名稱。
+- 另外兩段分別用男女聲開場。十人結果退場才交給另一個角色，然後補抽、宣佈頒獎及讀名。每次重拍用新目錄，最後一行 `scripts/rehearsal_films.py` 的 `--handoff` 和 `--automatic` 只填 `artifacts/` 下通過檢查的場次資料夾名稱，毋須加上 `artifacts/`。
 - 打包前核對 `summary.json` 和 `recording.json`，對照實際成片摘要、畫面大小、聲道、聲音中斷及接手次序。只取三份投影影片到新建的 `artifacts/mc-films-01`，不帶入音軌、原始畫格或控制台記錄。已有此目錄時不會覆蓋。[綵排室](rehearsal-room.md)會在清單齊全後顯示四個選片鍵。
 
 這些示範未量度真人變聲。要看交接、變聲、急停與失聯處理，請跑 `show`、`handoffs`、`lipsync`、`safety` 及 `outage`。

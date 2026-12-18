@@ -6,6 +6,8 @@
 
 ## 先做一次接咪排練
 
+兩邊都用 Python 3.12。`artifacts\mc-onnx` 專供 `live_voice.py` 和 `host_capture.py`，切勿裝入 PyTorch。配對及混音另用 `artifacts\voice-gpu-py312` 或配合 `artifacts/voice-tools` 的 Python，詳見[Blackwell 雙環境與離線準備](voice-production.md#blackwell-雙環境與離線準備)。
+
 1. 在受控本機備妥[即時 LLVC](live-voice-blocks.md) 的 Python 環境及 416 點參考模型。用 USB 咪或耳機咪，關掉裝置的直接監聽、混音回送及其他錄音程式。重聽請戴耳機。避免與演出、合成或其他效能測試同時執行。
 2. 在抽獎專案根目錄開 PowerShell，執行下方命令。預設試咪頁為 `http://127.0.0.1:18889/`，獨立變聲服務在 `127.0.0.1:19983`。兩個服務只在本機運行，預設不啟動。若連接埠已佔用，另加 `--port 18989 --voice-port 19984`，依終端顯示的網址開啟。保留終端，結束時輸入 `stop` 再按 Enter。
 3. 以 Edge 或 Chrome 開啟網址，挑選輸入。沒有清單時先確認系統預設裝置，首次授權後按「更新清單」。確認用途及同意後才按「開始試錄」。見到「可以講嘢」再開口。倒數讓台下跟拍，祝賀帶笑，加碼有驚喜。即興題只需回答，避免真名或私人資料。

@@ -4,6 +4,10 @@
 
 ## 先確認錄音代表哪一段路徑
 
+正式 PA 驗收須用演出當日的近講式有線 USB／3.5 mm 耳麥，或有線咪接專用 USB 音訊介面。關閉硬件直通返聽，記錄後台 AEC、NS 開關狀態，見[音訊復原](audio-recovery.md)。
+
+禁止用藍牙 HFP 耳麥或 [Xiaomi 13 Ultra 橋接](../scripts/start-xiaomi-bridge.ps1)驗收。`scrcpy` 配 VB-Audio Virtual Cable 的緩衝及抖動會影響量度，只供桌測，`CABLE Input` 和 `CABLE Output` 均須設為 `48000 Hz, 24-bit`。
+
 女聲和男聲各用一份獨立錄音。每份都是同一時基的雙聲道有符號 16 位 PCM WAV，取樣率可為 8 至 192 kHz。
 
 | 軌道 | 應包含的訊號 |
@@ -23,7 +27,7 @@
 
 ## 本機執行
 
-在專案根目錄使用已裝有 NumPy 的 Python。以下檔名是示例，請換成本機錄音路徑。
+在專案根目錄用 `.\artifacts\mc-onnx\Scripts\python.exe` 或任何已裝 NumPy 的 Python 3.12 執行量度及下方的 `scripts/test_pa_latency.py`。以下檔名是示例，請換成本機錄音路徑。
 
 ```powershell
 python -B -X utf8 scripts/pa_latency.py --female "female.wav" --male "male.wav" --count 24 --out "pa-report.json"
@@ -36,6 +40,8 @@ python -B -X utf8 scripts/pa_latency.py --female "female.wav" --male "male.wav" 
 先分別查看 `female` 和 `male`。每份的 `attempts` 列出左軌偵測次序、`warmup`、`inputMs`、`outputMs`、`delayMs`、`uncertaintyMs` 和 `faults`。時間從檔案開首計算，單位為毫秒。差值為右軌起音減左軌起音。若參考數目不符，次序只能代表實際偵測到的片段，不能推斷究竟漏了哪一次。多個候選輸出會列出右軌事件編號，不會擅自選最近的一個。
 
 只有全輪配對及訊號檢查通過，才會計算 `steadyMs`。排除首兩次熱身後，P50 取中位數，P95 取排序後第 `ceil(0.95 × N)` 個值。24 次時取第 23 個。另看 `maximum` 和 `aboveLimit`，以免漏看單次嚴重延遲。兩把聲各自計算，**P95 目標為不超過 150 毫秒**。
+
+**P95 ≤ 150 ms** 適用於台上低延遲即時變聲，包括預設 CPU `llvc`（每批 26 ms／416 個樣本）及已調低延遲的 `rvc-cuda`。MeanVC2（`-VoiceEngine meanvc2-cuda`，每批 40 ms／640 個樣本）限後台無返聽模式（約 230 ms，勿開耳機返聽）。這條聲路的預計延遲超出台上返聽目標，不能當作達標。見[啟動指引](start-show.md)及[變聲試驗](meanvc-trial.md)。
 
 | 狀態 | 含義 |
 | --- | --- |

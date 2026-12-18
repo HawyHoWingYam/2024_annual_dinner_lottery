@@ -426,6 +426,7 @@ test('incomplete or invalid HTTP revoke ACKs leave the same intent pending until
 test('lost ACK persists intent, blocks QR handoff, replays on restart and validates the new signed token', async t => {
   const { store, service, onCleanup } = await setup(t);
   await service.importRoster(input);
+  await service.lockRoster({});
   const p = (await store.read('roster')).participants[0];
   const requests = [];
   const offline = await http(t, { store, cloudAdminClient: { async revokeSeat(body) {
@@ -440,7 +441,7 @@ test('lost ACK persists intent, blocks QR handoff, replays on restart and valida
   assert.equal(waiting.tokenVersion, 1);
   assert.equal(waiting.pendingReissue.opId, pending.opId);
   await offline('cards/reissue/' + p.gameCode, undefined, 409);
-  await offline('cards/print', undefined, 409);
+  assert.equal((await offline('cards/print', undefined, 409)).error, 'PENDING_CLOUD_REVOKE');
   await offline('reissue', { gameCode: p.gameCode, opId: 'different' }, 409);
   const api = await http(t, { dataDir: store.dir, cloudAdminClient: { async revokeSeat(body) {
     requests.push(body);
@@ -538,6 +539,12 @@ test('duplex cards mirror backs, contain only the two expected QR payloads, and 
   const portal = await renderPortal(p, config, secret);
   const params = new URLSearchParams(new URL(portal.portalUrl).hash.slice(1));
   assert.equal(params.get('m'), config.mentiJoinUrl);
+  for (const route of ['cards/print', 'cards/print?team=red&table=1', 'cards/print?preview=1']) {
+    const denied = await api(route, undefined, 409);
+    assert.equal(denied.error, 'ROSTER_NOT_LOCKED');
+    assert.doesNotMatch(JSON.stringify(denied), /<svg|portalUrl|qrSvg/);
+  }
+  await api('roster/lock', {});
   const single = await api('cards/print?team=red&table=1');
   assert.ok(single.includes(portal.qrSvg));
   assert.ok(single.includes(await QRCode.toString(config.mentiJoinUrl, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' })));

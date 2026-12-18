@@ -16,3 +16,9 @@ status: accepted
 
 - 獎項設定檔、後端資料結構與稽核匯出報表同時保留 `label`、`item_name`、`sub_items`（得獎紀錄存 `subItem`）與 `tier`，但投影舞台的渲染層嚴格禁止讀取或顯示 `tier` 及組別身分。
 - 過去拆分為獨立檔案 `prize_items.csv` 的舊有隨機配發模式隨之退休，收斂為在 `prizes.csv` 單一欄位 `sub_items` 宣告細項獎品（支援 `品名:數量|品名:數量`、單一品名或留空隱藏 B 框），搭配保留槽位的作廢回補機制，兼顧純淨 A/B 視覺層次與混合細項補抽準確度。
+
+## 實作補充與強化（2026 綵排前加固）
+
+`buildStageState()` 限制舞台公開欄位，`server/speechPlan.js` 清理 AI MC 對白，`interaction/server/cardSafety.mjs` 檢查印刷卡可見文字。三者沿用 ADR-0001 無分級原則，公開內容不得洩露 `tier`、`pool`、`FT`、`PT`、`Guest`、票號前綴或獎項排名。
+
+覆核時須同時檢查底線連接的詞組及經 NFKC 正規化後可辨識的全形變體，並保留合法專有名詞。語音清理會處理 `FT_pool` 等組合，但卡片檢查依賴詞界，未涵蓋所有組合或全形變體。

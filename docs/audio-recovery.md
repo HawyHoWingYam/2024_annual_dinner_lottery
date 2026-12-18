@@ -62,7 +62,13 @@ node server/scripts/voice_pack.js verify --edge --data $data --cache $cache
 
 **僅供無實體 USB 咪／電腦鏡頭時的桌面綵排與功能驗證，嚴禁用於正式晚宴主會場。**
 
-先用 `.\start-show.ps1 -Rehearsal -EnableDevices` 開隔離場。手機用 USB 接駁並允許偵錯。以下指令把 `<ADB序號>` 連尖括號換成實際序號。
+先用 `.\start-show.ps1 -Rehearsal -EnableDevices` 開隔離場。手機用 USB 接駁並允許偵錯。建議先用 Windows PowerShell 5.1 執行[橋接腳本](../scripts/start-xiaomi-bridge.ps1)預檢。腳本會自動偵測 `scrcpy` 版本（實測 5.0.1）及 `SDL3.dll`，透過 Windows `MMDevices` 檢查 `CABLE Input` 和 `CABLE Output` 是否同為 48000 Hz，並列出音量混音程式（Volume Mixer）及 OBS Virtual Camera 的設定步驟。
+
+```powershell
+.\scripts\start-xiaomi-bridge.ps1 -CheckOnly
+```
+
+通過後移除 `-CheckOnly` 啟動鏡頭。要一併試咪，先靜音實體 PA、戴好密封式耳機，再加 `-WithMic`，依下文設定輸出。若改用以下手動指令，勿重複啟動橋接。
 
 ### 鏡頭橋接：手機鏡頭 → OBS Virtual Camera → Studio／後台「鏡頭監察」
 
@@ -70,12 +76,13 @@ node server/scripts/voice_pack.js verify --edge --data $data --cache $cache
 
 ```powershell
 adb devices -l
-scrcpy --list-cameras --list-camera-sizes
-scrcpy --serial=<ADB序號> --video-source=camera --camera-facing=front --camera-size=1280x720 --camera-fps=30 --no-audio --window-title="Xiaomi-13U-Cam"
+$serial = Read-Host '輸入 adb devices 顯示的序號'
+scrcpy --serial=$serial --list-cameras --list-camera-sizes
+scrcpy --serial=$serial --video-source=camera --camera-facing=front --camera-size=1280x720 --camera-fps=30 --no-audio --window-title="Xiaomi-13U-Cam"
 ```
 
 1. OBS Studio 新增「視窗擷取 (Window Capture)」，用 Windows 10/11 擷取方式選 `Xiaomi-13U-Cam`。核對畫面後按「啟動虛擬攝影機 (Start Virtual Camera)」。
-2. 後台「Studio 鏡頭」選 **`OBS Virtual Camera`**，啟動追蹤後在「鏡頭監察 · 只限後台」按「開啟鏡頭預覽」核對取景。首次設定若 Chromium 找不到裝置，以系統管理員身分執行一次 `C:\Program Files\obs-studio\core\win-dshow\data\virtualcam-install.bat`，再重開瀏覽器核對。
+2. 後台「Studio 鏡頭」選 **`OBS Virtual Camera`**，啟動追蹤後在「鏡頭監察 · 只限後台」按「開啟鏡頭預覽」核對取景。首次設定若 Chromium 找不到裝置，以系統管理員身分執行一次 `%ProgramFiles%\obs-studio\core\win-dshow\data\virtualcam-install.bat`，再重開瀏覽器核對。
 
 ### 收音橋接：手機咪 → VB-Audio Virtual Cable → 瀏覽器 `voiceInput.js`
 
@@ -85,7 +92,8 @@ scrcpy --serial=<ADB序號> --video-source=camera --camera-facing=front --camera
 2. 先靜音實體 PA，戴好密封式有線耳機。另開 PowerShell 執行下列指令，隨即到 Windows **設定 → 系統 → 音效 → 音量混音程式 (Volume mixer) → 應用程式 (Apps) → `scrcpy.exe`**，必須把輸出選為 **`CABLE Input (VB-Audio Virtual Cable)`**。Windows 會按執行檔記住設定，毋須更改全機預設 PA 輸出。
 
 ```powershell
-scrcpy --serial=<ADB序號> --no-video --audio-source=mic --audio-buffer=20 --audio-output-buffer=5
+$serial = Read-Host '輸入 adb devices 顯示的序號'
+scrcpy --serial=$serial --no-video --audio-source=mic --audio-buffer=20 --audio-output-buffer=5
 ```
 
 3. 對手機咪試講，核對 `CABLE Output` 錄音電平有反應，確認咪聲沒有送到預設喇叭。需要時可改試 `--audio-source=mic-unprocessed` 或 `--audio-source=mic-voice-recognition`，重開後再核對輸出。
@@ -100,5 +108,5 @@ scrcpy --serial=<ADB序號> --no-video --audio-source=mic --audio-buffer=20 --au
 
 - 咪固定在嘴角旁 2–3 cm，減少 PA 串音。關閉硬件原咪直通，現場只出一路處理後的聲音。
 - 保持後台「啟用 WebRTC 回音消除與降噪（AEC/NS）」開啟。切換後重跑「變聲自檢」。
-- MeanVC2（約 230 ms）只限後台無返聽操作，勿開耳機返聽。
+- `meanvc2-cuda` 在 Blackwell 預設用 CPU 編碼、CUDA 執行流模型及聲碼器，並設 RMS 靜音閘。PA 延遲仍約 230 ms，只限後台操作，勿開耳機返聽。
 - 聲音異常或回授立即按 `Shift+X`，由 PA 混音台確認靜音，未確認先截聲。依[現場操作卡](operator-card.md)恢復至待命，再選 3A 備播、3B 影片或 3C 真人。

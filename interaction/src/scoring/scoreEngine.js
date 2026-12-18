@@ -11,10 +11,13 @@ function checkWeight(weight) {
   if (weight % 5 !== 0) throw new RangeError('speedWeight must be a multiple of 5');
 }
 
-export function validateScoringConfig({
-  questionCount = 6, speedWeight = 15, rankMode = 'weighted', topN = 50,
-  minCorrect = 1, allowGuests = true, allowIneligible = true,
-} = {}) {
+export function validateScoringConfig(config = {}) {
+  if (config === null || typeof config !== 'object') throw new TypeError('Expected a scoring config object');
+  const {
+    questionCount = 6, speedWeight: weight = 15, rankMode = 'weighted', topN = 50,
+    minCorrect = 1, allowGuests = true, allowIneligible = true,
+  } = config;
+  const speedWeight = weight === 0 ? 0 : weight;
   checkInteger(questionCount, 'questionCount', 1);
   checkInteger(topN, 'topN', 1);
   checkInteger(minCorrect, 'minCorrect', 1, questionCount);
@@ -25,7 +28,7 @@ export function validateScoringConfig({
   if (typeof allowGuests !== 'boolean' || typeof allowIneligible !== 'boolean') {
     throw new TypeError('allowGuests and allowIneligible must be booleans');
   }
-  const accuracyStrictlyDominates = rankMode === 'lexicographic' || speedWeight * questionCount < 100;
+  const accuracyStrictlyDominates = rankMode === 'lexicographic' || BigInt(speedWeight) * BigInt(questionCount) < 100n;
   let crossoverWarning = null;
   if (!accuracyStrictlyDominates) {
     const q = questionCount;
@@ -41,17 +44,21 @@ export function validateScoringConfig({
 
 export function computeScore500(correctCount, rawScore, speedWeight) {
   checkInteger(correctCount, 'correctCount');
-  checkInteger(rawScore, 'rawScore', 500 * correctCount, 1000 * correctCount);
+  checkInteger(rawScore, 'rawScore');
+  const c = BigInt(correctCount);
+  const r = BigInt(rawScore);
+  if (r < 500n * c || r > 1000n * c) throw new RangeError('rawScore outside correct answer bounds');
   checkWeight(speedWeight);
-  const score = (50000 - 1000 * speedWeight) * correctCount + speedWeight * rawScore;
-  checkInteger(score, 'score500');
-  return score;
+  const w = BigInt(speedWeight);
+  const score = (50000n - 1000n * w) * c + w * r;
+  if (score > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('score500 exceeds safe integer range');
+  return Number(score);
 }
 
 export function formatScore500(score500) {
   checkInteger(score500, 'score500');
-  const hundredths = score500 % 5 === 0 ? score500 / 5 : Number((BigInt(score500) + 2n) / 5n);
-  return `${Math.floor(hundredths / 100)}.${String(hundredths % 100).padStart(2, '0')}`;
+  const hundredths = (BigInt(score500) + 2n) / 5n;
+  return `${hundredths / 100n}.${String(hundredths % 100n).padStart(2, '0')}`;
 }
 
 function rosterReason(code, roster, config) {
@@ -64,9 +71,13 @@ function rosterReason(code, roster, config) {
 }
 
 export function rankQuizEntries(rawEntries, config, rosterByCode = null) {
+  if (!Array.isArray(rawEntries)) throw new TypeError('Expected an array of quiz entries');
+  if (rosterByCode !== null && typeof rosterByCode.get !== 'function') {
+    throw new TypeError('Expected a roster with a get method');
+  }
   const settings = validateScoringConfig(config);
   const { questionCount, speedWeight, minCorrect, topN, rankMode } = settings;
-  const codes = rawEntries.map(row => normalizeGameCode(row.rawCode));
+  const codes = Array.from(rawEntries, row => normalizeGameCode(row?.rawCode));
   const counts = new Map();
   for (const { normalized, valid } of codes) {
     if (valid) counts.set(normalized, (counts.get(normalized) ?? 0) + 1);
@@ -75,8 +86,8 @@ export function rankQuizEntries(rawEntries, config, rosterByCode = null) {
   const ranked = [];
   const quarantined = [];
   const reasonCounts = {};
-  rawEntries.forEach((entry, index) => {
-    const { normalized: code, valid, reason: codeReason } = codes[index];
+  codes.forEach(({ normalized: code, valid, reason: codeReason }, index) => {
+    const entry = rawEntries[index] ?? {};
     const { correctCount, rawScore } = entry;
     let reason = null;
     if (!valid) reason = codeReason;
@@ -104,7 +115,8 @@ export function rankQuizEntries(rawEntries, config, rosterByCode = null) {
 
   const byAccuracy = (a, b) => b.correctCount - a.correctCount || b.rawScore - a.rawScore;
   const compareRank = rankMode === 'weighted' ? (a, b) => b.score500 - a.score500 : byAccuracy;
-  ranked.sort((a, b) => compareRank(a, b) || byAccuracy(a, b) || a.code.localeCompare(b.code));
+  ranked.sort((a, b) => compareRank(a, b) || byAccuracy(a, b) ||
+    (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
   ranked.forEach((row, index) => {
     const prev = ranked[index - 1];
     row.rank = prev && compareRank(prev, row) === 0 ? prev.rank : index + 1;

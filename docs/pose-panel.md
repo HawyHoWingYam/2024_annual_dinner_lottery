@@ -27,12 +27,14 @@ python -B -X utf8 e2e/pose_browser.py --clips artifacts/pose-capture-admin-01/cl
 
 每段用 1440 × 810、H.264、單一影片軌的 MP4，完全移除聲軌。使用有正常片長的獨立短片，每段最多 96 MiB。資料夾內不要放其他 MP4。工具會檢查標頭、影片軌、尺寸及 SHA-256，不能自行判斷片中內容是否符合檔名，請由主持人核實動作和私隱。播放頁另會檢查瀏覽器實際解碼尺寸及播放結束事件。
 
-從專案根目錄使用 Python 3.11 或以上執行。只需標準庫，不用開啟伺服器、相機、咪高峰或模型。
+從專案根目錄使用 Python 3.12（只需標準庫；3.11+ 亦相容），不用開啟伺服器、相機、咪高峰或模型。
+
+Windows PowerShell 5.1 請加 `-X utf8`，讓 Python 的 `stdout` 和 `stderr` 都用 UTF-8。交付 JSON 前請核對 UTF-8 及 LF 換行，Windows 寫檔可能使用 CRLF。`--out` 可跨本機磁碟，請用實體路徑，避開 UNC 和符號連結。報告須另存於 `received/` 以外的新 JSON 檔。
 
 ```powershell
 $clips = "artifacts/pose-capture-admin-01/clips"
 $panel = "artifacts/pose-panel-admin-01"
-python -B scripts/pose_panel.py build --require-controls --clips $clips --out $panel
+python -B -X utf8 scripts/pose_panel.py build --require-controls --clips $clips --out $panel
 ```
 
 請選用新目錄，既有輸出不會被覆寫。確認 `source.kind` 為 `admin-no-props-v2`，`source.run` 與錄影輪次相同。每份 HTML 都內嵌所有影片，五份合計約為原片總大小的 6.7 倍。新建批次會另產生批次編號、匿名席位憑證及五個不同的隨機次序。重新建立後不可混用舊票。
@@ -50,14 +52,14 @@ python -B scripts/pose_panel.py build --require-controls --clips $clips --out $p
 將交回的檔案放在獨立的本機收件資料夾，例如 `artifacts/pose-inbox-admin-01/`。請勿手動放入或更改 `received/`。可先在沒有提交任何票的情況下檢查批次及原片。
 
 ```powershell
-python -B scripts/pose_panel.py report --require-controls --panel $panel --clips $clips
+python -B -X utf8 scripts/pose_panel.py report --require-controls --panel $panel --clips $clips
 ```
 
 以下命令可分次執行。每批新檔都會先核對批次、席號、席位憑證、片段次序、影片雜湊、完整播放紀錄、答案及選票摘要，再保留每個新席位的有效票。
 
 ```powershell
 $files = @(Get-ChildItem -LiteralPath "artifacts/pose-inbox-admin-01" -File -Filter "pose-*.json" | Select-Object -ExpandProperty FullName)
-python -B scripts/pose_panel.py report --require-controls --panel $panel --clips $clips @files
+python -B -X utf8 scripts/pose_panel.py report --require-controls --panel $panel --clips $clips @files
 ```
 
 重複提交相同內容會列入 `duplicates`，不增加票數。同席不同答案、混入其他批次或摘要不符會拒絕這一批輸入，已保留的票維持原樣。請先核實原票，切勿以新答案覆蓋既有票。一次只開一個收票程序。
@@ -65,7 +67,7 @@ python -B scripts/pose_panel.py report --require-controls --panel $panel --clips
 不提供新檔時會重算已收的票。加上 `--out` 可留存一份全新 JSON 報告，檔案須在 `received/` 以外。`--require-controls` 必須配合 `--clips`，每次核對九段原片及錄影紀錄。
 
 ```powershell
-python -B scripts/pose_panel.py report --require-controls --panel $panel --clips $clips --out "$panel/results-01.json"
+python -B -X utf8 scripts/pose_panel.py report --require-controls --panel $panel --clips $clips --out "$panel/results-01.json"
 ```
 
 ## 4　閱讀結果
@@ -86,7 +88,7 @@ python -B scripts/pose_panel.py report --require-controls --panel $panel --clips
 ## 隔離測試
 
 ```powershell
-python -B scripts/test_pose_panel.py
+python -B -X utf8 scripts/test_pose_panel.py
 ```
 
 測試只使用臨時合成的 MP4 結構和帶有獨立測試格式的模擬選票，不會打開瀏覽器、讀取正式影片、寫入真人批次或代替觀眾作答。實際解碼、播放及辨認仍須另行核對。

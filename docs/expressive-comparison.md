@@ -4,7 +4,7 @@
 
 ## 最快開始
 
-在專案根目錄開啟 PowerShell。沿用 [pilot_mix.py](../server/scripts/pilot_mix.py) 的 Python 3.11、NumPy、SciPy、SoundFile、pyloudnorm 環境。本機已有 `artifacts/voice-tools/` 時工具會自動使用。製作需要 Node.js 讀取選定的公開稿，不用開伺服器、咪高峰、攝影機或 AI 模型。所有檔案都留在本機，不會安裝套件或下載素材。
+在專案根目錄開啟 PowerShell。沿用 [pilot_mix.py](../server/scripts/pilot_mix.py) 的 Python 3.12、NumPy、SciPy、SoundFile、pyloudnorm 環境。本機已有 `artifacts/voice-tools/` 時工具會自動使用。製作需要 Node.js 讀取選定的公開稿，不用開伺服器、咪高峰、攝影機或 AI 模型。所有檔案都留在本機，不會安裝套件或下載素材。
 
 先從[全句試音成功紀錄](expressive-pilot.md)取得一個或多個 `take` 目錄名，以真正名稱取代例中的 `TAKE_ID`。一條全句試音已可建立三版本對照。
 
@@ -51,6 +51,8 @@ python -B -X utf8 server/scripts/expressive_compare.py --verify artifacts/photo-
 5. 按「匯出試音筆記」下載 JSON，可保留部分評分。**重新整理或關頁前記得匯出**，筆記只存於當頁記憶體。匯出檔列出 `comparisonId`、每段字母、配平音檔雜湊、播畢次數、分數和備註。未評項目留空。用 `labelsSeen` 和 `scoredAfterReveal` 區分曾否揭曉及揭曉後有否改分。未揭曉的組合不在筆記內顯示版本名，可按雜湊對照 `metrics.json`。
 
 ## 其他合成版本
+
+也可按[聲音製作](voice-production.md)的做法，從 `render_voice_gpu.py` 的八個後端中選用合適的合成引擎，預先製作公開合成例句，再交給下列外部清單比較。現行製作流程的 Praat 音色處理只做一次，準備清單時毋須重做。
 
 將已確認只含公開合成預設稿的音檔和 `examples.json` 放在 `artifacts/` 下獨立子目錄。用清單模式可比較其他引擎，不必模仿製作工具的資料夾或 `run.json`。檔名相對於清單目錄，不能使用網址、上層路徑或連結。請勿放入個人錄音、名單、活動稿或模型權重。清單的合成來源、聲線和場景由提供者確認。
 

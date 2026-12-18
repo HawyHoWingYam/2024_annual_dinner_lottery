@@ -2,6 +2,14 @@
 
 本輪以現有 Intel 電腦作基線。先排除軟件故障、量度造成的干擾和錯誤音路。若在相同負載確認屬性能限制，直接安排更換演出電腦，保留畫質、追蹤、音訊緩衝及驗收條件。比較報告離線運作，未接攝影機、咪高峰或喇叭。所有模式保留原有門檻，演出時有警告一律等操作員判斷。
 
+## 2026-12-18 更新（19d4f76）
+
+變聲環境沿用 64 位元 Python 3.12（`artifacts\mc-onnx`）。RTX 5060 Ti（Blackwell `sm_120`）製作 GPU 語音及做 CTC 對齊時，另用 `artifacts\voice-gpu-py312` 的 PyTorch 2.7+ `cu128`。啟動器的 CUDA 探測容許首次 PTX JIT 編譯用 90 秒，詳見[聲音製作](voice-production.md)。
+
+`e2e/programme.py` 用 `--gpu default|software|d3d11` 選瀏覽器繪圖方式，`--inference cpu|auto` 選推理方式（預設 `cpu`），`--voice-python` 指定變聲用的 Python。下例只把這三項放在 `$programmeArgs`，供預檢及量度使用。`compare_inputs.py` 不接受這三項，請勿放進共用的 `$inputs`。
+
+兩機要用相同的繪圖和推理設定。另記錄每次實際使用的繪圖後端和推理執行器（provider），保留報告及服務 `/health` 回覆。選了 `auto` 仍要核對實際執行器，確認兩次的工作由哪個裝置處理，才判斷差異是否來自顯示卡。
+
 ## 先確認兩次可以比較
 
 在本機記錄兩台電腦各自的型號、供電、顯示器及投影解像度和刷新率、音訊路由、瀏覽器版本和硬件加速狀態。使用同一份抽獎及 Studio 程式、前端建置、變聲模型、416 點分塊、試音、人像和示範音庫。維持相同的主投影、靜音預覽、兩個控制台與視窗位置。另一台電腦也要預先備妥[測試所需檔案](e2e-matrix.md)。不要在試驗時同時轉碼、編譯或產生新聲音。
@@ -24,6 +32,11 @@ python -B -X utf8 e2e/programme.py --case latency motion_path lipsync voice_trim
     if ($role -notin @('base', 'compare')) { throw '請確認目前電腦的角色' }
     $run = 'artifacts/machine-01'
     $reference = 'artifacts/inputs-01.json'
+    $programmeArgs = @(
+        '--gpu', 'default',
+        '--inference', 'cpu',
+        '--voice-python', 'artifacts/mc-onnx/Scripts/python.exe'
+    )
     $inputs = @(
         '--dist', 'artifacts/e2e-static',
         '--studio', (Resolve-Path -LiteralPath '../langcore-live2d-studio').Path,
@@ -31,7 +44,7 @@ python -B -X utf8 e2e/programme.py --case latency motion_path lipsync voice_trim
         '--voice-preview', 'artifacts/onigiri-voice-v2.html',
         '--pose-clips', 'artifacts/pose-capture-admin-01/clips'
     )
-    python -B -X utf8 e2e/programme.py --local-show @inputs --out $run --check-only
+    python -B -X utf8 e2e/programme.py --local-show @inputs @programmeArgs --out $run --check-only
     if ($LASTEXITCODE -ne 0) { throw '請先補齊預檢列出的項目' }
     if ($role -eq 'base') {
         python -B -X utf8 e2e/compare_inputs.py @inputs --out $reference
@@ -39,7 +52,7 @@ python -B -X utf8 e2e/programme.py --case latency motion_path lipsync voice_trim
         python -B -X utf8 e2e/compare_inputs.py @inputs --against $reference
     }
     if ($LASTEXITCODE -ne 0) { throw '請先核對差異，再比較效能' }
-    python -B -X utf8 e2e/programme.py --local-show @inputs --out $run
+    python -B -X utf8 e2e/programme.py --local-show @inputs @programmeArgs --out $run
 }
 ```
 

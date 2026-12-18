@@ -41,7 +41,7 @@ test("Windows PowerShell 5.1 parses the wrapper without errors", windows, () => 
 });
 
 function fixture(t, ready = false) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "launcher wrapper "));
+  const root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "launcher wrapper "));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const app = path.join(root, "app");
   const studio = path.join(root, "langcore-live2d-studio");

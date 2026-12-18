@@ -10,11 +10,11 @@
 </head>
 <body>
   <main>
-    <div id="connection" role="status">連線中</div>
+    <div id="connection" role="status" aria-live="polite">連線中</div>
     <audio id="gameAudio" preload="none"></audio>
     <div class="audioControls">
-      <button id="audioUnlockBtn" hidden>解鎖遊戲音訊</button>
-      <span id="audioStatus" role="status"></span>
+      <button type="button" id="audioUnlockBtn" hidden>解鎖遊戲音訊</button>
+      <span id="audioStatus" role="status" aria-live="polite"></span>
     </div>
     <section id="standby">
       <svg viewBox="0 0 400 330" aria-hidden="true">
@@ -48,7 +48,7 @@
         <div>全場合作進度 <strong id="coopCount"></strong></div>
         <div class="track"><div id="coopFill"></div></div>
       </div>
-      <div id="raceOverlay" hidden><strong></strong><span></span></div>
+      <div id="raceOverlay" role="status" aria-live="polite" hidden><strong></strong><span></span></div>
     </section>
     <template id="mascot">
       <svg viewBox="0 0 100 92" aria-hidden="true">

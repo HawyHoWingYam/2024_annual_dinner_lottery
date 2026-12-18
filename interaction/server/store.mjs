@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
-import { appendFile, copyFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { constants, lstatSync, realpathSync } from 'node:fs';
+import { appendFile, copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
+export const CORE_STATE_FILES = Object.freeze(['roster', 'config', 'audio', 'race', 'quiz', 'secrets']);
 export const audioDefaults = Object.freeze({
   schemaVersion: 1, enabled: false, volume: 0.9, sinkId: '', stopSeq: 0, lastManualCue: null,
 });
@@ -27,6 +28,9 @@ export function contains(parent, child) {
 
 // Check the nearest existing ancestor too, including junctions and short Windows paths.
 export function outsideRepo(input) {
+  if (typeof input !== 'string' || !input.trim() || input.includes('\0') || /^(?:\\\\|\/\/)/.test(input)) {
+    throw problem('UNSAFE_PATH');
+  }
   const absolute = path.resolve(input);
   let base = absolute;
   while (true) {
@@ -65,49 +69,96 @@ export async function retryTransientFs(fn, { maxAttempts = 6, baseDelayMs = 15 }
   }
 }
 
-export async function writeJsonAtomic(filePath, obj, { keepBackup = true } = {}) {
-  return writeAtomic(filePath, JSON.stringify(obj, null, 2) + '\n', keepBackup);
+const defaultsFs = { open, copyFile, rename, rm, readFile, appendFile, mkdir };
+
+export async function writeJsonAtomic(filePath, obj, { keepBackup = true, fsOps } = {}) {
+  const json = JSON.stringify(obj, null, 2);
+  if (json === undefined) throw problem('INVALID_JSON_VALUE');
+  return writeAtomic(filePath, json + '\n', keepBackup, fsOps);
 }
 
-async function writeAtomic(filePath, data, keepBackup) {
+async function writeAtomic(filePath, data, keepBackup, fsOps) {
+  const fs = { ...defaultsFs, ...fsOps };
   const file = outsideRepo(filePath);
-  const temp = file + '.' + process.pid + '.' + randomBytes(8).toString('hex') + '.tmp';
-  try {
-    const handle = await open(temp, 'wx', 0o600);
+  const cleanup = f => retryTransientFs(() => fs.rm(f, { force: true }),
+    { maxAttempts: 3, baseDelayMs: 10 }).catch(() => {});
+
+  for (let attempt = 1; ; attempt++) {
+    const temp = file + '.' + process.pid + '.' + randomBytes(8).toString('hex') + '.tmp';
+    const backup = temp + '.bak';
+    let tempCreated = false;
+    let bakCreated = false;
     try {
-      await handle.writeFile(data);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    if (keepBackup) {
       try {
-        await retryTransientFs(() => copyFile(file, temp + '.bak'));
-        await retryTransientFs(() => rename(temp + '.bak', file + '.bak'));
-      } catch (e) {
-        if (e.code !== 'ENOENT') throw e;
+        const handle = await fs.open(temp, 'wx', 0o600);
+        tempCreated = true;
+        try {
+          await handle.writeFile(data);
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+      } catch (err) {
+        if (attempt >= 6 || !(TRANSIENT_FS_ERRORS.has(err.code) || err.code === 'EEXIST')) throw err;
+        await sleep(15 * attempt);
+        continue;
       }
+      if (keepBackup) {
+        try {
+          await retryTransientFs(() => fs.copyFile(file, backup, constants.COPYFILE_EXCL));
+          bakCreated = true;
+        } catch (err) {
+          if (err.code === 'EEXIST' && attempt < 6) continue;
+          if (err.code !== 'ENOENT') throw err;
+        }
+        if (bakCreated) {
+          await retryTransientFs(async () => {
+            const handle = await fs.open(backup, 'r+');
+            try { await handle.sync(); }
+            finally { await handle.close(); }
+          });
+          await retryTransientFs(() => fs.rename(backup, file + '.bak'));
+          bakCreated = false;
+        }
+      }
+      await retryTransientFs(() => fs.rename(temp, file));
+      tempCreated = false;
+      return;
+    } finally {
+      if (tempCreated) await cleanup(temp);
+      if (bakCreated) await cleanup(backup);
     }
-    await retryTransientFs(() => rename(temp, file));
-  } finally {
-    await Promise.all([temp, temp + '.bak'].map(f =>
-      retryTransientFs(() => rm(f, { force: true }), { maxAttempts: 3, baseDelayMs: 10 }).catch(() => {})));
   }
 }
 
 const queues = new Map();
-export function createStore(dataDir) {
+export function createStore(dataDir, { fsOps } = {}) {
+  const { mkdir, appendFile, readFile } = { ...defaultsFs, ...fsOps };
   const dir = resolveDataDir(dataDir);
-  const file = name => outsideRepo(path.join(dir, name));
+  function file(name, suffix = '') {
+    if (typeof name !== 'string' || !name.trim() || name.includes('\0')) throw problem('UNSAFE_PATH');
+    const candidate = path.resolve(dir, name + suffix);
+    if (!contains(dir, candidate)) throw problem('UNSAFE_PATH');
+    let segment = dir;
+    for (const part of ['', ...path.relative(dir, candidate).split(path.sep)]) {
+      segment = path.join(segment, part);
+      const stat = lstatSync(segment, { throwIfNoEntry: false });
+      if (!stat) break;
+      if (stat.isSymbolicLink()) throw problem('UNSAFE_LINK');
+    }
+    const canonical = outsideRepo(candidate);
+    if (!contains(dir, canonical)) throw problem('UNSAFE_PATH');
+    return canonical;
+  }
   const importsDir = () => file('imports');
   const audioDir = () => file('audio');
   const importPath = name => {
-    if (!/^[a-f0-9]{12}-[\p{L}\p{N}_. -]+\.xlsx$/u.test(name)) throw problem('INVALID_IMPORT_NAME');
-    return outsideRepo(path.join(importsDir(), name));
+    if (typeof name !== 'string' || !/^[a-f0-9]{12}-[\p{L}\p{N}_. -]+\.xlsx$/u.test(name)) throw problem('INVALID_IMPORT_NAME');
+    return file(path.join('imports', name));
   };
   const saveImport = async (name, bytes) => {
     await mkdir(importsDir(), { recursive: true, mode: 0o700 });
-    await writeAtomic(importPath(name), bytes, false);
+    await writeAtomic(importPath(name), bytes, false, fsOps);
   };
   function withLock(fn) {
     const task = (queues.get(dir) || Promise.resolve()).then(fn);
@@ -117,19 +168,37 @@ export function createStore(dataDir) {
     queues.set(dir, tail);
     return task;
   }
-  const read = async name => JSON.parse(await readFile(file(name + '.json'), 'utf8'));
-  const write = (name, value) => writeJsonAtomic(file(name + '.json'), value);
-  const audit = (action, actor, details) => appendFile(file('audit.ndjson'),
+  const read = async name => JSON.parse(await retryTransientFs(() => readFile(file(name, '.json'), 'utf8')));
+  const write = async (name, value) => {
+    // A participant-only update must retain the roster's lock and schema metadata.
+    if (name === 'roster' && Array.isArray(value?.participants) && Object.keys(value).length === 1) {
+      value = { ...await read(name), participants: value.participants };
+    }
+    return writeJsonAtomic(file(name, '.json'), value, { fsOps });
+  };
+  const audit = (action, actor, details) => retryTransientFs(() => appendFile(file('audit.ndjson'),
     JSON.stringify({ ts: new Date().toISOString(), action,
       actor: typeof actor === 'string' && actor.trim() ? actor.trim().slice(0, 100) : 'A3', details }) + '\n',
-    { mode: 0o600, flush: true });
+    { mode: 0o600, flush: true }));
 
   async function init() {
     await mkdir(dir, { recursive: true, mode: 0o700 });
+    const initial = new Set((await readdir(dir)).map(name => name.toLowerCase()));
+    const initialized = initial.has('audit.ndjson') || CORE_STATE_FILES.some(name =>
+      initial.has(name + '.json') || initial.has(name + '.json.bak'));
     const ensure = async (name, value) => {
       try { return await read(name); }
       catch (e) {
+        if (name === 'secrets' && e instanceof SyntaxError) throw problem('INVALID_SECRETS_STATE', 500);
         if (e.code !== 'ENOENT') throw e;
+        const stateFile = name + '.json';
+        const backupFile = stateFile + '.bak';
+        const backup = await lstat(file(backupFile)).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (backup || initial.has(backupFile) || (name === 'secrets' && initialized)) {
+          throw Object.assign(problem('PRIMARY_STATE_MISSING', 500), { stateFile, backupFile });
+        }
         await write(name, value);
         return value;
       }
@@ -153,7 +222,8 @@ export function createStore(dataDir) {
     });
     const generate = () => randomBytes(32).toString('hex');
     const secrets = await ensure('secrets', { playerHmacSecret: generate(), adminBearerSecret: '', cloudBaseUrl: '' });
-    if (!secrets.playerHmacSecret) await write('secrets', { ...secrets, playerHmacSecret: generate() });
+    if (!secrets || typeof secrets !== 'object' || typeof secrets.playerHmacSecret !== 'string' ||
+        !secrets.playerHmacSecret.trim()) throw problem('INVALID_SECRETS_STATE', 500);
     await appendFile(file('audit.ndjson'), '', { mode: 0o600 });
   }
   const ready = withLock(init);

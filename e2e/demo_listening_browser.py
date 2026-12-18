@@ -4,11 +4,13 @@ import json
 from pathlib import Path
 import tempfile
 
-from playwright.sync_api import sync_playwright
-from local_page import wait_local
-from offline_preview import EDGE
+if __package__:
+    from .local_page import wait_local
+else:
+    from local_page import wait_local
 
 ROOT = Path(__file__).resolve().parents[1]
+EDGE = Path("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
 DEMO = ROOT / "artifacts/demo-speech-v1"
 SCENES = ("award", "prize", "welcome", "greeting", "department", "pronunciation", "english", "claim")
 
@@ -100,15 +102,19 @@ def check(page, source, out, scratch):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("Run without -O")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--page", type=Path, default=DEMO/"demo-listening.html")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     source, out = args.page.resolve(strict=True), args.out.resolve()
-    if (not __debug__ or args.page.absolute()!=source or source.parent != DEMO
+    if (args.page.absolute()!=source or source.parent != DEMO
             or not source.name.startswith("demo-listening") or source.suffix != ".html"
             or out != args.out.absolute() or ROOT/"artifacts" not in out.parents):
         parser.error("Choose a synthetic demo page and a fresh output folder under artifacts")
+    from playwright.sync_api import sync_playwright
+
     out.mkdir(exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="mc-dictation-") as tmp, sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True, executable_path=str(EDGE) if EDGE.is_file() else None)

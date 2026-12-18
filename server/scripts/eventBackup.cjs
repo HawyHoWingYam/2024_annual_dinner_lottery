@@ -124,6 +124,18 @@ function inventory(roots, scope, strict = false) {
   return entries;
 }
 
+function withWindowsRetry(fn) {
+  if (process.platform !== "win32") return fn();
+  for (const delay of [20, 40, 80, 120]) {
+    try { return fn(); }
+    catch (err) {
+      if (!["EPERM", "EBUSY", "EACCES"].includes(err.code)) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+  }
+  return fn();
+}
+
 // Read in bounded chunks. Exclusive creation prevents an existing file from
 // being replaced, even when a destination changes after the empty-dir check.
 function transfer(entries, out) {
@@ -136,28 +148,31 @@ function transfer(entries, out) {
       if (out) fs.mkdirSync(target, { mode: 0o700 });
       return { path: key, folder: true };
     }
-    regular(file);
+    const stat = regular(file);
     const hash = createHash("sha256");
-    const source = fs.openSync(file, "r");
+    const source = withWindowsRetry(() => fs.openSync(file, "r"));
     try {
-      const dest = out ? fs.openSync(target, "wx", 0o600) : null;
+      const opened = fs.fstatSync(source);
+      requireSafe(opened.isFile() && opened.nlink === 1 && opened.dev === stat.dev &&
+        opened.ino === stat.ino && opened.size === size, "SOURCE_CHANGED");
+      const dest = out ? withWindowsRetry(() => fs.openSync(target, "wx", 0o600)) : null;
       try {
         let count;
         let bytes = 0;
-        while ((count = fs.readSync(source, buffer))) {
+        while ((count = withWindowsRetry(() => fs.readSync(source, buffer)))) {
           hash.update(buffer.subarray(0, count));
           bytes += count;
           if (out) {
             let offset = 0;
             while (offset < count) {
-              const written = fs.writeSync(dest, buffer, offset, count - offset);
+              const written = withWindowsRetry(() => fs.writeSync(dest, buffer, offset, count - offset));
               requireSafe(written > 0, "WRITE_FAILED");
               offset += written;
             }
           }
         }
         requireSafe(bytes === size, "SOURCE_CHANGED");
-        if (out) fs.fsyncSync(dest);
+        if (out) withWindowsRetry(() => fs.fsyncSync(dest));
       } finally {
         if (out) fs.closeSync(dest);
       }
@@ -181,7 +196,7 @@ function isRecoveryReady(event) {
   return Boolean(event && (event.initial || (event.mirror === "matched" && event.audit === "matched")));
 }
 
-function describe(roots) {
+function describe(roots, { _lockHeld = false } = {}) {
   const data = loadDataFiles(roots.data);
   const awards = loadAwardsFile(roots.data);
   requireSafe(data.ok && validateDataset(data).ok && !awards.errors.length, "INVALID_DATA");
@@ -194,12 +209,13 @@ function describe(roots) {
     catch { requireSafe(false, "INVALID_MEDIA_CONFIG"); }
     requireSafe(Array.isArray(config?.items), "INVALID_MEDIA_CONFIG");
   }
-  const result = recovery.inspect(roots.cache, roots.data);
+  const result = recovery.inspect(roots.cache, roots.data, { _lockHeld });
   const initial = result.primary === "missing" && result.audit === "missing" && result.backup === "missing";
   requireSafe(initial || result.primary === "valid", "INVALID_PRIMARY");
   const state = initial ? null : help.loadState(roots.cache);
   const latest = state?.rounds.at(-1);
   const event = {
+    cacheLocked: Boolean(result.cacheLocked),
     awardsPresent: Boolean(awards.exists), awardsCount: awards.rows.length,
     initial, version: state?.version ?? null, records: state?.records.length ?? 0,
     roundId: latest?.roundId ?? null, attempt: latest?.attempt ?? null, status: latest?.status ?? null,
@@ -249,18 +265,32 @@ function summarize(manifest, sha256) {
   };
 }
 
-function create(options) {
+async function createLocked(options) {
   requireSafe(options.stopped === true, "STOP_SERVICE_FIRST");
   const roots = sources(options);
   checkEventPaths(roots);
+  const lock = await recovery.acquireCacheLock(roots.cache);
+  try {
+    return create({ ...options, ...roots }, { _lockHeld: true });
+  } finally {
+    await lock.release();
+  }
+}
+
+function create(options, { _lockHeld = false } = {}) {
+  requireSafe(options.stopped === true, "STOP_SERVICE_FIRST");
+  const roots = sources(options);
+  checkEventPaths(roots);
+  if (!_lockHeld) requireSafe(!recovery.isCacheLockedSync(roots.cache), "CACHE_LOCKED");
   const scope = { audio: options.audio === true, videos: options.videos === true };
   const entries = inventory(roots, scope);
-  const event = describe(roots);
+  const event = describe(roots, { _lockHeld });
   requireSafe(event.initial === (options.initial === true), "CHECK_INITIAL_STATE");
   const out = destination(options.out, Object.values(roots));
   return seal(out, CHECKSUM, () => {
     const files = transfer(entries, out);
     checkEventPaths(roots);
+    if (!_lockHeld) requireSafe(!recovery.isCacheLockedSync(roots.cache), "CACHE_LOCKED");
     requireSafe(isDeepStrictEqual(entries, inventory(roots, scope)), "SOURCE_CHANGED");
     const copy = payload(out);
     requireSafe(isDeepStrictEqual(files, transfer(inventory(copy, scope, true))) &&
@@ -296,6 +326,11 @@ function check({ from, sha256 }, restoring) {
   const roots = payload(folder);
   const entries = inventory(roots, manifest.scope, true);
   requireSafe(isDeepStrictEqual(manifest.files, transfer(entries)), "FILE_MISMATCH");
+  // Older stopped snapshots predate cacheLocked. Normalize only the in-memory
+  // event after authenticating the original manifest bytes.
+  if (manifest.event && typeof manifest.event === "object" && !Object.hasOwn(manifest.event, "cacheLocked")) {
+    manifest.event.cacheLocked = false;
+  }
   requireSafe(isDeepStrictEqual(manifest.event, describe(roots)), "EVENT_MISMATCH");
   return { folder, manifest, entries, report: summarize(manifest, hash) };
 }
@@ -316,11 +351,11 @@ function restore(options) {
   });
 }
 
-function main(argv) {
+async function main(argv) {
   const [action, ...args] = argv;
   if (action === "--help") return USAGE;
   const cli = {
-    create: [create, "data cache out stopped initial audio videos"],
+    create: [createLocked, "data cache out stopped initial audio videos"],
     verify: [verify, "from sha256"], restore: [restore, "from sha256 out"], status: [status, "data cache"]
   };
   requireSafe(Object.hasOwn(cli, action), "INVALID_COMMAND");
@@ -329,16 +364,15 @@ function main(argv) {
     type: ["stopped", "initial", "audio", "videos"].includes(key) ? "boolean" : "string"
   }]));
   const { values } = parseArgs({ args, options });
-  return JSON.stringify(run(values), null, 2);
+  return JSON.stringify(await run(values), null, 2);
 }
 
 if (require.main === module) {
-  try { console.log(main(process.argv.slice(2))); }
-  catch (error) {
+  main(process.argv.slice(2)).then(console.log).catch(error => {
     // File and parser errors can contain actual names and source paths.
     console.error("備份或核對未完成，請保留原檔。", /^[A-Z_]+$/.test(error.code) ? error.code : "CHECK_FAILED");
     process.exitCode = 1;
-  }
+  });
 }
 
-module.exports = { create, verify, restore, status };
+module.exports = { create, createLocked, verify, restore, status };
