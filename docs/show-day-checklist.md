@@ -10,7 +10,7 @@
 ## T−24h｜封版、離線音庫、Blackwell 預熱與雲端核對
 
 - [ ] **正式資料**　核對 `server/data` 的 `participants.csv`、`prizes.csv`、`pool_quotas.csv`、`awards.csv`。同名同事各有獨立 `winner_id`。資料及 `server/cache` 均無綵排標記。
-- [ ] **USB**　備妥已格式化的本機主碟及備用碟。`-MirrorDir` 用 `E:\ShowMirror`，與活動及專案目錄分離，整條路徑無符號連結或 junction。
+- [ ] **USB**　備妥已格式化的本機主碟及備用碟。`-MirrorDir` 用 `<MirrorDrive>:\ShowMirror`，與活動及專案目錄分離，整條路徑無符號連結或 junction。
 
 **RTX 5060 Ti｜三套 Python 3.12 環境互相隔離**　見 [voice-production.md](voice-production.md)
 
@@ -57,11 +57,13 @@ npm --prefix interaction/cloud test
 
 ## T−2h｜現場接線、單機三道閘、鏡頭橋接與收音核對
 
+- [ ] **防止鎖檔**　暫停 OneDrive 及其他雲端硬碟同步。將 `server/cache/`、USB 鏡像目錄 `<MirrorDrive>:\ShowMirror` 及 `%LOCALAPPDATA%\HanaMusubiInteractionData` 加入 Windows Defender 即時掃描排除清單，避免抽獎、備份或稽核時鎖檔（`EPERM`／`EBUSY`）。
+- [ ] **離線前校時**　斷網或以 `-Offline` 啟動前，核對 Windows 系統時間為香港時間（HKT），執行 `w32tm /query /status` 核對 NTP 來源及上次成功同步時間。
 - [ ] Windows 延伸顯示，關通知及螢幕保護。A 屏只供操作員，B 屏每次只顯示一個獨立投影視窗，禁止鏡像或同窗分頁。主碟已接，預檢通過才啟動。選用 MeanVC2 時兩行均加 `-VoiceEngine meanvc2-cuda`。
 
 ```powershell
-.\start-show.ps1 -Offline -Inference auto -MirrorDir 'E:\ShowMirror' -CheckOnly
-.\start-show.ps1 -Offline -Inference auto -MirrorDir 'E:\ShowMirror'
+.\start-show.ps1 -Offline -Inference auto -MirrorDir '<MirrorDrive>:\ShowMirror' -CheckOnly
+.\start-show.ps1 -Offline -Inference auto -MirrorDir '<MirrorDrive>:\ShowMirror'
 ```
 
 - [ ] 等 `ready` → A1 `http://127.0.0.1:18888/admin.html#aimc` →「開啟獨立投影」移 B1 至 B 屏 → 點空白角落解鎖音訊。
@@ -86,7 +88,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-xiaomi-bri
 
 **單機三道閘｜任一失敗即改雙機＋AV Switcher，重驗交接及急停**
 
-- [ ] **① 鍵盤**　A1「鎖定舞台鍵盤」→ 後台「鍵盤已鎖 · 防誤抽」、主投影左下「舞台鍵盤已鎖」。抽獎鍵及選獎停用，`Shift+X` 及 `Ctrl`／`Alt`／`Meta` 仍有效。
+- [ ] **① 鍵盤**　A1「鎖定舞台鍵盤」→ 後台「鍵盤已鎖 · 防誤抽」、主投影頂部置中「舞台鍵盤已鎖」。抽獎鍵及選獎停用，`Shift+X` 及 `Ctrl`／`Alt`／`Meta` 仍有效。
 - [ ] **② 實體 PA 十次切換**　B1 抽獎、B2 Menti、B3 互動。每次報目標 → 鎖 B1 → 截舊聲（離 B3 必按「立即靜音」）→ 聽靜音 → 切畫面 → 核對再開新聲。  
   `B1 → B2 → B3 → B1 → B3 → B2 → B1 → B2 → B3 → B2 → B1`
 - [ ] **③ 遮擋 10 分鐘**　核對前一日最終硬件簽收報告，否則在隔離綵排先關 B1 再執行。須觀察到角色、`leaseDrops=0`、`renderStalled=0`、`panic=true`、零誤抽。測後重開正式 B1，重新解鎖音訊及核對就緒狀態。
@@ -117,7 +119,7 @@ npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-inte
 - [ ] **兩人報輪次再操作。** 一人控抽獎／頒獎／影片（`admin.html#mc-round`），一人控聲卡／變聲接手／鏡頭監察（`admin.html#aimc`）。待接手時勿開抽或重顯，揭曉退場前勿切全屏影片。
 - [ ] **作廢補抽**　`Shift+V` 只播提示音。到「得獎與作廢稽核」確認作廢，聽完補抽提示、核剩餘名額才按 `Shift+D`。
 - [ ] **離鏡超過 1.5 秒鎖定**　站回取景 →「重連鏡頭」→ 穩定後「校正姿勢」。仍不穩手動轉 `Shift+4`／`Shift+5`／`Shift+6`。
-- [ ] **USB 離線／壞碟**　本機抽獎不阻斷、不回滾。看落後筆數，系統每 5 秒重試。插回原碟或同代號備用碟（`E:\ShowMirror`），毋須重啟，自動補至「零延遲」。系統拒覆蓋較新 USB 狀態，分歧警示即停手人工比對。
+- [ ] **USB 離線／壞碟**　本機抽獎不阻斷、不回滾。看落後筆數，系統每 5 秒重試。插回原碟或同代號備用碟（`<MirrorDrive>:\ShowMirror`），毋須重啟，自動補至「零延遲」。系統拒覆蓋較新 USB 狀態，分歧警示即停手人工比對。
 - [ ] **稽核被佔用**　關試算表後按「重建稽核檔」。**主檔損毀立即停抽、停機、保留原目錄**，按 [lottery-recovery.md](lottery-recovery.md) 執行首行。核對輪次、筆數、稽核及副本，僅 `canRestore=true` 才以該副本摘要執行第二行。
 
 ```powershell
@@ -161,7 +163,7 @@ node server/scripts/recover-lottery.js --restore '<backupHash>' --data '<資料�
 - [ ] **抽獎備份（T−24h 及收場各一次）**　用專案外加密限權目錄，每次用新路徑。建立後分開保存完整 SHA-256，填入末行再驗。兩套備份均禁上傳 Git 或傳送群組。
 
 ```powershell
-$kit = Join-Path 'D:\PrivateShows' (Get-Date -Format 'yyyyMMdd-HHmmss')
+$kit = Join-Path '<BackupDrive>:\PrivateShows' (Get-Date -Format 'yyyyMMdd-HHmmss')
 node server/scripts/eventBackup.cjs status --data server/data --cache server/cache
 node server/scripts/eventBackup.cjs create --stopped --data server/data --cache server/cache --out $kit --audio --videos
 node server/scripts/eventBackup.cjs verify --from $kit --sha256 '<建立時保存的64位SHA256>'
@@ -170,7 +172,7 @@ node server/scripts/eventBackup.cjs verify --from $kit --sha256 '<建立時保�
 - [ ] **互動備份**　於正式互動終端確認資料目錄，另存加密限權位置，保留清單及完整 SHA-256。
 
 ```powershell
-$interKit = Join-Path 'D:\Restricted' ('InteractionBackup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$interKit = Join-Path '<BackupDrive>:\Restricted' ('InteractionBackup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 node interaction/scripts/interactionBackup.mjs create --out $interKit
 node interaction/scripts/interactionBackup.mjs verify --from $interKit
 ```
@@ -182,7 +184,7 @@ node interaction/scripts/interactionBackup.mjs verify --from $interKit
 - [ ] **① 本機及副本**　停機，雙人確認 `$env:INTERACTION_DATA_DIR` 已明確設為實際場次路徑，核實負責人。以下清理**不可復原**，執行後保存簽署收據 `purge-receipt.json`。
 
 ```powershell
-node interaction/scripts/interactionBackup.mjs purge --data-dir "$env:INTERACTION_DATA_DIR" --confirm-owner "<填入實際負責人>" --out-receipt "D:\Restricted\purge-receipt.json"
+node interaction/scripts/interactionBackup.mjs purge --data-dir "$env:INTERACTION_DATA_DIR" --confirm-owner "<填入實際負責人>" --out-receipt "<BackupDrive>:\Restricted\purge-receipt.json"
 ```
 
 - [ ] 另清下載、匯出、列印佇列、印件、備份及復原副本。正式抽獎財務／稽核紀錄依公司規範另存受控處。
