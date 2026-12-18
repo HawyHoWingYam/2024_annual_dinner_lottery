@@ -50,7 +50,7 @@ function checkPublic(view) {
   assert.deepEqual(Object.keys(view).sort(), [
     'sourceMode', 'fallbackMode', 'connected', 'roundId', 'mode', 'state', 'countdownMs', 'durationMs',
     'graceMs', 'startAt', 'endAt', 'sealAt', 'serverNow', 'teams', 'coopTotal', 'coopTarget',
-    'coopUnlocked', 'chargeTarget', 'sealedResult', 'lastCue',
+    'coopUnlocked', 'chargeTarget', 'sealedResult', 'lastCue', 'batchIntervalMs',
   ].sort());
   assert.deepEqual(view.teams.map(t => t.teamId), TEAM_IDS);
   if (view.state !== 'PUBLISHED') assert.equal(view.sealedResult, null);
@@ -855,8 +855,20 @@ test('malformed cloud snapshots fail with INVALID_SNAPSHOT 502 and preserve the 
 test('untrusted snapshot fields stay private and confirmed leader changes throttle at four seconds', async t => {
   const { service, tick, options } = await fixture(t);
   const core = new RaceCore();
-  core.createRound({ roundId: 'round-1', allowEmptyTeams: true });
-  core.startCountdown(options.now());
+  core.createRound({ roundId: 'round-1', allowEmptyTeams: true, batchIntervalMs: 1000 });
+  // Totals live in private exact fields, so feed real batches through locked seats.
+  const seats = { red: ['seat-red-0001', 'seat-red-0002'], blue: ['seat-blue-0001'], green: ['seat-green-0001'] };
+  for (const [teamId, nonces] of Object.entries(seats)) {
+    for (const nonce of nonces) assert.equal(core.claimSeat(nonce, teamId, 1, options.now()).ok, true);
+  }
+  assert.equal(core.startCountdown(options.now() - 1000).ok, true);
+  const used = new Set();
+  const tap = (teamId, delta) => {
+    const seatNonce = seats[teamId].find(nonce => !used.has(nonce));
+    used.add(seatNonce);
+    const result = core.submitBatch({ seatNonce, connEpoch: 1, roundId: 'round-1', seq: 1, delta }, options.now());
+    assert.equal(result.ok, true, result.code);
+  };
   const changes = [];
   const race = await service({
     onProjection(view) {
@@ -875,9 +887,9 @@ test('untrusted snapshot fields stay private and confirmed leader changes thrott
   });
   await race.updateCloudConfig({ cloudBaseUrl: 'https://worker.test', adminBearerSecret: 'private-value' });
   await race.setSourceMode('cloud');
-  for (const [ms, id, taps] of [[5000, 'red', 10], [10, 'blue', 20], [10, 'red', 30], [4000, 'green', 40]]) {
+  for (const [ms, id, delta] of [[5000, 'red', 10], [10, 'blue', 20], [10, 'red', 20], [4000, 'green', 40]]) {
     tick(ms);
-    core.teamTotal[id] = taps;
+    tap(id, delta);
     await race.refresh();
   }
   assert.deepEqual([...new Map(changes.map(cue => [cue.seq, cue.teamId])).values()], ['blue', 'green']);

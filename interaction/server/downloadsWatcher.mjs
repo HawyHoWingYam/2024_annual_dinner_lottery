@@ -15,13 +15,19 @@ const id = value => value == null ? undefined : BigInt(value);
 function sameIdentity(a, b) {
   // Minimal stats (e.g. test doubles) may omit identity; real filesystems always report it.
   if (a.ino == null || b.ino == null) return true;
-  return id(a.dev) === id(b.dev) && id(a.ino) === id(b.ino);
+  if (typeof a.ino === 'bigint' && typeof b.ino === 'bigint') {
+    return id(a.dev) === id(b.dev) && a.ino === b.ino;
+  }
+  // NTFS 64-bit inodes exceed Number.MAX_SAFE_INTEGER; match float64 precision if either stat lacked { bigint: true }.
+  return id(a.dev) === id(b.dev) && Number(a.ino) === Number(b.ino);
 }
 
-// Handles may report millisecond mtimes while bigint lstat reports nanoseconds.
+// Handles may report float millisecond mtimes while bigint lstat reports exact nanoseconds
+// (whose BigInt mtimeMs truncates, whereas float mtimeMs rounds near .9999ms).
+const toMs = info => info.mtimeNs != null ? Number(info.mtimeNs) / 1e6 : Number(info.mtimeMs);
 const sameMtime = (a, b) => a.mtimeNs != null && b.mtimeNs != null
   ? a.mtimeNs === b.mtimeNs
-  : Math.floor(Number(a.mtimeMs)) === Math.floor(Number(b.mtimeMs));
+  : Math.abs(toMs(a) - toMs(b)) < 0.5;
 
 export function safeWatchDir(input) {
   if (typeof input !== 'string' || input.length > 500 || /[\0\r\n]/.test(input) || !input.trim() ||

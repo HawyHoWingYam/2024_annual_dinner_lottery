@@ -58,7 +58,8 @@ test('P0/#622: local-sim copyCore preserves jitter, checkpoints and reachedSeq v
     for (let n = 1; n <= 6; n++) {
       const boundary = startAt + n * batchIntervalMs;
       const spread = n === 6 ? Math.min(2000, graceMs * 0.7) : batchIntervalMs * 0.45;
-      wall = boundary + spread * 0.85;
+      // RaceCore accepts integer clock values only.
+      wall = boundary + Math.ceil(spread * 0.85);
       await race.refresh();
       const { teams } = race.getPublicRaceView();
       assert.equal(teams.length, 6);

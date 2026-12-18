@@ -4,7 +4,7 @@
 
 [現場操作卡](operator-card.md) · [Windows 啟動指引](start-show.md) · [場次備份與還原](event-backup.md) · [音庫與收音復原](audio-recovery.md) · [互動操作卡](../interaction/docs/operator-interaction-runbook.md) · [P0B 壓測手冊](../interaction/docs/p0b-runbook.md) · [ADR-0004 互動隔離架構](adr/0004-isolated-interaction-and-cloud-race.md)
 
-場次＿＿＿＿　主控＿＿＿＿　聲畫＿＿＿＿　覆核＿＿＿＿　版本 `fix/pre-rehearsal-hardening@19d4f76`  
+場次＿＿＿＿　主控＿＿＿＿　聲畫＿＿＿＿　覆核＿＿＿＿　版本 `fix/pre-rehearsal-hardening@19d4f76`
 於專案根目錄用 Windows PowerShell 5.1 逐行執行，先替換 `<…>`。每步成功才繼續。
 
 ## T−24h｜封版、離線音庫、Blackwell 預熱與雲端核對
@@ -89,7 +89,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\start-xiaomi-bri
 **單機三道閘｜任一失敗即改雙機＋AV Switcher，重驗交接及急停**
 
 - [ ] **① 鍵盤**　A1「鎖定舞台鍵盤」→ 後台「鍵盤已鎖 · 防誤抽」、主投影頂部置中「舞台鍵盤已鎖」。抽獎鍵及選獎停用，`Shift+X` 及 `Ctrl`／`Alt`／`Meta` 仍有效。
-- [ ] **② 實體 PA 十次切換**　B1 抽獎、B2 Menti、B3 互動。每次報目標 → 鎖 B1 → 截舊聲（離 B3 必按「立即靜音」）→ 聽靜音 → 切畫面 → 核對再開新聲。  
+- [ ] **② 實體 PA 十次切換**　B1 抽獎、B2 Menti、B3 互動。每次報目標 → 鎖 B1 → 截舊聲（離 B3 必按「立即靜音」）→ 聽靜音 → 切畫面 → 核對再開新聲。
   `B1 → B2 → B3 → B1 → B3 → B2 → B1 → B2 → B3 → B2 → B1`
 - [ ] **③ 遮擋 10 分鐘**　核對前一日最終硬件簽收報告，否則在隔離綵排先關 B1 再執行。須觀察到角色、`leaseDrops=0`、`renderStalled=0`、`panic=true`、零誤抽。測後重開正式 B1，重新解鎖音訊及核對就緒狀態。
 

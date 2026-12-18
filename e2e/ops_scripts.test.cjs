@@ -192,7 +192,7 @@ test("recovery preserves damaged bytes and restores the audit-matched mirror onl
   const { root, cache, args } = fixture(t);
   const hash = cli("-e", [
     "const h = require('./server/help'), dir = process.argv[1];" +
-    "h.writeAuditCsv(dir, []); console.log(h.saveStateAtomic(dir, h.createDefaultState(), null).hash)", cache
+    "const { hash } = h.saveStateAtomic(dir, h.createDefaultState(), null); h.writeAuditCsv(dir, []); console.log(hash)", cache
   ]);
   const primary = path.join(cache, "state.json");
   const valid = fs.readFileSync(path.join(cache, "state.json.bak"));
@@ -211,60 +211,74 @@ test("recovery preserves damaged bytes and restores the audit-matched mirror onl
   assert.ok(!fs.readdirSync(cache).some(name => name.endsWith(".tmp")));
 });
 
-test("occlusion drill requires explicit remote opt-in", async () => {
-  const { options, isLoopbackHost } = await import(pathToFileURL(path.join(cwd, drill)));
-  assert.match(cli(drill, ["--help"]), /--allow-remote/);
-  for (const host of ["localhost", "LOCALHOST", "127.0.0.1", "::1", "[::1]"]) {
-    assert.ok(isLoopbackHost(host));
-    if (host !== "::1") assert.ok(options(["--url", "http://" + host]));
+function runDrillError(args) {
+  const result = spawnSync(process.execPath, [drill, ...args], {
+    cwd, encoding: "utf8", windowsHide: true, timeout: 30000
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 1, result.stderr || result.stdout);
+  assert.equal(result.stdout.trim(), "SETUP ERROR");
+  assert.doesNotMatch(result.stderr, /\n\s+at /);
+  return result.stderr.trim();
+}
+
+test("occlusion drill accepts only loopback origins", async () => {
+  const { options } = await import(pathToFileURL(path.join(cwd, drill)));
+  assert.match(cli(drill, ["--help"]), /Loopback only/);
+  for (const host of ["localhost", "LOCALHOST", "127.0.0.1", "[::1]"]) {
+    assert.ok(options(["--url", "http://" + host + ":18888"]));
   }
   const url = "http://example.com:18888";
-  assert.match(cli(drill, ["--url", url], 1), /loopback unless --allow-remote/);
-  assert.equal(options(["--allow-remote", "--url", url]).origin, url);
+  assert.match(runDrillError(["--url", url]), /loopback origin/);
+  assert.throws(() => options(["--url", url]), /loopback origin/);
+  // The former remote opt-in no longer exists.
+  assert.throws(() => options(["--allow-remote", "--url", url]));
 });
 
 test("drill rejects invalid options before starting setup", t => {
   const root = temp(t);
-  const missing = path.join(root, "missing");
-  for (const [flag, value] of [
-    ["--duration-sec", "0"], ["--switch-interval-sec", "-5"],
-    ["--browser", missing], ["--browser", " "], ["--browser", root],
-    ["--out", " "], ["--out", root], ["--out", path.join(missing, "report.json")],
-    ["--out", "//share/report"], ["--out", "https://example.com/report"]
+  for (const [flag, value, message] of [
+    ["--duration-sec", "0", /--duration-sec/], ["--switch-interval-sec", "-5", /Invalid arguments/],
+    ["--duration-sec", "7201", /--duration-sec/], ["--browser", " ", /--browser/], ["--out", " ", /--out/],
+    ["--url", "http://127.0.0.1:18888/path", /--url/]
   ]) {
-    assert.ok(cli(drill, [flag, value], 1).includes(flag));
+    assert.match(runDrillError([flag, value]), message);
   }
   assert.deepEqual(fs.readdirSync(root), []);
 });
 
-test("atomic report replacement cleans up after serialization and rename errors", async t => {
-  const { writeReportAtomic } = await import(pathToFileURL(path.join(cwd, drill)));
+test("drill dry-run never writes output and reports stay free of local paths", async t => {
+  const { dryRun, sanitizeReport } = await import(pathToFileURL(path.join(cwd, drill)));
   const root = temp(t);
-  const out = path.join(root, "report.json");
-  for (const samples of [1, 2]) {
-    await writeReportAtomic(out, { samples });
-    assert.equal(fs.readFileSync(out, "utf8"), JSON.stringify({ samples }, null, 2) + "\n");
-    assert.deepEqual(fs.readdirSync(root), ["report.json"]);
-  }
-  await assert.rejects(writeReportAtomic(out, { invalid: 1n }), TypeError);
-  assert.deepEqual(JSON.parse(fs.readFileSync(out)), { samples: 2 });
-  const dir = path.join(root, "directory");
-  fs.mkdirSync(dir);
-  await assert.rejects(writeReportAtomic(dir, {}));
-  assert.deepEqual(fs.readdirSync(root).sort(), ["directory", "report.json"]);
+  const config = { origin: "http://127.0.0.1:18888", duration: 10, interval: 5, browser: process.execPath };
+  const ok = dryRun({ ...config, out: path.join(root, "report.json") });
+  assert.equal(ok.exitCode, 0);
+  assert.equal(ok.outWritten, false);
+  assert.equal(ok.mutationsPerformed, false);
+  const refused = dryRun({ ...config, out: root });
+  assert.equal(refused.exitCode, 1);
+  assert.deepEqual(fs.readdirSync(root), []);
+  const clean = sanitizeReport({ errors: ["open /home/operator/report.json failed"], timestamp: "t" });
+  assert.doesNotMatch(JSON.stringify(clean), /operator/);
 });
 
-test("interaction backup CLI creates and verifies an isolated external backup", t => {
+test("interaction backup CLI creates and verifies an isolated external backup", async t => {
   assert.match(cli(interaction, ["--help"]), /create/);
   assert.equal(cli(interaction, ["unknown"], 1), "UNKNOWN_COMMAND");
   const root = temp(t);
   const data = path.join(root, "source");
   const out = path.join(root, "backup");
-  fs.mkdirSync(data);
-  fs.writeFileSync(path.join(data, "sample.json"), "{}");
+  // Backups accept only a real interaction data directory, so initialise one through the store.
+  const { createStore } = await import(pathToFileURL(path.join(cwd, "interaction/server/store.mjs")));
+  const store = createStore(data);
+  await store.ready;
+  await store.audit("OPS_TEST", "ops", {});
+  const roster = fs.readFileSync(path.join(data, "roster.json"), "utf8");
   cli(interaction, ["create", "--data-dir", data, "--out", out]);
   cli(interaction, ["verify", "--from", out]);
-  assert.equal(fs.readFileSync(path.join(out, "sample.json"), "utf8"), "{}");
+  assert.equal(fs.readFileSync(path.join(out, "roster.json"), "utf8"), roster);
+  assert.equal(cli(interaction, ["create", "--data-dir", path.join(root, "empty"), "--out", path.join(root, "b2")], 1)
+    .length > 0, true);
 });
 
 // Run server modules with the same dependency search path as the CLI. Each

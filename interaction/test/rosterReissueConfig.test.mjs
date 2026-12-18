@@ -21,7 +21,7 @@ async function setup(t) {
   const dir = await mkdtemp(path.join(tmpdir(), 'reissue-config-'));
   t.after(async () => {
     t.mock.reset();
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
   });
   const store = createStore(dir);
   await store.ready;

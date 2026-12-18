@@ -67,7 +67,8 @@ async function setup(t, count = 10) {
     gameCode: code(i), name: '<script>Secret-' + i + '</script>', department: 'Private',
     participantId: 'FFT-' + i, teamId: 'red', tableNo: '2', isGuest: i === 2, eligible: i !== 2,
   }));
-  await store.write('roster', { participants });
+  // Keep schemaVersion and lock the roster: a participant-only write preserves the unlocked init state.
+  await store.write('roster', { ...await store.read('roster'), locked: true, participants });
   const quiz = createQuizService({ store });
   async function book(rows, headers = header) {
     const workbook = new ExcelJS.Workbook();
