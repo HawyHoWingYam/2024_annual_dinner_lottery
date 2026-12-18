@@ -76,7 +76,6 @@ async function bounded(controller, deadline, operation) {
     signal.addEventListener("abort", onAbort, {once:true});
   });
   const timer = setTimeout(() => controller.abort(new Error("TTS 合成逾時")), remaining);
-  timer.unref();
   try {
     const result = await Promise.race([cancelled, operation(remaining)]);
     remainingTime(deadline, controller);

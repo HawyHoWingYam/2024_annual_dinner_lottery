@@ -26,6 +26,7 @@ function fixture(t, options = {}) {
   const cacheDir = path.join(root, "cache");
   const svc = createTtsService({cacheDir, synthesizeSegment:fake, ...options});
   t.after(() => {
+    t.mock.reset();
     svc.close();
     fs.rmSync(root, {recursive:true, force:true});
   });
@@ -67,44 +68,49 @@ for (const mode of ["timeout", "close", "Edge timeout"]) {
     let signal, returned = 0;
     const hang = () => new Promise(() => {});
     const edge = mode === "Edge timeout";
-    if (edge) t.mock.method(EdgeTTS.prototype, "streamAudio", () => ({
+    const stream = edge && t.mock.method(EdgeTTS.prototype, "streamAudio", () => ({
       [Symbol.asyncIterator]() { return this; },
       next:hang,
       return() { returned++; return hang(); }
     }));
-    const {svc, root} = fixture(t, {synthesizeSegment:edge ? undefined : args => {
-      signal = args.signal;
-      return hang();
-    }});
-    // Keep the event loop alive independently of the unref'ed service timer.
-    const guard = setTimeout(() => svc.close(), 2000);
-    t.after(() => clearTimeout(guard));
-    const started = Date.now();
-    const pending = svc.synthesizeToCache({...cue, timeoutMs:40});
-    if (mode === "close") svc.close();
-    await assert.rejects(pending, mode === "close" ? /關閉/ : /逾時/);
-    assert.ok(Date.now() - started < 1500);
-    if (edge) assert.equal(returned, 1);
-    else assert.equal(signal.aborted, true);
-    assert.deepEqual(fs.readdirSync(root), []);
+    try {
+      const {svc, root} = fixture(t, {synthesizeSegment:edge ? undefined : args => {
+        signal = args.signal;
+        return hang();
+      }});
+      const started = Date.now();
+      const pending = svc.synthesizeToCache({...cue, timeoutMs:40});
+      if (mode === "close") svc.close();
+      await assert.rejects(pending, mode === "close" ? /關閉/ : /逾時/);
+      assert.ok(Date.now() - started < 1500);
+      if (edge) assert.equal(returned, 1);
+      else assert.equal(signal.aborted, true);
+      assert.deepEqual(fs.readdirSync(root), []);
+    } finally {
+      if (edge) stream.mock.restore();
+    }
   });
 }
 
 test("Edge accepts only presets, releases oversized streams and publishes valid frames", async t => {
   const {svc, root} = fixture(t, {synthesizeSegment:undefined});
   let calls = 0, released = 0;
-  t.mock.method(EdgeTTS.prototype, "streamAudio", async function* () {
+  const stream = t.mock.method(EdgeTTS.prototype, "streamAudio", async function* () {
     calls++;
     try { yield calls === 1 ? Buffer.alloc(MAX_AUDIO_BYTES + 1) : mp3(); }
     finally { released++; }
   });
-  await assert.rejects(svc.synthesizeToCache({...cue, text:"private"}), /網上 Edge/);
-  assert.equal(calls, 0);
-  await assert.rejects(svc.synthesizeToCache(cue), /過大/);
-  assert.equal(released, 1);
-  assert.deepEqual(fs.readdirSync(root), []);
-  await svc.synthesizeToCache(cue);
-  assert.deepEqual(svc.resolveCachedClip(cue).buffer, mp3());
+  try {
+    await assert.rejects(svc.synthesizeToCache({...cue, text:"private"}), /網上 Edge/);
+    assert.equal(calls, 0);
+    await assert.rejects(svc.synthesizeToCache(cue), /過大/);
+    assert.equal(released, 1);
+    assert.deepEqual(fs.readdirSync(root), []);
+    await svc.synthesizeToCache(cue);
+    assert.deepEqual(svc.resolveCachedClip(cue).buffer, mp3());
+  } finally {
+    stream.mock.restore();
+  }
 });
 
 test("extreme timeout values are bounded before dispatch", async t => {
@@ -194,23 +200,33 @@ for (const location of ["file", "override"]) {
 test("partial reads verify both the temporary file and the published clip", async t => {
   const {svc} = fixture(t, {synthesizeSegment:mp3});
   const read = fs.readSync;
-  t.mock.method(fs, "readSync", (fd, bytes, offset, length, position) =>
+  const partialRead = t.mock.method(fs, "readSync", (fd, bytes, offset, length, position) =>
     read(fd, bytes, offset, Math.min(length, 257), position));
-  assert.deepEqual((await svc.synthesizeToCache(cue)).buffer, mp3());
-  assert.deepEqual(svc.resolveCachedClip(cue).buffer, mp3());
+  try {
+    assert.deepEqual((await svc.synthesizeToCache(cue)).buffer, mp3());
+    assert.deepEqual(svc.resolveCachedClip(cue).buffer, mp3());
+  } finally {
+    partialRead.mock.restore();
+  }
 });
 
 test("a busy temporary file during cleanup preserves the rename error", async t => {
   const {svc} = fixture(t);
   const primary = Object.assign(new Error("rename failed"), {code:"EIO"});
-  t.mock.method(fs, "renameSync", () => { throw primary; });
+  const rename = t.mock.method(fs, "renameSync", () => { throw primary; });
   const remove = fs.rmSync;
-  const cleanup = t.mock.method(fs, "rmSync", (file, options) => {
-    if (file.includes(".tmp-")) throw Object.assign(new Error("cleanup failed"), {code:"EBUSY"});
-    return remove(file, options);
-  });
-  await assert.rejects(svc.synthesizeToCache(cue), err => err === primary);
-  assert.equal(cleanup.mock.callCount(), 1);
+  let cleanup;
+  try {
+    cleanup = t.mock.method(fs, "rmSync", (file, options) => {
+      if (file.includes(".tmp-")) throw Object.assign(new Error("cleanup failed"), {code:"EBUSY"});
+      return remove(file, options);
+    });
+    await assert.rejects(svc.synthesizeToCache(cue), err => err === primary);
+    assert.equal(cleanup.mock.callCount(), 1);
+  } finally {
+    cleanup?.mock.restore();
+    rename.mock.restore();
+  }
 });
 
 test("short and same-size corrupt writes preserve the previous clip", async t => {
@@ -223,8 +239,11 @@ test("short and same-size corrupt writes preserve the previous clip", async t =>
       assert.deepEqual(options, {flag:"wx", flush:true});
       write(temp, Buffer.alloc(length, 42), options);
     });
-    await assert.rejects(svc.synthesizeToCache({...cue, force:true}), /驗證/);
-    mock.mock.restore();
+    try {
+      await assert.rejects(svc.synthesizeToCache({...cue, force:true}), /驗證/);
+    } finally {
+      mock.mock.restore();
+    }
     assert.deepEqual(fs.readFileSync(file), mp3());
     assert.deepEqual(fs.readdirSync(path.dirname(file)), [hash]);
   }
@@ -235,17 +254,21 @@ for (const mode of ["transient", "persistent", "shutdown"]) {
     const {svc, file} = fixture(t);
     const rename = fs.renameSync;
     let calls = 0;
-    t.mock.method(fs, "renameSync", (...args) => {
+    const lockedRename = t.mock.method(fs, "renameSync", (...args) => {
       calls++;
       if (mode === "shutdown") svc.close();
       if (mode === "transient" && calls === 4) return rename(...args);
       const code = ["EBUSY", "EPERM", "EACCES", "EBUSY"][calls - 1];
       throw Object.assign(new Error("locked"), {code});
     });
-    if (mode === "transient") assert.deepEqual((await svc.synthesizeToCache(cue)).buffer, fake());
-    else await assert.rejects(svc.synthesizeToCache(cue), mode === "shutdown" ? /關閉/ : /locked/);
-    assert.equal(calls, mode === "shutdown" ? 1 : 4);
-    assert.deepEqual(fs.readdirSync(path.dirname(file)), mode === "transient" ? [hash] : []);
+    try {
+      if (mode === "transient") assert.deepEqual((await svc.synthesizeToCache(cue)).buffer, fake());
+      else await assert.rejects(svc.synthesizeToCache(cue), mode === "shutdown" ? /關閉/ : /locked/);
+      assert.equal(calls, mode === "shutdown" ? 1 : 4);
+      assert.deepEqual(fs.readdirSync(path.dirname(file)), mode === "transient" ? [hash] : []);
+    } finally {
+      lockedRename.mock.restore();
+    }
   });
 }
 
