@@ -23,11 +23,15 @@ function fixture(t) {
   for (const dir of [cache, mirrorDir, dataDir]) fs.mkdirSync(dir);
   const stores = [];
   t.after(async () => {
-    for (const store of stores) {
-      await store.closeMirror();
-      await store._mirrorInFlight;
+    t.mock.reset();
+    try {
+      for (const store of stores) {
+        await store.closeMirror();
+        await store._mirrorInFlight;
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     }
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   });
   fs.writeFileSync(path.join(dataDir, "participants.csv"), [
     "ticket_no,participant_id,name,department,group,role,eligible",
@@ -48,26 +52,34 @@ function fixture(t) {
 
 function trackSyncProbes(t, ...dirs) {
   const calls = [];
+  const handles = [];
   for (const [obj, name] of [[fs, "lstatSync"], [fs, "readFileSync"], [fs.realpathSync, "native"]]) {
     const original = obj[name];
-    t.mock.method(obj, name, (file, ...args) => {
+    handles.push(t.mock.method(obj, name, (file, ...args) => {
       if (dirs.some(dir => String(file).startsWith(dir))) calls.push([name, file]);
       return original(file, ...args);
-    });
+    }));
   }
-  return calls;
+  function restore() {
+    for (const handle of handles) handle.mock.restore();
+  }
+  return { calls, restore };
 }
 
 test("startup and writes perform no synchronous USB probes", async t => {
   const f = fixture(t);
   fs.writeFileSync(f.dest, "damaged");
-  const calls = trackSyncProbes(t, f.mirrorDir);
-  const store = f.open();
-  assert.equal((await store.flushMirror()).status.status, "idle");
-  store.commit({}, f.data);
-  assert.ok((await store.flushMirror()).flushed);
-  assert.equal(lottery.digest(await fs.promises.readFile(f.dest)), store.hash);
-  assert.deepEqual(calls, []);
+  const { calls, restore } = trackSyncProbes(t, f.mirrorDir);
+  try {
+    const store = f.open();
+    assert.equal((await store.flushMirror()).status.status, "idle");
+    store.commit({}, f.data);
+    assert.ok((await store.flushMirror()).flushed);
+    assert.equal(lottery.digest(await fs.promises.readFile(f.dest)), store.hash);
+    assert.deepEqual(calls, []);
+  } finally {
+    restore();
+  }
 });
 
 test("direct store pins a short path to its native directory and rejects subsequent redirection", async t => {
@@ -77,37 +89,41 @@ test("direct store pins a short path to its native directory and rejects subsequ
   fs.mkdirSync(alias);
   fs.mkdirSync(other);
   let redirected = false;
-  const calls = trackSyncProbes(t, alias, f.mirrorDir);
-  const store = f.open({
-    mirrorDir: alias,
-    mirrorFs: {
-      ...fs.promises,
-      async realpathNative(dir) {
-        if (dir === alias) return f.mirrorDir;
-        if (dir === f.mirrorDir && redirected) return other;
-        return fs.promises.realpath(dir);
+  const { calls, restore } = trackSyncProbes(t, alias, f.mirrorDir);
+  try {
+    const store = f.open({
+      mirrorDir: alias,
+      mirrorFs: {
+        ...fs.promises,
+        async realpathNative(dir) {
+          if (dir === alias) return f.mirrorDir;
+          if (dir === f.mirrorDir && redirected) return other;
+          return fs.promises.realpath(dir);
+        }
       }
-    }
-  });
-  assert.equal(store.expectedMirrorDir, null);
-  assert.ok((await store.flushMirror()).flushed);
-  assert.equal(store.expectedMirrorDir, f.mirrorDir);
-  assert.equal(store.getMirrorStatus().dir, f.mirrorDir);
-  store.commit({}, f.data);
-  assert.ok((await store.flushMirror()).flushed);
-  assert.deepEqual(calls, []);
-  const saved = await fs.promises.readFile(f.dest);
-  assert.equal(lottery.digest(saved), store.hash);
+    });
+    assert.equal(store.expectedMirrorDir, null);
+    assert.ok((await store.flushMirror()).flushed);
+    assert.equal(store.expectedMirrorDir, f.mirrorDir);
+    assert.equal(store.getMirrorStatus().dir, f.mirrorDir);
+    store.commit({}, f.data);
+    assert.ok((await store.flushMirror()).flushed);
+    assert.deepEqual(calls, []);
+    const saved = await fs.promises.readFile(f.dest);
+    assert.equal(lottery.digest(saved), store.hash);
 
-  redirected = true;
-  store.commit({}, f.data);
-  const result = await store.flushMirror();
-  assert.equal(result.flushed, false);
-  assert.match(result.status.error, /directory identity changed/);
-  assert.equal(store.expectedMirrorDir, f.mirrorDir);
-  assert.equal(result.status.dir, f.mirrorDir);
-  assert.deepEqual(await fs.promises.readFile(f.dest), saved);
-  assert.deepEqual(await fs.promises.readdir(other), []);
+    redirected = true;
+    store.commit({}, f.data);
+    const result = await store.flushMirror();
+    assert.equal(result.flushed, false);
+    assert.match(result.status.error, /directory identity changed/);
+    assert.equal(store.expectedMirrorDir, f.mirrorDir);
+    assert.equal(result.status.dir, f.mirrorDir);
+    assert.deepEqual(await fs.promises.readFile(f.dest), saved);
+    assert.deepEqual(await fs.promises.readdir(other), []);
+  } finally {
+    restore();
+  }
 });
 
 test("initial write resolves missing descendants of an aliased parent", async t => {
@@ -214,11 +230,15 @@ for (const [name, usb, local, newer, reason] of [
 
 test("unsafe path forms fail before filesystem access", t => {
   const calls = t.mock.method(fs, "lstatSync", () => assert.fail("unexpected probe"));
-  for (const mirror of ["\\\\server\\share", "//server/share", "\\\\?\\C:\\usb", "\\\\.\\device",
-    "file://volume", "smb://server/share", "  \\\\server\\share", " \t//server", "bad\0path", "", null]) {
-    assert.throws(() => checkMirrorPath({ mirror }), invalid);
+  try {
+    for (const mirror of ["\\\\server\\share", "//server/share", "\\\\?\\C:\\usb", "\\\\.\\device",
+      "file://volume", "smb://server/share", "  \\\\server\\share", " \t//server", "bad\0path", "", null]) {
+      assert.throws(() => checkMirrorPath({ mirror }), invalid);
+    }
+    assert.equal(calls.mock.callCount(), 0);
+  } finally {
+    calls.mock.restore();
   }
-  assert.equal(calls.mock.callCount(), 0);
 });
 
 test("canonical network and extended volumes fail preflight and runtime checks", async t => {
@@ -226,8 +246,11 @@ test("canonical network and extended volumes fail preflight and runtime checks",
   const native = fs.realpathSync.native;
   for (const remote of ["\\\\server\\share\\usb", "\\\\?\\C:\\usb"]) {
     const mock = t.mock.method(fs.realpathSync, "native", p => p === mirrorDir ? remote : native(p));
-    assert.throws(() => checkMirrorPath({ mirror: mirrorDir }), invalid);
-    mock.mock.restore();
+    try {
+      assert.throws(() => checkMirrorPath({ mirror: mirrorDir }), invalid);
+    } finally {
+      mock.mock.restore();
+    }
     const realpathNative = async () => remote;
     await assert.rejects(assertSafeMirrorDestination(mirrorDir, [], remote, null, { realpathNative }), invalid);
     const child = path.join(mirrorDir, "missing");
@@ -244,12 +267,17 @@ test("existing directories and missing children use native realpath despite prom
   const { mirrorDir } = fixture(t);
   const native = t.mock.method(fs.realpath, "native");
   const fallback = t.mock.method(fs.promises, "realpath", async () => "X:\\unrelated");
-  const expected = fs.realpathSync.native(mirrorDir);
-  assert.ok(await assertSafeMirrorDestination(mirrorDir, [], expected, null));
-  const child = path.join(mirrorDir, "missing");
-  assert.equal(await assertSafeMirrorDestination(child, [], path.join(expected, "missing"), null, { ...fs.promises }), null);
-  assert.equal(native.mock.callCount(), 3);
-  assert.equal(fallback.mock.callCount(), 0);
+  try {
+    const expected = fs.realpathSync.native(mirrorDir);
+    assert.ok(await assertSafeMirrorDestination(mirrorDir, [], expected, null));
+    const child = path.join(mirrorDir, "missing");
+    assert.equal(await assertSafeMirrorDestination(child, [], path.join(expected, "missing"), null, { ...fs.promises }), null);
+    assert.equal(native.mock.callCount(), 3);
+    assert.equal(fallback.mock.callCount(), 0);
+  } finally {
+    fallback.mock.restore();
+    native.mock.restore();
+  }
 });
 
 test("oversized files fail startup and writes before readFile, with a bounded default", async t => {
@@ -277,7 +305,7 @@ test("growth after stat is limited to one extra byte and the read handle closes"
   fs.writeFileSync(f.dest, "abc");
   const close = t.mock.fn();
   let requested;
-  t.mock.method(fs.promises, "open", async () => ({
+  const openMock = t.mock.method(fs.promises, "open", async () => ({
     stat: () => fs.promises.stat(f.dest),
     read(buffer) {
       requested = buffer.length;
@@ -285,9 +313,13 @@ test("growth after stat is limited to one extra byte and the read handle closes"
     },
     close
   }));
-  assert.match((await f.open({ maxMirrorStateBytes: 8 }).flushMirror()).status.error, /exceeds 8/);
-  assert.equal(requested, 9);
-  assert.equal(close.mock.callCount(), 1);
+  try {
+    assert.match((await f.open({ maxMirrorStateBytes: 8 }).flushMirror()).status.error, /exceeds 8/);
+    assert.equal(requested, 9);
+    assert.equal(close.mock.callCount(), 1);
+  } finally {
+    openMock.mock.restore();
+  }
 });
 
 test("injected readFile cannot return an oversized buffer", async t => {
@@ -363,27 +395,34 @@ test("audit commit propagates a primary replacement after the atomic save", t =>
   const f = fixture(t);
   const store = new LotteryStore(f.cache, f.data);
   const save = help.saveStateAtomic;
-  t.mock.method(help, "saveStateAtomic", (...args) => {
+  const saveMock = t.mock.method(help, "saveStateAtomic", (...args) => {
     const saved = save(...args);
     fs.writeFileSync(path.join(f.cache, help.STATE_FILENAME), "changed");
     return saved;
   });
-  assert.throws(() => store.commit({}, f.data, { audit: true }), { code: "STALE_FILE" });
-  assert.ok(store.error);
-  assert.ok(store.auditPending);
-  assert.equal(store.repairAudit(), false);
-  assert.equal(fs.existsSync(path.join(f.cache, help.AUDIT_CSV_FILENAME)), false);
+  try {
+    assert.throws(() => store.commit({}, f.data, { audit: true }), { code: "STALE_FILE" });
+    assert.ok(store.error);
+    assert.ok(store.auditPending);
+    assert.equal(store.repairAudit(), false);
+    assert.equal(fs.existsSync(path.join(f.cache, help.AUDIT_CSV_FILENAME)), false);
+  } finally {
+    saveMock.mock.restore();
+  }
 });
 
 test("a busy CSV leaves the local commit intact and repairable", t => {
   const f = fixture(t);
   const store = new LotteryStore(f.cache, f.data);
   const busy = t.mock.method(help, "writeAuditCsv", () => { throw failure("EBUSY"); });
-  const state = store.commit({}, f.data, { audit: true });
-  assert.ok(store.auditPending);
-  assert.equal(store.error, null);
-  assert.deepEqual(lottery.decode(fs.readFileSync(path.join(f.cache, help.STATE_FILENAME))), state);
-  busy.mock.restore();
+  try {
+    const state = store.commit({}, f.data, { audit: true });
+    assert.ok(store.auditPending);
+    assert.equal(store.error, null);
+    assert.deepEqual(lottery.decode(fs.readFileSync(path.join(f.cache, help.STATE_FILENAME))), state);
+  } finally {
+    busy.mock.restore();
+  }
   assert.ok(store.repairAudit());
   assert.equal(store.auditPending, false);
 });
