@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "wrangler dev --port 8787",
     "deploy": "wrangler deploy",
-    "test": "node --test ../test/raceCore.test.mjs"
+    "test": "node -e \"(async () => { const { existsSync, readdirSync } = await import('node:fs'); const { spawnSync } = await import('node:child_process'); const files = ['../test/raceCore.test.mjs']; if (existsSync('test')) { const names = readdirSync('test', { withFileTypes: true }).filter(entry => entry.isFile() && entry.name.endsWith('.test.mjs')).map(entry => entry.name).sort(); files.push(...names.map(name => 'test/' + name)); } const result = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit' }); if (result.error) throw result.error; process.exitCode = result.status ?? 1; })()\""
   },
   "keywords": [],
   "author": "",
