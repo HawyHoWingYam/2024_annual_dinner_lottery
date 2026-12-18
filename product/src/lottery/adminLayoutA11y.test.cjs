@@ -25,7 +25,7 @@ const sources = Object.fromEntries(
 for (const [file, entry] of Object.entries(entries)) {
   const html = sources[file];
   test(file + ' preserves metadata, mount and accessible fallback', () => {
-    assert.match(html, /<html lang="zh-Hant">/);
+    assert.match(html, /<html lang="zh-HK">/);
     assert.match(html, /<meta charset="utf-8"\s*\/?>/i);
     for (const [name, content] of Object.entries({
       viewport: 'width=device-width, initial-scale=1',
