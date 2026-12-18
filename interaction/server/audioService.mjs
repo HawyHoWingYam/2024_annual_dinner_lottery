@@ -23,9 +23,19 @@ function loadState(saved) {
   return { schemaVersion, enabled, volume, sinkId, stopSeq, lastManualCue };
 }
 
-export function createAudioService({ store, onProjection = () => {}, now = Date.now }) {
+export function createAudioService({ store, onProjection = () => {}, onStop, now = Date.now }) {
   let state = audioDefaults;
   const ready = store.ready.then(async () => { state = loadState(await store.read('audio')); });
+
+  let tail = ready;
+  function serialize(fn) {
+    const task = tail.then(async () => {
+      await ready;
+      return fn();
+    });
+    tail = task.catch(() => {});
+    return task;
+  }
 
   function resolveClip(cueId) {
     const cue = cues.get(cueId);
@@ -58,8 +68,7 @@ export function createAudioService({ store, onProjection = () => {}, now = Date.
   }
 
   function change(action, actor, apply) {
-    return store.withLock(async () => {
-      await ready;
+    return serialize(async () => {
       const next = { ...state };
       const details = apply(next);
       await store.write('audio', next);
@@ -89,12 +98,16 @@ export function createAudioService({ store, onProjection = () => {}, now = Date.
     });
   }
 
-  function stopAll(actor, mute = true) {
-    return change('AUDIO_STOP', actor, next => {
-      if (typeof mute !== 'boolean') throw problem('INVALID_AUDIO_MUTE');
+  async function stopAll(actor, mute = true) {
+    if (typeof mute !== 'boolean') throw problem('INVALID_AUDIO_MUTE');
+    return serialize(async () => {
+      const next = { ...state, stopSeq: state.stopSeq + 1 };
       if (mute) next.enabled = false;
-      // Retain the last sequence across stops and restarts. Clients baseline it on connection.
-      return { stopSeq: ++next.stopSeq, mute };
+      state = next;
+      await (onStop ?? onProjection)(getPublicAudioView());
+      await store.write('audio', next);
+      await store.audit('AUDIO_STOP', actor, { stopSeq: next.stopSeq, mute });
+      return getAdminState();
     });
   }
 

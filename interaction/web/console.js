@@ -28,6 +28,8 @@ const messages = {
   WATCH_DIR_INVALID: '請選用專案以外已存在的下載資料夾。',
   QUIZ_SETTINGS_INVALID: '請檢查題數、權重、答對下限及欄位對照。',
   QUIZ_SETTINGS_LOCKED: '賽前規則已鎖定。', QUIZ_RANKING_LOCKED: '排名已鎖定。',
+  ROSTER_NOT_LOCKED: '請先鎖定參加者名單，再鎖定問答排名。',
+  QUIZ_ROSTER_CHANGED: '參加者名單資格已變更，請重新匯入成績並核對後再鎖榜。',
   QUIZ_IMPORT_CHANGED: '已匯入另一個檔案，請重新核對成績後再鎖榜。',
   QUIZ_ALREADY_DRAWN: '已完成抽籤。', ALREADY_CLAIMED: '得獎者已簽領。',
   NO_QUALIFIED_ENTRANTS: '沒有符合資格的入圍參加者，無法抽籤。',
@@ -431,7 +433,7 @@ function updateSinkCapability() {
   const el = $('sinkCapability');
   if (!el) return;
   if (!sinkSupported()) {
-    el.textContent = '此瀏覽器不支援指定 PA 輸出（setSinkId），將使用系統預設輸出。';
+    el.textContent = '此瀏覽器不支援指定 PA 輸出（setSinkId），僅可使用「系統預設」輸出；如已儲存指定裝置 ID，B3 將顯示「PA 輸出未就緒」並暫停播放。';
     el.className = 'warn';
   } else if (!outputs.length) {
     el.textContent = '支援 setSinkId · 尚未掃描到具名 PA 裝置，請按「授權掃描 PA 裝置」或手動輸入裝置 ID。';

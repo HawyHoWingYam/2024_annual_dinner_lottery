@@ -7,6 +7,9 @@ import { once } from 'node:events';
 import { runInNewContext } from 'node:vm';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
+import ExcelJS from 'exceljs';
+import { computeDammDigit } from '../src/scoring/codeCheck.js';
+import { extractQuizRows } from '../src/scoring/mentiXlsx.js';
 import worker, { RaceRoom } from '../cloud/src/worker.js';
 import { TEAM_IDS } from '../cloud/src/hmac.js';
 import { RaceCore } from '../cloud/src/raceCore.js';
@@ -139,9 +142,9 @@ test('guarded fallback abort, no simulated taps when disabled, restart, backup v
   assert.deepEqual(await readdir(store.dir), ['purge-receipt.json']);
 });
 
-async function http(t) {
+async function http(t, quizOptions) {
   const f = await fixture(t);
-  const app = createInteractionApp({ store: f.store, raceOptions: f.options });
+  const app = createInteractionApp({ store: f.store, raceOptions: f.options, quizOptions });
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   f.services.push({ async close() {
@@ -162,6 +165,119 @@ async function http(t) {
   }
   return { ...f, url, base, app, request };
 }
+
+async function quizWorkbook() {
+  const participants = ['10000', '10001'].map(prefix => ({
+    gameCode: prefix + computeDammDigit(prefix), isGuest: false, eligible: true,
+  }));
+  const book = new ExcelJS.Workbook();
+  const sheet = book.addWorksheet('Scores');
+  sheet.addRow(['Voter ID', 'Nickname', 'Score', 'Correct answers']);
+  participants.forEach((p, i) => sheet.addRow(['v' + i, p.gameCode, 4000 - i, 5]));
+  return { participants, buffer: await book.xlsx.writeBuffer() };
+}
+
+test('quiz locks and draws require the scored eligibility roster, including after manual re-import', async t => {
+  const { app, store } = await http(t);
+  const quiz = app.locals.quizService;
+  const { participants, buffer } = await quizWorkbook();
+  const roster = { locked: false, participants };
+  await store.write('roster', roster);
+  await quiz.updateSettings({ allowGuests: false });
+  await quiz.importXlsx({ buffer });
+  const unlocked = { code: 'ROSTER_NOT_LOCKED', status: 409 };
+  const changed = { code: 'QUIZ_ROSTER_CHANGED', status: 409 };
+  await assert.rejects(quiz.lockRanking(), unlocked);
+  participants[0].isGuest = true;
+  roster.locked = true;
+  await store.write('roster', roster);
+  await assert.rejects(quiz.lockRanking(), changed);
+  const result = await quiz.importXlsx({ buffer });
+  assert.equal(result.duplicateFile, false);
+  assert.equal(result.state.quarantined[0].reason, 'GUEST_EXCLUDED');
+  assert.deepEqual(result.state.qualifiedTopN.map(p => p.code), [participants[1].gameCode]);
+  participants[1].checkedIn = true;
+  await store.write('roster', { ...roster, participants: [...participants].reverse() });
+  assert.equal((await quiz.importXlsx({ buffer })).duplicateFile, true);
+  const locked = await quiz.lockRanking();
+  assert.equal(locked.rankingRosterSha256, result.state.lastImport.rosterSha256);
+  await store.write('roster', { ...roster, locked: false });
+  await assert.rejects(quiz.drawWinners(), unlocked);
+  participants[1].isGuest = true;
+  await store.write('roster', roster);
+  await assert.rejects(quiz.drawWinners(), changed);
+  participants[1].isGuest = false;
+  participants.push({ gameCode: '10002' + computeDammDigit('10002'), isGuest: false, eligible: true });
+  await store.write('roster', roster);
+  const { winners } = await quiz.drawWinners();
+  assert.deepEqual(winners.map(w => w.code), [participants[1].gameCode]);
+});
+
+test('emergency stop reaches SSE during parsing, a held store lock and a corrupt cold quiz', async t => {
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const { app, store, base } = await http(t, {
+    async extractQuizRowsImpl(...args) {
+      started.resolve();
+      await resume.promise;
+      return extractQuizRows(...args);
+    },
+  });
+  const quiz = app.locals.quizService;
+  const { participants, buffer } = await quizWorkbook();
+  await store.write('roster', { participants });
+  await app.locals.audioService.updateSettings({ enabled: true });
+  const signal = AbortSignal.timeout(8000);
+  const events = await fetch(base + 'events', { signal });
+  const reader = events.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  async function next() {
+    while (!pending.includes('\n\n')) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      pending += value;
+    }
+    const end = pending.indexOf('\n\n');
+    const frame = pending.slice(0, end);
+    pending = pending.slice(end + 2);
+    assert.ok(frame.startsWith('event: projection\ndata: '));
+    return JSON.parse(frame.split('data: ')[1]);
+  }
+  async function stop(seq) {
+    const response = await fetch(base + 'audio/stop', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal,
+    });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).stopSeq, seq);
+    const { audio } = await next();
+    assert.equal(audio.enabled, false);
+    assert.equal(audio.stopSeq, seq);
+  }
+  const importing = quiz.importXlsx({ buffer });
+  const release = Promise.withResolvers();
+  const file = join(store.dir, 'quiz.json');
+  const original = await readFile(file);
+  try {
+    assert.equal((await next()).audio.enabled, true);
+    await Promise.race([started.promise, importing]);
+    const acquired = Promise.withResolvers();
+    store.withLock(() => {
+      acquired.resolve();
+      return release.promise;
+    });
+    await Promise.race([acquired.promise, sleep(2000, null, { ref: false }).then(() => assert.fail('parse held lock'))]);
+    await stop(1);
+    await writeFile(file, '{');
+    quiz.invalidateProjectionCache();
+    await stop(2);
+  } finally {
+    await writeFile(file, original);
+    release.resolve();
+    resume.resolve();
+    await reader.cancel();
+    await importing;
+  }
+  assert.equal((await importing).state.ranked.length, 2);
+});
 
 test('SSE race ticks and HTTP projections share the sanitized quiz cache', async t => {
   const { app, store, request, base, tick } = await http(t);

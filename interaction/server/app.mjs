@@ -18,7 +18,7 @@ try {
 }
 const selectConfig = obj => Object.fromEntries(configFields.filter(k => Object.hasOwn(obj, k)).map(k => [k, obj[k]]));
 
-export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions } = {}) {
+export function createInteractionApp({ dataDir, store = createStore(dataDir), cloudAdminClient, registerRoutes, watcherOptions, raceOptions, quizOptions } = {}) {
   const app = express();
   const api = express.Router();
   const service = createRosterService({ store, cloudAdminClient });
@@ -43,15 +43,32 @@ export function createInteractionApp({ dataDir, store = createStore(dataDir), cl
   function snapshotWithLiveState(snapshot, { raceView, audioView } = {}) {
     return { ...snapshot, race: raceView ?? race.getPublicRaceView(), audio: audioView ?? audio.getPublicAudioView() };
   }
-  const projection = async overrides => snapshotWithLiveState(await quiz.getPublicProjectionState(), overrides);
+  let lastSafeQuizSnapshot = null;
+  const fallbackQuizProjection = Object.freeze({
+    stageView: 'standby', rankingLocked: false,
+    settingsSummary: { questionCount: 6, sessionBlocks: 1, speedWeight: 15, rankMode: 'weighted', topN: 50, prizeCount: 3 },
+    stats: { totalValid: 0, qualifiedCount: 0, cutoffRank: null, cutoffScoreDisplay: null },
+    top10: [], winners: [],
+  });
+  async function projection(overrides) {
+    lastSafeQuizSnapshot = await quiz.getPublicProjectionState();
+    return snapshotWithLiveState(lastSafeQuizSnapshot, overrides);
+  }
+  function broadcastAudioStop(audioView) {
+    if (!clients.size) return;
+    const snapshot = quiz.getCachedProjectionState() ?? lastSafeQuizSnapshot ?? fallbackQuizProjection;
+    broadcast(event(snapshotWithLiveState(snapshot, { audioView })));
+  }
   async function broadcastProjection(overrides) {
     if (clients.size) broadcast(event(await projection(overrides)));
   }
-  const audio = createAudioService({ store, onProjection: audioView => broadcastProjection({ audioView }) });
+  const audio = createAudioService({ store, onStop: broadcastAudioStop,
+    onProjection: audioView => broadcastProjection({ audioView }) });
   app.locals.audioService = audio;
   const quiz = createQuizService({
-    store, watcherStatus: () => watcher.status(),
+    ...quizOptions, store, watcherStatus: () => watcher.status(),
     onProjection(snapshot) {
+      lastSafeQuizSnapshot = snapshot;
       if (clients.size) broadcast(event(snapshotWithLiveState(snapshot)));
     },
   });

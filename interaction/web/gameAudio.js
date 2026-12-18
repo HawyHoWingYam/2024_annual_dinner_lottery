@@ -10,6 +10,7 @@ export function createGameAudioController({
   let enabled = false, unlocked = false, busy = false, pending = null;
   let lastStopSeq = 0, lastManualCueSeq = 0, lastRaceCueSeq = 0;
   let context, destination, oscillator, gain, generation = 0;
+  let recheckRouting = false;
   let sinkId = '', routed = true, routingInFlight = false, routing = Promise.resolve();
 
   function status(message = '') {
@@ -34,11 +35,13 @@ export function createGameAudioController({
     }
   }
 
-  function route(id, force = false) {
+  function route(id, force = false, { preservePending = false, verify = false } = {}) {
     if (id === sinkId && (routed || routingInFlight) && !force) return;
-    stopNow();
+    // An active output stays live while we verify it after a device change.
+    if (!preservePending) stopNow();
     sinkId = id;
-    routed = false;
+    if (!verify) routed = false;
+    recheckRouting = false;
     routingInFlight = true;
     status();
     // Serialize changes so a slow device switch cannot supersede a newer selection.
@@ -50,11 +53,23 @@ export function createGameAudioController({
         if (sinkId !== id) return;
         routed = true;
         routingInFlight = false;
+        if (verify && recheckRouting) {
+          recheckRouting = false;
+          return route(id, true, { preservePending: true, verify: true });
+        }
+        recheckRouting = false;
         status();
         pump();
       } catch {
-        if (sinkId === id) {
-          routingInFlight = false;
+        if (sinkId !== id) return;
+        routingInFlight = false;
+        if (verify) {
+          stopNow();
+          routed = false;
+        }
+        if (recheckRouting) {
+          route(id, true, { preservePending: true });
+        } else {
           pending = null;
           status();
         }
@@ -64,28 +79,11 @@ export function createGameAudioController({
 
   function handleDeviceChange() {
     if (!sinkId) return;
-    if (!routed) {
-      route(sinkId, true);
+    if (routingInFlight) {
+      recheckRouting = true;
       return;
     }
-    const id = sinkId;
-    routing = routing.then(async () => {
-      if (sinkId !== id) return;
-      try {
-        if (typeof audioEl.setSinkId === 'function') await audioEl.setSinkId(id);
-        else throw new Error('No output selection');
-        if (sinkId !== id) return;
-        routed = true;
-        status();
-        pump();
-      } catch {
-        if (sinkId === id) {
-          stopNow();
-          routed = false;
-          status();
-        }
-      }
-    });
+    route(sinkId, true, { preservePending: true, verify: routed });
   }
 
   async function unlock() {
