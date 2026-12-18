@@ -47,8 +47,13 @@ python -B e2e/rehearsal.py --suite soak --normal --seconds 300 --out "artifacts/
 
 另開閒置的 `-Rehearsal` 場次（`http://127.0.0.1:18888`），確認可抽、角色已開、未上鎖且無主投影、影片或直播。[遮擋腳本](../interaction/scripts/single-pc-occlusion-drill.mjs)用 Node 22+ 經 CDP 直接控制有畫面的本機 Chrome 或 Edge，毋須 Playwright，保留 Chromium 背景節流。腳本切換舞台鍵盤鎖，600 秒內每 60 秒輪換 B2／B3 全屏模擬窗遮住 B1，最後在鎖定期間試 `Shift+X`。
 
+先用 `--dry-run --json` 預檢，確認 `--url` 指向本機回送位址、參數在容許範圍內、找得到本機 Chrome 或 Edge（`browserFound`、`browserKind`），以及 `--out` 目標並非目錄或符號連結。預檢不會發出網絡請求、啟動瀏覽器或寫入檔案（`mutationsPerformed: false`、`outWritten: false`）。腳本只輸出經過濾、不含個人資料的 JSON 報告。
+
+逐行執行以下指令。預檢的 `exitCode` 為 `0`（通過）才執行第二行的 600 秒遮擋測試。`1` 表示設定錯誤，正式測試另以 `2` 表示驗證失敗。
+
 ```powershell
-npm --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+npm.cmd --prefix interaction run drill:occlusion -- --dry-run --json --out "$env:TEMP\occlusion.json"
+npm.cmd --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
 ```
 
 核對 `leaseDrops=0`（`stageChannel` 租約 5.2 秒）、`renderStalled=0`、`panic=true`（JSON 內為 `panicVerified`）及零誤抽。按[互動操作卡](../interaction/docs/operator-interaction-runbook.md)再用真實視窗覆驗。
