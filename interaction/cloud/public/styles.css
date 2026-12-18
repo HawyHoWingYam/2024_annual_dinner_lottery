@@ -11,6 +11,7 @@
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
+  overscroll-behavior-y: contain;
   margin: 0;
   min-height: 100svh;
   background: radial-gradient(ellipse at 50% -10%, #1f5b4d, transparent 65%),
@@ -18,7 +19,8 @@ body {
 }
 main {
   width: min(100%, 490px);
-  padding: max(20px, env(safe-area-inset-top)) 20px max(26px, env(safe-area-inset-bottom));
+  padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+    max(26px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
   margin: auto;
 }
 header, .row, .identity, .badge, .action {
@@ -94,8 +96,9 @@ button, .action {
 .next p { margin-bottom: 10px; }
 #invalid { color: #ffe0a8; margin: 20px 0 0; }
 #browserHint { color: #ffe0a8; background: #0c2c26; border: 1px solid #ffe0a866; border-radius: 12px; padding: 10px 12px; margin: 16px 0 0; font-size: .9rem; }
-.clip { position: fixed; left: -1000px; top: 0; opacity: 0; }
+.clip { position: fixed; left: -1000px; top: 0; opacity: 0; font-size: 16px; pointer-events: none; }
 
+body.playing { overscroll-behavior-y: contain; touch-action: manipulation; }
 .playing header { display: none; }
 .playing .identity { padding: 11px 16px; border: 0; }
 .playing .stub { padding: 0 16px 12px; }
@@ -125,6 +128,10 @@ button, .action {
   -webkit-touch-callout: none;
 }
 #tap:disabled { background: #d6e6ce; box-shadow: 0 7px 0 #87a995; cursor: default; }
+#tap:focus-visible {
+  outline: 3px solid #ffa351;
+  outline-offset: 6px;
+}
 #time { font: 850 clamp(1.9rem, 6svh, 3.2rem)/1.22 system-ui, sans-serif; font-variant-numeric: tabular-nums; }
 #tapLabel { font-size: 1.3rem; }
 .scores { padding: 8px 0 16px; font-weight: 600; }
@@ -132,10 +139,13 @@ button, .action {
 .scores b { color: var(--lime); font-size: 1.6rem; font-variant-numeric: tabular-nums; }
 #back { margin-top: 10px; min-height: 48px; font-size: 1rem; }
 @media (min-width: 600px) {
-  main { padding-top: 6svh; }
+  main { padding-top: max(6svh, env(safe-area-inset-top)); }
 }
 @media (max-width: 360px), (max-height: 650px) {
-  main { padding: 14px; }
+  main {
+    padding: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right))
+      max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  }
   header { margin: 0 0 14px; }
   .identity, .stub { padding: 12px 14px; }
   .playing .rice { width: 68px; }

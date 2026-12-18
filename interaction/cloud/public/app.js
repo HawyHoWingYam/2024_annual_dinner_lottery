@@ -32,10 +32,9 @@ const inAppBrowser = /MicroMessenger|WeChat/i.test(ua);
 function readCard() {
   const key = 'onigiri.card.v1';
   let data;
-  if (location.hash) {
+  const fromHash = Boolean(location.hash);
+  if (fromHash) {
     const params = new URLSearchParams(location.hash.slice(1));
-    // Keep the hash intact in WeChat/in-app webviews so "Open in Safari / Browser" hands off the card.
-    if (!inAppBrowser) history.replaceState(null, '', location.pathname);
     data = { token: params.get('t'), code: params.get('c'), menti: params.get('m') };
     try { sessionStorage.removeItem(key); } catch { /* Private browsing. */ }
   } else {
@@ -45,25 +44,49 @@ function readCard() {
   if (!match || !Object.hasOwn(teams, match[1]) || !Number.isSafeInteger(Number(match[2]))
       || !validCode(data.code)) return null;
   data.menti = mentiLink(data.menti);
-  try { sessionStorage.setItem(key, JSON.stringify(data)); } catch { /* Still works on this page. */ }
+  let persisted = false;
+  try {
+    const serialized = JSON.stringify(data);
+    sessionStorage.setItem(key, serialized);
+    persisted = sessionStorage.getItem(key) === serialized;
+  } catch { /* Keep the fragment for reload when storage is blocked. */ }
+  // WeChat needs the fragment for handoff to an external browser.
+  if (fromHash && !inAppBrowser && persisted) {
+    try { history.replaceState(null, '', location.pathname); } catch { /* The card still works. */ }
+  }
   return { ...data, teamId: match[1] };
 }
 
 async function copyCode(code) {
   try {
-    await navigator.clipboard.writeText(code);
-    return true;
-  } catch {
-    const field = document.createElement('textarea');
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(code);
+      return true;
+    }
+  } catch { /* Fall back to selection-based copying. */ }
+
+  const prevFocus = document.activeElement;
+  const { scrollX, scrollY } = window;
+  const field = document.createElement('textarea');
+  try {
     field.className = 'clip';
     field.readOnly = true;
+    field.tabIndex = -1;
+    field.setAttribute?.('aria-hidden', 'true');
     field.value = code;
     document.body.append(field);
-    try {
-      field.select();
-      field.setSelectionRange(0, code.length);
-      return document.execCommand('copy');
-    } catch { return false; } finally { field.remove(); }
+    field.focus?.({ preventScroll: true });
+    field.select();
+    field.setSelectionRange(0, code.length);
+    return Boolean(document.execCommand?.('copy'));
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (typeof scrollX === 'number' && typeof scrollY === 'number' && typeof window.scrollTo === 'function') {
+      window.scrollTo(scrollX, scrollY);
+    }
+    if (prevFocus && prevFocus !== field) prevFocus.focus?.({ preventScroll: true });
   }
 }
 
@@ -78,9 +101,27 @@ if (!card) {
   document.documentElement.style.setProperty('--team', color);
   $('code').textContent = card.code.slice(0, 3) + ' ' + card.code.slice(3);
   $('copy').href = $('direct').href = card.menti;
-  // Let the link open in the original user gesture, even if clipboard access stalls.
-  $('copy').addEventListener('click', async () => {
-    $('toast').textContent = await copyCode(card.code) ? '已複製六位數代號。' : '請照卡輸入六位數代號。';
+  let copying = false;
+  $('copy').addEventListener('click', async ev => {
+    const plainClick = !ev?.metaKey && !ev?.ctrlKey && !ev?.shiftKey && !ev?.altKey
+      && (ev?.button === undefined || ev.button === 0);
+    // Keep the card in the foreground until the clipboard write finishes.
+    if (plainClick) ev?.preventDefault?.();
+    if (copying) return;
+    copying = true;
+    try {
+      const ok = await copyCode(card.code);
+      if (!ok) {
+        $('toast').textContent = '未能自動複製，請照上方六位數代號輸入，再點右側連結前往 Menti。';
+        return;
+      }
+      $('toast').textContent = '已複製六位數代號！若未自動開啟，請點右側連結。';
+      if (plainClick && typeof window.open === 'function') {
+        window.open(card.menti, '_blank', 'noopener,noreferrer');
+      }
+    } finally {
+      copying = false;
+    }
   });
   $('join').disabled = false;
   if (inAppBrowser && $('browserHint')) $('browserHint').hidden = false;
@@ -213,6 +254,11 @@ function tick() {
   }
 }
 
+$('tap').addEventListener('keydown', ev => {
+  if (ev.repeat && (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar' || ev.code === 'Space')) {
+    ev.preventDefault();
+  }
+});
 $('tap').addEventListener('click', ev => {
   if (!ev.isTrusted) return;
   const t = now();

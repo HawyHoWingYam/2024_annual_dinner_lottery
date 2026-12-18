@@ -62,12 +62,12 @@
       <p>首次參加問答時，請在「暱稱」欄貼上六位數代號。手動輸入時毋須留空格。</p>
       <a class="action" id="copy" target="_blank" rel="noopener noreferrer">一鍵複製代號 → 打開 Menti</a>
       <div class="fallback">
-        <span id="toast" role="status">未能開啟？</span>
+        <span id="toast" role="status" aria-atomic="true">未能開啟？</span>
         <a id="direct" target="_blank" rel="noopener noreferrer" href="https://www.menti.com/">直接前往 Menti ↗</a>
       </div>
       <div class="next">
         <p>主持人示意後，請按下方按鈕入隊</p>
-        <button class="action outline" id="join" disabled>進入飯糰大暴走 <span>→</span></button>
+        <button type="button" class="action outline" id="join" disabled>進入飯糰大暴走 <span>→</span></button>
       </div>
     </section>
 
@@ -75,7 +75,7 @@
       <div class="row"><h1>飯糰大暴走</h1><strong id="mode"></strong></div>
       <p id="goal"></p>
       <p id="status" role="status">正在連線…</p>
-      <button id="tap" disabled>
+      <button type="button" id="tap" disabled>
         <span id="time">準備</span>
         <strong id="tapLabel">等候入隊</strong>
       </button>
@@ -83,8 +83,8 @@
         <div>我的點擊 <b id="local">0</b></div>
         <div>已同步 <b id="confirmed">0</b></div>
       </div>
-      <button id="retry" class="action" hidden>重新連線</button>
-      <button id="back" class="action outline">← 返回 Menti 互動卡</button>
+      <button type="button" id="retry" class="action" hidden>重新連線</button>
+      <button type="button" id="back" class="action outline">← 返回 Menti 互動卡</button>
     </section>
   </main>
 </body>
