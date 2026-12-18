@@ -1,6 +1,6 @@
 # Annual dinner lottery and Cantonese MC
 
-[简体中文](README-ZH_CN.MD) · [繁中現場操作卡](docs/operator-card.md) · [Windows launcher](docs/start-show.md) · [CI](docs/ci.md)
+[简体中文](README-ZH_CN.MD) · [繁中現場操作卡](docs/operator-card.md) · [Windows launcher](docs/start-show.md) · [CI](docs/ci.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) · [GLOSSARY](GLOSSARY.md)
 
 Run the draw, fixed award lists, video and the MC from one Windows computer. The projection owns the MC audio and the character. One or two control windows can operate the same show. Start with an isolated rehearsal to keep test draws away from event records.
 
@@ -48,14 +48,23 @@ The demo has two voices, five personalities and seven emotions. [Cantonese perfo
 
 ### Optional live conversion on the same computer
 
-For the reference setup, install 64-bit Python 3.11 with the Windows Python launcher. Check permission to use the model before running the explicit install step. The final command downloads the reference model if missing and verifies it.
+Install 64-bit Python 3.12 with the Windows launcher. Check model permissions first. On Blackwell (`sm_120`, e.g. RTX 5060 Ti 16GB), keep two environments. In `artifacts\mc-onnx` choose **one** live runtime. The CPU file pins `onnxruntime==1.23.2`. For MeanVC2 or RVC, substitute the GPU file (`onnxruntime-gpu==1.23.2` plus CUDA 12 / cuDNN 9 DLLs). `--install` only downloads if needed, verifies and prepares the LLVC reference model.
 
 ```powershell
-py -3.11 -m venv .\artifacts\mc-onnx
+py -3.12 -m venv .\artifacts\mc-onnx
 $py = '.\artifacts\mc-onnx\Scripts\python.exe'
 & $py -m pip install -r .\server\scripts\requirements-voice.txt
+# GPU alternative, replace the preceding pip command
+# & $py -m pip install -r .\server\scripts\requirements-voice-gpu.txt
 & $py .\server\scripts\live_voice.py --install
+
+py -3.12 -m venv .\artifacts\voice-gpu-py312
+$gpu = (Resolve-Path .\artifacts\voice-gpu-py312\Scripts\python.exe).Path
 ```
+
+Reserve `artifacts\voice-gpu-py312` for offline GPU TTS (`render_voice_gpu.py`), Cantonese CTC mouth timing (`align_visemes.py`) and PyTorch `rvc-pth-v2`. Install PyTorch 2.7+ (`cu128`) and backend packages separately. Neither requirements file installs PyTorch. Keep it out of `mc-onnx` and build fresh on Blackwell instead of copying a CUDA 12.4 environment. For live PyTorch RVC, also install the GPU requirements and RVC runner there and append `-VoicePython $gpu` to the RVC command. See the [production guide](docs/voice-production.md).
+
+LLVC always uses `CPUExecutionProvider`. `-Inference` accepts only `auto` or `cpu`. The CUDA probe allows 90 seconds for Blackwell PTX JIT (about 30 seconds cold, under a second warm with NVIDIA ComputeCache).
 
 The default live profiles share a reference voice. See [Voice configuration](docs/start-show.md) for a separate `-Profiles` file. To try the computer's camera or microphone, stop the previous rehearsal and run `.\start-show.ps1 -Rehearsal -DemoVoices -EnableDevices`. Omit `-DemoVoices` if the demo library is unavailable. Access still needs manual activation.
 
@@ -75,17 +84,54 @@ Use headphones, unlock the projection audio, select and apply the input and outp
 
 Verify participant and record counts, version and paths. If they match the intended event, start it with the same component and directory options.
 
+Choose **one** launch below. Run it first with `-CheckOnly` appended to verify that exact configuration. CUDA engines require prepared assets. Replace the example RVC profile with your local SHA-256-pinned file.
+
 ```powershell
-.\start-show.ps1 -Offline
+.\start-show.ps1 -Offline -Inference auto
+.\start-show.ps1 -Offline -Inference cpu
+.\start-show.ps1 -Offline -Inference auto -VoiceEngine meanvc2-cuda
+.\start-show.ps1 -Offline -Inference auto -VoiceEngine rvc-cuda -Profiles D:\models\rvc\profiles.json
 ```
 
 Confirm **語音 · 限本機** and the expected event details. The rehearsal banner must be absent. During a live event, `Shift+D` saves a real draw. `Shift+V` only plays the redraw announcement. Use the console's separate confirmation for a void.
 
-**Emergency stop** — use `Shift+X` or **急停**. Check the mute acknowledgement and physical output. Stop the video separately if necessary. Select **恢復至待命** to return to silent standby. Check the last completed line before resuming. If a reveal was interrupted, compare the saved round and use **重顯本輪**. See [lottery recovery](docs/lottery-recovery.md).
+**Formal Draw Keyboard Lock** — before a break or switching windows, select **鎖定舞台鍵盤** to block `Shift+D`, Space, Enter, Esc and arrows. `Shift+X` stays active on Stage. Return to B1, verify the prize, records and next line, then select **解除舞台鍵盤鎖**.
+
+**Emergency stop** — on Stage (B1), `Shift+X` immediately cuts mixed MC/SFX audio, hides Live2D and the speech pill, and automatically mutes and pauses the Stage `<video>` even if the server is slow or unreachable. Admin **急停** sends `panic-hide` through the server, which also pauses active video. Stop B2 (Mentimeter) and B3 (Interaction) separately. Check the mute acknowledgement and physical PA silence. Select **恢復至待命**, verify the last completed line and resume manually. For an interrupted reveal, check the saved round and use **重顯本輪**. See [lottery recovery](docs/lottery-recovery.md).
+
+## Isolated interaction and cloud race
+
+`interaction/` runs Express 5 on Node.js ≥ 22, bound only to `127.0.0.1:18890`. Data stays outside Git in `%LOCALAPPDATA%\HanaMusubiInteractionData` or `$env:INTERACTION_DATA_DIR`. It never reads or writes `server/cache/state.json`. Operators can explicitly import `server/data/participants.csv` read-only.
+
+- [A3 console](http://127.0.0.1:18890/) scores Mentimeter `.xlsx` quizzes with integer `Score500` and prepares printable double-sided HTML cards with SVG QR codes and six-digit Damm codes. `cardSafety.mjs` enforces ADR-0001.
+- [B3 projection](http://127.0.0.1:18890/projection.html) follows SSE updates independently. Unlock audio there, then toggle game audio and select the PA output (`setSinkId`) from A3.
+- `interaction/cloud/` uses Cloudflare Workers Free and one SQLite Durable Object (`RaceRoom`). Six teams send phone taps in 5-second batches for `race`, `charge` or `coop`. Pseudonymous tokens use 96-bit truncated HMAC-SHA-256. No employee names, departments or lottery data go to Cloudflare. Revocation versions only increase. Wait for revocation ACK before handing over a replacement card.
+- **Cloud remains No-Go** pending remote 700-player acceptance. Rehearse with `local-sim`. If the race fails, abort the unfinished round and use `menti-100-points` with internet or `offline-easter-egg` without it. The main show runs independently.
+
+Use Node 24 or 22.13+ for tests. Run long-lived services in separate windows and prepare local test secrets per P0B. Run the occlusion drill only against an idle rehearsal with a drawable prize and no other primary projection. Stop interaction before backing up to a fresh restricted folder.
+
+```powershell
+npm.cmd --prefix interaction ci --ignore-scripts --no-audit --no-fund
+npm.cmd --prefix interaction/cloud ci --no-audit --no-fund
+npm.cmd --prefix interaction test
+npm.cmd --prefix interaction start
+
+npm.cmd --prefix interaction/cloud run dev
+
+node --env-file=interaction/cloud/.dev.vars interaction/scripts/p0b-loadtest.mjs --url http://127.0.0.1:8787 --players 700 --rounds 3 --mode race --zero-team --fast
+npm.cmd --prefix interaction run drill:occlusion -- --duration-sec 600 --switch-interval-sec 60 --out "$env:TEMP\occlusion.json"
+
+node interaction/scripts/interactionBackup.mjs create --out "D:\Restricted\Backup01"
+node interaction/scripts/interactionBackup.mjs verify --from "D:\Restricted\Backup01"
+```
+
+[Interaction operator runbook](interaction/docs/operator-interaction-runbook.md) · [P0B cloud race runbook](interaction/docs/p0b-runbook.md)
 
 ## Further checks
 
 [Rehearsal matrix](docs/e2e-matrix.md) · [Computer comparison](docs/machine-report.md) · [Voice comparison](docs/meanvc-trial.md) · [Shortcut tests](docs/shortcut-tests.md) · [Character recovery](docs/rig-recovery.md) · [Full rehearsal](docs/dress.md) · [Isolated CI checks](docs/ci.md) · [Container rehearsal](docs/container-rehearsal.md)
+
+[ADR-0001](docs/adr/0001-separate-display-label-from-eligibility-tier.md) · [ADR-0002](docs/adr/0002-uniform-ticket-draw-with-quota-caps-and-void-redraw.md) · [ADR-0003](docs/adr/0003-dual-repo-aimc-live2d-and-multilingual-tts.md) · [ADR-0004](docs/adr/0004-isolated-interaction-and-cloud-race.md) · [GLOSSARY](GLOSSARY.md)
 
 ## Origin and license
 
