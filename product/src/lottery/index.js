@@ -1602,7 +1602,6 @@ function lockStageAudio() {
 }
 
 function handleAudioUnlockGesture(event) {
-  if (projection.panicked()) return;
   if (event.type === "keydown") {
     if (state.requiresFreshUnlock || event.repeat || event.isComposing || event.keyCode === 229) return;
     if (["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock", "NumLock", "ScrollLock"].includes(event.key) ||
@@ -1621,13 +1620,12 @@ function handleAudioUnlockGesture(event) {
 }
 
 function unlockStageAudio() {
-  if (projection.panicked()) return;
   pendingUnlockUntil = 0;
   const alreadyUnlocked = state.stageAudioUnlocked;
   state.stageAudioUnlocked = true;
   state.requiresFreshUnlock = false;
   const wasAutoplayMuted = state.autoplayMuted;
-  setAutoplayMuted(false);
+  setAutoplayMuted(projection.panicked() ? state.autoplayMuted : false);
   projection.unlock();
   if (alreadyUnlocked && !wasAutoplayMuted) return;
   if (dom.lineStatus.textContent.includes("解鎖音訊")) {

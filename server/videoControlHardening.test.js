@@ -128,13 +128,14 @@ test("frontend entry points parse as modules", () => {
   }
 });
 
-test("capture ignores modifiers, shortcuts, takeover keys and panic", () => {
+test("capture ignores modifiers, shortcuts and takeover keys but unlocks silently during panic", () => {
   let unlocks = 0;
-  const state = {};
-  const projection = { owns: () => true, panicked: () => false };
-  const gesture = vm.runInNewContext("(" + fn(stage, "handleAudioUnlockGesture") + ")", {
-    state, projection, dom: { stageUnlockBtn: {} }, mcShortcut: e => e.key === "x",
-    unlockStageAudio: () => unlocks++
+  const state = { videoVisible: true, latestVideoState: { muted: false } };
+  const dom = { stageUnlockBtn: {}, stageVideo: { muted: true }, lineStatus: { textContent: "" } };
+  const projection = { owns: () => true, panicked: () => false, unlock: () => unlocks++ };
+  const functions = ["videoAudioAllowed", "setAutoplayMuted", "unlockStageAudio", "handleAudioUnlockGesture"];
+  const gesture = vm.runInNewContext(functions.map(name => fn(stage, name)).join("\n") + "\nhandleAudioUnlockGesture", {
+    state, projection, dom, mcShortcut: e => e.key === "x", pendingUnlockUntil: 0, sendVideoTelemetry() {}
   });
   const key = extra => gesture({ type: "keydown", isTrusted: true, ...extra });
   for (const event of [{ key: "Shift" }, { code: "MetaLeft" }, { key: "x", shiftKey: true },
@@ -143,10 +144,14 @@ test("capture ignores modifiers, shortcuts, takeover keys and panic", () => {
   key({ key: "a" });
   assert.equal(unlocks, 0);
   gesture({ type: "pointerdown", isTrusted: true });
-  projection.panicked = () => true;
-  gesture({ type: "click", isTrusted: true });
   assert.equal(unlocks, 1);
-  assert.match(fn(stage, "unlockStageAudio"), /projection\.panicked\(\)/);
+  projection.panicked = () => true;
+  state.autoplayMuted = true;
+  dom.stageVideo.muted = true;
+  gesture({ type: "click", isTrusted: true });
+  assert.equal(unlocks, 2);
+  assert.equal(state.autoplayMuted, true);
+  assert.equal(dom.stageVideo.muted, true);
 });
 
 test("finished clips stay hidden or held until a new seek, even through config", () => {
