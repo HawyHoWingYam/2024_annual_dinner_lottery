@@ -1,4 +1,4 @@
-"""Rebuild the private, numbered source layers into a *new* rehearsal directory."""
+"""Rebuild numbered source layers into a new rehearsal directory or verify an existing rig."""
 import argparse
 import errno
 import hashlib
@@ -8,6 +8,7 @@ import math
 import os
 import pathlib
 import platform
+import re
 import shutil
 import struct
 import sys
@@ -23,10 +24,27 @@ from PIL import Image, ImageDraw, ImageFilter
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SOURCE_PROFILE = pathlib.Path(__file__).with_name("onigiri_mc_manifest.json")
 V21_PROFILE = pathlib.Path(__file__).with_name("onigiri_mc_v21_manifest.json")
+V22_PROFILE = pathlib.Path(__file__).with_name("onigiri_mc_v22_manifest.json")
 PROFILES = {
     "v2": SOURCE_PROFILE,
     "v2.1": V21_PROFILE,
+    "v2.2": V22_PROFILE,
 }
+DEFAULT_V22_ARMS_REL = pathlib.Path("artifacts/arm-repaint-v22/final")
+V22_PAIR_ARMS = (
+    ("wave", "arm_L", "arm_R_wave"),
+    ("thumbsup", "arm_L_thumbsup", "arm_R_thumbsup"),
+    ("cheer", "arm_L_cheer", "arm_R_cheer"),
+    ("idle", "arm_L_idle", "arm_R_idle"),
+)
+V22_PAIRED_BOTH_ARMS = ("arm_both_onigiri", "arm_both_heart_hollow", "arm_both_heart_glow")
+V22_GRIP_ARM_IDS = ("arm_L", "arm_L_cheer", "arm_R_cheer", "arm_R_wave")
+V22_ALL_ARM_IDS = (
+    "arm_L", "arm_L_idle", "arm_L_cheer", "arm_L_thumbsup", "arm_L_finger_heart", "arm_L_mini_heart",
+    "arm_R", "arm_R_idle", "arm_R_cheer", "arm_R_thumbsup", "arm_R_wave", "arm_R_chopsticks",
+    "arm_both_heart", "arm_both_heart_hollow", "arm_both_heart_glow", "arm_both_onigiri",
+)
+V22_OVERRIDE_IDS = frozenset(V22_ALL_ARM_IDS) - {"arm_R", "arm_both_heart"}
 PACK_REL = pathlib.Path("public/characters/onigiri_mc")
 DESCRIPTOR_REL = pathlib.Path("src/characters/onigiri_mc/pack.json")
 PART_PAD = 6
@@ -86,7 +104,7 @@ def _is_remote_path(path: pathlib.Path) -> bool:
 def _has_symlink_component(path: pathlib.Path) -> bool:
     for candidate in (path, *path.parents):
         try:
-            if candidate.is_symlink():
+            if candidate.is_symlink() or (hasattr(candidate, "is_junction") and candidate.is_junction()):
                 return True
         except OSError:
             return True
@@ -542,8 +560,12 @@ def save_padded_part(
     if grip_anchor is not None:
         _require_point(grip_anchor, "grip_anchor")
     w, h = part_img.size
-    padded = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
-    padded.paste(part_img, (pad, pad), part_img)
+    if pad == 0:
+        # Pre-padded overrides retain all channels, including RGB under zero alpha.
+        padded = part_img.copy()
+    else:
+        padded = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
+        padded.paste(part_img, (pad, pad), part_img)
     out_file = parts_dir / f"{part_id}.png"
     padded.save(out_file, "PNG")
 
@@ -656,8 +678,11 @@ def fit_prop_to_max(im: Image.Image, max_w: int, max_h: int) -> Image.Image:
     return resize_lanczos(im, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))))
 
 
-def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: bool, profile_name: str = "v2") -> dict:
+def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: bool, profile_name: str = "v2",
+                 *, arm_overrides: dict[str, tuple[pathlib.Path, dict]] | None = None) -> dict:
     is_v21 = profile_name == "v2.1"
+    if profile_name == "v2.2" and (not arm_overrides or arm_overrides.keys() != V22_OVERRIDE_IDS):
+        raise ValueError("Expected all 14 v2.2 arm overrides")
     public_dir = output / PACK_REL
     parts_dir = public_dir / "parts"
     descriptor = output / DESCRIPTOR_REL
@@ -731,12 +756,23 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
         clip_by: str | None = None,
         pose_tag: str | None = None,
         grip_anchor: tuple[float, float] | None = None,
+        pad: int = PART_PAD,
     ):
+        # Substitute at export so pose ordering, z-index and the original prop landmarks stay intact.
+        if profile_name == "v2.2" and part_id in V22_OVERRIDE_IDS:
+            path, meta = arm_overrides[part_id]
+            bounds = meta["bounds"]
+            size, pixels = _read_arm_override(path, meta)
+            part_img = Image.frombytes("RGBA", size, pixels)
+            dest_x, dest_y = bounds["x"], bounds["y"]
+            pivot = tuple(meta["pivot"])
+            grip_anchor = tuple(meta["gripAnchor"]) if "gripAnchor" in meta else None
+            pad = 0
         entry, padded, pos = save_padded_part(
             parts_dir, part_img, part_id, name, name_zh, group, z_index,
             dest_x, dest_y, pivot, mesh_cols, mesh_rows,
             visible=visible, opacity=opacity, clip_by=clip_by, pose_tag=pose_tag,
-            grip_anchor=grip_anchor,
+            grip_anchor=grip_anchor, pad=pad,
         )
         parts_manifest.append(entry)
         part_images[part_id] = (z_index, padded, pos)
@@ -1219,7 +1255,7 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
     rig_manifest = {
         "schema": 2,
         "modelName": "hyakunousha-onigiri-mc-3d-v2",
-        "version": "2.1.0" if is_v21 else "2.0.0",
+        "version": {"v2": "2.0.0", "v2.1": "2.1.0", "v2.2": "2.2.0"}[profile_name],
         "canvasWidth": CANVAS_W,
         "canvasHeight": CANVAS_H,
         "headPivot": [round(float(dst_center_x), 1), round(float(dst_collar_y + 10), 1)],
@@ -1342,7 +1378,7 @@ def build_layers(sources: dict[str, pathlib.Path], output: pathlib.Path, qa: boo
             qa.paste(bg.convert("RGB"), (c * tw, r * th))
             draw.rectangle([c * tw, r * th, c * tw + tw - 1, r * th + 24], fill=(12, 16, 24))
             draw.text((c * tw + 6, r * th + 5), title, fill=(255, 224, 130))
-        qa_name = "onigiri_mc_v21_8tile_qa.png" if is_v21 else "onigiri_mc_v2_8tile_qa.png"
+        qa_name = f"onigiri_mc_{profile_name.replace('.', '')}_8tile_qa.png"
         qa.save(output / qa_name, "PNG")
 
     return {
@@ -1429,7 +1465,7 @@ def inspect_png_asset(path: pathlib.Path, label: str, expected_size: tuple[int, 
     try:
         raw = path.read_bytes()
     except OSError as err:
-        raise ValueError(f"Cannot read {label}: {err}") from err
+        raise ValueError(f"Cannot read {label}: {err.strerror}") from err
     validate_png_bytes(raw, label)
     try:
         with Image.open(io.BytesIO(raw)) as im:
@@ -1441,7 +1477,7 @@ def inspect_png_asset(path: pathlib.Path, label: str, expected_size: tuple[int, 
             rgba_bytes = im.tobytes()
             if not np.frombuffer(rgba_bytes, dtype=np.uint8)[3::4].any():
                 raise ValueError("empty alpha")
-    except (OSError, SyntaxError, ValueError) as err:
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as err:
         raise ValueError(f"Invalid PNG {label}: {err}") from err
     return raw, size, rgba_bytes
 
@@ -1488,6 +1524,58 @@ def _canvas_point(point, label):
     return x, y
 
 
+def _check_grip(point, bounds, name):
+    gx, gy = _canvas_point(point, f"{name}.gripAnchor")
+    x, y = bounds["x"], bounds["y"]
+    if not (x < gx < x + bounds["w"] and y < gy < y + bounds["h"]):
+        raise ValueError(f"{name}.gripAnchor must be strictly inside bounds")
+
+
+def _read_arm_override(path: pathlib.Path, meta: dict) -> tuple[tuple[int, int], bytes]:
+    # fileSha256 records the original encoding. Only decoded pixels and size are pinned for ingestion.
+    size = _dimensions(meta["bounds"], "w", "h", meta["file"])
+    _, size, pixels = inspect_png_asset(path, meta["file"], expected_size=size)
+    if png_rgba_digest(size, pixels) != meta["rgbaSha256"]:
+        raise ValueError("RGBA SHA-256 mismatch")
+    return size, pixels
+
+
+def arm_override_files(root: pathlib.Path, expected: dict[str, dict]) -> dict[str, tuple[pathlib.Path, dict]]:
+    root = _require_local_path(root, "arm overrides root").resolve(strict=True)
+    if not isinstance(expected, dict) or len(expected) != 14:
+        raise ValueError("Expected exactly 14 arm overrides")
+    found = {}
+    problems = []
+    for pid, meta in expected.items():
+        try:
+            if not isinstance(meta, dict):
+                raise ValueError("invalid metadata")
+            filename = meta.get("file")
+            if (not isinstance(filename, str) or not filename.endswith(".png")
+                    or pathlib.Path(filename).name != filename or any(c in filename for c in "\\/:")):
+                raise ValueError("invalid PNG filename")
+            bounds = meta.get("bounds")
+            _dimensions(bounds, "w", "h", pid)
+            for axis in ("x", "y"):
+                _require_int(bounds.get(axis), f"{pid}.{axis}")
+            _require_point(meta.get("pivot"), f"{pid}.pivot")
+            if "gripAnchor" in meta:
+                _check_grip(meta["gripAnchor"], bounds, pid)
+            sha = meta.get("rgbaSha256")
+            if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
+                raise ValueError("invalid RGBA SHA-256")
+            src = _require_local_path(root / filename, f"arm override {pid}")
+            if not src.resolve().is_relative_to(root) or not src.is_file():
+                raise ValueError(f"missing {filename}")
+            _read_arm_override(src, meta)
+            found[pid] = src, meta
+        except (OSError, ValueError) as err:
+            problems.append(f"{pid}: {err}")
+    if problems:
+        raise ValueError("Arm override check failed: " + ", ".join(problems))
+    return found
+
+
 def validate_rig_invariants(rig_manifest: dict, pack_json: dict, *, profile: str = "v2") -> None:
     ids = _validate_ids(rig_manifest, pack_json)
     if _dimensions(rig_manifest, "canvasWidth", "canvasHeight", "canvas") != (CANVAS_W, CANVAS_H):
@@ -1513,7 +1601,10 @@ def validate_rig_invariants(rig_manifest: dict, pack_json: dict, *, profile: str
         if "clipBy" in part:
             require_id(part["clipBy"])
         if "gripAnchor" in part:
-            _canvas_point(part["gripAnchor"], f"{name}.gripAnchor")
+            if profile == "v2.2":
+                _check_grip(part["gripAnchor"], bounds, name)
+            else:
+                _canvas_point(part["gripAnchor"], f"{name}.gripAnchor")
 
     groups = rig_manifest.get("variantGroups")
     if not isinstance(groups, dict):
@@ -1534,9 +1625,12 @@ def validate_rig_invariants(rig_manifest: dict, pack_json: dict, *, profile: str
     def box(name):
         return parts[require_id(name)]["bounds"]
 
-    for right, left in (("eye_R_sclera", "eye_L_sclera"), ("brow_R", "brow_L"),
-                        ("shoe_R", "shoe_L"), ("blush_R", "blush_L"),
-                        ("arm_R_cheer", "arm_L_cheer"), ("arm_R_idle", "arm_L_idle")):
+    pairs = [("eye_R_sclera", "eye_L_sclera"), ("brow_R", "brow_L"),
+             ("shoe_R", "shoe_L"), ("blush_R", "blush_L"),
+             ("arm_R_cheer", "arm_L_cheer"), ("arm_R_idle", "arm_L_idle")]
+    if profile == "v2.2":
+        pairs.extend([("arm_R_wave", "arm_L"), ("arm_R_thumbsup", "arm_L_thumbsup")])
+    for right, left in pairs:
         r, l = box(right), box(left)
         if _rects_overlap(r, l) or r["x"] + r["w"] > l["x"]:
             raise ValueError(f"Invalid horizontal separation of {right} and {left}")
@@ -1567,18 +1661,94 @@ def validate_rig_invariants(rig_manifest: dict, pack_json: dict, *, profile: str
             gx, gy = _require_point(parts[name].get("gripAnchor"), f"{name}.gripAnchor")
             if not (b["x"] <= gx <= b["x"] + b["w"] and b["y"] <= gy <= b["y"] + b["h"]):
                 raise ValueError(f"{name}.gripAnchor outside bounds")
+    elif profile == "v2.2":
+        if rig_manifest.get("version") != "2.2.0" or PART_PAD != 6:
+            raise ValueError("Unexpected v2.2 version or padding")
+        for name in V22_GRIP_ARM_IDS:
+            if "gripAnchor" not in parts[require_id(name)]:
+                raise ValueError(f"Missing {name}.gripAnchor")
+        right = box("arm_R_idle")
+        if box("arm_L_idle")["x"] > 600 or right["x"] + right["w"] < 265:
+            raise ValueError("Idle shoulder caps must tuck behind the body")
+
+    if profile in ("v2.1", "v2.2"):
         if max(box("arm_L_idle")["h"], box("arm_R_idle")["h"]) >= 220:
             raise ValueError("Idle arms are not normalized")
         if abs(box("arm_L_cheer")["h"] - box("arm_R_cheer")["h"]) > 2:
             raise ValueError("Cheer arms differ in height")
 
 
+def validate_v22_arm_assets(root: pathlib.Path, rig_manifest: dict, *, max_pair_reach_diff: float = 2.0,
+                            max_paired_both_diff: float = 2.0) -> dict:
+    for label, limit in (("max_pair_reach_diff", max_pair_reach_diff),
+                         ("max_paired_both_diff", max_paired_both_diff)):
+        if _require_finite(limit, label) < 0:
+            raise ValueError(f"{label} must be nonnegative")
+    parts = {part["id"]: part for part in rig_manifest["parts"]}
+    missing = set(V22_ALL_ARM_IDS) - parts.keys()
+    if missing:
+        raise ValueError(f"Missing arms: {', '.join(sorted(missing))}")
+    sh_l = _require_point(parts["arm_L"].get("pivot"), "arm_L.pivot")
+    sh_r = _require_point(parts["arm_R"].get("pivot"), "arm_R.pivot")
+    paired = {pid for _, left, right in V22_PAIR_ARMS for pid in (left, right)}
+    reaches, pairs, both, leaks = {}, {}, {}, {}
+    for pid in V22_ALL_ARM_IDS:
+        part = parts[pid]
+        bounds = part.get("bounds")
+        rel = f"parts/{pid}.png"
+        size = _dimensions(bounds, "w", "h", pid)
+        _, _, pixels = inspect_png_asset(root / PACK_REL / rel, rel, expected_size=size)
+        rgba = np.frombuffer(pixels, dtype=np.uint8).reshape(size[1], size[0], 4)
+        ys, xs = np.nonzero(rgba[:, :, 3] > 24)
+        if not xs.size:
+            raise ValueError(f"{pid} has no visible pixels")
+        r, g, b = rgba[ys, xs, :3].astype(np.int16).T
+        leaks[pid] = int((g - np.maximum(r, b) > 15).sum())
+        if leaks[pid]:
+            raise ValueError(f"{pid} green chroma leak: {leaks[pid]} pixels")
+        rx, ry = bounds["x"] + xs, bounds["y"] + ys
+        if pid in paired:
+            px, py = _require_point(part.get("pivot"), f"{pid}.pivot")
+            dists = np.hypot(rx - px, ry - py)
+            sat = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+            white = (r > 180) & (g > 170) & (b > 160) & (dists > 55)
+            glove = white & (sat < 55)
+            if not white.any() or not glove.any():
+                raise ValueError(f"{pid} missing white or glove pixels")
+            reaches[pid] = {key: float(np.percentile(dists[mask], 95))
+                            for key, mask in (("whiteP95DiffPx", white), ("gloveP95DiffPx", glove))}
+        elif pid in V22_PAIRED_BOTH_ARMS:
+            lm = rx >= CANVAS_W // 2
+            rm = ~lm
+            if not lm.any() or not rm.any():
+                raise ValueError(f"{pid} missing one side of chest gesture")
+            dl = np.hypot(rx[lm] - sh_l[0], ry[lm] - sh_l[1])
+            dr = np.hypot(rx[rm] - sh_r[0], ry[rm] - sh_r[1])
+            diff = abs(float(np.percentile(dl, 95)) - float(np.percentile(dr, 95)))
+            if diff > max_paired_both_diff:
+                raise ValueError(f"{pid} reach difference {diff}px exceeds {max_paired_both_diff}px")
+            both[pid] = {"lrDiffPx": diff}
+    for name, left, right in V22_PAIR_ARMS:
+        pairs[name] = {}
+        for key, value in reaches[left].items():
+            diff = abs(value - reaches[right][key])
+            if diff > max_pair_reach_diff:
+                raise ValueError(f"{name} {key} {diff}px exceeds {max_pair_reach_diff}px")
+            pairs[name][key] = diff
+    return {"pairSymmetry": pairs, "pairedBothSymmetry": both, "greenLeakPx": leaks}
+
+
+def _read_pack(root: pathlib.Path) -> tuple[dict, dict]:
+    rig = _require_local_path(root / PACK_REL / "rig.json", "rig.json")
+    pack = _require_local_path(root / DESCRIPTOR_REL, "pack.json")
+    return json.loads(rig.read_text(encoding="utf-8")), json.loads(pack.read_text(encoding="utf-8"))
+
+
 def _product_metadata(root: pathlib.Path) -> tuple[dict[str, str], dict[str, tuple[int, int]]]:
     folder = root / PACK_REL
-    rig = json.loads((folder / "rig.json").read_text(encoding="utf-8"))
-    pack = json.loads((root / DESCRIPTOR_REL).read_text(encoding="utf-8"))
+    rig, pack = _read_pack(root)
     parts = _validate_ids(rig, pack)
-    if {p.stem for p in (folder / "parts").glob("*.png")} != parts:
+    if {p.stem for p in _require_local_path(folder / "parts", "parts").glob("*.png")} != parts:
         raise ValueError("Layer files do not correspond to the rig")
     sizes = {"avatar.png": _dimensions(rig, "canvasWidth", "canvasHeight", "avatar.png")}
     for part in sorted(rig["parts"], key=lambda p: p["id"]):
@@ -1640,7 +1810,8 @@ def compare(expected: dict[str, str], actual: dict[str, str], what: str) -> None
         raise ValueError(f"{what} mismatch: {', '.join(changed)}")
 
 
-def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: pathlib.Path | None) -> None:
+def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: pathlib.Path | None,
+                         arm_overrides_dir: pathlib.Path | None = None) -> None:
     output = _require_local_path(output, "output")
     source = _require_local_path(source, "source")
     if reference is not None:
@@ -1649,6 +1820,8 @@ def validate_destination(output: pathlib.Path, source: pathlib.Path, reference: 
     if output.exists() or output.is_symlink():
         raise ValueError("Output must be a new directory. Existing directories are never reused.")
     protected = [source, REPO_ROOT / "aimc", REPO_ROOT.parent / "langcore-live2d-studio"]
+    if arm_overrides_dir is not None:
+        protected.append(_require_local_path(arm_overrides_dir, "arm overrides root"))
     if reference:
         protected.append(reference)
     if any(out.is_relative_to(path.resolve()) for path in protected):
@@ -1682,16 +1855,56 @@ def _publish_dir_exclusive(staging, out, exists_msg):
     _retry_locked(publish, staging, out)
 
 
-def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | None = None,
-          *, backup_sources: bool = False, qa: bool = False, profile: str = "v2") -> dict:
+def _load_profile(profile: str) -> tuple[dict, str]:
     if profile not in PROFILES:
         raise ValueError(f"Unknown rig profile {profile!r}; expected one of {', '.join(sorted(PROFILES))}")
-    profile_path = PROFILES[profile]
-    validate_destination(output, source, reference)
-    manifest_data = json.loads(profile_path.read_text(encoding="utf-8"))
+    manifest_data = json.loads(PROFILES[profile].read_text(encoding="utf-8"))
     digest_mode = manifest_data.get("productDigestMode", PRODUCT_DIGEST_RAW)
     if not isinstance(digest_mode, str) or digest_mode not in PRODUCT_DIGEST_MODES:
         raise ValueError(f"Unknown product digest mode {digest_mode!r}")
+    return manifest_data, digest_mode
+
+
+def verify_pack(target: pathlib.Path, *, profile: str = "v2.2") -> dict:
+    """Verify an existing pack against the pinned profile without consulting private sources."""
+    manifest, mode = _load_profile(profile)
+    target = _require_local_path(target, "verify target").resolve(strict=True)
+    rig, pack = _read_pack(target)
+    validate_rig_invariants(rig, pack, profile=profile)
+    parts = {p["id"]: p for p in rig["parts"]}
+    geometry = manifest["geometry"]
+    compare(geometry["pivots"], {pid: p["pivot"] for pid, p in parts.items()}, "Rig pivots")
+    compare(geometry["anchors"], {key: rig[key] for key in
+            ("headPivot", "neckPivot", "mouthCenter", "eyeLCenter", "eyeRCenter")}, "Rig anchors")
+    products = product_fingerprints(target, mode=mode)
+    compare(manifest["products"], products, "Character pack")
+    report = {"verified": True, "profile": profile, "productDigestMode": mode, "products": products,
+              "parts": len(parts), "props": len(pack["props"])}
+    if profile == "v2.2":
+        overrides = manifest["armOverrides"]
+        if overrides.keys() != V22_OVERRIDE_IDS:
+            raise ValueError("Expected all 14 v2.2 arm overrides")
+        for pid, meta in overrides.items():
+            for key in ("bounds", "gripAnchor"):
+                if parts[pid].get(key) != meta.get(key):
+                    raise ValueError(f"{pid} {key} mismatch")
+        report["v22Metrics"] = validate_v22_arm_assets(target, rig)
+    return report
+
+
+def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | None = None,
+          *, backup_sources: bool = False, qa: bool = False, profile: str = "v2",
+          arm_overrides_dir: pathlib.Path | None = None) -> dict:
+    manifest_data, digest_mode = _load_profile(profile)
+    profile_path = PROFILES[profile]
+    if profile == "v2.2" and arm_overrides_dir is None:
+        source = _require_local_path(source, "source")
+        arm_overrides_dir = next((p for p in (source / "v22_arms", source.parent / "v22_arms")
+                                  if p.exists()), REPO_ROOT / DEFAULT_V22_ARMS_REL)
+    validate_destination(output, source, reference, arm_overrides_dir=arm_overrides_dir)
+    override_files = None
+    if profile == "v2.2":
+        override_files = arm_override_files(arm_overrides_dir, manifest_data["armOverrides"])
     files = input_files(source, manifest_data["sources"])
     if reference:
         compare(manifest_data["products"], product_fingerprints(reference, mode=digest_mode), "Reference Studio")
@@ -1711,12 +1924,23 @@ def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | 
                 if src.exists():
                     shutil.copyfile(src, backup / "scripts" / src.name)
             files = input_files(backup / "aimc", manifest_data["sources"])
-        geometry = json.loads(json.dumps(build_layers(files, staging, qa, profile_name=profile), allow_nan=False))
+            if override_files is not None:
+                arm_overrides_dir = backup / "v22_arms"
+                arm_overrides_dir.mkdir()
+                for src, meta in override_files.values():
+                    shutil.copyfile(src, arm_overrides_dir / meta["file"])
+                override_files = arm_override_files(arm_overrides_dir, manifest_data["armOverrides"])
+        if override_files is not None:
+            geometry = build_layers(files, staging, qa, profile_name=profile, arm_overrides=override_files)
+        else:
+            geometry = build_layers(files, staging, qa, profile_name=profile)
+        geometry = json.loads(json.dumps(geometry, allow_nan=False))
         if geometry != manifest_data["geometry"]:
             raise ValueError("Source anchors or exported part pivots differ from the reference")
-        rig_doc = json.loads((staging / PACK_REL / "rig.json").read_text(encoding="utf-8"))
-        pack_doc = json.loads((staging / DESCRIPTOR_REL).read_text(encoding="utf-8"))
+        rig_doc, pack_doc = _read_pack(staging)
         validate_rig_invariants(rig_doc, pack_doc, profile=profile)
+        if profile == "v2.2":
+            v22_metrics = validate_v22_arm_assets(staging, rig_doc)
         products = product_fingerprints(staging, mode=digest_mode)
         expected = manifest_data["products"]
         png_verification = digest_mode
@@ -1745,6 +1969,9 @@ def build(source: pathlib.Path, output: pathlib.Path, reference: pathlib.Path | 
             "products": products,
             "geometry": geometry,
         }
+        if profile == "v2.2":
+            arm_override_files(arm_overrides_dir, manifest_data["armOverrides"])
+            report["v22Metrics"] = v22_metrics
         if backup_sources:
             write_json(staging / "private-backup" / "source-pivots.json", geometry)
         write_json(staging / "verified-rig.json", report)
@@ -1770,18 +1997,32 @@ def _run_cli() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-root", type=pathlib.Path, default=REPO_ROOT / "aimc",
                         help="Directory containing numbered PNG layers, optionally inside layers/")
-    parser.add_argument("--output-root", type=pathlib.Path, required=True,
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output-root", type=pathlib.Path,
                         help="New isolated directory. Never point at the live Studio.")
+    action.add_argument("--verify", type=pathlib.Path, help="Read-only verification of an existing pack root")
+    parser.add_argument("--arm-overrides-dir", type=pathlib.Path, help="Directory of 14 v2.2 arm PNGs")
     parser.add_argument("--reference-root", type=pathlib.Path, help="Read-only Studio checkout to compare")
     parser.add_argument("--profile", choices=sorted(PROFILES), default="v2",
-                        help="Rig build profile (canonical 'v2' default or opt-in candidate 'v2.1')")
+                        help="Rig profile for build or verification (default: v2)")
     parser.add_argument("--backup-sources", action="store_true", help="Include a private offline rebuild kit")
     parser.add_argument("--qa", action="store_true", help="Also render a contact sheet inside the output")
     args = parser.parse_args()
+    if args.verify is not None and (args.backup_sources or args.qa or args.reference_root or args.arm_overrides_dir):
+        parser.error("--verify cannot be combined with --backup-sources, --qa, --reference-root or --arm-overrides-dir")
     try:
+        if args.verify is not None:
+            summary = verify_pack(args.verify, profile=args.profile)
+            print(json.dumps(summary, allow_nan=False))
+            return 0
         build(args.input_root, args.output_root, args.reference_root,
-              backup_sources=args.backup_sources, qa=args.qa, profile=args.profile)
-    except (OSError, ValueError, KeyError, TypeError) as err:
+              backup_sources=args.backup_sources, qa=args.qa, profile=args.profile,
+              arm_overrides_dir=args.arm_overrides_dir)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as err:
+        if args.verify is not None:
+            detail = err.strerror if isinstance(err, OSError) else str(err)
+            print(f"Verification failed. {detail}", file=sys.stderr)
+            return 1
         print(f"Rebuild failed. Do not deploy this directory. {err}", file=sys.stderr)
         return 1
     print(f"Verified 35 source layers, 65 parts, 15 props, avatar, rig and pack (profile {args.profile}). See verified-rig.json.")

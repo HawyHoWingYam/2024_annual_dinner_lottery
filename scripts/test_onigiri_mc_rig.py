@@ -28,6 +28,14 @@ def _source_archive():
     return Path(mounted) if mounted and Path(mounted).exists() else None
 
 
+def _v22_arms_dir():
+    local = rig.REPO_ROOT / rig.DEFAULT_V22_ARMS_REL
+    if local.is_dir():
+        return local
+    mounted = os.environ.get("ONIGIRI_RIG_V22_ARMS_DIR")
+    return Path(mounted) if mounted and Path(mounted).is_dir() else None
+
+
 def _synthetic_pack(root):
     folder = root / rig.PACK_REL
     (folder / "parts").mkdir(parents=True)
@@ -56,6 +64,63 @@ def _change_pixel(path, delta):
 PAIRS = (("eye_R_sclera", "eye_L_sclera"), ("brow_R", "brow_L"), ("shoe_R", "shoe_L"),
          ("blush_R", "blush_L"), ("arm_R_cheer", "arm_L_cheer"), ("arm_R_idle", "arm_L_idle"))
 V21_RIG_SHA = "51a0c41a1ea16c144dd1430171c50d9324091395c9c57f91308bed1cf9f70d69"
+V22_RIG_SHA = "e6f0d5ad12944b119b92d05825ae4396612c595e4bd9572da6c25bb2f56f7b9f"
+V22_AVATAR_SHA = "806ade294e572439ac17918c12f16400cf5c0fb6dab25adaac6d97e4319325dc"
+
+
+def _v22_rig():
+    manifest = json.loads(rig.V22_PROFILE.read_text(encoding="utf-8"))
+    geometry = manifest["geometry"]
+    parts = {}
+    for pid, pivot in geometry["pivots"].items():
+        meta = manifest["armOverrides"].get(pid, {})
+        bounds = meta.get("bounds", dict(x=500 if "_L" in pid else 100, y=100, w=10, h=10))
+        part = dict(id=pid, pivot=pivot, bounds=bounds, meshCols=2, meshRows=2, opacity=1)
+        if "gripAnchor" in meta:
+            part["gripAnchor"] = meta["gripAnchor"]
+        parts[pid] = part
+    data = dict(schema=2, version="2.2.0", canvasWidth=864, canvasHeight=1152,
+                variantGroups={}, parts=list(parts.values()), **geometry["anchors"])
+    pack = dict(id="onigiri_mc", props=[dict(id=pid) for pid in parts if pid.startswith("prop_")])
+    return data, pack, parts
+
+
+def _v22_pack(root):
+    data, pack, parts = _v22_rig()
+    folder = root / rig.PACK_REL
+    (folder / "parts").mkdir(parents=True)
+    (root / rig.DESCRIPTOR_REL).parent.mkdir(parents=True)
+    rig.write_json(folder / "rig.json", data)
+    rig.write_json(root / rig.DESCRIPTOR_REL, pack)
+    Image.new("RGBA", (864, 1152), "white").save(folder / "avatar.png")
+    # Single visible markers at equal shoulder distances give predictable p95 values.
+    markers = {}
+    for _, left, right in rig.V22_PAIR_ARMS:
+        markers[left], markers[right] = [700], [166]
+    for pid in rig.V22_PAIRED_BOTH_ARMS:
+        markers[pid] = [550, 315]
+    for pid, part in parts.items():
+        b = part["bounds"]
+        image = Image.new("RGBA", (b["w"], b["h"]), (17, 33, 49, 0))
+        if pid in markers:
+            for x in markers[pid]:
+                image.putpixel((x - b["x"], 572 - b["y"]), (255, 255, 255, 255))
+        else:
+            image.putpixel((0, 0), (32, 32, 32, 255))
+        image.save(folder / "parts" / f"{pid}.png")
+    manifest = json.loads(rig.V22_PROFILE.read_text(encoding="utf-8"))
+    products = rig.product_fingerprints(root, mode=rig.PRODUCT_DIGEST_RGBA)
+    manifest["products"] = products
+    for pid, meta in manifest["armOverrides"].items():
+        meta["rgbaSha256"] = products[f"parts/{pid}.png"]
+        meta["fileSha256"] = rig.digest(folder / "parts" / meta["file"])
+    return data, manifest
+
+
+def _recompress(path):
+    with Image.open(path) as image:
+        copy = image.copy()
+    copy.save(path, compress_level=0)
 
 
 def _full_rig():
@@ -325,6 +390,7 @@ class RehearsalBuild(unittest.TestCase):
             self.skipTest("private source archive not mounted")
         output = self.tmp / "first"
         verified = rig.build(source, output, backup_sources=True)
+        self.assertEqual(rig.verify_pack(output, profile="v2")["products"], verified["products"])
         backup = output / "private-backup"
         again = self.tmp / "restored"
         subprocess.run([sys.executable, "-B", "scripts/build_onigiri_mc_rig.py", "--input-root", "aimc",
@@ -363,6 +429,7 @@ class RehearsalBuild(unittest.TestCase):
             self.skipTest("private source archive not mounted")
         out = self.tmp / "candidate-v21"
         report = rig.build(source, out, profile="v2.1")
+        self.assertEqual(rig.verify_pack(out, profile="v2.1")["products"], report["products"])
         self.assertEqual(report["profile"], "v2.1")
         self.assertEqual(len(report["sources"]), 35)
         self.assertEqual(len(report["products"]), 68)
@@ -459,6 +526,335 @@ class RehearsalBuild(unittest.TestCase):
         gx, gy = candidate["arm_R_cheer"]["gripAnchor"]
         self.assertAlmostEqual(gx, px + 4 - pad + (image.width + 2 * pad) * 0.35, delta=0.1)
         self.assertAlmostEqual(gy, py + 34 - pad + (image.height + 2 * pad) * 0.28, delta=0.1)
+
+    def test_v22_manifest_and_profile_guardrails(self):
+        docs = {}
+        for profile, path in rig.PROFILES.items():
+            doc = docs[profile] = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["sources"]), 35)
+            self.assertEqual(len(doc["products"]), 68)
+            self.assertEqual(len(doc["geometry"]["pivots"]), 65)
+            self.assertEqual(len(doc["geometry"]["anchors"]), 5)
+        for path in (*rig.PROFILES.values(), Path(rig.__file__)):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?i)[a-z]:[\\/]|[\\/]users[\\/]")
+        self.assertEqual(len({d["products"]["pack.json"] for d in docs.values()}), 1)
+        self.assertEqual(len({d["products"]["rig.json"] for d in docs.values()}), 3)
+        previous, doc = docs["v2.1"], docs["v2.2"]
+        self.assertEqual((doc["schema"], doc["profile"], doc["targetRigVersion"]), (1, "v2.2", "2.2.0"))
+        self.assertEqual(doc["referenceStudio"], "29b822f")
+        self.assertEqual(doc["productDigestMode"], rig.PRODUCT_DIGEST_RGBA)
+        self.assertEqual(doc["toolchain"], dict(python="3.12.13", numpy="2.5.5", Pillow="12.3.0",
+                                                resample="lanczos-hv-premultiplied"))
+        self.assertEqual(doc["symmetryThresholds"], dict(maxPairReachDiffPx=2, maxPairedBothDiffPx=2,
+                         maxIdleHeightPx=219, maxCheerHeightDiffPx=2, maxGreenLeakPx=0))
+        self.assertEqual(doc["sources"], previous["sources"])
+        self.assertEqual(doc["geometry"], previous["geometry"])
+        products = doc["products"]
+        self.assertEqual(products.keys(), previous["products"].keys())
+        self.assertEqual(products["rig.json"], V22_RIG_SHA)
+        self.assertEqual(products["avatar.png"], V22_AVATAR_SHA)
+        overrides = doc["armOverrides"]
+        self.assertEqual(len(overrides), 14)
+        self.assertEqual(overrides.keys(), rig.V22_OVERRIDE_IDS)
+        self.assertEqual(doc["gripAnchors"].keys(), set(rig.V22_GRIP_ARM_IDS))
+        categories = [m["category"] for m in overrides.values()]
+        self.assertEqual(categories.count("red-repaint"), 6)
+        self.assertEqual(categories.count("yellow-calibrated"), 8)
+        for pid, meta in overrides.items():
+            self.assertEqual(meta["file"], f"{pid}.png")
+            self.assertRegex(meta["fileSha256"], r"^[a-f0-9]{64}$")
+            self.assertRegex(meta["rgbaSha256"], r"^[a-f0-9]{64}$")
+            self.assertEqual(products[f"parts/{pid}.png"], meta["rgbaSha256"])
+            self.assertEqual(meta["pivot"], doc["geometry"]["pivots"][pid])
+            self.assertEqual(meta.get("gripAnchor"), doc["gripAnchors"].get(pid))
+            if "gripAnchor" in meta:
+                x, y = meta["gripAnchor"]
+                b = meta["bounds"]
+                self.assertTrue(b["x"] < x < b["x"] + b["w"] and b["y"] < y < b["y"] + b["h"])
+        unchanged = doc["geometry"]["pivots"].keys() - overrides.keys()
+        self.assertEqual(len(unchanged), 51)
+        for pid in unchanged:
+            key = f"parts/{pid}.png"
+            self.assertEqual(products[key], previous["products"][key])
+
+    def test_validate_rig_invariants_v22_strict_rules(self):
+        data, pack, parts = _v22_rig()
+
+        def check():
+            rig.validate_rig_invariants(data, pack, profile="v2.2")
+
+        check()
+        with mock.patch.dict(data, version="2.1.0"), self.assertRaisesRegex(ValueError, "version"):
+            check()
+        with mock.patch.object(rig, "PART_PAD", 5), self.assertRaisesRegex(ValueError, "padding"):
+            check()
+        for pid in rig.V22_GRIP_ARM_IDS:
+            with self.subTest(pid=pid), mock.patch.dict(parts[pid]), self.assertRaisesRegex(ValueError, "gripAnchor"):
+                del parts[pid]["gripAnchor"]
+                check()
+        for pid in (*rig.V22_GRIP_ARM_IDS, "face_base"):
+            b = parts[pid]["bounds"]
+            for x, y in ((0, 1), (1, 0), (b["w"], 1), (1, b["h"]), (-1, 1)):
+                with (self.subTest(pid=pid, x=x, y=y),
+                      mock.patch.dict(parts[pid], gripAnchor=[b["x"] + x, b["y"] + y]),
+                      self.assertRaisesRegex(ValueError, "gripAnchor")):
+                    check()
+        for pid, changes, reason in (("arm_L_idle", {"h": 220}, "Idle"),
+                                     ("arm_R_idle", {"h": 221}, "Idle"),
+                                     ("arm_R_cheer", {"h": 240}, "Cheer"),
+                                     ("arm_L_idle", {"x": 601}, "shoulder"),
+                                     ("arm_R_idle", {"x": 142}, "shoulder")):
+            with self.subTest(pid=pid), mock.patch.dict(parts[pid]["bounds"], changes), self.assertRaisesRegex(ValueError, reason):
+                check()
+        for name, left, right in rig.V22_PAIR_ARMS:
+            b = parts[right]["bounds"]
+            with (self.subTest(pair=name), mock.patch.dict(b, w=parts[left]["bounds"]["x"] - b["x"] + 1),
+                  self.assertRaisesRegex(ValueError, "horizontal separation")):
+                check()
+        data["parts"].append({"id": "mouth_alt_yawn"})
+        with self.assertRaisesRegex(ValueError, "65 parts"):
+            check()
+
+    def test_validate_v22_arm_assets_symmetry_and_chroma_tamper_detection(self):
+        data, _ = _v22_pack(self.tmp)
+        parts = {p["id"]: p for p in data["parts"]}
+
+        def validate(**kwargs):
+            return rig.validate_v22_arm_assets(self.tmp, data, **kwargs)
+
+        metrics = validate()
+        self.assertEqual(metrics["greenLeakPx"], dict.fromkeys(rig.V22_ALL_ARM_IDS, 0))
+        self.assertEqual(len(metrics["pairSymmetry"]), 4)
+        self.assertEqual(len(metrics["pairedBothSymmetry"]), 3)
+        for key in ("max_pair_reach_diff", "max_paired_both_diff"):
+            for bad in (-1, float("nan"), float("inf"), True):
+                with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                    validate(**{key: bad})
+
+        def reject(pid, reason, *markers):
+            path = self.tmp / rig.PACK_REL / "parts" / f"{pid}.png"
+            original = path.read_bytes()
+            b = parts[pid]["bounds"]
+            image = Image.new("RGBA", (b["w"], b["h"]))
+            for x, color in markers:
+                image.putpixel((x - b["x"], 572 - b["y"]), color)
+            image.save(path)
+            with self.subTest(pid=pid, reason=reason), self.assertRaisesRegex(ValueError, reason):
+                validate()
+            path.write_bytes(original)
+
+        white = (255, 255, 255, 255)
+        reject("arm_R_chopsticks", "arm_R_chopsticks.*green.*1", (200, (0, 255, 0, 255)))
+        reject("arm_L", "visible", (700, (0, 255, 0, 24)))
+        reject("arm_L", "glove", (700, (255, 180, 165, 255)))
+        for name, left, _ in rig.V22_PAIR_ARMS:
+            reject(left, name, (707, white))
+        # A warm highlight can skew the white-pixel metric independently of the glove.
+        reject("arm_L", "whiteP95", (700, white), (745, (255, 180, 165, 255)))
+        for pid in rig.V22_PAIRED_BOTH_ARMS:
+            reject(pid, pid, (530, white), (315, white))
+            reject(pid, "missing one side", (530, white))
+
+    def test_verify_pack_and_cli_tamper_detection(self):
+        target = self.tmp / "pack"
+        _, manifest = _v22_pack(target)
+        profile = self.tmp / "synthetic.json"
+
+        def save_profile():
+            profile.write_text(json.dumps(manifest), encoding="utf-8")
+
+        save_profile()
+        self.enterContext(mock.patch.dict(rig.PROFILES, {"v2.2": profile}))
+        folder = target / rig.PACK_REL
+
+        def cli(expected, *flags):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            argv = ["rig", "--profile", "v2.2", *map(str, flags)]
+            with mock.patch.multiple(sys, argv=argv, stdout=stdout, stderr=stderr):
+                if expected == 2:
+                    with self.assertRaises(SystemExit) as exc:
+                        rig._run_cli()
+                    self.assertEqual(exc.exception.code, 2)
+                else:
+                    self.assertEqual(rig._run_cli(), expected, stderr.getvalue())
+            if expected:
+                self.assertTrue(stderr.getvalue())
+                self.assertFalse(stdout.getvalue())
+            else:
+                return json.loads(stdout.getvalue())
+
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, rig.digest(p) if p.is_file() else None)
+                    for p in target.rglob("*")}
+
+        before = snapshot()
+        report = rig.verify_pack(target)
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["products"], manifest["products"])
+        self.assertEqual((report["parts"], report["props"]), (65, 15))
+        self.assertNotIn(str(target), json.dumps(report))
+        self.assertEqual(cli(0, "--verify", target), report)
+        self.assertEqual(snapshot(), before)
+        arm = folder / "parts" / "arm_L.png"
+        _recompress(arm)
+        self.assertEqual(rig.verify_pack(target), report)
+        self.assertEqual(cli(0, "--verify", target), report)
+        for path in (arm, folder / "rig.json", target / rig.DESCRIPTOR_REL):
+            original = path.read_bytes()
+            if path == arm:
+                _change_pixel(path, 1)
+            else:
+                path.write_text(json.dumps({**json.loads(original), "tampered": True}), encoding="utf-8")
+            with self.subTest(path=path.name), self.assertRaisesRegex(ValueError, path.name):
+                rig.verify_pack(target)
+            cli(1, "--verify", target)
+            path.write_bytes(original)
+        # Exercise independent geometry and override checks even when product hashes agree.
+        for field, key, value in (("pivots", "arm_L", [0, 0]), ("anchors", "headPivot", [0, 0])):
+            with mock.patch.dict(manifest["geometry"][field], {key: value}), self.assertRaisesRegex(ValueError, field):
+                save_profile()
+                rig.verify_pack(target)
+        for key, value in (("gripAnchor", [710, 530]), ("bounds", {})):
+            with mock.patch.dict(manifest["armOverrides"]["arm_L"], {key: value}), self.assertRaisesRegex(ValueError, key):
+                save_profile()
+                rig.verify_pack(target)
+        with mock.patch.dict(manifest, productDigestMode="invalid"), self.assertRaisesRegex(ValueError, "digest mode"):
+            save_profile()
+            rig.verify_pack(target)
+        save_profile()
+        with self.assertRaisesRegex(ValueError, "Unknown rig profile"):
+            rig.verify_pack(target, profile="unknown")
+        with self.assertRaisesRegex(ValueError, "Remote or UNC"):
+            rig.verify_pack(Path("//server/share/pack"))
+        for link in (target, folder / "rig.json", target / rig.DESCRIPTOR_REL, folder / "parts", arm):
+            with mock.patch.object(Path, "is_symlink", lambda p: p == link), self.assertRaisesRegex(ValueError, "Symlink"):
+                rig.verify_pack(target)
+        cli(2)
+        for flags in (("--output-root", self.tmp / "out"), ("--qa",), ("--backup-sources",),
+                      ("--reference-root", target), ("--arm-overrides-dir", target)):
+            cli(2, "--verify", target, *flags)
+
+    def test_pre_padded_arm_preserves_transparent_and_partial_rgba(self):
+        image = Image.new("RGBA", (2, 1), (37, 90, 122, 0))
+        image.putpixel((1, 0), (253, 199, 185, 127))
+        entry, padded, pos = rig.save_padded_part(
+            self.tmp, image, "arm_L", "Wave", "Wave", "body", 2, 585, 479, (639.5, 571.6), 10, 12, pad=0)
+        self.assertEqual(pos, (585, 479))
+        self.assertEqual(entry["bounds"], dict(x=585, y=479, w=2, h=1))
+        self.assertEqual(padded.tobytes(), image.tobytes())
+        _, _, pixels = rig.inspect_png_asset(self.tmp / "arm_L.png", "arm_L.png", (2, 1))
+        self.assertEqual(pixels, image.tobytes())
+
+    def test_arm_override_files_security_and_tamper_guards(self):
+        target = self.tmp / "pack"
+        _, manifest = _v22_pack(target)
+        arms = target / rig.PACK_REL / "parts"
+        expected = manifest["armOverrides"]
+        self.assertEqual(rig.arm_override_files(arms, expected).keys(), expected.keys())
+        with self.assertRaisesRegex(ValueError, "Remote or UNC"):
+            rig.arm_override_files(Path("//server/share/arms"), expected)
+        arm = arms / "arm_L.png"
+        _recompress(arm)
+        self.assertEqual(rig.arm_override_files(arms, expected).keys(), expected.keys())
+        for link in (arms, arm):
+            with mock.patch.object(Path, "is_symlink", lambda p: p == link), self.assertRaisesRegex(ValueError, "Symlink"):
+                rig.arm_override_files(arms, expected)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            rig.validate_destination(arms / "output", self.tmp / "source", None, arms)
+        with self.assertRaisesRegex(ValueError, "14"):
+            rig.arm_override_files(arms, {})
+        meta = expected["arm_L"]
+        for key, value in (("file", "../arm_L.png"), ("file", "subdir\\arm_L.png"), ("file", "bad.jpg"),
+                           ("bounds", dict(meta["bounds"], w=0)), ("bounds", dict(meta["bounds"], x=True)),
+                           ("pivot", [0, float("nan")]), ("gripAnchor", [585, 538]), ("rgbaSha256", "x" * 64)):
+            with (self.subTest(key=key, value=value), mock.patch.dict(meta, {key: value}),
+                  self.assertRaisesRegex(ValueError, "Arm override check failed.*arm_L")):
+                rig.arm_override_files(arms, expected)
+        original = arm.read_bytes()
+        arm.unlink()
+        with self.assertRaisesRegex(ValueError, "missing arm_L.png"):
+            rig.arm_override_files(arms, expected)
+        Image.new("RGBA", (3, 3), "white").save(arm)
+        with self.assertRaisesRegex(ValueError, "expected.*got"):
+            rig.arm_override_files(arms, expected)
+        arm.write_bytes(original)
+        _change_pixel(arm, 1)
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            rig.arm_override_files(arms, expected)
+        profile = self.tmp / "synthetic.json"
+        rig.write_json(profile, manifest)
+        output = self.tmp / "new" / "build"
+        with (mock.patch.dict(rig.PROFILES, {"v2.2": profile}),
+              self.assertRaisesRegex(ValueError, "SHA-256 mismatch")):
+            rig.build(self.tmp / "source", output, profile="v2.2", arm_overrides_dir=arms)
+        self.assertFalse(output.parent.exists())
+
+    def test_arm_override_changed_during_build_blocks_publication(self):
+        source = self.tmp / "source"
+        _, manifest = _v22_pack(source)
+        arms = source / "v22_arms"
+        arms.mkdir()
+        for meta in manifest["armOverrides"].values():
+            shutil.copyfile(source / rig.PACK_REL / "parts" / meta["file"], arms / meta["file"])
+        for filename in manifest["sources"]:
+            layer = source / filename
+            Image.new("RGBA", (1, 1), "white").save(layer)
+            manifest["sources"][filename] = rig.digest(layer)
+        profile = self.tmp / "synthetic.json"
+        rig.write_json(profile, manifest)
+
+        def layers(files, staging, qa, profile_name, *, arm_overrides):
+            _v22_pack(staging)
+            _change_pixel(arm_overrides["arm_L"][0], 1)
+            return manifest["geometry"]
+
+        output = self.tmp / "new" / "build"
+        with (mock.patch.dict(rig.PROFILES, {"v2.2": profile}),
+              mock.patch.object(rig, "build_layers", layers),
+              self.assertRaisesRegex(ValueError, "Arm override check failed.*arm_L")):
+            rig.build(source, output, profile="v2.2")
+        self.assertEqual(list(output.parent.iterdir()), [])
+
+    def test_v22_candidate_reproducible_build_and_verify(self):
+        source, arms = _source_archive(), _v22_arms_dir()
+        if source is None or arms is None:
+            self.skipTest("private source archive and v2.2 arms required")
+        out = self.tmp / "candidate-v22"
+        report = rig.build(source, out, profile="v2.2", arm_overrides_dir=arms, backup_sources=True, qa=True)
+        manifest = json.loads(rig.V22_PROFILE.read_text(encoding="utf-8"))
+        self.assertEqual(report["products"]["rig.json"], V22_RIG_SHA)
+        self.assertEqual(report["products"]["avatar.png"], V22_AVATAR_SHA)
+        self.assertEqual(report["products"], manifest["products"])
+        self.assertEqual(report["geometry"], manifest["geometry"])
+        self.assertTrue((out / "onigiri_mc_v22_8tile_qa.png").is_file())
+        metrics = report["v22Metrics"]
+        self.assertEqual(metrics["greenLeakPx"], dict.fromkeys(rig.V22_ALL_ARM_IDS, 0))
+        for group in ("pairSymmetry", "pairedBothSymmetry"):
+            for diffs in metrics[group].values():
+                self.assertLessEqual(max(diffs.values()), 2.0)
+        verified = rig.verify_pack(out)
+        self.assertEqual(verified["v22Metrics"], metrics)
+        result = subprocess.run([sys.executable, "-B", rig.__file__, "--profile", "v2.2", "--verify", str(out)],
+                                capture_output=True, check=True)
+        self.assertEqual(json.loads(result.stdout), verified)
+        backup = out / "private-backup"
+        restored = self.tmp / "restored"
+        self.assertEqual(len(list((backup / "v22_arms").glob("*.png"))), 14)
+        subprocess.run([sys.executable, "-B", "scripts/build_onigiri_mc_rig.py", "--input-root", "aimc",
+                        "--profile", "v2.2", "--output-root", str(restored)], cwd=backup, check=True,
+                       capture_output=True)
+        self.assertEqual(rig.verify_pack(restored), verified)
+        arm = out / rig.PACK_REL / "parts" / "arm_L.png"
+        _recompress(arm)
+        self.assertEqual(rig.verify_pack(out), verified)
+        _change_pixel(arm, 1)
+        with self.assertRaisesRegex(ValueError, "arm_L.png"):
+            rig.verify_pack(out)
+        _change_pixel(backup / "v22_arms" / "arm_L.png", 1)
+        output = self.tmp / "failed" / "out"
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            rig.build(source, output, profile="v2.2", arm_overrides_dir=backup / "v22_arms")
+        self.assertFalse(output.parent.exists())
 
     def test_resize_lanczos_uses_deterministic_hv_pass_order(self):
         pixels = np.random.default_rng(42).integers(256, size=(101, 29, 4), dtype=np.uint8)
