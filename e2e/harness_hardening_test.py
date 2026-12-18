@@ -89,6 +89,60 @@ class HarnessTests(unittest.TestCase):
             finally:
                 rehearsal.stop(proc)
 
+    def test_studio_env(self):
+        base = {"PATH": "keep", "VITE_STAGE_ALLOWED_ORIGINS": "old",
+                "VITE_STAGE_PARENT_ORIGIN": "old", "VITE_STAGE_ALLOWED_PORTS": "18888",
+                "VITE_STAGE_PARENT_PORT": "9999", "vite_stage_custom": "old"}
+        for port in (1234, 18888, 49152):
+            with self.subTest(port=port):
+                self.assertEqual(rehearsal.studio_env(port, base), {
+                    "PATH": "keep",
+                    "VITE_STAGE_ALLOWED_ORIGINS": f"http://127.0.0.1:{port},http://localhost:{port}",
+                    "VITE_STAGE_ALLOWED_PORTS": str(port),
+                    "VITE_STAGE_PARENT_PORT": str(port),
+                })
+        for port in (0, -1, 65536, True, "1234"):
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, "^invalid stage port$"):
+                rehearsal.studio_env(port, base)
+
+    def test_studio_env_on_retry(self):
+        ports = [(1234, 1235, 1236), (49152, 49153, 49154)]
+        launches = [None, None, RuntimeError("EADDRINUSE"), None, None, None]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(rehearsal, "free_ports", side_effect=ports), \
+                patch.object(rehearsal, "start", side_effect=launches) as start, \
+                patch.object(rehearsal.Show, "api", side_effect=LookupError("started")), \
+                patch.object(rehearsal.os, "environ", {"VITE_STAGE_ALLOWED_PORTS": "18888", "PATH": "keep"}):
+            args = SimpleNamespace(out=tmp, studio=HERE, dist=HERE, voice_python=sys.executable,
+                                   inference="cpu", suite="smoke")
+            show = rehearsal.Show(args, tmp)
+            with self.assertRaisesRegex(LookupError, "started"):
+                show.launch(None)
+        self.assertEqual(start.call_count, 6)
+        for index, (port, studio_port, _) in enumerate(ports):
+            studio, vc, server = start.call_args_list[index * 3:index * 3 + 3]
+            self.assertEqual(studio.args[0][-1], str(studio_port))
+            self.assertEqual(studio.kwargs["env"], rehearsal.studio_env(port, {"PATH": "keep"}))
+            self.assertNotIn("env", vc.kwargs)
+            self.assertNotIn("env", server.kwargs)
+
+    def test_studio_env_in_child(self):
+        base = dict(rehearsal.os.environ, VITE_STAGE_ALLOWED_PORTS="18888",
+                    VITE_STAGE_PARENT_ORIGIN="old", vite_stage_custom="old")
+        script = """
+import os
+print("READY", os.getenv("VITE_STAGE_ALLOWED_ORIGINS"), os.getenv("VITE_STAGE_ALLOWED_PORTS"),
+      os.getenv("VITE_STAGE_PARENT_PORT"), "VITE_STAGE_PARENT_ORIGIN" in os.environ,
+      "vite_stage_custom" in os.environ, flush=True)
+input()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "child.log"
+            proc = rehearsal.start([sys.executable, "-B", "-c", script], tmp, log,
+                                   env=rehearsal.studio_env(1234, base), timeout=10)
+            rehearsal.stop(proc)
+            self.assertEqual(log.read_text(encoding="utf8").strip(),
+                             "READY http://127.0.0.1:1234,http://localhost:1234 1234 1234 False False")
+
     def test_studio_shutdown(self):
         for event in ("data", "end", "close"):
             self.assertIn(f'process.stdin.once("{event}", shutdown)', rehearsal.STUDIO)

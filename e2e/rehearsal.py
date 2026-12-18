@@ -225,8 +225,19 @@ def _reap_process(proc, timeout=5):
         _close_stream(proc.stdout)
 
 
-def start(cmd, cwd, log, ready="READY ", timeout=50):
-    proc = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+def studio_env(port, base_env=None):
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("invalid stage port")
+    source = os.environ if base_env is None else base_env
+    env = {key: value for key, value in source.items() if not key.upper().startswith("VITE_STAGE_")}
+    env["VITE_STAGE_ALLOWED_ORIGINS"] = f"http://127.0.0.1:{port},http://localhost:{port}"
+    env["VITE_STAGE_ALLOWED_PORTS"] = str(port)
+    env["VITE_STAGE_PARENT_PORT"] = str(port)
+    return env
+
+
+def start(cmd, cwd, log, ready="READY ", timeout=50, env=None):
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     started = queue.Queue()
@@ -329,7 +340,7 @@ class Show(StageCases):
         log = self.out / (which + ".log")
         if which == "studio":
             self.studio = start(["node", "--input-type=module", "-e", STUDIO, str(self.studio_port)],
-                                self.args.studio, log)
+                                self.args.studio, log, env=studio_env(self.port))
         elif which == "show":
             self.show = start(["node", "e2e/show-server.cjs", str(self.temp), str(self.args.dist.resolve()),
                                str(self.port), str(self.studio_port), str(self.vc_port), self.args.inference,
